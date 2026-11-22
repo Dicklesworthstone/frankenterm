@@ -26,12 +26,24 @@ DSR_HEALTH_INPUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) JSON_OUTPUT=1; shift ;;
-    --write-artifact) WRITE_ARTIFACT="$2"; shift 2 ;;
-    --min-rch-success-pct) MIN_RCH_SUCCESS_PCT="$2"; shift 2 ;;
-    --min-disk-gb) MIN_DISK_GB="$2"; shift 2 ;;
-    --rch-doctor-input) RCH_DOCTOR_INPUT="$2"; shift 2 ;;
-    --rch-status-input) RCH_STATUS_INPUT="$2"; shift 2 ;;
-    --dsr-health-input) DSR_HEALTH_INPUT="$2"; shift 2 ;;
+    --write-artifact|--output)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a path" >&2; exit 2; }
+      WRITE_ARTIFACT="$2"; shift 2 ;;
+    --min-rch-success-pct)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }
+      MIN_RCH_SUCCESS_PCT="$2"; shift 2 ;;
+    --min-disk-gb)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }
+      MIN_DISK_GB="$2"; shift 2 ;;
+    --rch-doctor-input)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a path" >&2; exit 2; }
+      RCH_DOCTOR_INPUT="$2"; shift 2 ;;
+    --rch-status-input)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a path" >&2; exit 2; }
+      RCH_STATUS_INPUT="$2"; shift 2 ;;
+    --dsr-health-input)
+      [[ $# -ge 2 ]] || { echo "error: $1 requires a path" >&2; exit 2; }
+      DSR_HEALTH_INPUT="$2"; shift 2 ;;
     -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -69,7 +81,7 @@ def read_or_run(input_path: str, cmd: list[str], stdout_only: bool = False) -> t
 
 
 rch_doctor_txt, _ = read_or_run(rch_doctor_in, ["rch", "doctor"])
-rch_status_txt, _ = read_or_run(rch_status_in, ["rch", "status", "--workers"])
+rch_status_txt, _ = read_or_run(rch_status_in, ["rch", "status", "--json"], stdout_only=True)
 dsr_health_txt, _ = read_or_run(dsr_health_in, ["dsr", "health", "all", "--json"], stdout_only=True)
 
 # Parse DSR host health (supports JSON output with optional non-JSON prefix lines or text)
@@ -105,6 +117,7 @@ except ValueError:
 # Map known hosts/platform tags
 REQUIRED_PLATFORMS = ["darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64"]
 HOST_PLATFORM_HINTS = {
+    "mmax": ["darwin/arm64"],
     "mmini": ["darwin/arm64"],
     "mminiold": ["darwin/arm64"],
     "studio": ["darwin/arm64"],
@@ -114,10 +127,12 @@ HOST_PLATFORM_HINTS = {
     "wsurf": ["windows/amd64"],
     "trj": ["linux/amd64"],
     "ts1": ["linux/amd64"],
+    "ts2": ["linux/amd64"],
     "hz1": ["linux/amd64"],
     "hz2": ["linux/amd64"],
     "hz3": ["linux/amd64"],
     "hz4": ["linux/amd64"],
+    "vmi": ["linux/amd64"],
     "csd": ["linux/amd64"],
     "css": ["linux/amd64"],
     "fmd": ["linux/amd64"],
@@ -144,10 +159,13 @@ for h in dsr_hosts:
         plats = [h["platform"]]
     if not plats:
         low = name.lower()
-        for hint, hp in HOST_PLATFORM_HINTS.items():
-            if low == hint or hint in low:
-                plats = hp
-                break
+        if low in HOST_PLATFORM_HINTS:
+            plats = HOST_PLATFORM_HINTS[low]
+        else:
+            for hint, hp in HOST_PLATFORM_HINTS.items():
+                if low.startswith(hint):
+                    plats = hp
+                    break
     if is_healthy:
         for p in plats:
             if p in platform_healthy:
@@ -157,28 +175,78 @@ for h in dsr_hosts:
 
 missing_platforms = [p for p in REQUIRED_PLATFORMS if not platform_healthy[p]]
 
-# Parse RCH rolling success rate
+# Parse RCH rolling success rate, trj topology mismatch, and critical disk alerts
+# Supports both live `rch status --json` payloads and text fixtures.
 rch_success_pct = None
-m_pct = re.search(r"Builds\s*:\s*\d+\s*total,\s*(\d+)%\s*command success rate", rch_status_txt)
-if m_pct:
-    rch_success_pct = int(m_pct.group(1))
-rch_healthy = (rch_success_pct is not None and rch_success_pct >= min_rch_pct)
-
-# Parse trj topology mismatch & critical disk alerts
-trj_topology_error = bool(re.search(r"trj.*RCH_SOURCE_TOPOLOGY_INCOMPATIBLE|RCH_SOURCE_TOPOLOGY_INCOMPATIBLE.*trj", rch_doctor_txt + "\n" + rch_status_txt, re.DOTALL))
+trj_topology_error = False
 disk_alerts = []
 seen_disk_workers = set()
-for m in re.finditer(r"\bWorker\s+'?([a-zA-Z0-9_-]+)'?[^\n]*?(\d+(?:\.\d+)?)\s*(?:GB|GiB)\s*free", rch_status_txt + "\n" + rch_doctor_txt):
-    wname, gb_str = m.group(1), m.group(2)
-    gb = float(gb_str)
-    if gb < min_disk_gb and wname not in seen_disk_workers:
-        seen_disk_workers.add(wname)
-        disk_alerts.append({"worker": wname, "free_gb": gb, "min_disk_gb": min_disk_gb})
-for m in re.finditer(r"Worker '([^']+)' in critical pressure state \(disk_free_below_critical_gb\)", rch_status_txt):
-    wname = m.group(1)
-    if wname not in seen_disk_workers:
-        seen_disk_workers.add(wname)
-        disk_alerts.append({"worker": wname, "free_gb": None, "min_disk_gb": min_disk_gb, "reason": "disk_free_below_critical_gb"})
+
+rch_json_obj = None
+rch_candidate = rch_status_txt.strip()
+rch_json_start = rch_candidate.find("{")
+if rch_json_start >= 0:
+    try:
+        rch_json_obj = json.loads(rch_candidate[rch_json_start:])
+    except ValueError:
+        rch_json_obj = None
+
+if isinstance(rch_json_obj, dict):
+    data_block = rch_json_obj.get("data") if isinstance(rch_json_obj.get("data"), dict) else {}
+    daemon_block = data_block.get("daemon") or rch_json_obj.get("daemon") or {}
+    stats = daemon_block.get("stats") or data_block.get("stats") or {}
+    total_b = stats.get("total_builds")
+    succ_b = stats.get("success_count")
+    if isinstance(total_b, int) and total_b > 0 and isinstance(succ_b, int):
+        rch_success_pct = int(round((succ_b * 100.0) / total_b))
+    worker_list = daemon_block.get("workers") or data_block.get("workers") or rch_json_obj.get("workers") or []
+    for w in worker_list:
+        if not isinstance(w, dict):
+            continue
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        free_gb = w.get("pressure_build_disk_free_gb")
+        if free_gb is None:
+            free_gb = w.get("pressure_disk_free_gb")
+        reason = str(w.get("pressure_reason_code") or "")
+        if (isinstance(free_gb, (int, float)) and float(free_gb) < min_disk_gb) or (
+            w.get("pressure_state") == "critical" and "disk" in reason.lower()
+        ):
+            if wid not in seen_disk_workers:
+                seen_disk_workers.add(wid)
+                entry = {
+                    "worker": wid,
+                    "free_gb": round(float(free_gb), 2) if isinstance(free_gb, (int, float)) else None,
+                    "min_disk_gb": min_disk_gb,
+                }
+                if reason:
+                    entry["reason"] = reason
+                disk_alerts.append(entry)
+    issues_list = daemon_block.get("issues") or data_block.get("issues") or rch_json_obj.get("issues") or []
+    issues_blob = json.dumps(issues_list)
+    if re.search(r"trj.*RCH_SOURCE_TOPOLOGY_INCOMPATIBLE|RCH_SOURCE_TOPOLOGY_INCOMPATIBLE.*trj", issues_blob, re.DOTALL):
+        trj_topology_error = True
+else:
+    m_pct = re.search(r"Builds\s*:\s*\d+\s*total,\s*(\d+)%\s*command success rate", rch_status_txt)
+    if m_pct:
+        rch_success_pct = int(m_pct.group(1))
+    for m in re.finditer(r"\bWorker\s+'?([a-zA-Z0-9_-]+)'?[^\n]*?(\d+(?:\.\d+)?)\s*(?:GB|GiB)\s*free", rch_status_txt + "\n" + rch_doctor_txt):
+        wname, gb_str = m.group(1), m.group(2)
+        gb = float(gb_str)
+        if gb < min_disk_gb and wname not in seen_disk_workers:
+            seen_disk_workers.add(wname)
+            disk_alerts.append({"worker": wname, "free_gb": gb, "min_disk_gb": min_disk_gb})
+    for m in re.finditer(r"Worker '([^']+)' in critical pressure state \(disk_free_below_critical_gb\)", rch_status_txt):
+        wname = m.group(1)
+        if wname not in seen_disk_workers:
+            seen_disk_workers.add(wname)
+            disk_alerts.append({"worker": wname, "free_gb": None, "min_disk_gb": min_disk_gb, "reason": "disk_free_below_critical_gb"})
+
+if not trj_topology_error:
+    trj_topology_error = bool(re.search(r"trj.*RCH_SOURCE_TOPOLOGY_INCOMPATIBLE|RCH_SOURCE_TOPOLOGY_INCOMPATIBLE.*trj", rch_doctor_txt + "\n" + rch_status_txt, re.DOTALL))
+
+rch_healthy = (rch_success_pct is not None and rch_success_pct >= min_rch_pct)
 
 trj_dsr_unhealthy = any(h["host"].lower() == "trj" for h in unhealthy_hosts)
 target_class_ready = (not trj_topology_error) and (not trj_dsr_unhealthy) and (not any(a["worker"] == "trj" for a in disk_alerts))

@@ -65,17 +65,17 @@
       "classification_summary": {
         "cosmetic": 1,
         "feat": 1,
-        "fix": 5,
+        "fix": 6,
         "other": 1,
         "test": 5
       },
-      "fork_side_commit_count": 13,
+      "fork_side_commit_count": 14,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-11-20T14:40:08-05:00",
-        "sha": "81306ef925370646211b3bbc978a2bb908abddd2",
-        "subject": "feat(bintree): clone pane trees with a bounded iterative arena"
+        "classification": "fix",
+        "committed_at": "2026-11-20T15:07:18-05:00",
+        "sha": "e4e775af1dde9a7460350e397ffbec8c3df69765",
+        "subject": "fix(bintree): drop deep trees iteratively and allow moving a node out by value"
       },
       "name": "bintree",
       "path": "frankenterm/bintree",
@@ -158,7 +158,7 @@
         "cosmetic": 22,
         "docs": 1,
         "feat": 58,
-        "fix": 159,
+        "fix": 160,
         "other": 20,
         "refactor": 5,
         "rename": 2,
@@ -166,13 +166,13 @@
         "security-fix": 2,
         "test": 43
       },
-      "fork_side_commit_count": 321,
+      "fork_side_commit_count": 322,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-22T05:37:33-05:00",
+        "sha": "4aac275899f4834063dd10088ebc983fe1e6b74a",
+        "subject": "fix(client): expose remote tiered scrollback status on ClientPane (ft-mgy5t2.15)"
       },
       "name": "frankenterm-client",
       "path": "frankenterm/client",
@@ -797,7 +797,7 @@
         "cosmetic": 34,
         "docs": 7,
         "feat": 233,
-        "fix": 366,
+        "fix": 367,
         "other": 85,
         "refactor": 12,
         "rename": 2,
@@ -805,13 +805,13 @@
         "security-fix": 7,
         "test": 121
       },
-      "fork_side_commit_count": 883,
+      "fork_side_commit_count": 884,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-11-20T14:40:08-05:00",
-        "sha": "81306ef925370646211b3bbc978a2bb908abddd2",
-        "subject": "feat(bintree): clone pane trees with a bounded iterative arena"
+        "classification": "fix",
+        "committed_at": "2026-11-20T15:08:42-05:00",
+        "sha": "1e2bef17825f2fc5568328eeee7c6402a54c60b8",
+        "subject": "fix(mux): yield the tiled-pane baseline clone from the lock block"
       },
       "name": "mux",
       "path": "frankenterm/mux",
@@ -1055,20 +1055,20 @@
         "cosmetic": 23,
         "docs": 4,
         "feat": 103,
-        "fix": 200,
+        "fix": 201,
         "other": 136,
         "refactor": 5,
         "rename": 2,
         "security-fix": 6,
         "test": 87
       },
-      "fork_side_commit_count": 570,
+      "fork_side_commit_count": 571,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-20T16:02:33-05:00",
+        "sha": "6592ffe472b55ce3425520e38c66f3be7790f5c9",
+        "subject": "fix(term): give a native feed room for 32 full-screen edits on any grid"
       },
       "name": "frankenterm-term",
       "path": "frankenterm/term",
@@ -1223,8 +1223,8 @@
     "subject": "Import WezTerm source at 05343b38 as FrankenTerm owned code"
   },
   "fork_repo": "frankenterm",
-  "fork_side_commit_total": 3703,
-  "generated_at": "2026-11-20T19:45:45.172443Z",
+  "fork_side_commit_total": 3707,
+  "generated_at": "2026-11-22T10:38:16.967521Z",
   "produced_by": "scripts/regen-provenance.py",
   "schema_version": "1",
   "vendored_crate_count": 55,

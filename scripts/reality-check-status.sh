@@ -40,6 +40,7 @@ OUTPUT_MODE="file"     # file | stdout | json
 DATE_STAMP="$(date -u +%Y-%m-%d)"
 TIMESTAMP_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 EPIC_FILTER=""
+ENFORCE_BUDGET=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --json)   OUTPUT_MODE="json";   shift ;;
     --date)   DATE_STAMP="$2";      shift 2 ;;
     --epic)   EPIC_FILTER="$2";     shift 2 ;;
+    --enforce-budget) ENFORCE_BUDGET=1; shift ;;
     -h|--help)
       sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -205,6 +207,26 @@ _Bead: \`ft-at08r\` (BR-RC-WEEKLY-DRUMBEAT)._
 
 EOF
 
+  if [[ "$CLOSEOUT_HEALTH_JSON" != "null" ]]; then
+    local ch_p0 ch_p0_budget ch_stale ch_ip ch_viol
+    ch_p0="$(jq -r '.open_p0_count // "n/a"' <<<"$CLOSEOUT_HEALTH_JSON")"
+    ch_p0_budget="$(jq -r '.p0_budget // 25' <<<"$CLOSEOUT_HEALTH_JSON")"
+    ch_stale="$(jq -r '.counts.stale_abandoned // "n/a"' <<<"$CLOSEOUT_HEALTH_JSON")"
+    ch_ip="$(jq -r '.in_progress_count // "n/a"' <<<"$CLOSEOUT_HEALTH_JSON")"
+    ch_viol="$(jq -r '(.budget_violations // []) | if length == 0 then "none" else join("; ") end' <<<"$CLOSEOUT_HEALTH_JSON")"
+    cat <<EOF
+## WIP & P0 hygiene envelope (ft-mgy5t2.13)
+
+| Metric | Value | Threshold |
+| ------ | ----- | --------- |
+| open P0 count | $ch_p0 | <= $ch_p0_budget |
+| stale in_progress (>14d) | $ch_stale | 0 |
+| total in_progress | $ch_ip | — |
+| budget violations | $ch_viol | none |
+
+EOF
+  fi
+
   if [[ -n "$EPICS" ]]; then
     printf '## By epic\n\n'
     while read -r epic; do
@@ -267,3 +289,11 @@ case "$OUTPUT_MODE" in
     echo "$OUT"
     ;;
 esac
+
+if [[ "$ENFORCE_BUDGET" -eq 1 && "$CLOSEOUT_HEALTH_JSON" != "null" ]]; then
+  viol_count="$(jq -r '(.budget_violations // []) | length' <<<"$CLOSEOUT_HEALTH_JSON")"
+  if [[ "$viol_count" -gt 0 ]]; then
+    echo "error: WIP/P0 hygiene budget violations detected ($(jq -r '.budget_violations | join("; ")' <<<"$CLOSEOUT_HEALTH_JSON"))" >&2
+    exit 1
+  fi
+fi
