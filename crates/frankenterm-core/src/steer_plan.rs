@@ -644,22 +644,23 @@ fn contract_gate_criterion(
     note: &str,
 ) -> RehearsalCriterionReceipt {
     let (verdict, evidence_state) = if passed {
-        (RehearsalVerdict::Pass, RehearsalEvidenceState::LiveVerified)
+        (RehearsalVerdict::Pass, RehearsalEvidenceState::Proven)
     } else if degraded_only {
-        (
-            RehearsalVerdict::Degraded,
-            RehearsalEvidenceState::Degraded,
-        )
+        (RehearsalVerdict::Degraded, RehearsalEvidenceState::Degraded)
     } else {
         (RehearsalVerdict::Fail, RehearsalEvidenceState::Blocked)
     };
-    RehearsalCriterionReceipt::new(format!("steer_plan.contract.{id}"), RehearsalCriterionKind::SafetyPolicy, verdict)
-        .with_evidence(RehearsalEvidenceRef::new(
-            "ft.steer.plan",
-            format!("contract.{id}"),
-            evidence_state,
-        ))
-        .with_note(note)
+    RehearsalCriterionReceipt::new(
+        format!("steer_plan.contract.{id}"),
+        RehearsalCriterionKind::SafetyPolicy,
+        verdict,
+    )
+    .with_evidence(RehearsalEvidenceRef::new(
+        "ft.steer.plan",
+        format!("contract.{id}"),
+        evidence_state,
+    ))
+    .with_note(note)
 }
 
 /// Evaluate a bound [`MissionTxContract`] through the exact same prepare gates
@@ -752,9 +753,7 @@ where
             TxPrepareOutcome::RequireApproval => {
                 ("require_approval", "envelope.requires_approval", None)
             }
-            TxPrepareOutcome::Deferred => {
-                ("deferred", "envelope.blocked.prepare_deferred", None)
-            }
+            TxPrepareOutcome::Deferred => ("deferred", "envelope.blocked.prepare_deferred", None),
             TxPrepareOutcome::Denied => {
                 let verdict = if !kill_switch_ok {
                     "envelope.blocked.kill_switch"
@@ -800,12 +799,8 @@ where
         }
     }
 
-    let policy_decision = contract_prepare_policy_decision(
-        outcome_label,
-        kill_switch,
-        &gate_inputs,
-        error_detail,
-    );
+    let policy_decision =
+        contract_prepare_policy_decision(outcome_label, kill_switch, &gate_inputs, error_detail);
 
     let mut criteria = rehearsal_criteria(status, &policy_decision);
     criteria.push(contract_gate_criterion(
@@ -868,12 +863,9 @@ where
             "one or more contract steps require explicit approval"
         },
     ));
-    let rehearsal_score = RehearsalScoringEngine::score_criteria(
-        "ft-hhisq",
-        plan_status_label(status),
-        criteria,
-    )
-    .receipt;
+    let rehearsal_score =
+        RehearsalScoringEngine::score_criteria("ft-hhisq", plan_status_label(status), criteria)
+            .receipt;
 
     let score = u32::from(rehearsal_score.aggregate_score.score_percent) * 10;
     let receipt = SteeringReceipt::new(
@@ -1049,7 +1041,7 @@ mod tests {
             TxCompensation, TxId, TxIntent, TxOutcome, TxPlan, TxPlanId, TxPrepareTargetSnapshot,
             TxStep, TxStepId,
         };
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashMap;
 
         struct StubApprovals {
             approved: bool,
@@ -1117,10 +1109,15 @@ mod tests {
             capabilities.is_reserved = Some(false);
             TxPrepareTargetSnapshot {
                 pane_id,
-                is_live: true,
                 capabilities,
-                active_reservation_owners: HashSet::new(),
-                observed_at_ms: 1_704_000_000_000,
+                last_seen_at_ms: Some(1_704_000_000_000),
+                observed: true,
+                known_dead: false,
+                domain: None,
+                pane_title: None,
+                pane_cwd: None,
+                reserved_by: None,
+                reservation_lookup_error: None,
             }
         }
 
@@ -1141,10 +1138,15 @@ mod tests {
                     7,
                     TxPrepareTargetSnapshot {
                         pane_id: 7,
-                        is_live: true,
                         capabilities: unknown_caps,
-                        active_reservation_owners: HashSet::new(),
-                        observed_at_ms: 1_704_000_000_000,
+                        last_seen_at_ms: Some(1_704_000_000_000),
+                        observed: true,
+                        known_dead: false,
+                        domain: None,
+                        pane_title: None,
+                        pane_cwd: None,
+                        reserved_by: None,
+                        reservation_lookup_error: None,
                     },
                 )]),
             };
@@ -1167,7 +1169,10 @@ mod tests {
                 &ctx,
                 MissionKillSwitchLevel::Off,
             );
-            assert_eq!(result.receipt.envelope_verdict, "envelope.requires_approval");
+            assert_eq!(
+                result.receipt.envelope_verdict,
+                "envelope.requires_approval"
+            );
             assert!(
                 result
                     .receipt
@@ -1181,15 +1186,20 @@ mod tests {
             assert_eq!(summary.outcome, "require_approval");
             assert!(summary.gates_failed.contains(&"approvals".to_string()));
             assert!(summary.gates_passed.contains(&"policy".to_string()));
-            assert!(summary.gates_passed.contains(&"target_liveness".to_string()));
+            assert!(
+                summary
+                    .gates_passed
+                    .contains(&"target_liveness".to_string())
+            );
         }
 
         #[test]
         fn clean_ready_scenario_cannot_admit_destructive_or_missing_pane_contract() {
-            // Destructive rm -rf command denied by command gate even on live prompt pane.
+            // Hard-denied root rm -rf command (`command.rm_rf_root`) must be denied by
+            // the command gate even on a live prompt pane with active approvals.
             let destructive = make_contract(StepAction::SendText {
                 pane_id: 7,
-                text: "rm -rf /tmp/important".to_string(),
+                text: "rm -rf /".to_string(),
                 paste_mode: Some(false),
             });
             let targets = StubTargets {
@@ -1245,7 +1255,11 @@ mod tests {
             assert_eq!(missing.receipt.envelope_verdict, "envelope.blocked.policy");
             let missing_summary = missing.contract_prepare.expect("summary");
             assert_eq!(missing_summary.outcome, "denied");
-            assert!(missing_summary.gates_failed.contains(&"target_liveness".to_string()));
+            assert!(
+                missing_summary
+                    .gates_failed
+                    .contains(&"target_liveness".to_string())
+            );
         }
 
         #[test]

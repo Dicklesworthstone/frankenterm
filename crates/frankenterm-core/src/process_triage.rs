@@ -245,6 +245,15 @@ pub struct ProcessTriageEnvelope<T> {
     pub data: T,
 }
 
+/// Returns `true` when `name` matches a protected OS/system process that must
+/// never be terminated or mutated by triage actions.
+#[must_use]
+pub fn is_system_process(name: &str) -> bool {
+    SYSTEM_PROCESSES
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(name))
+}
+
 /// Classify a process node and its context into a triage category.
 pub fn classify(
     node: &ProcessNode,
@@ -253,10 +262,7 @@ pub fn classify(
     let lower_name = node.name.to_lowercase();
 
     // Priority 9: System processes — NEVER touch.
-    if SYSTEM_PROCESSES
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(&node.name))
-    {
+    if is_system_process(&node.name) {
         return (
             TriageCategory::SystemProcess,
             TriageAction::Protect,
