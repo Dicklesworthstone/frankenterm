@@ -451,10 +451,6 @@ fn merge_pack_override(base: &PackOverride, overlay: &PackOverride) -> PackOverr
             .insert(rule_id.clone(), severity.clone());
     }
 
-    for (key, value) in &overlay.extra {
-        merged.extra.insert(key.clone(), value.clone());
-    }
-
     merged
 }
 

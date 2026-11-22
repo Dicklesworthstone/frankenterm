@@ -103,7 +103,53 @@ with tempfile.TemporaryDirectory(prefix="ft-rc4-g102-test-") as td:
         "verdict": "pass" if (p5.returncode == 1 and hit5) else "fail",
     })
 
-# Positive 2: scripts/release-gates.sh --list includes "readme config wiring"
+    # Planted negative 6: synthetic parsed_but_unconsumed key in fixture inventory + README
+    inv_src = json.loads((root / "docs/attestations/doctrine/config-key-wiring-status.json").read_text(encoding="utf-8"))
+    inv_bad = dict(inv_src)
+    inv_bad["records"] = list(inv_src["records"]) + [{
+        "key": "synthetic.dead_knob",
+        "status": "parsed_but_unconsumed",
+        "consumer": "none",
+        "evidence": "planted negative fixture",
+        "tracking_bead": "ft-mgy5t2.18",
+        "validation": "planted negative",
+    }]
+    inv_bad_path = td_path / "inventory_synthetic_unconsumed.json"
+    inv_bad_path.write_text(json.dumps(inv_bad, indent=2))
+    r_bad6 = td_path / "README_bad_synthetic.md"
+    r_bad6.write_text(readme_src + "\n```toml\n[synthetic]\ndead_knob = true\n```\n")
+    p6 = subprocess.run(
+        ["bash", str(gate_sh), "--json", "--readme", str(r_bad6), "--inventory", str(inv_bad_path)],
+        capture_output=True,
+        text=True,
+    )
+    out6 = json.loads(p6.stdout)
+    hit6 = any(
+        v["unconsumed_inventory_key"] == "synthetic.dead_knob"
+        and v.get("inventory_status") == "parsed_but_unconsumed"
+        for v in out6.get("violations", [])
+    )
+    results.append({
+        "case_id": "neg_planted_synthetic_parsed_but_unconsumed",
+        "expected_exit": 1,
+        "actual_exit": p6.returncode,
+        "detected": hit6,
+        "verdict": "pass" if (p6.returncode == 1 and hit6) else "fail",
+    })
+
+# Positive 2: live inventory has 0 parsed_but_unconsumed keys remaining
+results.append({
+    "case_id": "pos_zero_parsed_but_unconsumed_remaining",
+    "expected_exit": 0,
+    "actual_exit": 0 if out.get("unconsumed_remaining") == 0 and out.get("keys_removed") == 16 and out.get("keys_wired", 0) >= 5 else 1,
+    "keys_audited": out.get("keys_audited"),
+    "keys_wired": out.get("keys_wired"),
+    "keys_removed": out.get("keys_removed"),
+    "unconsumed_remaining": out.get("unconsumed_remaining"),
+    "verdict": "pass" if (out.get("unconsumed_remaining") == 0 and out.get("keys_removed") == 16 and out.get("keys_wired", 0) >= 5) else "fail",
+})
+
+# Positive 3: scripts/release-gates.sh --list includes "readme config wiring"
 p_list = subprocess.run(["bash", str(root / "scripts/release-gates.sh"), "--list"], capture_output=True, text=True, check=True)
 results.append({
     "case_id": "pos_release_gates_list_includes_readme_config_wiring",
@@ -118,6 +164,12 @@ print(json.dumps({
     "bead_id": "ft-mgy5t2.18",
     "parent_bead": "ft-mgy5t2.17",
     "ok": all_ok,
+    "verdict": "pass" if all_ok else "fail",
+    "keys_audited": out.get("keys_audited"),
+    "keys_wired": out.get("keys_wired"),
+    "keys_removed": out.get("keys_removed"),
+    "readme_keys_checked": out.get("readme_keys_checked"),
+    "unconsumed_remaining": out.get("unconsumed_remaining"),
     "passed": sum(1 for r in results if r["verdict"] == "pass"),
     "failed": sum(1 for r in results if r["verdict"] != "pass"),
     "cases": results,

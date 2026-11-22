@@ -153,7 +153,7 @@ fn summarize_config(config: &Config) -> ConfigSummary {
         general_log_format: config.general.log_format.to_string(),
         ingest_poll_interval_ms: config.ingest.poll_interval_ms,
         ingest_max_concurrent: config.ingest.max_concurrent_captures,
-        ingest_gap_detection: config.ingest.gap_detection,
+        ingest_gap_detection: true,
         storage_retention_days: config.storage.retention_days,
         storage_retention_max_mb: config.storage.retention_max_mb,
         storage_checkpoint_secs: config.storage.checkpoint_interval_secs,
@@ -1697,7 +1697,6 @@ mod tests {
         let mut config = Config::default();
         config.general.log_level = "debug".to_string();
         config.ingest.poll_interval_ms = 500;
-        config.ingest.gap_detection = false;
         config.storage.retention_days = 90;
         config.workflows.max_concurrent = 10;
         config.safety.rate_limit_per_pane = 5;
@@ -1705,7 +1704,7 @@ mod tests {
         let summary = summarize_config(&config);
         assert_eq!(summary.general_log_level, "debug");
         assert_eq!(summary.ingest_poll_interval_ms, 500);
-        assert!(!summary.ingest_gap_detection);
+        assert!(summary.ingest_gap_detection);
         assert_eq!(summary.storage_retention_days, 90);
         assert_eq!(summary.workflows_max_concurrent, 10);
         assert_eq!(summary.safety_rate_limit, 5);

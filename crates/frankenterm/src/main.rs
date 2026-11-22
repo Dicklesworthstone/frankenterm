@@ -9453,10 +9453,7 @@ fn effective_search_indexing_config(
 }
 
 fn search_embedder_tiers(config: &frankenterm_core::config::Config) -> Vec<String> {
-    frankenterm_core::search::advertised_embedder_tiers(
-        config.search.enabled,
-        config.search.reranker_enabled,
-    )
+    frankenterm_core::search::advertised_embedder_tiers(config.search.enabled, false)
 }
 
 fn build_segment_index_documents(

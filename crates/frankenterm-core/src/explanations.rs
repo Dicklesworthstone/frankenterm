@@ -167,7 +167,8 @@ policy configuration. Capabilities gate potentially dangerous operations:
 - execute: Running shell commands
 - workflow: Triggering automated workflows
 
-Configure capabilities in ft.toml under [safety.capabilities].",
+Runtime capabilities are derived from live PaneCapabilities; configure custom
+allow/deny/approval policy rules under [safety.rules] in ft.toml.",
     suggestions: &[
         "Review required capabilities for this action",
         "Update policy configuration to grant capability",

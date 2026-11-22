@@ -55,6 +55,19 @@ fn assert_rejects(area: &str, key: &str, mutate: impl FnOnce(&mut Config)) {
     );
 }
 
+/// Parse a TOML config snippet and assert `Config::from_toml()` REJECTS it
+/// fail-closed (via a retired presence tombstone), naming `key` in the error.
+fn assert_toml_rejects(area: &str, key: &str, toml_snippet: &str) {
+    let err = Config::from_toml(toml_snippet).expect_err(&format!(
+        "[{area}] retired key `{key}` must be REJECTED fail-closed at parse time, not silently ignored:\n{toml_snippet}"
+    ));
+    let msg = err.to_string();
+    assert!(
+        msg.contains(key),
+        "[{area}] the fail-closed rejection must name `{key}` so the operator can act; got: {msg}"
+    );
+}
+
 /// Apply `mutate` to a default config and assert `validate()` ACCEPTS it — used
 /// for fields that ARE consumed in production, so they must NOT be fail-closed
 /// (accepting a custom value is part of honoring it).
@@ -80,33 +93,52 @@ fn config_default_validates() {
 
 #[test]
 fn safety_blocks_are_not_silently_ignored() {
-    // ft-1t4o4: four [safety.*] blocks + the approval reapproval flag have no
-    // behavior-affecting production consumer, so a customized value must fail
-    // closed (a silent no-op here is a false sense of safety — e.g. dropped
-    // custom redaction patterns can leak secrets).
+    // ft-mgy5t2.17 / ft-1t4o4: disabling mandatory secret redaction remains
+    // fail-closed, while the 4 dead safety settings are retired with presence
+    // tombstones so BOTH non-default AND explicit old-default values fail
+    // closed at TOML parse time.
     assert_rejects("safety", "safety.redaction", |c| {
         c.safety.redaction.enabled = !c.safety.redaction.enabled;
     });
-    assert_rejects("safety", "safety.capabilities", |c| {
-        c.safety.capabilities.allow_control_chars = !c.safety.capabilities.allow_control_chars;
-    });
-    assert_rejects("safety", "safety.reservations", |c| {
-        // Flip a bound-free bool so `SafetyConfig::validate` (which runs before
-        // the inline fail-closed reject) cannot fire a different cross-field
-        // (e.g. ttl) error first.
-        c.safety.reservations.auto_release_on_complete =
-            !c.safety.reservations.auto_release_on_complete;
-    });
-    assert_rejects("safety", "safety.semantic_shock", |c| {
-        c.safety.semantic_shock.enabled = !c.safety.semantic_shock.enabled;
-    });
-    assert_rejects(
+    assert_toml_rejects(
+        "safety",
+        "safety.capabilities",
+        "[safety.capabilities]\nallow_control_chars = false\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.capabilities",
+        "[safety.capabilities]\nallow_control_chars = true\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.reservations",
+        "[safety.reservations]\nauto_release_on_complete = false\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.reservations",
+        "[safety.reservations]\ndefault_ttl_secs = 300\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.semantic_shock",
+        "[safety.semantic_shock]\nenabled = false\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.semantic_shock",
+        "[safety.semantic_shock]\nenabled = true\n",
+    );
+    assert_toml_rejects(
         "safety",
         "safety.approval.require_reapproval_on_failure",
-        |c| {
-            c.safety.approval.require_reapproval_on_failure =
-                !c.safety.approval.require_reapproval_on_failure;
-        },
+        "[safety.approval]\nrequire_reapproval_on_failure = false\n",
+    );
+    assert_toml_rejects(
+        "safety",
+        "safety.approval.require_reapproval_on_failure",
+        "[safety.approval]\nrequire_reapproval_on_failure = true\n",
     );
 
     // ft-mgy5t2.17: safety.redaction custom patterns and placeholder are now
@@ -149,19 +181,39 @@ fn safety_blocks_are_not_silently_ignored() {
 
 #[test]
 fn ingest_fields_are_not_silently_ignored() {
-    // ft-ta5as: three remaining [ingest] fields are parsed/documented but
-    // unconsumed (backpressure uses a fixed tailer threshold, gap recording is
-    // unconditional, no percentage heuristic).
-    assert_rejects("ingest", "ingest.backpressure_threshold", |c| {
-        c.ingest.backpressure_threshold = c.ingest.backpressure_threshold.wrapping_add(1);
-    });
-    assert_rejects("ingest", "ingest.gap_detection", |c| {
-        c.ingest.gap_detection = !c.ingest.gap_detection;
-    });
-    assert_rejects("ingest", "ingest.gap_detection_threshold_percent", |c| {
-        c.ingest.gap_detection_threshold_percent =
-            c.ingest.gap_detection_threshold_percent.wrapping_add(1);
-    });
+    // ft-mgy5t2.17 / ft-ta5as: the 3 dead [ingest] fields are retired with
+    // presence tombstones so both non-default and old-default values fail
+    // closed at TOML parse time.
+    assert_toml_rejects(
+        "ingest",
+        "ingest.backpressure_threshold",
+        "[ingest]\nbackpressure_threshold = 2000\n",
+    );
+    assert_toml_rejects(
+        "ingest",
+        "ingest.backpressure_threshold",
+        "[ingest]\nbackpressure_threshold = 1000\n",
+    );
+    assert_toml_rejects(
+        "ingest",
+        "ingest.gap_detection",
+        "[ingest]\ngap_detection = false\n",
+    );
+    assert_toml_rejects(
+        "ingest",
+        "ingest.gap_detection",
+        "[ingest]\ngap_detection = true\n",
+    );
+    assert_toml_rejects(
+        "ingest",
+        "ingest.gap_detection_threshold_percent",
+        "[ingest]\ngap_detection_threshold_percent = 75\n",
+    );
+    assert_toml_rejects(
+        "ingest",
+        "ingest.gap_detection_threshold_percent",
+        "[ingest]\ngap_detection_threshold_percent = 50\n",
+    );
 
     // ft-mgy5t2.17: ingest.max_segment_bytes is now wired into runtime
     // persistence via Config::effective_tuning(), with fail-closed bounds
@@ -192,15 +244,18 @@ fn ingest_fields_are_not_silently_ignored() {
 
 #[test]
 fn workflows_audit_steps_is_not_silently_ignored() {
-    // ft-7h5da.5.7: workflows.audit_steps is documented as "Enable step-level
-    // audit logging" but no workflow engine/runner path reads it — workflow
-    // execution recording is unconditional and there is no step-level audit
-    // toggle. A customized value must fail closed instead of silently taking
-    // no effect (an operator "disabling" audit logging must not believe it
-    // was ever on in that form).
-    assert_rejects("workflows", "workflows.audit_steps", |c| {
-        c.workflows.audit_steps = !c.workflows.audit_steps;
-    });
+    // ft-mgy5t2.17 / ft-7h5da.5.7: workflows.audit_steps is retired with a
+    // presence tombstone so both false and true fail closed at TOML parse time.
+    assert_toml_rejects(
+        "workflows",
+        "workflows.audit_steps",
+        "[workflows]\naudit_steps = false\n",
+    );
+    assert_toml_rejects(
+        "workflows",
+        "workflows.audit_steps",
+        "[workflows]\naudit_steps = true\n",
+    );
 }
 
 #[test]
@@ -235,33 +290,31 @@ fn inert_workspace_sync_direction_and_pack_extra_are_not_silently_ignored() {
         );
     }
 
-    // ft-l3m07: remaining two parsed keys have no production consumer.
-    assert_rejects("sync", "sync.targets[backup].default_direction", |c| {
-        c.sync
-            .targets
-            .push(frankenterm_core::config::SyncTargetConfig {
-                name: "backup".to_string(),
-                endpoint: "user@host".to_string(),
-                root: "/srv/ft".to_string(),
-                default_direction: frankenterm_core::config::SyncDirection::Pull,
-                ..Default::default()
-            });
-    });
-    assert_rejects(
+    // ft-mgy5t2.17 / ft-l3m07: sync.targets[].default_direction and
+    // patterns.pack_overrides.<pack>.extra are retired with presence tombstones.
+    assert_toml_rejects(
+        "sync",
+        "sync.targets[].default_direction",
+        "[[sync.targets]]\nname = \"backup\"\nendpoint = \"user@host\"\nroot = \"/srv/ft\"\ndefault_direction = \"pull\"\n",
+    );
+    assert_toml_rejects(
+        "sync",
+        "sync.targets[].default_direction",
+        "[[sync.targets]]\nname = \"backup\"\nendpoint = \"user@host\"\nroot = \"/srv/ft\"\ndefault_direction = \"push\"\n",
+    );
+    assert_toml_rejects(
         "patterns",
-        "patterns.pack_overrides.{builtin:core}.extra",
-        |c| {
-            let mut pack = frankenterm_core::config::PackOverride::default();
-            pack.extra
-                .insert("threshold".to_string(), toml::Value::Integer(3));
-            c.patterns
-                .pack_overrides
-                .insert("builtin:core".to_string(), pack);
-        },
+        "patterns.pack_overrides.<pack>.extra",
+        "[patterns.pack_overrides.\"builtin:core\"]\nextra = { threshold = 3 }\n",
+    );
+    assert_toml_rejects(
+        "patterns",
+        "patterns.pack_overrides.<pack>.extra",
+        "[patterns.pack_overrides.\"builtin:core\".extra]\nthreshold = 3\n",
     );
 
     // The honored parts of the same sections stay accepted.
-    assert_accepts("sync target with default direction", |c| {
+    assert_accepts("sync target without retired default_direction", |c| {
         c.sync
             .targets
             .push(frankenterm_core::config::SyncTargetConfig {
@@ -282,26 +335,30 @@ fn inert_workspace_sync_direction_and_pack_extra_are_not_silently_ignored() {
 
 #[test]
 fn search_daemon_unconsumed_fields_are_not_silently_ignored() {
-    // ft-v46vj: only search.daemon.enabled is consumed (ipc flips
-    // background_job_status). The four sibling fields have no running daemon to
-    // honor them, so non-default values fail closed.
-    assert_rejects("search.daemon", "search.daemon.socket_path", |c| {
-        c.search.daemon.socket_path = "custom-conformance.sock".to_string();
-    });
-    assert_rejects("search.daemon", "search.daemon.auto_spawn", |c| {
-        c.search.daemon.auto_spawn = !c.search.daemon.auto_spawn;
-    });
-    assert_rejects(
+    // ft-mgy5t2.17 / ft-v46vj: only search.daemon.enabled is consumed (ipc flips
+    // background_job_status). The four sibling fields are retired with presence
+    // tombstones so both default and non-default TOML values fail closed.
+    assert_toml_rejects(
+        "search.daemon",
+        "search.daemon.socket_path",
+        "[search.daemon]\nsocket_path = \"custom-conformance.sock\"\n",
+    );
+    assert_toml_rejects(
+        "search.daemon",
+        "search.daemon.auto_spawn",
+        "[search.daemon]\nauto_spawn = false\n",
+    );
+    assert_toml_rejects(
         "search.daemon",
         "search.daemon.worker_scan_interval_secs",
-        |c| {
-            c.search.daemon.worker_scan_interval_secs =
-                c.search.daemon.worker_scan_interval_secs.wrapping_add(1);
-        },
+        "[search.daemon]\nworker_scan_interval_secs = 15\n",
     );
-    assert_rejects("search.daemon", "search.daemon.worker_batch_size", |c| {
-        c.search.daemon.worker_batch_size = c.search.daemon.worker_batch_size.wrapping_add(1);
-    });
+    assert_toml_rejects(
+        "search.daemon",
+        "search.daemon.worker_batch_size",
+        "[search.daemon]\nworker_batch_size = 128\n",
+    );
+    assert_toml_rejects("search", "search.mode", "[search]\nmode = \"fts5\"\n");
 
     // enabled IS consumed, so it must be accepted (honored), not rejected.
     assert_accepts("search.daemon.enabled", |c| {
@@ -311,13 +368,18 @@ fn search_daemon_unconsumed_fields_are_not_silently_ignored() {
 
 #[test]
 fn search_reranker_enabled_is_not_silently_ignored() {
-    // ft-vyg9y: search.reranker_enabled is parsed but its only reader appends a
-    // "cross-encoder" status-tier string — no production dispatch reranks (the
-    // reranker subsystem is a test-only scaffold with an ONNX stub). Setting it
-    // must fail closed, not silently enable nothing.
-    assert_rejects("search.reranker", "search.reranker_enabled", |c| {
-        c.search.reranker_enabled = true;
-    });
+    // ft-mgy5t2.17 / ft-vyg9y: search.reranker_enabled is retired with a
+    // presence tombstone so both true and false fail closed at TOML parse time.
+    assert_toml_rejects(
+        "search.reranker",
+        "search.reranker_enabled",
+        "[search]\nreranker_enabled = true\n",
+    );
+    assert_toml_rejects(
+        "search.reranker",
+        "search.reranker_enabled",
+        "[search]\nreranker_enabled = false\n",
+    );
 }
 
 #[test]

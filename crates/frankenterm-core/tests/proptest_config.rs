@@ -1206,26 +1206,39 @@ proptest! {
     }
 
     #[test]
-    fn proptest_search_config_dead_daemon_keys_reject_non_defaults(
+    fn proptest_search_config_retired_daemon_keys_fail_closed_on_deserialize(
         daemon_enabled in any::<bool>(),
         auto_spawn in any::<bool>(),
         worker_scan_interval_secs in 0_u64..=64,
         worker_batch_size in 0_usize..=128,
     ) {
-        // ft-v46vj: the daemon worker/spawn keys are parsed-but-unconsumed.
-        // `enabled` is the only consumed key, so it never affects validity; any
-        // non-default dead-key value must fail closed regardless of `enabled`.
-        let defaults = SearchDaemonConfig::default();
+        // ft-mgy5t2.17 / ft-v46vj: the retired daemon worker/spawn keys fail
+        // closed at deserialization time for BOTH default and non-default values,
+        // while `enabled` remains consumed and accepted.
         let mut cfg = valid_search_config();
         cfg.daemon.enabled = daemon_enabled;
-        cfg.daemon.auto_spawn = auto_spawn;
-        cfg.daemon.worker_scan_interval_secs = worker_scan_interval_secs;
-        cfg.daemon.worker_batch_size = worker_batch_size;
+        prop_assert!(cfg.validate().is_ok());
 
-        let expected_ok = auto_spawn == defaults.auto_spawn
-            && worker_scan_interval_secs == defaults.worker_scan_interval_secs
-            && worker_batch_size == defaults.worker_batch_size;
-        prop_assert_eq!(cfg.validate().is_ok(), expected_ok);
+        for (line, expected_key) in [
+            ("socket_path = \".ft/search-daemon.sock\"".to_string(), "search.daemon.socket_path"),
+            (format!("auto_spawn = {auto_spawn}"), "search.daemon.auto_spawn"),
+            (
+                format!("worker_scan_interval_secs = {worker_scan_interval_secs}"),
+                "search.daemon.worker_scan_interval_secs",
+            ),
+            (
+                format!("worker_batch_size = {worker_batch_size}"),
+                "search.daemon.worker_batch_size",
+            ),
+        ] {
+            let raw = format!("[search.daemon]\nenabled = {daemon_enabled}\n{line}\n");
+            let err = frankenterm_core::config::Config::from_toml(&raw)
+                .expect_err("retired search.daemon key must fail closed on deserialize");
+            prop_assert!(
+                err.to_string().contains(expected_key),
+                "expected {expected_key} in {err}"
+            );
+        }
     }
 }
 
@@ -1249,34 +1262,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(50))]
 
     #[test]
-    fn prop_search_daemon_config_serde(
-        enabled in proptest::bool::ANY,
-        auto_spawn in proptest::bool::ANY,
-        scan_secs in 5_u64..300,
-        batch_size in 1_usize..256,
-    ) {
-        let cfg = SearchDaemonConfig {
-            enabled,
-            socket_path: ".ft/test-daemon.sock".to_string(),
-            auto_spawn,
-            worker_scan_interval_secs: scan_secs,
-            worker_batch_size: batch_size,
-        };
+    fn prop_search_daemon_config_serde(enabled in proptest::bool::ANY) {
+        let cfg = SearchDaemonConfig { enabled };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: SearchDaemonConfig = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(back.enabled, cfg.enabled);
-        prop_assert_eq!(back.auto_spawn, cfg.auto_spawn);
-        prop_assert_eq!(back.worker_scan_interval_secs, cfg.worker_scan_interval_secs);
-        prop_assert_eq!(back.worker_batch_size, cfg.worker_batch_size);
     }
 
     #[test]
     fn prop_search_daemon_config_default(_dummy in 0..1_u32) {
         let d = SearchDaemonConfig::default();
         prop_assert!(!d.enabled);
-        prop_assert!(d.auto_spawn);
-        prop_assert_eq!(d.worker_scan_interval_secs, 30);
-        prop_assert_eq!(d.worker_batch_size, 64);
     }
 }
 

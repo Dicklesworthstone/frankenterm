@@ -1134,8 +1134,6 @@ poll_interval_ms = 200
 min_poll_interval_ms = 50
 # Maximum concurrent pane captures
 max_concurrent_captures = 10
-# Enable gap detection
-gap_detection = true
 
 [storage]
 # Database file name (relative to workspace .ft/ directory)
@@ -1290,5 +1288,15 @@ mod tests {
         cfg.ingest.max_concurrent_captures = 64;
         let warnings = validate_config_warnings(&cfg);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    #[test]
+    fn generate_default_config_toml_parses_and_validates() {
+        let toml_text = generate_default_config_toml();
+        let parsed = frankenterm_core::config::Config::from_toml(&toml_text).expect(
+            "default ft.toml template must parse and validate cleanly without retired keys",
+        );
+        assert_eq!(parsed.ingest.poll_interval_ms, 200);
+        assert_eq!(parsed.storage.retention_max_mb, 1000);
     }
 }

@@ -32,7 +32,6 @@ fn arb_pack_override() -> impl Strategy<Value = PackOverride> {
         .prop_map(|(disabled, severity)| PackOverride {
             disabled_rules: disabled,
             severity_overrides: severity,
-            extra: HashMap::new(),
         })
 }
 

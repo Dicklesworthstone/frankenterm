@@ -639,18 +639,15 @@ proptest! {
     fn config_serde_roundtrip(
         expiry_secs in 0_u64..1_000_000,
         max_tokens in 1_u32..10000,
-        reapproval in proptest::bool::ANY,
     ) {
         let config = ApprovalConfig {
             token_expiry_secs: expiry_secs,
             max_active_tokens: max_tokens,
-            require_reapproval_on_failure: reapproval,
         };
         let json = serde_json::to_string(&config).unwrap();
         let back: ApprovalConfig = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(back.token_expiry_secs, config.token_expiry_secs);
         prop_assert_eq!(back.max_active_tokens, config.max_active_tokens);
-        prop_assert_eq!(back.require_reapproval_on_failure, config.require_reapproval_on_failure);
     }
 }
 
@@ -725,14 +722,19 @@ fn approval_config_clone_preserves() {
     let cfg = ApprovalConfig {
         token_expiry_secs: 999,
         max_active_tokens: 42,
-        require_reapproval_on_failure: true,
     };
     let c = cfg.clone();
     assert_eq!(cfg.token_expiry_secs, c.token_expiry_secs);
     assert_eq!(cfg.max_active_tokens, c.max_active_tokens);
-    assert_eq!(
-        cfg.require_reapproval_on_failure,
-        c.require_reapproval_on_failure
+    let retired_err = serde_json::from_str::<ApprovalConfig>(
+        r#"{"token_expiry_secs":999,"max_active_tokens":42,"require_reapproval_on_failure":true}"#,
+    )
+    .expect_err("retired require_reapproval_on_failure must fail closed");
+    assert!(
+        retired_err
+            .to_string()
+            .contains("require_reapproval_on_failure"),
+        "{retired_err}"
     );
 }
 

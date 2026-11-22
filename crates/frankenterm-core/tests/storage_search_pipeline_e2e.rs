@@ -282,20 +282,22 @@ fn retention_size_eviction_honors_config_and_cascades_embeddings_e2e() {
 }
 
 // ===========================================================================
-// config honoring: reranker_enabled fail-closed (ft-vyg9y)
+// config honoring: reranker_enabled retired fail-closed (ft-vyg9y / ft-mgy5t2.17)
 // ===========================================================================
 
 #[test]
 fn config_honoring_reranker_enabled_fails_closed() {
     use frankenterm_core::config::Config;
 
-    let mut config = Config::default();
-    config.search.reranker_enabled = true;
-    let err = config
-        .validate()
-        .expect_err("reranker_enabled=true must be rejected — no production reranker exists");
-    assert!(
-        err.to_string().contains("search.reranker_enabled"),
-        "the fail-closed rejection must name the key: {err}"
-    );
+    for raw in [
+        "[search]\nreranker_enabled = true\n",
+        "[search]\nreranker_enabled = false\n",
+    ] {
+        let err = Config::from_toml(raw)
+            .expect_err("retired search.reranker_enabled must fail closed at parse time");
+        assert!(
+            err.to_string().contains("search.reranker_enabled"),
+            "the fail-closed rejection must name the key: {err}"
+        );
+    }
 }

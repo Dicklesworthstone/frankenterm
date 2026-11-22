@@ -43,14 +43,21 @@ for label, p in [("README", readme_path), ("inventory", inv_path)]:
         sys.exit(2)
 
 inv = json.loads(inv_path.read_text(encoding="utf-8"))
+records = inv.get("records", [])
 unconsumed = {
     rec["key"]: rec
-    for rec in inv.get("records", [])
+    for rec in records
     if rec.get("status") == "parsed_but_unconsumed"
 }
+retired = {
+    rec["key"]: rec
+    for rec in records
+    if rec.get("status") == "retired_fail_closed"
+}
+forbidden = {**unconsumed, **retired}
 consumed = {
     rec["key"]: rec
-    for rec in inv.get("records", [])
+    for rec in records
     if rec.get("status") == "consumed"
 }
 
@@ -100,24 +107,25 @@ def compile_inventory_key_pattern(inv_key: str) -> re.Pattern[str]:
     return re.compile("^" + "".join(regex_parts) + r"(?:\.|$)")
 
 
-unconsumed_matchers = [
+forbidden_matchers = [
     (bad_key, rec, compile_inventory_key_pattern(bad_key))
-    for bad_key, rec in unconsumed.items()
+    for bad_key, rec in forbidden.items()
 ]
 
 violations = []
 for lineno, full_key in documented_keys:
-    for bad_key, rec, pattern in unconsumed_matchers:
+    for bad_key, rec, pattern in forbidden_matchers:
         # Exact match (e.g. [safety.capabilities], search.reranker_enabled,
         # [[sync.targets]] default_direction, [patterns.pack_overrides.core] extra)
-        # or sub-key under an unconsumed table (e.g. safety.capabilities.allow_*).
+        # or sub-key under an unconsumed/retired table (e.g. safety.capabilities.allow_*).
         # Do NOT flag valid parent tables like [safety] or [ingest] unless the
-        # documented key itself matches or falls under an unconsumed entry.
+        # documented key itself matches or falls under a non-consumed entry.
         if pattern.match(full_key):
             violations.append({
                 "readme_line": lineno,
                 "readme_key": full_key,
                 "unconsumed_inventory_key": bad_key,
+                "inventory_status": rec.get("status"),
                 "tracking_bead": rec.get("tracking_bead"),
                 "detail": rec.get("evidence"),
             })
@@ -126,8 +134,14 @@ ok = len(violations) == 0
 payload = {
     "schema_version": "frankenterm.readme_config_wiring.v1",
     "ok": ok,
+    "verdict": "pass" if ok else "fail",
+    "keys_audited": len(records),
+    "keys_wired": len(consumed),
+    "keys_removed": len(retired),
+    "unconsumed_remaining": len(unconsumed),
     "readme_keys_checked": len(documented_keys),
     "inventory_consumed_count": len(consumed),
+    "inventory_retired_count": len(retired),
     "inventory_unconsumed_count": len(unconsumed),
     "violation_count": len(violations),
     "violations": violations,
@@ -139,14 +153,15 @@ else:
     if ok:
         print(
             f"readme config wiring passed: readme_keys_checked={len(documented_keys)} "
-            f"consumed_inventory={len(consumed)} unconsumed_inventory={len(unconsumed)} violations=0"
+            f"consumed_inventory={len(consumed)} retired_inventory={len(retired)} "
+            f"unconsumed_inventory={len(unconsumed)} violations=0"
         )
     else:
         print(f"readme config wiring FAILED: {len(violations)} violation(s)")
         for v in violations:
             print(
                 f"  FAIL {readme_path}:{v['readme_line']} key '{v['readme_key']}' "
-                f"hits parsed_but_unconsumed '{v['unconsumed_inventory_key']}' ({v['tracking_bead']})"
+                f"hits {v['inventory_status']} '{v['unconsumed_inventory_key']}' ({v['tracking_bead']})"
             )
 
 sys.exit(0 if ok else 1)

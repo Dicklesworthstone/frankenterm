@@ -637,7 +637,7 @@ fn effective_search_indexing_config(search_config: &SearchConfig) -> crate::sear
 }
 
 fn search_embedder_tiers(search_config: &SearchConfig) -> Vec<String> {
-    crate::search::advertised_embedder_tiers(search_config.enabled, search_config.reranker_enabled)
+    crate::search::advertised_embedder_tiers(search_config.enabled, false)
 }
 
 fn build_search_status_payload(

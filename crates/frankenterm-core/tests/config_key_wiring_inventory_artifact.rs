@@ -55,16 +55,43 @@ fn doctrine_artifact_matches_inventory() {
 
 #[test]
 fn validate_report_lists_every_unconsumed_key() {
-    let unconsumed_keys: Vec<&str> = config_key_wiring_inventory()
+    let inventory = config_key_wiring_inventory();
+    let consumed_keys: Vec<&str> = inventory
+        .iter()
+        .filter(|record| record.status == ConfigKeyWiringStatus::Consumed)
+        .map(|record| record.key)
+        .collect();
+    let retired_keys: Vec<&str> = inventory
+        .iter()
+        .filter(|record| record.status == ConfigKeyWiringStatus::RetiredFailClosed)
+        .map(|record| record.key)
+        .collect();
+    let unconsumed_keys: Vec<&str> = inventory
         .iter()
         .filter(|record| record.status == ConfigKeyWiringStatus::ParsedButUnconsumed)
         .map(|record| record.key)
         .collect();
     assert!(
-        unconsumed_keys.len() >= 16,
-        "inventory shrank unexpectedly ({} unconsumed keys) — dead keys must be \
-         removed only when they gain a production consumer",
-        unconsumed_keys.len()
+        inventory.len() >= 21,
+        "inventory shrank unexpectedly ({} total keys) — historically audited keys must remain \
+         tracked as Consumed or RetiredFailClosed rather than disappearing silently",
+        inventory.len()
+    );
+    assert!(
+        consumed_keys.len() >= 5,
+        "expected at least 5 wired Consumed keys, found {}",
+        consumed_keys.len()
+    );
+    assert_eq!(
+        retired_keys.len(),
+        16,
+        "expected all 16 dead keys retired fail-closed with presence tombstones, found {}",
+        retired_keys.len()
+    );
+    assert!(
+        unconsumed_keys.is_empty(),
+        "ft-mgy5t2.17: zero ParsedButUnconsumed keys may remain in CONFIG_KEY_WIRING_INVENTORY, \
+         found: {unconsumed_keys:?}"
     );
 
     let report = config_key_wiring_validate_report();

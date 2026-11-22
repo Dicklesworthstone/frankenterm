@@ -669,13 +669,10 @@ impl KittyGraphicsConfig {
 // =============================================================================
 
 /// Configuration for 2-tier semantic search.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchConfig {
     /// Enable semantic search features.
     pub enabled: bool,
-    /// Search mode: "fts5", "lexical", "semantic", "hybrid", "two-tier".
-    pub mode: String,
     /// Directory for downloaded model files.
     pub models_dir: String,
     /// RRF fusion K parameter.
@@ -688,8 +685,6 @@ pub struct SearchConfig {
     pub fast_only: bool,
     /// Hybrid fusion backend selector.
     pub fusion_backend: String,
-    /// Enable cross-encoder reranking.
-    pub reranker_enabled: bool,
     /// Incremental document indexing settings (FrankenSearch pipeline).
     pub indexing: SearchIndexingConfig,
     /// Background daemon configuration.
@@ -700,17 +695,104 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: "fts5".into(),
             models_dir: "~/.ft/models".into(),
             rrf_k: 60,
             quality_weight: 0.7,
             quality_timeout_ms: 200,
             fast_only: false,
             fusion_backend: "frankensearch".into(),
-            reranker_enabled: false,
             indexing: SearchIndexingConfig::default(),
             daemon: SearchDaemonConfig::default(),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct SearchConfigWire {
+    enabled: bool,
+    models_dir: String,
+    rrf_k: u32,
+    quality_weight: f64,
+    quality_timeout_ms: u64,
+    fast_only: bool,
+    fusion_backend: String,
+    indexing: SearchIndexingConfig,
+    daemon: SearchDaemonConfig,
+    #[serde(default, deserialize_with = "reject_retired_search_mode")]
+    mode: (),
+    #[serde(default, deserialize_with = "reject_retired_search_reranker_enabled")]
+    reranker_enabled: (),
+}
+
+impl Default for SearchConfigWire {
+    fn default() -> Self {
+        let d = SearchConfig::default();
+        Self {
+            enabled: d.enabled,
+            models_dir: d.models_dir,
+            rrf_k: d.rrf_k,
+            quality_weight: d.quality_weight,
+            quality_timeout_ms: d.quality_timeout_ms,
+            fast_only: d.fast_only,
+            fusion_backend: d.fusion_backend,
+            indexing: d.indexing,
+            daemon: d.daemon,
+            mode: (),
+            reranker_enabled: (),
+        }
+    }
+}
+
+fn reject_retired_search_mode<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.mode was removed (ft-mgy5t2.17); delete it because production search dispatch reads concrete tuning fields (rrf_k, quality_weight, quality_timeout_ms, fast_only, fusion_backend) directly",
+    ))
+}
+
+fn reject_retired_search_reranker_enabled<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.reranker_enabled was removed (ft-mgy5t2.17 / ft-vyg9y); delete it because no production search dispatch reranks results",
+    ))
+}
+
+impl<'de> Deserialize<'de> for SearchConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let SearchConfigWire {
+            enabled,
+            models_dir,
+            rrf_k,
+            quality_weight,
+            quality_timeout_ms,
+            fast_only,
+            fusion_backend,
+            indexing,
+            daemon,
+            mode: (),
+            reranker_enabled: (),
+        } = SearchConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            enabled,
+            models_dir,
+            rrf_k,
+            quality_weight,
+            quality_timeout_ms,
+            fast_only,
+            fusion_backend,
+            indexing,
+            daemon,
+        })
     }
 }
 
@@ -733,37 +815,6 @@ impl SearchConfig {
         }
         self.indexing.validate()?;
         self.daemon.validate()?;
-        self.validate_key_wiring()?;
-        Ok(())
-    }
-
-    fn validate_key_wiring(&self) -> Result<(), String> {
-        let defaults = Self::default();
-        if self.mode != defaults.mode {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.mode",
-                "Config carries SearchConfig::mode, but production search dispatch reads the concrete tuning fields (rrf_k, quality_weight, quality_timeout_ms, fast_only, fusion_backend) and never consults mode",
-            ));
-        }
-        // ft-vyg9y: search.reranker_enabled has no production reranking consumer.
-        // Its only reader, `advertised_embedder_tiers`, just appends a
-        // "cross-encoder" string to the status-tier list. No production search
-        // dispatch reranks: the storage hybrid path (the live wa.search/ft search
-        // backend) has no rerank step, `rerank_fused_results` is reached only from
-        // the test-only orchestrator scaffold, and the only `Reranker` impls are
-        // `PassthroughReranker` (no-op) and `CrossEncoderReranker` (an ONNX stub
-        // whose `rerank` returns candidates unchanged). Toggling it on therefore
-        // reranks nothing. Fail closed so the operator gets a clear error instead
-        // of a silent no-op (and a false sense that results are being reranked),
-        // mirroring the search.mode / search.daemon honesty gates. Wiring a real
-        // cross-encoder (ONNX runtime) is a separate feature; until it lands, leave
-        // this at its default.
-        if self.reranker_enabled != defaults.reranker_enabled {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.reranker_enabled",
-                "no production search dispatch reranks results — the only reader appends a 'cross-encoder' status-tier string, the storage hybrid path has no rerank step, and the reranker subsystem (rerank_fused_results / CrossEncoderReranker) is a test-only scaffold with an unimplemented ONNX stub",
-            ));
-        }
         Ok(())
     }
 }
@@ -771,7 +822,7 @@ impl SearchConfig {
 /// Schema version for the parsed config-key wiring inventory.
 pub const CONFIG_KEY_WIRING_STATUS_SCHEMA_VERSION: u32 = 1;
 
-/// Wiring status for a parsed configuration key.
+/// Wiring status for an audited configuration key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigKeyWiringStatus {
@@ -779,6 +830,9 @@ pub enum ConfigKeyWiringStatus {
     Consumed,
     /// The key is parsed into `Config` but currently has no production effect.
     ParsedButUnconsumed,
+    /// The key was removed from `Config` and fails closed at deserialization
+    /// time via a presence tombstone (rejecting both default and non-default values).
+    RetiredFailClosed,
 }
 
 impl ConfigKeyWiringStatus {
@@ -787,11 +841,12 @@ impl ConfigKeyWiringStatus {
         match self {
             Self::Consumed => "consumed",
             Self::ParsedButUnconsumed => "parsed_but_unconsumed",
+            Self::RetiredFailClosed => "retired_fail_closed",
         }
     }
 }
 
-/// Machine-readable record tying a parsed config key to its effect surface.
+/// Machine-readable record tying an audited config key to its effect surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConfigKeyWiringRecord {
     pub key: &'static str,
@@ -802,7 +857,8 @@ pub struct ConfigKeyWiringRecord {
     pub validation: &'static str,
 }
 
-/// Parsed config keys audited for dead-wire honesty by ft-7h5da.5.7.
+/// Config keys audited for dead-wire honesty by ft-7h5da.5.7 and converged by
+/// ft-mgy5t2.17 (5 wired `Consumed`, 16 `RetiredFailClosed`, 0 `ParsedButUnconsumed`).
 pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     ConfigKeyWiringRecord {
         key: "search.models_dir",
@@ -814,11 +870,11 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "search.mode",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "source audit found no production reads of config.search.mode; dispatch reads concrete search tuning fields directly",
+        evidence: "removed from SearchConfig (ft-mgy5t2.17); dispatch reads concrete search tuning fields directly and SearchConfigWire rejects any explicit search.mode entry fail-closed at deserialization time",
         tracking_bead: "ft-7h5da.5.7",
-        validation: "Config::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchConfigWire presence tombstone rejects any explicit search.mode entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.enabled",
@@ -830,51 +886,51 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.socket_path",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no production code binds or connects this UDS path; EmbedServer/EmbedClient are foundation types exercised only by tests",
+        evidence: "removed from SearchDaemonConfig (ft-mgy5t2.17); no production code binds or connects this UDS path and SearchDaemonConfigWire rejects any explicit search.daemon.socket_path entry fail-closed at deserialization time",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfigWire presence tombstone rejects any explicit search.daemon.socket_path entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.auto_spawn",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no client-connect path spawns a search daemon, so the toggle has no production effect",
+        evidence: "removed from SearchDaemonConfig (ft-mgy5t2.17); no client-connect path spawns a search daemon and SearchDaemonConfigWire rejects any explicit search.daemon.auto_spawn entry fail-closed at deserialization time",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfigWire presence tombstone rejects any explicit search.daemon.auto_spawn entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.worker_scan_interval_secs",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no daemon worker loop scans for embedding work; the frankensearch coalescer uses its own batch-wait config",
+        evidence: "removed from SearchDaemonConfig (ft-mgy5t2.17); no daemon worker loop scans for embedding work and SearchDaemonConfigWire rejects any explicit search.daemon.worker_scan_interval_secs entry fail-closed at deserialization time",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfigWire presence tombstone rejects any explicit search.daemon.worker_scan_interval_secs entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.worker_batch_size",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no daemon worker batches embedding jobs; frankensearch batching uses its own independently-defaulted max/min_batch_size",
+        evidence: "removed from SearchDaemonConfig (ft-mgy5t2.17); no daemon worker batches embedding jobs and SearchDaemonConfigWire rejects any explicit search.daemon.worker_batch_size entry fail-closed at deserialization time",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfigWire presence tombstone rejects any explicit search.daemon.worker_batch_size entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "search.reranker_enabled",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "only advertised_embedder_tiers reads it (appends a 'cross-encoder' status-tier string); no production search dispatch reranks — the storage hybrid path has no rerank step, and rerank_fused_results/CrossEncoderReranker are a test-only orchestrator scaffold with an unimplemented ONNX stub",
+        evidence: "removed from SearchConfig (ft-mgy5t2.17); no production search dispatch reranks results and SearchConfigWire rejects any explicit search.reranker_enabled entry fail-closed at deserialization time",
         tracking_bead: "ft-vyg9y",
-        validation: "SearchConfig::validate_key_wiring rejects reranker_enabled=true as parsed but no-effect",
+        validation: "SearchConfigWire presence tombstone rejects any explicit search.reranker_enabled entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "workflows.audit_steps",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no workflow engine/runner path reads it; workflow execution state persists to workflow_executions unconditionally and there is no step-level audit toggle",
+        evidence: "removed from WorkflowsConfig (ft-mgy5t2.17); workflow execution state persists unconditionally and WorkflowsConfigWire rejects any explicit workflows.audit_steps entry fail-closed at deserialization time",
         tracking_bead: "ft-7h5da.5.7",
-        validation: "Config::validate rejects non-default values as parsed but no-effect",
+        validation: "WorkflowsConfigWire presence tombstone rejects any explicit workflows.audit_steps entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "general.workspace",
@@ -886,19 +942,19 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "sync.targets[].default_direction",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "ft sync status (display only)",
-        evidence: "sync plans take their direction from the push/pull subcommand; the per-target default is only echoed in status",
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
+        consumer: "none",
+        evidence: "removed from SyncTargetConfig (ft-mgy5t2.17); sync plans take their direction from the push/pull subcommand and SyncTargetConfigWire rejects any explicit sync.targets[].default_direction entry fail-closed at deserialization time",
         tracking_bead: "ft-l3m07",
-        validation: "Config::validate rejects non-default values as parsed but no-effect",
+        validation: "SyncTargetConfigWire presence tombstone rejects any explicit sync.targets[].default_direction entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "patterns.pack_overrides.<pack>.extra",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "merge_pack_overrides carries extra keys but apply_pack_override_to_pack reads only disabled_rules and severity_overrides",
+        evidence: "removed from PackOverride (ft-mgy5t2.17); pack overrides apply only disabled_rules and severity_overrides and PackOverrideWire rejects any explicit patterns.pack_overrides.<pack>.extra entry fail-closed at deserialization time",
         tracking_bead: "ft-l3m07",
-        validation: "Config::validate rejects non-empty extra tables as parsed but no-effect",
+        validation: "PackOverrideWire presence tombstone rejects any explicit patterns.pack_overrides.<pack>.extra entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "safety.redaction",
@@ -910,59 +966,59 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "safety.capabilities",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "allow_control_chars/allow_non_agent_panes/allow_arbitrary_text/confirm_dangerous_patterns are ignored — input gating uses runtime PaneCapabilities",
+        evidence: "removed from SafetyConfig (ft-mgy5t2.17); input gating uses runtime PaneCapabilities and SafetyConfigWire rejects any explicit safety.capabilities table fail-closed at deserialization time",
         tracking_bead: "ft-1t4o4",
-        validation: "Config::validate rejects any non-default [safety.capabilities] block fail-closed",
+        validation: "SafetyConfigWire presence tombstone rejects any explicit safety.capabilities entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "safety.reservations",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "default_ttl_secs/max_ttl_secs/conflict_behavior/auto_release_on_complete are ignored — TTL clamping uses the storage PaneReservationConfig",
+        evidence: "removed from SafetyConfig (ft-mgy5t2.17); TTL clamping uses storage PaneReservationConfig and SafetyConfigWire rejects any explicit safety.reservations table fail-closed at deserialization time",
         tracking_bead: "ft-1t4o4",
-        validation: "Config::validate rejects any non-default [safety.reservations] block fail-closed",
+        validation: "SafetyConfigWire presence tombstone rejects any explicit safety.reservations entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "safety.semantic_shock",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no runtime SemanticShockResponder is wired — anomalies are never surfaced or paused",
+        evidence: "removed from SafetyConfig (ft-mgy5t2.17); no runtime SemanticShockResponder is wired and SafetyConfigWire rejects any explicit safety.semantic_shock table fail-closed at deserialization time",
         tracking_bead: "ft-1t4o4",
-        validation: "Config::validate rejects any non-default [safety.semantic_shock] block fail-closed",
+        validation: "SafetyConfigWire presence tombstone rejects any explicit safety.semantic_shock entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "safety.approval.require_reapproval_on_failure",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "read nowhere — no effect on the approval path",
+        evidence: "removed from ApprovalConfig (ft-mgy5t2.17); read nowhere on the approval path and ApprovalConfigWire rejects any explicit safety.approval.require_reapproval_on_failure entry fail-closed at deserialization time",
         tracking_bead: "ft-1t4o4",
-        validation: "Config::validate rejects non-default values fail-closed",
+        validation: "ApprovalConfigWire presence tombstone rejects any explicit safety.approval.require_reapproval_on_failure entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "ingest.backpressure_threshold",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "overflow backpressure uses the fixed consecutive-event threshold in tailer.rs, not this queue-depth value",
+        evidence: "removed from IngestConfig (ft-mgy5t2.17); overflow backpressure uses the fixed consecutive-event threshold in tailer.rs and IngestConfigWire rejects any explicit ingest.backpressure_threshold entry fail-closed at deserialization time",
         tracking_bead: "ft-ta5as",
-        validation: "Config::validate rejects non-default values fail-closed",
+        validation: "IngestConfigWire presence tombstone rejects any explicit ingest.backpressure_threshold entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "ingest.gap_detection",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "capture-gap recording is unconditional; disabling it is intentionally not honored to avoid silent replay-fidelity holes",
+        evidence: "removed from IngestConfig (ft-mgy5t2.17); capture-gap recording is unconditional and IngestConfigWire rejects any explicit ingest.gap_detection entry fail-closed at deserialization time",
         tracking_bead: "ft-ta5as",
-        validation: "Config::validate rejects non-default values fail-closed",
+        validation: "IngestConfigWire presence tombstone rejects any explicit ingest.gap_detection entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "ingest.gap_detection_threshold_percent",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
+        status: ConfigKeyWiringStatus::RetiredFailClosed,
         consumer: "none",
-        evidence: "no overlap/percentage heuristic consumes it",
+        evidence: "removed from IngestConfig (ft-mgy5t2.17); no overlap/percentage heuristic consumes it and IngestConfigWire rejects any explicit ingest.gap_detection_threshold_percent entry fail-closed at deserialization time",
         tracking_bead: "ft-ta5as",
-        validation: "Config::validate rejects non-default values fail-closed",
+        validation: "IngestConfigWire presence tombstone rejects any explicit ingest.gap_detection_threshold_percent entry fail-closed at parse time",
     },
     ConfigKeyWiringRecord {
         key: "ingest.max_segment_bytes",
@@ -980,9 +1036,9 @@ pub const fn config_key_wiring_inventory() -> &'static [ConfigKeyWiringRecord] {
 }
 
 /// Operator-facing report for `ft config validate`: one line per parsed config
-/// key that currently has no production effect (ft-7h5da.5.7). These keys fail
-/// closed at validate time when customized; at their defaults they are inert,
-/// and this report keeps them visible instead of silently parsed.
+/// key that currently has no production effect (ft-7h5da.5.7 / ft-mgy5t2.17).
+/// Empty once all audited keys are either wired (`Consumed`) or retired with
+/// parse-time presence tombstones (`RetiredFailClosed`).
 #[must_use]
 pub fn config_key_wiring_validate_report() -> Vec<String> {
     CONFIG_KEY_WIRING_INVENTORY
@@ -995,12 +1051,6 @@ pub fn config_key_wiring_validate_report() -> Vec<String> {
             )
         })
         .collect()
-}
-
-fn parsed_but_unconsumed_config_key_message(key: &str, detail: &str) -> String {
-    format!(
-        "{key} is parsed but has no effect; {detail}; either wire the key to a production consumer or leave it at the default"
-    )
 }
 
 /// Configuration for search indexing lifecycle and batching.
@@ -1051,77 +1101,94 @@ impl SearchIndexingConfig {
 }
 
 /// Configuration for the search daemon background service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SearchDaemonConfig {
     /// Enable the background daemon.
     pub enabled: bool,
-    /// UDS socket path for daemon communication.
-    pub socket_path: String,
-    /// Auto-spawn daemon when client connects.
-    pub auto_spawn: bool,
-    /// Worker scan interval in seconds.
-    pub worker_scan_interval_secs: u64,
-    /// Batch size for worker embedding jobs.
-    pub worker_batch_size: usize,
 }
 
-impl Default for SearchDaemonConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            socket_path: ".ft/search-daemon.sock".into(),
-            auto_spawn: true,
-            worker_scan_interval_secs: 30,
-            worker_batch_size: 64,
-        }
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SearchDaemonConfigWire {
+    enabled: bool,
+    #[serde(default, deserialize_with = "reject_retired_search_daemon_socket_path")]
+    socket_path: (),
+    #[serde(default, deserialize_with = "reject_retired_search_daemon_auto_spawn")]
+    auto_spawn: (),
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_search_daemon_worker_scan_interval_secs"
+    )]
+    worker_scan_interval_secs: (),
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_search_daemon_worker_batch_size"
+    )]
+    worker_batch_size: (),
+}
+
+fn reject_retired_search_daemon_socket_path<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.daemon.socket_path was removed (ft-mgy5t2.17 / ft-v46vj); delete it because no production search daemon binds or connects this socket",
+    ))
+}
+
+fn reject_retired_search_daemon_auto_spawn<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.daemon.auto_spawn was removed (ft-mgy5t2.17 / ft-v46vj); delete it because no client-connect path spawns a search daemon",
+    ))
+}
+
+fn reject_retired_search_daemon_worker_scan_interval_secs<'de, D>(
+    deserializer: D,
+) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.daemon.worker_scan_interval_secs was removed (ft-mgy5t2.17 / ft-v46vj); delete it because no daemon worker loop scans for embedding work",
+    ))
+}
+
+fn reject_retired_search_daemon_worker_batch_size<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "search.daemon.worker_batch_size was removed (ft-mgy5t2.17 / ft-v46vj); delete it because no daemon worker batches embedding jobs",
+    ))
+}
+
+impl<'de> Deserialize<'de> for SearchDaemonConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let SearchDaemonConfigWire {
+            enabled,
+            socket_path: (),
+            auto_spawn: (),
+            worker_scan_interval_secs: (),
+            worker_batch_size: (),
+        } = SearchDaemonConfigWire::deserialize(deserializer)?;
+        Ok(Self { enabled })
     }
 }
 
 impl SearchDaemonConfig {
-    /// Validate daemon configuration.
-    ///
-    /// `enabled` is the only consumed field: `ipc.rs` reads it to flip the
-    /// search background-job status between `idle` and `paused`. The four
-    /// sibling fields are parsed into the config but have **no production
-    /// consumer** — there is no running search daemon that binds `socket_path`,
-    /// honors `auto_spawn`, or drives a worker loop at
-    /// `worker_scan_interval_secs` / `worker_batch_size`. `EmbedServer`,
-    /// `EmbedClient`, and the `daemon_bridge` coalescer are foundation types
-    /// exercised only by tests; the frankensearch batch path uses its own
-    /// independently-defaulted batch config.
-    ///
-    /// Mirroring the `search.mode` honesty gate (ft-7h5da.5.7), reject any
-    /// non-default value for these dead keys so a malformed or operator-supplied
-    /// config fails closed instead of being silently ignored. Wiring an actual
-    /// daemon service (UDS bind, auto-spawn, scan loop) is a separate feature;
-    /// until it lands, leave these keys at their defaults. (ft-v46vj)
+    /// Validate daemon configuration (`enabled` is consumed by `ipc.rs`; retired
+    /// keys are rejected fail-closed during deserialization).
     pub fn validate(&self) -> Result<(), String> {
-        let defaults = Self::default();
-        if self.socket_path != defaults.socket_path {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.socket_path",
-                "no production code path binds or connects this socket — there is no running search daemon",
-            ));
-        }
-        if self.auto_spawn != defaults.auto_spawn {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.auto_spawn",
-                "no client-connect path spawns a search daemon, so toggling auto_spawn has no effect",
-            ));
-        }
-        if self.worker_scan_interval_secs != defaults.worker_scan_interval_secs {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.worker_scan_interval_secs",
-                "no daemon worker loop scans for embedding work; the frankensearch coalescer uses its own batch-wait config",
-            ));
-        }
-        if self.worker_batch_size != defaults.worker_batch_size {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.worker_batch_size",
-                "no daemon worker batches embedding jobs; frankensearch batching uses its own independently-defaulted max/min_batch_size",
-            ));
-        }
         Ok(())
     }
 }
@@ -1231,8 +1298,7 @@ fn default_data_dir() -> String {
 // =============================================================================
 
 /// Ingest pipeline configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct IngestConfig {
     /// Base poll interval in milliseconds
     /// Used when panes are idle; adaptive polling may reduce this when active
@@ -1243,16 +1309,6 @@ pub struct IngestConfig {
 
     /// Maximum concurrent pane captures
     pub max_concurrent_captures: u32,
-
-    /// Backpressure threshold: pause ingest if storage queue exceeds this
-    pub backpressure_threshold: u32,
-
-    /// Enable gap detection (explicit discontinuity tracking)
-    pub gap_detection: bool,
-
-    /// Gap detection threshold: if captured text changes by more than this
-    /// percentage without overlap, record a gap
-    pub gap_detection_threshold_percent: u32,
 
     /// Maximum persisted output segment size in bytes (>= 1024; wired into
     /// runtime persistence via `Config::effective_tuning`).
@@ -1274,14 +1330,114 @@ impl Default for IngestConfig {
             poll_interval_ms: 200,
             min_poll_interval_ms: 50,
             max_concurrent_captures: 10,
-            backpressure_threshold: 1000,
-            gap_detection: true,
-            gap_detection_threshold_percent: 50,
             max_segment_bytes: 65536, // 64KB
             panes: PaneFilterConfig::default(),
             priorities: PanePriorityConfig::default(),
             budgets: CaptureBudgetConfig::default(),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct IngestConfigWire {
+    poll_interval_ms: u64,
+    min_poll_interval_ms: u64,
+    max_concurrent_captures: u32,
+    max_segment_bytes: u32,
+    panes: PaneFilterConfig,
+    priorities: PanePriorityConfig,
+    budgets: CaptureBudgetConfig,
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_ingest_backpressure_threshold"
+    )]
+    backpressure_threshold: (),
+    #[serde(default, deserialize_with = "reject_retired_ingest_gap_detection")]
+    gap_detection: (),
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_ingest_gap_detection_threshold_percent"
+    )]
+    gap_detection_threshold_percent: (),
+}
+
+impl Default for IngestConfigWire {
+    fn default() -> Self {
+        let d = IngestConfig::default();
+        Self {
+            poll_interval_ms: d.poll_interval_ms,
+            min_poll_interval_ms: d.min_poll_interval_ms,
+            max_concurrent_captures: d.max_concurrent_captures,
+            max_segment_bytes: d.max_segment_bytes,
+            panes: d.panes,
+            priorities: d.priorities,
+            budgets: d.budgets,
+            backpressure_threshold: (),
+            gap_detection: (),
+            gap_detection_threshold_percent: (),
+        }
+    }
+}
+
+fn reject_retired_ingest_backpressure_threshold<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "ingest.backpressure_threshold was removed (ft-mgy5t2.17 / ft-ta5as); delete it because overflow backpressure uses the fixed consecutive-event threshold in tailer.rs",
+    ))
+}
+
+fn reject_retired_ingest_gap_detection<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "ingest.gap_detection was removed (ft-mgy5t2.17 / ft-ta5as); delete it because capture-gap recording is unconditional and cannot be disabled",
+    ))
+}
+
+fn reject_retired_ingest_gap_detection_threshold_percent<'de, D>(
+    deserializer: D,
+) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "ingest.gap_detection_threshold_percent was removed (ft-mgy5t2.17 / ft-ta5as); delete it because no overlap/percentage heuristic consumes it",
+    ))
+}
+
+impl<'de> Deserialize<'de> for IngestConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let IngestConfigWire {
+            poll_interval_ms,
+            min_poll_interval_ms,
+            max_concurrent_captures,
+            max_segment_bytes,
+            panes,
+            priorities,
+            budgets,
+            backpressure_threshold: (),
+            gap_detection: (),
+            gap_detection_threshold_percent: (),
+        } = IngestConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            poll_interval_ms,
+            min_poll_interval_ms,
+            max_concurrent_captures,
+            max_segment_bytes,
+            panes,
+            priorities,
+            budgets,
+        })
     }
 }
 
@@ -2561,8 +2717,7 @@ impl SyncConfig {
 }
 
 /// Per-target sync configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncTargetConfig {
     /// Unique target name
     pub name: String,
@@ -2572,8 +2727,6 @@ pub struct SyncTargetConfig {
     pub endpoint: String,
     /// Remote root path for sync payloads
     pub root: String,
-    /// Default direction for sync operations
-    pub default_direction: SyncDirection,
     /// Optional per-target override for binary sync
     pub allow_binary: Option<bool>,
     /// Optional per-target override for config sync
@@ -2589,11 +2742,80 @@ impl Default for SyncTargetConfig {
             transport: "ssh".to_string(),
             endpoint: String::new(),
             root: String::new(),
-            default_direction: SyncDirection::default(),
             allow_binary: None,
             allow_config: None,
             allow_snapshots: None,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct SyncTargetConfigWire {
+    name: String,
+    transport: String,
+    endpoint: String,
+    root: String,
+    allow_binary: Option<bool>,
+    allow_config: Option<bool>,
+    allow_snapshots: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_sync_target_default_direction"
+    )]
+    default_direction: (),
+}
+
+impl Default for SyncTargetConfigWire {
+    fn default() -> Self {
+        let d = SyncTargetConfig::default();
+        Self {
+            name: d.name,
+            transport: d.transport,
+            endpoint: d.endpoint,
+            root: d.root,
+            allow_binary: d.allow_binary,
+            allow_config: d.allow_config,
+            allow_snapshots: d.allow_snapshots,
+            default_direction: (),
+        }
+    }
+}
+
+fn reject_retired_sync_target_default_direction<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "sync.targets[].default_direction was removed (ft-mgy5t2.17 / ft-l3m07); delete it because sync plans take their direction from the push/pull subcommand",
+    ))
+}
+
+impl<'de> Deserialize<'de> for SyncTargetConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let SyncTargetConfigWire {
+            name,
+            transport,
+            endpoint,
+            root,
+            allow_binary,
+            allow_config,
+            allow_snapshots,
+            default_direction: (),
+        } = SyncTargetConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            name,
+            transport,
+            endpoint,
+            root,
+            allow_binary,
+            allow_config,
+            allow_snapshots,
+        })
     }
 }
 
@@ -2869,17 +3091,49 @@ impl PatternsConfig {
 }
 
 /// Per-pack configuration override
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct PackOverride {
     /// Disable specific rules by ID
     pub disabled_rules: Vec<String>,
 
     /// Override severity for specific rules
     pub severity_overrides: HashMap<String, String>,
+}
 
-    /// Additional pack-specific settings (extensible)
-    pub extra: HashMap<String, toml::Value>,
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PackOverrideWire {
+    disabled_rules: Vec<String>,
+    severity_overrides: HashMap<String, String>,
+    #[serde(default, deserialize_with = "reject_retired_pack_override_extra")]
+    extra: (),
+}
+
+fn reject_retired_pack_override_extra<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "patterns.pack_overrides.<pack>.extra was removed (ft-mgy5t2.17 / ft-l3m07); delete it because pack overrides apply only disabled_rules and severity_overrides",
+    ))
+}
+
+impl<'de> Deserialize<'de> for PackOverride {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let PackOverrideWire {
+            disabled_rules,
+            severity_overrides,
+            extra: (),
+        } = PackOverrideWire::deserialize(deserializer)?;
+        Ok(Self {
+            disabled_rules,
+            severity_overrides,
+        })
+    }
 }
 
 // =============================================================================
@@ -3080,8 +3334,7 @@ fn extract_prompt_placeholders(template: &str) -> Result<Vec<String>, String> {
 // =============================================================================
 
 /// Workflow execution configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkflowsConfig {
     /// Enabled workflows (by name). Empty means all built-in workflows.
     pub enabled: Vec<String>,
@@ -3098,9 +3351,6 @@ pub struct WorkflowsConfig {
     /// Default step timeout in milliseconds
     pub default_step_timeout_ms: u64,
 
-    /// Enable step-level audit logging
-    pub audit_steps: bool,
-
     /// Prompt templates for handle_compaction
     pub compaction_prompts: CompactionPromptConfig,
 }
@@ -3113,9 +3363,71 @@ impl Default for WorkflowsConfig {
             auto_run_denylist: Vec::new(),
             max_concurrent: 3,
             default_step_timeout_ms: 30_000, // 30 seconds
-            audit_steps: true,
             compaction_prompts: CompactionPromptConfig::default(),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct WorkflowsConfigWire {
+    enabled: Vec<String>,
+    auto_run_allowlist: Vec<String>,
+    auto_run_denylist: Vec<String>,
+    max_concurrent: u32,
+    default_step_timeout_ms: u64,
+    compaction_prompts: CompactionPromptConfig,
+    #[serde(default, deserialize_with = "reject_retired_workflows_audit_steps")]
+    audit_steps: (),
+}
+
+impl Default for WorkflowsConfigWire {
+    fn default() -> Self {
+        let d = WorkflowsConfig::default();
+        Self {
+            enabled: d.enabled,
+            auto_run_allowlist: d.auto_run_allowlist,
+            auto_run_denylist: d.auto_run_denylist,
+            max_concurrent: d.max_concurrent,
+            default_step_timeout_ms: d.default_step_timeout_ms,
+            compaction_prompts: d.compaction_prompts,
+            audit_steps: (),
+        }
+    }
+}
+
+fn reject_retired_workflows_audit_steps<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "workflows.audit_steps was removed (ft-mgy5t2.17 / ft-7h5da.5.7); delete it because workflow execution recording is unconditional",
+    ))
+}
+
+impl<'de> Deserialize<'de> for WorkflowsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let WorkflowsConfigWire {
+            enabled,
+            auto_run_allowlist,
+            auto_run_denylist,
+            max_concurrent,
+            default_step_timeout_ms,
+            compaction_prompts,
+            audit_steps: (),
+        } = WorkflowsConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            enabled,
+            auto_run_allowlist,
+            auto_run_denylist,
+            max_concurrent,
+            default_step_timeout_ms,
+            compaction_prompts,
+        })
     }
 }
 
@@ -3124,8 +3436,7 @@ impl Default for WorkflowsConfig {
 // =============================================================================
 
 /// Safety and policy configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SafetyConfig {
     /// Rate limit: maximum actions per pane per minute (per action kind)
     pub rate_limit_per_pane: u32,
@@ -3144,26 +3455,17 @@ pub struct SafetyConfig {
     /// sends through despite a recent gap.
     pub block_recent_gap: bool,
 
-    /// Capability gating rules
-    pub capabilities: CapabilityConfig,
-
     /// Approval (allow-once) settings
     pub approval: ApprovalConfig,
 
     /// Redaction settings for sensitive data
     pub redaction: RedactionConfig,
 
-    /// Pane reservation defaults
-    pub reservations: ReservationConfig,
-
     /// Command safety gate configuration
     pub command_gate: CommandGateConfig,
 
     /// Trauma guard tuning for recurring failure loop detection.
     pub trauma_guard: TraumaGuardConfig,
-
-    /// Semantic anomaly shock response configuration.
-    pub semantic_shock: SemanticShockSafetyConfig,
 
     /// Custom policy rules (allow/deny/require_approval)
     pub rules: PolicyRulesConfig,
@@ -3225,13 +3527,10 @@ impl Default for SafetyConfig {
             require_prompt_active: true,
             block_alt_screen: true,
             block_recent_gap: true,
-            capabilities: CapabilityConfig::default(),
             approval: ApprovalConfig::default(),
             redaction: RedactionConfig::default(),
-            reservations: ReservationConfig::default(),
             command_gate: CommandGateConfig::default(),
             trauma_guard: TraumaGuardConfig::default(),
-            semantic_shock: SemanticShockSafetyConfig::default(),
             rules: PolicyRulesConfig::default(),
             decision_log: crate::policy_decision_log::DecisionLogConfig::default(),
             quarantine: crate::policy_quarantine::QuarantineConfig::default(),
@@ -3255,65 +3554,174 @@ impl Default for SafetyConfig {
     }
 }
 
-/// Configuration for the semantic anomaly shock response system.
-///
-/// Controls how conformal prediction anomalies are surfaced to the operator
-/// and whether they should pause agent command execution.
-///
-/// ```toml
-/// [safety.semantic_shock]
-/// enabled = true
-/// action = "alert"           # "alert" or "pause"
-/// p_value_threshold = 0.01
-/// auto_clear_seconds = 300
-/// notification_cooldown_seconds = 30
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(default)]
-pub struct SemanticShockSafetyConfig {
-    /// Enable/disable the semantic shock response system.
-    pub enabled: bool,
-    /// Action on shock: "alert" (notify only) or "pause" (revoke command privileges).
-    pub action: String,
-    /// Maximum p-value to trigger a shock response.
-    pub p_value_threshold: f64,
-    /// Maximum active shocks per pane before oldest are evicted.
-    pub max_shocks_per_pane: usize,
-    /// Auto-clear shocks older than this many seconds. 0 = never.
-    pub auto_clear_seconds: u64,
-    /// Minimum time between notifications for the same pane (seconds).
-    pub notification_cooldown_seconds: u64,
+struct SafetyConfigWire {
+    rate_limit_per_pane: u32,
+    rate_limit_global: u32,
+    require_prompt_active: bool,
+    block_alt_screen: bool,
+    block_recent_gap: bool,
+    approval: ApprovalConfig,
+    redaction: RedactionConfig,
+    command_gate: CommandGateConfig,
+    trauma_guard: TraumaGuardConfig,
+    rules: PolicyRulesConfig,
+    decision_log: crate::policy_decision_log::DecisionLogConfig,
+    quarantine: crate::policy_quarantine::QuarantineConfig,
+    audit_chain: crate::policy_audit_chain::AuditChainConfig,
+    compliance: crate::policy_compliance::ComplianceConfig,
+    credential_broker: crate::connector_credential_broker::CredentialBrokerConfig,
+    lifecycle_manager: crate::connector_lifecycle::LifecycleManagerConfig,
+    data_classifier: crate::connector_data_classification::ClassifierConfig,
+    connector_governor: crate::connector_governor::ConnectorGovernorConfig,
+    connector_registry: crate::connector_registry::ConnectorRegistryConfig,
+    connector_host_runtime: crate::connector_host_runtime::ConnectorHostConfig,
+    connector_transport: Option<crate::connector_host_runtime::FcpTransportConfig>,
+    connector_reliability: crate::connector_reliability::ConnectorReliabilityConfig,
+    bundle_registry: crate::connector_bundles::BundleRegistryConfig,
+    connector_mesh: crate::connector_mesh::ConnectorMeshConfig,
+    ingestion_pipeline: crate::connector_bundles::IngestionPipelineConfig,
+    namespace_isolation: crate::namespace_isolation::NamespaceIsolationConfig,
+    #[serde(default, deserialize_with = "reject_retired_safety_capabilities")]
+    capabilities: (),
+    #[serde(default, deserialize_with = "reject_retired_safety_reservations")]
+    reservations: (),
+    #[serde(default, deserialize_with = "reject_retired_safety_semantic_shock")]
+    semantic_shock: (),
 }
 
-impl Default for SemanticShockSafetyConfig {
+impl Default for SafetyConfigWire {
     fn default() -> Self {
+        let d = SafetyConfig::default();
         Self {
-            enabled: true,
-            action: "alert".to_string(),
-            p_value_threshold: 0.01,
-            max_shocks_per_pane: 10,
-            auto_clear_seconds: 300,
-            notification_cooldown_seconds: 30,
+            rate_limit_per_pane: d.rate_limit_per_pane,
+            rate_limit_global: d.rate_limit_global,
+            require_prompt_active: d.require_prompt_active,
+            block_alt_screen: d.block_alt_screen,
+            block_recent_gap: d.block_recent_gap,
+            approval: d.approval,
+            redaction: d.redaction,
+            command_gate: d.command_gate,
+            trauma_guard: d.trauma_guard,
+            rules: d.rules,
+            decision_log: d.decision_log,
+            quarantine: d.quarantine,
+            audit_chain: d.audit_chain,
+            compliance: d.compliance,
+            credential_broker: d.credential_broker,
+            lifecycle_manager: d.lifecycle_manager,
+            data_classifier: d.data_classifier,
+            connector_governor: d.connector_governor,
+            connector_registry: d.connector_registry,
+            connector_host_runtime: d.connector_host_runtime,
+            connector_transport: d.connector_transport,
+            connector_reliability: d.connector_reliability,
+            bundle_registry: d.bundle_registry,
+            connector_mesh: d.connector_mesh,
+            ingestion_pipeline: d.ingestion_pipeline,
+            namespace_isolation: d.namespace_isolation,
+            capabilities: (),
+            reservations: (),
+            semantic_shock: (),
         }
     }
 }
 
-impl SemanticShockSafetyConfig {
-    /// Convert to the runtime config type.
-    #[must_use]
-    pub fn to_runtime_config(&self) -> crate::semantic_shock_response::SemanticShockConfig {
-        use crate::semantic_shock_response::ShockAction;
-        crate::semantic_shock_response::SemanticShockConfig {
-            enabled: self.enabled,
-            action: match self.action.as_str() {
-                "pause" => ShockAction::Pause,
-                _ => ShockAction::Alert,
-            },
-            p_value_threshold: self.p_value_threshold,
-            max_shocks_per_pane: self.max_shocks_per_pane,
-            auto_clear_seconds: self.auto_clear_seconds,
-            notification_cooldown_seconds: self.notification_cooldown_seconds,
-        }
+fn reject_retired_safety_capabilities<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "safety.capabilities was removed (ft-mgy5t2.17 / ft-1t4o4); delete this table because input gating uses runtime PaneCapabilities",
+    ))
+}
+
+fn reject_retired_safety_reservations<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "safety.reservations was removed (ft-mgy5t2.17 / ft-1t4o4); delete this table because TTL clamping uses storage PaneReservationConfig",
+    ))
+}
+
+fn reject_retired_safety_semantic_shock<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "safety.semantic_shock was removed (ft-mgy5t2.17 / ft-1t4o4); delete this table because no runtime SemanticShockResponder is wired",
+    ))
+}
+
+impl<'de> Deserialize<'de> for SafetyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let SafetyConfigWire {
+            rate_limit_per_pane,
+            rate_limit_global,
+            require_prompt_active,
+            block_alt_screen,
+            block_recent_gap,
+            approval,
+            redaction,
+            command_gate,
+            trauma_guard,
+            rules,
+            decision_log,
+            quarantine,
+            audit_chain,
+            compliance,
+            credential_broker,
+            lifecycle_manager,
+            data_classifier,
+            connector_governor,
+            connector_registry,
+            connector_host_runtime,
+            connector_transport,
+            connector_reliability,
+            bundle_registry,
+            connector_mesh,
+            ingestion_pipeline,
+            namespace_isolation,
+            capabilities: (),
+            reservations: (),
+            semantic_shock: (),
+        } = SafetyConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            rate_limit_per_pane,
+            rate_limit_global,
+            require_prompt_active,
+            block_alt_screen,
+            block_recent_gap,
+            approval,
+            redaction,
+            command_gate,
+            trauma_guard,
+            rules,
+            decision_log,
+            quarantine,
+            audit_chain,
+            compliance,
+            credential_broker,
+            lifecycle_manager,
+            data_classifier,
+            connector_governor,
+            connector_registry,
+            connector_host_runtime,
+            connector_transport,
+            connector_reliability,
+            bundle_registry,
+            connector_mesh,
+            ingestion_pipeline,
+            namespace_isolation,
+        })
     }
 }
 
@@ -3656,47 +4064,14 @@ impl PolicyRuleDecision {
     }
 }
 
-/// Capability gating configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-#[allow(clippy::struct_excessive_bools)] // These are independent capability flags
-pub struct CapabilityConfig {
-    /// Allow sending control characters (Ctrl-C, Ctrl-D, etc.)
-    pub allow_control_chars: bool,
-
-    /// Allow sending to panes without detected agent
-    pub allow_non_agent_panes: bool,
-
-    /// Allow sending arbitrary text (vs. only workflow-generated)
-    pub allow_arbitrary_text: bool,
-
-    /// Require explicit confirmation for dangerous patterns
-    pub confirm_dangerous_patterns: bool,
-}
-
-impl Default for CapabilityConfig {
-    fn default() -> Self {
-        Self {
-            allow_control_chars: true,
-            allow_non_agent_panes: false,
-            allow_arbitrary_text: true,
-            confirm_dangerous_patterns: true,
-        }
-    }
-}
-
 /// Approval (allow-once) configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApprovalConfig {
     /// Token expiry time in seconds
     pub token_expiry_secs: u64,
 
     /// Maximum active approval tokens
     pub max_active_tokens: u32,
-
-    /// Require re-approval after workflow failure
-    pub require_reapproval_on_failure: bool,
 }
 
 impl Default for ApprovalConfig {
@@ -3704,8 +4079,59 @@ impl Default for ApprovalConfig {
         Self {
             token_expiry_secs: 86400, // 24 hours
             max_active_tokens: 100,
-            require_reapproval_on_failure: true,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct ApprovalConfigWire {
+    token_expiry_secs: u64,
+    max_active_tokens: u32,
+    #[serde(
+        default,
+        deserialize_with = "reject_retired_approval_require_reapproval_on_failure"
+    )]
+    require_reapproval_on_failure: (),
+}
+
+impl Default for ApprovalConfigWire {
+    fn default() -> Self {
+        let d = ApprovalConfig::default();
+        Self {
+            token_expiry_secs: d.token_expiry_secs,
+            max_active_tokens: d.max_active_tokens,
+            require_reapproval_on_failure: (),
+        }
+    }
+}
+
+fn reject_retired_approval_require_reapproval_on_failure<'de, D>(
+    deserializer: D,
+) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ignored = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "safety.approval.require_reapproval_on_failure was removed (ft-mgy5t2.17 / ft-1t4o4); delete it because no approval path consumes it",
+    ))
+}
+
+impl<'de> Deserialize<'de> for ApprovalConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let ApprovalConfigWire {
+            token_expiry_secs,
+            max_active_tokens,
+            require_reapproval_on_failure: (),
+        } = ApprovalConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            token_expiry_secs,
+            max_active_tokens,
+        })
     }
 }
 
@@ -3787,34 +4213,6 @@ impl RedactionConfig {
                 crate::redactor::Redactor::with_custom_patterns_and_placeholder(&[], placeholder)
                     .unwrap_or_else(|_| crate::redactor::Redactor::new())
             })
-    }
-}
-
-/// Pane reservation configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReservationConfig {
-    /// Default reservation TTL in seconds
-    pub default_ttl_secs: u64,
-
-    /// Maximum reservation TTL in seconds
-    pub max_ttl_secs: u64,
-
-    /// Conflict behavior: "deny", "queue", "force" (with warning)
-    pub conflict_behavior: String,
-
-    /// Auto-release on workflow completion
-    pub auto_release_on_complete: bool,
-}
-
-impl Default for ReservationConfig {
-    fn default() -> Self {
-        Self {
-            default_ttl_secs: 300, // 5 minutes
-            max_ttl_secs: 3600,    // 1 hour
-            conflict_behavior: "deny".to_string(),
-            auto_release_on_complete: true,
-        }
     }
 }
 
@@ -6091,21 +6489,12 @@ impl Config {
             }
         }
 
-        // ft-1t4o4 [reality-check][safety]: these [safety.*] blocks are parsed
-        // but have ZERO behavior-affecting production consumers (verified: the
-        // runtime uses a fixed Redactor catalog, runtime PaneCapabilities, the
-        // storage PaneReservationConfig, and no SemanticShockResponder; and
-        // approval.require_reapproval_on_failure is read nowhere). Silently
-        // accepting a CUSTOMIZED value gives operators a false sense of safety —
-        // e.g. custom redaction patterns are dropped, which can leak secrets.
-        // Fail closed: reject a config that customizes one of these until it is
-        // wired to its runtime consumer, so the operator gets a clear error
-        // instead of a silent no-op. Default values are honored (no rejection)
-        // so existing default deployments are unaffected. Compared via
-        // serialization to avoid depending on PartialEq for every config type.
         // [safety.redaction] patterns + placeholder are wired into PolicyEngine's
         // Redactor (ft-mgy5t2.17). Disabling mandatory secret redaction flags
         // (`enabled`, `redact_audit`, `redact_segments`) remains fail-closed.
+        // Retired safety keys (`safety.capabilities`, `safety.reservations`,
+        // `safety.semantic_shock`, `safety.approval.require_reapproval_on_failure`)
+        // are rejected even earlier at TOML/JSON parse time via presence tombstones.
         let redaction = &self.safety.redaction;
         if redaction.placeholder.trim().is_empty() {
             return Err(crate::error::ConfigError::ValidationError(
@@ -6122,54 +6511,12 @@ impl Config {
                 .into());
             }
         }
-        let mut unhonored_safety: Vec<&'static str> = Vec::new();
         if !redaction.enabled || !redaction.redact_audit || !redaction.redact_segments {
-            unhonored_safety.push(
-                "safety.redaction (enabled/redact_audit/redact_segments cannot be disabled; \
-                 built-in secret redaction is mandatory)",
-            );
-        }
-        if serde_json::to_value(&self.safety.capabilities).ok()
-            != serde_json::to_value(CapabilityConfig::default()).ok()
-        {
-            unhonored_safety.push(
-                "safety.capabilities (allow_control_chars/allow_non_agent_panes/allow_arbitrary_text/\
-                 confirm_dangerous_patterns are ignored — gating uses runtime PaneCapabilities)",
-            );
-        }
-        if serde_json::to_value(&self.safety.reservations).ok()
-            != serde_json::to_value(ReservationConfig::default()).ok()
-        {
-            unhonored_safety.push(
-                "safety.reservations (default_ttl_secs/max_ttl_secs/conflict_behavior/\
-                 auto_release_on_complete are ignored — TTL clamping uses the storage \
-                 PaneReservationConfig)",
-            );
-        }
-        if serde_json::to_value(&self.safety.semantic_shock).ok()
-            != serde_json::to_value(SemanticShockSafetyConfig::default()).ok()
-        {
-            unhonored_safety.push(
-                "safety.semantic_shock (no runtime SemanticShockResponder is wired — anomalies are \
-                 never surfaced or paused)",
-            );
-        }
-        if self.safety.approval.require_reapproval_on_failure
-            != ApprovalConfig::default().require_reapproval_on_failure
-        {
-            unhonored_safety.push(
-                "safety.approval.require_reapproval_on_failure (read nowhere — no effect on the \
-                 approval path)",
-            );
-        }
-        if !unhonored_safety.is_empty() {
-            return Err(crate::error::ConfigError::ValidationError(format!(
-                "ft-1t4o4: the following [safety.*] settings are configured but NOT honored by any \
-                 production consumer, so they would silently take no effect; rejecting fail-closed \
-                 to avoid a false sense of safety: {}. Revert these to their defaults until they \
-                 are wired to their runtime consumers.",
-                unhonored_safety.join("; ")
-            ))
+            return Err(crate::error::ConfigError::ValidationError(
+                "ft-1t4o4: safety.redaction (enabled/redact_audit/redact_segments cannot be \
+                 disabled; built-in secret redaction is mandatory)"
+                    .to_string(),
+            )
             .into());
         }
 
@@ -6177,6 +6524,8 @@ impl Config {
         // segment ceiling via Config::effective_tuning(). Enforce the same
         // >= 1024 lower bound as tuning.ingest.max_persist_segment_bytes and
         // fail closed if both settings are customized to conflicting values.
+        // Retired ingest keys (`backpressure_threshold`, `gap_detection`,
+        // `gap_detection_threshold_percent`) are rejected at parse time.
         let ingest_default = IngestConfig::default();
         if self.ingest.max_segment_bytes < 1024 {
             return Err(crate::error::ConfigError::ValidationError(
@@ -6199,68 +6548,6 @@ impl Config {
             .into());
         }
 
-        // ft-ta5as [reality-check][ingest]: these [ingest] fields are parsed,
-        // defaulted, and documented but have ZERO production consumers (verified):
-        // backpressure_threshold (overflow backpressure uses the hardcoded
-        // OVERFLOW_BACKPRESSURE_THRESHOLD consecutive-event const in tailer.rs,
-        // not this queue-depth value), gap_detection (capture-gap recording in
-        // ingest.rs is UNCONDITIONAL — disabling it would be a fail-open replay-
-        // fidelity regression, so it is intentionally not honorable), and
-        // gap_detection_threshold_percent (no overlap/percentage heuristic reads
-        // it). Fail closed: reject a customized value so the operator gets a
-        // clear error instead of silently-ignored ingest tuning. Defaults are
-        // honored (no rejection).
-        let mut unhonored_ingest: Vec<&'static str> = Vec::new();
-        if self.ingest.backpressure_threshold != ingest_default.backpressure_threshold {
-            unhonored_ingest.push(
-                "ingest.backpressure_threshold (ignored — overflow backpressure uses a fixed \
-                 consecutive-event threshold in the tailer, not this queue-depth value)",
-            );
-        }
-        if self.ingest.gap_detection != ingest_default.gap_detection {
-            unhonored_ingest.push(
-                "ingest.gap_detection (ignored — capture-gap recording is unconditional; disabling \
-                 it is intentionally not honored to avoid silent replay-fidelity holes)",
-            );
-        }
-        if self.ingest.gap_detection_threshold_percent
-            != ingest_default.gap_detection_threshold_percent
-        {
-            unhonored_ingest.push(
-                "ingest.gap_detection_threshold_percent (ignored — no overlap/percentage heuristic \
-                 consumes it)",
-            );
-        }
-        if !unhonored_ingest.is_empty() {
-            return Err(crate::error::ConfigError::ValidationError(format!(
-                "ft-ta5as: the following [ingest] settings are configured but NOT honored by any \
-                 production consumer, so they would silently take no effect; rejecting fail-closed \
-                 to avoid misleading tuning: {}. Revert these to their defaults until they are \
-                 wired to their runtime consumers.",
-                unhonored_ingest.join("; ")
-            ))
-            .into());
-        }
-
-        // ft-7h5da.5.7 [dead-wire][workflows]: workflows.audit_steps is parsed,
-        // defaulted (true), and documented as "Enable step-level audit logging"
-        // but has ZERO production consumers — no workflow engine/runner path
-        // reads it (execution state persists to workflow_executions
-        // unconditionally; there is no step-level audit toggle). Fail closed on
-        // a customized value so an operator disabling — or relying on — step
-        // audit gets a clear error instead of a silent no-op. The default is
-        // honored (no rejection).
-        if self.workflows.audit_steps != WorkflowsConfig::default().audit_steps {
-            return Err(crate::error::ConfigError::ValidationError(
-                parsed_but_unconsumed_config_key_message(
-                    "workflows.audit_steps",
-                    "no workflow engine/runner path reads it — step execution recording is \
-                     unconditional and there is no step-level audit toggle",
-                ),
-            )
-            .into());
-        }
-
         // ft-mgy5t2.17: general.workspace is wired into resolve_workspace_root
         // (precedence: --workspace > FT_WORKSPACE > general.workspace > cwd).
         // Reject empty or whitespace-only strings fail-closed.
@@ -6269,43 +6556,6 @@ impl Config {
         {
             return Err(crate::error::ConfigError::ValidationError(
                 "general.workspace must not be empty or whitespace-only".to_string(),
-            )
-            .into());
-        }
-        // ft-l3m07: remaining parsed-but-inert keys fail closed when
-        // customized, so an operator is never misled into thinking they took
-        // effect. Defaults stay accepted.
-        if let Some(target) = self
-            .sync
-            .targets
-            .iter()
-            .find(|target| target.default_direction != SyncDirection::default())
-        {
-            return Err(crate::error::ConfigError::ValidationError(
-                parsed_but_unconsumed_config_key_message(
-                    &format!("sync.targets[{}].default_direction", target.name),
-                    "sync plans take their direction from the push/pull subcommand",
-                ),
-            )
-            .into());
-        }
-        let mut packs_with_extra: Vec<&str> = self
-            .patterns
-            .pack_overrides
-            .iter()
-            .filter(|(_, pack)| !pack.extra.is_empty())
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !packs_with_extra.is_empty() {
-            packs_with_extra.sort_unstable();
-            return Err(crate::error::ConfigError::ValidationError(
-                parsed_but_unconsumed_config_key_message(
-                    &format!(
-                        "patterns.pack_overrides.{{{}}}.extra",
-                        packs_with_extra.join(",")
-                    ),
-                    "pack overrides apply only disabled_rules and severity_overrides",
-                ),
             )
             .into());
         }
@@ -7154,24 +7404,22 @@ quality_weight = 1.5
     }
 
     #[test]
-    fn config_validate_rejects_non_default_dead_search_mode() {
-        let err = Config::from_toml(
-            r#"
-[search]
-mode = "semantic"
-"#,
-        )
-        .err()
-        .map_or_else(String::new, |err| err.to_string());
+    fn config_from_toml_rejects_retired_search_mode() {
+        for raw in ["mode = \"semantic\"", "mode = \"fts5\""] {
+            let toml = format!("[search]\n{raw}\n");
+            let err = Config::from_toml(&toml)
+                .err()
+                .map_or_else(String::new, |err| err.to_string());
 
-        assert!(
-            err.contains("search.mode"),
-            "dead-key diagnostic must name search.mode, got: {err}",
-        );
-        assert!(
-            err.contains("parsed but has no effect"),
-            "dead-key diagnostic must explain no-effect config, got: {err}",
-        );
+            assert!(
+                err.contains("search.mode"),
+                "retired-key diagnostic must name search.mode for {raw}, got: {err}",
+            );
+            assert!(
+                err.contains("was removed"),
+                "retired-key diagnostic must explain removal for {raw}, got: {err}",
+            );
+        }
     }
 
     #[test]
@@ -7194,7 +7442,7 @@ models_dir = "/tmp/ft-jl09u-operator-models"
     }
 
     #[test]
-    fn config_key_wiring_inventory_records_models_dir_and_dead_mode() {
+    fn config_key_wiring_inventory_records_models_dir_and_retired_mode() {
         assert_eq!(CONFIG_KEY_WIRING_STATUS_SCHEMA_VERSION, 1);
 
         let models_dir = config_key_wiring_inventory()
@@ -7223,17 +7471,16 @@ models_dir = "/tmp/ft-jl09u-operator-models"
         let Some(mode) = mode else {
             return;
         };
-        assert_eq!(mode.status, ConfigKeyWiringStatus::ParsedButUnconsumed);
-        assert_eq!(
+        assert_eq!(mode.status, ConfigKeyWiringStatus::RetiredFailClosed);
+        assert!(
+            mode.validation.contains("SearchConfigWire") && mode.validation.contains("fail-closed"),
+            "unexpected validation summary for retired search.mode: {}",
             mode.validation,
-            "Config::validate rejects non-default values as parsed but no-effect"
         );
     }
 
     #[test]
     fn search_daemon_default_config_validates() {
-        // The default daemon config must always pass: every dead key sits at
-        // its default, and the only consumed key (`enabled`) is free.
         SearchDaemonConfig::default()
             .validate()
             .expect("default daemon config must validate");
@@ -7241,35 +7488,41 @@ models_dir = "/tmp/ft-jl09u-operator-models"
 
     #[test]
     fn search_daemon_enabled_toggle_is_accepted() {
-        // `enabled` is consumed (ipc.rs flips background_job_status), so both
-        // values must validate as long as the dead keys stay at default.
+        // `enabled` is consumed (ipc.rs flips background_job_status).
         for enabled in [false, true] {
-            let cfg = SearchDaemonConfig {
-                enabled,
-                ..SearchDaemonConfig::default()
-            };
+            let cfg = SearchDaemonConfig { enabled };
             assert!(
                 cfg.validate().is_ok(),
-                "search.daemon.enabled={enabled} must validate when dead keys are default",
+                "search.daemon.enabled={enabled} must validate",
             );
         }
     }
 
     #[test]
-    fn config_validate_rejects_non_default_dead_search_daemon_keys() {
-        // ft-v46vj: each parsed-but-unconsumed daemon key must fail closed when
-        // set to a non-default value, naming the offending key.
+    fn config_from_toml_rejects_retired_search_daemon_keys() {
+        // ft-mgy5t2.17 / ft-v46vj: each retired daemon key must fail closed at
+        // deserialization time for both custom and former-default values.
         let cases = [
             (
                 "socket_path = \"/tmp/ft-v46vj.sock\"",
                 "search.daemon.socket_path",
             ),
+            (
+                "socket_path = \".ft/search-daemon.sock\"",
+                "search.daemon.socket_path",
+            ),
             ("auto_spawn = false", "search.daemon.auto_spawn"),
+            ("auto_spawn = true", "search.daemon.auto_spawn"),
             (
                 "worker_scan_interval_secs = 15",
                 "search.daemon.worker_scan_interval_secs",
             ),
+            (
+                "worker_scan_interval_secs = 30",
+                "search.daemon.worker_scan_interval_secs",
+            ),
             ("worker_batch_size = 128", "search.daemon.worker_batch_size"),
+            ("worker_batch_size = 64", "search.daemon.worker_batch_size"),
         ];
         for (line, expected_key) in cases {
             let toml = format!("[search.daemon]\n{line}\n");
@@ -7278,11 +7531,11 @@ models_dir = "/tmp/ft-jl09u-operator-models"
                 .map_or_else(String::new, |err| err.to_string());
             assert!(
                 err.contains(expected_key),
-                "dead-key diagnostic must name {expected_key}, got: {err}",
+                "retired-key diagnostic must name {expected_key}, got: {err}",
             );
             assert!(
-                err.contains("parsed but has no effect"),
-                "dead-key diagnostic must explain no-effect config for {expected_key}, got: {err}",
+                err.contains("was removed"),
+                "retired-key diagnostic must explain removal for {expected_key}, got: {err}",
             );
         }
     }
@@ -7308,8 +7561,8 @@ models_dir = "/tmp/ft-jl09u-operator-models"
                 .unwrap_or_else(|| panic!("inventory must include {key}"));
             assert_eq!(
                 record.status,
-                ConfigKeyWiringStatus::ParsedButUnconsumed,
-                "{key} must be recorded as parsed-but-unconsumed",
+                ConfigKeyWiringStatus::RetiredFailClosed,
+                "{key} must be recorded as retired fail-closed",
             );
             assert_eq!(record.tracking_bead, "ft-v46vj");
         }
@@ -8267,77 +8520,94 @@ max_sender_id_len = 0
     }
 
     #[test]
-    fn validate_rejects_customized_safety_capabilities() {
-        let mut config = Config::default();
-        config.safety.capabilities.allow_arbitrary_text =
-            !config.safety.capabilities.allow_arbitrary_text;
-        let err = config.validate().unwrap_err().to_string();
+    fn from_toml_rejects_retired_safety_capabilities() {
+        let err = Config::from_toml("[safety.capabilities]\nallow_arbitrary_text = true\n")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("ft-1t4o4") && err.contains("safety.capabilities"),
+            err.contains("ft-1t4o4")
+                && err.contains("safety.capabilities")
+                && err.contains("was removed"),
             "{err}"
         );
     }
 
     #[test]
-    fn validate_rejects_customized_safety_reservations() {
-        let mut config = Config::default();
-        config.safety.reservations.default_ttl_secs =
-            config.safety.reservations.default_ttl_secs.wrapping_add(1);
-        let err = config.validate().unwrap_err().to_string();
+    fn from_toml_rejects_retired_safety_reservations() {
+        let err = Config::from_toml("[safety.reservations]\ndefault_ttl_secs = 600\n")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("ft-1t4o4") && err.contains("safety.reservations"),
+            err.contains("ft-1t4o4")
+                && err.contains("safety.reservations")
+                && err.contains("was removed"),
             "{err}"
         );
     }
 
     #[test]
-    fn validate_rejects_require_reapproval_on_failure_override() {
-        let mut config = Config::default();
-        config.safety.approval.require_reapproval_on_failure =
-            !config.safety.approval.require_reapproval_on_failure;
-        let err = config.validate().unwrap_err().to_string();
+    fn from_toml_rejects_retired_safety_semantic_shock() {
+        let err = Config::from_toml("[safety.semantic_shock]\nenabled = true\n")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("ft-1t4o4") && err.contains("require_reapproval_on_failure"),
-            "{err}"
-        );
-    }
-
-    // ── ft-ta5as: fail-closed rejection of unhonored [ingest] customizations ──
-
-    #[test]
-    fn validate_rejects_customized_ingest_backpressure_threshold() {
-        let mut config = Config::default();
-        config.ingest.backpressure_threshold = config.ingest.backpressure_threshold.wrapping_add(1);
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("ft-ta5as") && err.contains("backpressure_threshold"),
+            err.contains("ft-1t4o4")
+                && err.contains("safety.semantic_shock")
+                && err.contains("was removed"),
             "{err}"
         );
     }
 
     #[test]
-    fn validate_rejects_disabled_ingest_gap_detection() {
-        // Disabling gap detection is unhonored (recording is unconditional);
-        // fail closed rather than let the operator believe gaps are off.
-        let mut config = Config::default();
-        config.ingest.gap_detection = false;
-        let err = config.validate().unwrap_err().to_string();
+    fn from_toml_rejects_retired_require_reapproval_on_failure() {
+        let err = Config::from_toml("[safety.approval]\nrequire_reapproval_on_failure = false\n")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("ft-ta5as") && err.contains("gap_detection"),
+            err.contains("ft-1t4o4")
+                && err.contains("require_reapproval_on_failure")
+                && err.contains("was removed"),
+            "{err}"
+        );
+    }
+
+    // ── ft-mgy5t2.17 / ft-ta5as: fail-closed parse-time rejection of retired [ingest] keys ──
+
+    #[test]
+    fn from_toml_rejects_retired_ingest_backpressure_threshold() {
+        let err = Config::from_toml("[ingest]\nbackpressure_threshold = 2000\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ft-ta5as")
+                && err.contains("backpressure_threshold")
+                && err.contains("was removed"),
             "{err}"
         );
     }
 
     #[test]
-    fn validate_rejects_customized_ingest_gap_detection_threshold_percent() {
-        let mut config = Config::default();
-        config.ingest.gap_detection_threshold_percent = config
-            .ingest
-            .gap_detection_threshold_percent
-            .wrapping_add(1);
-        let err = config.validate().unwrap_err().to_string();
+    fn from_toml_rejects_retired_ingest_gap_detection() {
+        let err = Config::from_toml("[ingest]\ngap_detection = false\n")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("ft-ta5as") && err.contains("gap_detection_threshold_percent"),
+            err.contains("ft-ta5as")
+                && err.contains("gap_detection")
+                && err.contains("was removed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn from_toml_rejects_retired_ingest_gap_detection_threshold_percent() {
+        let err = Config::from_toml("[ingest]\ngap_detection_threshold_percent = 75\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ft-ta5as")
+                && err.contains("gap_detection_threshold_percent")
+                && err.contains("was removed"),
             "{err}"
         );
     }
@@ -8415,12 +8685,6 @@ max_sender_id_len = 0
 
         // Should block alt-screen by default
         assert!(config.safety.block_alt_screen);
-
-        // Should not allow non-agent panes by default
-        assert!(!config.safety.capabilities.allow_non_agent_panes);
-
-        // Should require confirmation for dangerous patterns
-        assert!(config.safety.capabilities.confirm_dangerous_patterns);
 
         // Redaction should be enabled
         assert!(config.safety.redaction.enabled);
@@ -10563,9 +10827,6 @@ retention_tiers = []
         assert_eq!(config.poll_interval_ms, 200);
         assert_eq!(config.min_poll_interval_ms, 50);
         assert_eq!(config.max_concurrent_captures, 10);
-        assert_eq!(config.backpressure_threshold, 1000);
-        assert!(config.gap_detection);
-        assert_eq!(config.gap_detection_threshold_percent, 50);
         assert_eq!(config.max_segment_bytes, 65536);
     }
 
@@ -10628,7 +10889,6 @@ retention_tiers = []
     fn search_config_defaults() {
         let config = SearchConfig::default();
         assert!(!config.enabled);
-        assert_eq!(config.mode, "fts5");
         assert_eq!(config.rrf_k, 60);
         assert!((config.quality_weight - 0.7).abs() < 0.001);
         assert_eq!(config.quality_timeout_ms, 200);
@@ -10654,9 +10914,6 @@ retention_tiers = []
     fn search_daemon_config_defaults() {
         let config = SearchDaemonConfig::default();
         assert!(!config.enabled);
-        assert!(config.auto_spawn);
-        assert_eq!(config.worker_scan_interval_secs, 30);
-        assert_eq!(config.worker_batch_size, 64);
     }
 
     #[test]
@@ -11395,9 +11652,6 @@ mode = "periodic"
         assert_eq!(ic.poll_interval_ms, 200);
         assert_eq!(ic.min_poll_interval_ms, 50);
         assert_eq!(ic.max_concurrent_captures, 10);
-        assert_eq!(ic.backpressure_threshold, 1000);
-        assert!(ic.gap_detection);
-        assert_eq!(ic.gap_detection_threshold_percent, 50);
         assert_eq!(ic.max_segment_bytes, 65536);
     }
 
@@ -11543,7 +11797,6 @@ mode = "periodic"
         let po = PackOverride::default();
         assert_eq!(po.disabled_rules, [] as [std::string::String; 0]);
         assert!(po.severity_overrides.is_empty());
-        assert!(po.extra.is_empty());
         let _ = format!("{:?}", po);
     }
 
@@ -11551,22 +11804,17 @@ mode = "periodic"
     fn search_config_default_values() {
         let sc = SearchConfig::default();
         assert!(!sc.enabled);
-        assert_eq!(sc.mode, "fts5");
         assert_eq!(sc.rrf_k, 60);
         assert!((sc.quality_weight - 0.7).abs() < 0.001);
         assert_eq!(sc.quality_timeout_ms, 200);
         assert!(!sc.fast_only);
         assert_eq!(sc.fusion_backend, "frankensearch");
-        assert!(!sc.reranker_enabled);
     }
 
     #[test]
     fn search_daemon_config_default_values() {
         let sdc = SearchDaemonConfig::default();
         assert!(!sdc.enabled);
-        assert!(sdc.auto_spawn);
-        assert_eq!(sdc.worker_scan_interval_secs, 30);
-        assert_eq!(sdc.worker_batch_size, 64);
     }
 
     #[test]
