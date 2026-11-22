@@ -878,11 +878,11 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "general.workspace",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "none",
-        evidence: "workspace_layout resolves the workspace from --workspace, FT_WORKSPACE, or the current directory; nothing reads this field",
-        tracking_bead: "ft-l3m07",
-        validation: "Config::validate rejects a set value as parsed but no-effect",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "crate::config::Config::resolve_workspace_root",
+        evidence: "Config::resolve_workspace_root resolves CLI --workspace > FT_WORKSPACE > general.workspace > cwd (with tilde expansion and physical_operator_root); workspace_resolution_uses_config_general_workspace_with_precedence verifies live resolution and precedence",
+        tracking_bead: "ft-mgy5t2.17",
+        validation: "Config::validate accepts non-empty general.workspace paths and rejects empty or whitespace-only values",
     },
     ConfigKeyWiringRecord {
         key: "sync.targets[].default_direction",
@@ -903,8 +903,8 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     ConfigKeyWiringRecord {
         key: "safety.redaction",
         status: ConfigKeyWiringStatus::Consumed,
-        consumer: "crate::policy::PolicyEngine::from_safety_config -> crate::redactor::Redactor::with_custom_patterns_and_placeholder",
-        evidence: "PolicyEngine builds an owned Redactor from safety.redaction.patterns and safety.redaction.placeholder; policy_engine_wires_safety_redaction_custom_patterns_and_placeholder verifies runtime effect while enabled/redact_audit/redact_segments remain fail-closed mandatory-true",
+        consumer: "crate::policy::PolicyEngine::{from_safety_config,with_redaction_config} + crate::config::RedactionConfig::build_redactor -> crate::redactor::Redactor::with_custom_patterns_and_placeholder",
+        evidence: "PolicyEngine (all CLI/daemon entrypoints) and RedactionConfig::build_redactor build owned Redactors from safety.redaction.patterns and safety.redaction.placeholder with NoExpand literal placeholders; policy_engine_wires_safety_redaction_custom_patterns_and_placeholder and redaction_config_build_redactor_honors_custom_patterns_literal_placeholder_and_fallback verify runtime effect while enabled/redact_audit/redact_segments remain fail-closed mandatory-true",
         tracking_bead: "ft-mgy5t2.17",
         validation: "Config::validate accepts valid custom regex patterns and non-empty placeholders, rejects invalid regexes/empty placeholders, and keeps enabled/redact_audit/redact_segments=false fail-closed",
     },
@@ -966,11 +966,11 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "ingest.max_segment_bytes",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "none",
-        evidence: "the persistence segment ceiling comes from tuning.ingest.max_persist_segment_bytes, not this field",
-        tracking_bead: "ft-ta5as",
-        validation: "Config::validate rejects non-default values fail-closed",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "crate::config::Config::effective_tuning -> crate::runtime::ObservationRuntime::with_tuning",
+        evidence: "Config::effective_max_persist_segment_bytes and Config::effective_tuning propagate ingest.max_segment_bytes into tuning.ingest.max_persist_segment_bytes for persistence truncation; validate_and_resolve_ingest_max_segment_bytes verifies bounds, conflict rejection, and runtime ceiling propagation",
+        tracking_bead: "ft-mgy5t2.17",
+        validation: "Config::validate enforces >= 1024 and fails closed if ingest.max_segment_bytes conflicts with a customized tuning.ingest.max_persist_segment_bytes",
     },
 ];
 
@@ -1182,7 +1182,9 @@ pub struct GeneralConfig {
     /// Default: ~/.local/share/ft (Linux) or ~/Library/Application Support/ft (macOS)
     pub data_dir: String,
 
-    /// Workspace identifier (optional, for multi-workspace setups)
+    /// Default workspace root path (optional, supports ~ expansion).
+    /// Used by `Config::resolve_workspace_root` when `--workspace` and
+    /// `FT_WORKSPACE` are unset.
     pub workspace: Option<String>,
 }
 
@@ -1252,7 +1254,8 @@ pub struct IngestConfig {
     /// percentage without overlap, record a gap
     pub gap_detection_threshold_percent: u32,
 
-    /// Maximum segment size in bytes before forced split
+    /// Maximum persisted output segment size in bytes (>= 1024; wired into
+    /// runtime persistence via `Config::effective_tuning`).
     pub max_segment_bytes: u32,
 
     /// Pane filtering rules (include/exclude)
@@ -3755,6 +3758,38 @@ impl Default for RedactionConfig {
     }
 }
 
+impl RedactionConfig {
+    /// Build a runtime [`crate::redactor::Redactor`] honoring custom patterns
+    /// and placeholder while always preserving the built-in secret catalog.
+    ///
+    /// If an unvalidated custom pattern fails to compile, falls back safely to
+    /// the built-in secret catalog while still honoring any non-empty custom
+    /// placeholder.
+    #[must_use]
+    pub fn build_redactor(&self) -> crate::redactor::Redactor {
+        let placeholder = {
+            let trimmed = self.placeholder.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+        crate::redactor::Redactor::with_custom_patterns_and_placeholder(&self.patterns, placeholder)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    target: "ft::redactor",
+                    event = "redaction_config_fallback",
+                    section = "safety.redaction",
+                    error = %err,
+                    "Operator-supplied [safety.redaction] pattern failed to compile; falling back to built-in Redactor catalog (ft-mgy5t2.17)"
+                );
+                crate::redactor::Redactor::with_custom_patterns_and_placeholder(&[], placeholder)
+                    .unwrap_or_else(|_| crate::redactor::Redactor::new())
+            })
+    }
+}
+
 /// Pane reservation configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -6079,14 +6114,12 @@ impl Config {
             .into());
         }
         for raw_pattern in &redaction.patterns {
-            let trimmed = raw_pattern.trim();
-            if !trimmed.is_empty() {
-                if let Err(err) = regex::Regex::new(trimmed) {
-                    return Err(crate::error::ConfigError::ValidationError(format!(
-                        "safety.redaction.patterns contains invalid regex '{trimmed}': {err}"
-                    ))
-                    .into());
-                }
+            if let Err(err) = crate::redactor::compile_custom_redaction_pattern(raw_pattern) {
+                return Err(crate::error::ConfigError::ValidationError(format!(
+                    "safety.redaction.patterns contains invalid regex '{}': {err}",
+                    raw_pattern.trim()
+                ))
+                .into());
             }
         }
         let mut unhonored_safety: Vec<&'static str> = Vec::new();
@@ -6140,19 +6173,43 @@ impl Config {
             .into());
         }
 
+        // ft-mgy5t2.17: ingest.max_segment_bytes is wired into the persistence
+        // segment ceiling via Config::effective_tuning(). Enforce the same
+        // >= 1024 lower bound as tuning.ingest.max_persist_segment_bytes and
+        // fail closed if both settings are customized to conflicting values.
+        let ingest_default = IngestConfig::default();
+        if self.ingest.max_segment_bytes < 1024 {
+            return Err(crate::error::ConfigError::ValidationError(
+                "ingest.max_segment_bytes must be >= 1024".to_string(),
+            )
+            .into());
+        }
+        let tuning_default_seg =
+            crate::tuning_config::IngestTuning::DEFAULT_MAX_PERSIST_SEGMENT_BYTES;
+        if self.ingest.max_segment_bytes != ingest_default.max_segment_bytes
+            && self.tuning.ingest.max_persist_segment_bytes != tuning_default_seg
+            && usize::try_from(self.ingest.max_segment_bytes).ok()
+                != Some(self.tuning.ingest.max_persist_segment_bytes)
+        {
+            return Err(crate::error::ConfigError::ValidationError(format!(
+                "ingest.max_segment_bytes ({}) conflicts with tuning.ingest.max_persist_segment_bytes ({}); \
+                 set only one or configure matching values",
+                self.ingest.max_segment_bytes, self.tuning.ingest.max_persist_segment_bytes
+            ))
+            .into());
+        }
+
         // ft-ta5as [reality-check][ingest]: these [ingest] fields are parsed,
         // defaulted, and documented but have ZERO production consumers (verified):
         // backpressure_threshold (overflow backpressure uses the hardcoded
         // OVERFLOW_BACKPRESSURE_THRESHOLD consecutive-event const in tailer.rs,
         // not this queue-depth value), gap_detection (capture-gap recording in
         // ingest.rs is UNCONDITIONAL — disabling it would be a fail-open replay-
-        // fidelity regression, so it is intentionally not honorable),
+        // fidelity regression, so it is intentionally not honorable), and
         // gap_detection_threshold_percent (no overlap/percentage heuristic reads
-        // it), and max_segment_bytes (the persistence ceiling comes from
-        // tuning.ingest.max_persist_segment_bytes, not this field). Fail closed:
-        // reject a customized value so the operator gets a clear error instead of
-        // silently-ignored ingest tuning. Defaults are honored (no rejection).
-        let ingest_default = IngestConfig::default();
+        // it). Fail closed: reject a customized value so the operator gets a
+        // clear error instead of silently-ignored ingest tuning. Defaults are
+        // honored (no rejection).
         let mut unhonored_ingest: Vec<&'static str> = Vec::new();
         if self.ingest.backpressure_threshold != ingest_default.backpressure_threshold {
             unhonored_ingest.push(
@@ -6172,12 +6229,6 @@ impl Config {
             unhonored_ingest.push(
                 "ingest.gap_detection_threshold_percent (ignored — no overlap/percentage heuristic \
                  consumes it)",
-            );
-        }
-        if self.ingest.max_segment_bytes != ingest_default.max_segment_bytes {
-            unhonored_ingest.push(
-                "ingest.max_segment_bytes (ignored — the persistence segment ceiling comes from \
-                 tuning.ingest.max_persist_segment_bytes)",
             );
         }
         if !unhonored_ingest.is_empty() {
@@ -6210,19 +6261,20 @@ impl Config {
             .into());
         }
 
-        // ft-l3m07: three more parsed-but-inert keys fail closed when
-        // customized, so an operator is never misled into thinking they took
-        // effect. Defaults stay accepted.
-        if self.general.workspace.is_some() {
+        // ft-mgy5t2.17: general.workspace is wired into resolve_workspace_root
+        // (precedence: --workspace > FT_WORKSPACE > general.workspace > cwd).
+        // Reject empty or whitespace-only strings fail-closed.
+        if let Some(workspace) = self.general.workspace.as_deref()
+            && workspace.trim().is_empty()
+        {
             return Err(crate::error::ConfigError::ValidationError(
-                parsed_but_unconsumed_config_key_message(
-                    "general.workspace",
-                    "the workspace is resolved from --workspace, FT_WORKSPACE, or the current \
-                     directory",
-                ),
+                "general.workspace must not be empty or whitespace-only".to_string(),
             )
             .into());
         }
+        // ft-l3m07: remaining parsed-but-inert keys fail closed when
+        // customized, so an operator is never misled into thinking they took
+        // effect. Defaults stay accepted.
         if let Some(target) = self
             .sync
             .targets
@@ -6267,16 +6319,49 @@ impl Config {
         expand_tilde(&self.general.data_dir)
     }
 
-    /// Resolve the workspace root (CLI override > FT_WORKSPACE > current dir)
+    /// Resolve the workspace root (CLI override > FT_WORKSPACE > general.workspace > current dir)
     pub fn resolve_workspace_root(&self, explicit: Option<&Path>) -> crate::Result<PathBuf> {
         let env_path = std::env::var("FT_WORKSPACE").ok();
-        resolve_workspace_root_with_env(explicit, env_path.as_deref())
+        resolve_workspace_root_with_env_and_config(
+            explicit,
+            env_path.as_deref(),
+            self.general.workspace.as_deref(),
+        )
     }
 
     /// Resolve workspace layout paths for a given workspace root
     pub fn workspace_layout(&self, explicit: Option<&Path>) -> crate::Result<WorkspaceLayout> {
         let root = self.resolve_workspace_root(explicit)?;
         Ok(WorkspaceLayout::new(root, &self.storage, &self.ipc))
+    }
+
+    /// Effective maximum bytes per persisted output segment.
+    ///
+    /// Resolves `tuning.ingest.max_persist_segment_bytes` and `ingest.max_segment_bytes`
+    /// consistently: if `tuning.ingest.max_persist_segment_bytes` was explicitly customized,
+    /// it takes effect; otherwise a customized `ingest.max_segment_bytes` overrides the
+    /// default 64 KiB persistence ceiling. `Config::validate()` rejects conflicting
+    /// customizations fail-closed.
+    #[must_use]
+    pub fn effective_max_persist_segment_bytes(&self) -> usize {
+        let ingest_default = IngestConfig::default().max_segment_bytes;
+        let tuning_default = crate::tuning_config::IngestTuning::DEFAULT_MAX_PERSIST_SEGMENT_BYTES;
+        if self.tuning.ingest.max_persist_segment_bytes != tuning_default {
+            self.tuning.ingest.max_persist_segment_bytes
+        } else if self.ingest.max_segment_bytes != ingest_default {
+            usize::try_from(self.ingest.max_segment_bytes).unwrap_or(usize::MAX)
+        } else {
+            tuning_default
+        }
+    }
+
+    /// Return a `TuningConfig` with top-level bridged settings (such as
+    /// `ingest.max_segment_bytes`) applied.
+    #[must_use]
+    pub fn effective_tuning(&self) -> crate::tuning_config::TuningConfig {
+        let mut tuning = self.tuning.clone();
+        tuning.ingest.max_persist_segment_bytes = self.effective_max_persist_segment_bytes();
+        tuning
     }
 
     /// Get the effective database path for a workspace root
@@ -6636,16 +6721,25 @@ fn ensure_dir(path: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-fn resolve_workspace_root_with_env(
+fn resolve_workspace_root_with_env_and_config(
     explicit: Option<&Path>,
     env_path: Option<&str>,
+    config_workspace: Option<&str>,
 ) -> crate::Result<PathBuf> {
     if let Some(path) = explicit {
         return resolve_path(path).map(physical_operator_root);
     }
 
-    if let Some(env_path) = env_path {
+    if let Some(env_path) = env_path.map(str::trim)
+        && !env_path.is_empty()
+    {
         return resolve_path(Path::new(env_path)).map(physical_operator_root);
+    }
+
+    if let Some(config_workspace) = config_workspace.map(str::trim)
+        && !config_workspace.is_empty()
+    {
+        return resolve_path(Path::new(config_workspace)).map(physical_operator_root);
     }
 
     std::env::current_dir().map_err(|e| {
@@ -6654,6 +6748,14 @@ fn resolve_workspace_root_with_env(
         ))
         .into()
     })
+}
+
+#[cfg(test)]
+fn resolve_workspace_root_with_env(
+    explicit: Option<&Path>,
+    env_path: Option<&str>,
+) -> crate::Result<PathBuf> {
+    resolve_workspace_root_with_env_and_config(explicit, env_path, None)
 }
 
 /// A workspace root the operator named (`--workspace`, `FT_WORKSPACE`), as
@@ -7329,6 +7431,47 @@ disabled_rules = ["codex.usage_warning"]
         let cwd = std::env::current_dir().expect("cwd");
         let root = resolve_workspace_root_with_env(None, None).expect("resolve");
         assert_eq!(root, cwd);
+    }
+
+    #[test]
+    fn workspace_resolution_uses_config_general_workspace_with_precedence() {
+        let cwd = std::env::current_dir().expect("cwd");
+
+        // Config general.workspace is used when CLI and FT_WORKSPACE are absent.
+        let from_config =
+            resolve_workspace_root_with_env_and_config(None, None, Some("configured-workspace"))
+                .expect("resolve from config");
+        assert_eq!(from_config, cwd.join("configured-workspace"));
+
+        // FT_WORKSPACE overrides config general.workspace.
+        let from_env = resolve_workspace_root_with_env_and_config(
+            None,
+            Some("env-workspace"),
+            Some("configured-workspace"),
+        )
+        .expect("resolve from env");
+        assert_eq!(from_env, cwd.join("env-workspace"));
+
+        // Explicit CLI --workspace overrides both FT_WORKSPACE and config general.workspace.
+        let from_cli = resolve_workspace_root_with_env_and_config(
+            Some(Path::new("cli-workspace")),
+            Some("env-workspace"),
+            Some("configured-workspace"),
+        )
+        .expect("resolve from cli");
+        assert_eq!(from_cli, cwd.join("cli-workspace"));
+
+        // Validate accepts non-empty general.workspace and rejects whitespace-only.
+        let mut valid_cfg = Config::default();
+        valid_cfg.general.workspace = Some("/tmp/ft-configured-workspace".to_string());
+        valid_cfg
+            .validate()
+            .expect("non-empty general.workspace validates");
+
+        let mut empty_cfg = Config::default();
+        empty_cfg.general.workspace = Some("   ".to_string());
+        let err = empty_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("general.workspace"), "{err}");
     }
 
     /// A workspace deep enough that `.ft/ipc.sock` exceeds `sun_path` gets a
@@ -8065,6 +8208,49 @@ max_sender_id_len = 0
         empty_placeholder.safety.redaction.placeholder = "   ".to_string();
         let err = empty_placeholder.validate().unwrap_err().to_string();
         assert!(err.contains("safety.redaction.placeholder"), "{err}");
+
+        // Planted negative 3: zero-width / empty-matching regex fails closed
+        let mut zero_width = Config::default();
+        zero_width.safety.redaction.patterns.push("a*".to_string());
+        let err = zero_width.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("safety.redaction.patterns") && err.contains("empty string"),
+            "{err}"
+        );
+
+        // Planted negative 4: blank pattern entry fails closed
+        let mut blank_pattern = Config::default();
+        blank_pattern
+            .safety
+            .redaction
+            .patterns
+            .push("   ".to_string());
+        let err = blank_pattern.validate().unwrap_err().to_string();
+        assert!(err.contains("safety.redaction.patterns"), "{err}");
+    }
+
+    #[test]
+    fn redaction_config_build_redactor_honors_custom_patterns_literal_placeholder_and_fallback() {
+        let mut cfg = RedactionConfig::default();
+        cfg.patterns.push(r"INTERNAL_KEY_[0-9]{6}".to_string());
+        cfg.placeholder = "[MASK:$0]".to_string();
+        let redactor = cfg.build_redactor();
+        assert_eq!(redactor.marker(), "[MASK:$0]");
+        assert_eq!(redactor.redact("v=INTERNAL_KEY_123456"), "v=[MASK:$0]");
+        assert_eq!(
+            redactor.redact("k=sk-abc123456789012345678901234567890123456789012345678901"),
+            "k=[MASK:$0]"
+        );
+
+        let mut bad = RedactionConfig::default();
+        bad.patterns.push("[unclosed".to_string());
+        bad.placeholder = "  [SAFE]  ".to_string();
+        let fallback = bad.build_redactor();
+        assert_eq!(fallback.marker(), "[SAFE]");
+        assert_eq!(
+            fallback.redact("k=sk-abc123456789012345678901234567890123456789012345678901"),
+            "k=[SAFE]"
+        );
     }
 
     #[test]
@@ -8157,14 +8343,67 @@ max_sender_id_len = 0
     }
 
     #[test]
-    fn validate_rejects_customized_ingest_max_segment_bytes() {
+    fn validate_and_resolve_ingest_max_segment_bytes() {
         let mut config = Config::default();
-        config.ingest.max_segment_bytes = config.ingest.max_segment_bytes.wrapping_add(1);
-        let err = config.validate().unwrap_err().to_string();
+        config.ingest.max_segment_bytes = 4096;
+        config
+            .validate()
+            .expect("valid custom ingest.max_segment_bytes must be accepted");
+        assert_eq!(config.effective_max_persist_segment_bytes(), 4096);
+        assert_eq!(
+            config.effective_tuning().ingest.max_persist_segment_bytes,
+            4096
+        );
+
+        let mut too_small = Config::default();
+        too_small.ingest.max_segment_bytes = 512;
+        let err = too_small.validate().unwrap_err().to_string();
         assert!(
-            err.contains("ft-ta5as") && err.contains("max_segment_bytes"),
+            err.contains("ingest.max_segment_bytes") && err.contains("1024"),
             "{err}"
         );
+
+        let mut conflicting = Config::default();
+        conflicting.ingest.max_segment_bytes = 4096;
+        conflicting.tuning.ingest.max_persist_segment_bytes = 8192;
+        let err = conflicting.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("ingest.max_segment_bytes")
+                && err.contains("tuning.ingest.max_persist_segment_bytes"),
+            "{err}"
+        );
+
+        let mut matching_both = Config::default();
+        matching_both.ingest.max_segment_bytes = 8192;
+        matching_both.tuning.ingest.max_persist_segment_bytes = 8192;
+        matching_both
+            .validate()
+            .expect("matching dual override must be accepted");
+        assert_eq!(matching_both.effective_max_persist_segment_bytes(), 8192);
+
+        // Live persistence-bounding consumer check: customized ingest.max_segment_bytes
+        // actually truncates persisted segments below the 64 KiB default.
+        let sample = crate::ingest::CapturedSegment {
+            pane_id: 1,
+            seq: 1,
+            seq_correction: 0,
+            content: "a".repeat(8192),
+            kind: crate::ingest::CapturedSegmentKind::Delta,
+            captured_at: 1_700_000_000_000,
+        };
+        let default_bounded = crate::ingest::bounded_segment_for_persistence(
+            &sample,
+            Config::default()
+                .effective_tuning()
+                .ingest
+                .max_persist_segment_bytes,
+        );
+        let custom_bounded = crate::ingest::bounded_segment_for_persistence(
+            &sample,
+            config.effective_tuning().ingest.max_persist_segment_bytes,
+        );
+        assert_eq!(default_bounded.content.len(), 8192);
+        assert_eq!(custom_bounded.content.len(), 4096);
     }
 
     #[test]

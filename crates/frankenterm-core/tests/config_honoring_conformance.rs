@@ -108,14 +108,50 @@ fn safety_blocks_are_not_silently_ignored() {
                 !c.safety.approval.require_reapproval_on_failure;
         },
     );
+
+    // ft-mgy5t2.17: safety.redaction custom patterns and placeholder are now
+    // wired into PolicyEngine::from_safety_config -> Redactor, while disabling
+    // redaction remains fail-closed above.
+    assert_accepts("safety.redaction custom patterns + placeholder", |c| {
+        c.safety.redaction.patterns = vec![r"ACME-[0-9]{6}".to_string()];
+        c.safety.redaction.placeholder = "[MASKED]".to_string();
+    });
+    assert_rejects("safety", "safety.redaction.patterns", |c| {
+        c.safety.redaction.patterns = vec!["a*".to_string()];
+    });
+    assert_rejects("safety", "safety.redaction.patterns", |c| {
+        c.safety.redaction.patterns = vec!["   ".to_string()];
+    });
+    let mut redaction_cfg = Config::default();
+    redaction_cfg.safety.redaction.patterns = vec![r"ACME-[0-9]{6}".to_string()];
+    redaction_cfg.safety.redaction.placeholder = "[MASKED:$0]".to_string();
+    let engine = frankenterm_core::policy::PolicyEngine::from_safety_config(&redaction_cfg.safety);
+    // Replacement placeholder must use NoExpand so `$0` never re-emits the raw secret.
+    assert_eq!(
+        engine.redact_secrets("token=ACME-123456"),
+        "token=[MASKED:$0]",
+        "safety.redaction custom patterns and placeholder must alter PolicyEngine redaction output without expanding $0"
+    );
+    let custom_redactor =
+        frankenterm_core::redactor::Redactor::with_custom_patterns_and_placeholder(
+            &redaction_cfg.safety.redaction.patterns,
+            Some(redaction_cfg.safety.redaction.placeholder.as_str()),
+        )
+        .expect("valid custom redactor");
+    assert!(custom_redactor.contains_secrets("token=ACME-123456"));
+    let detections = custom_redactor.detect("token=ACME-123456");
+    assert_eq!(
+        detections,
+        vec![("custom_pattern", 6, 17)],
+        "Redactor::detect must surface custom pattern spans consistently with contains_secrets/redact"
+    );
 }
 
 #[test]
 fn ingest_fields_are_not_silently_ignored() {
-    // ft-ta5as: four [ingest] fields are parsed/documented but unconsumed
-    // (backpressure uses a fixed tailer threshold, gap recording is
-    // unconditional, no percentage heuristic, and the persist ceiling comes
-    // from tuning.ingest.max_persist_segment_bytes).
+    // ft-ta5as: three remaining [ingest] fields are parsed/documented but
+    // unconsumed (backpressure uses a fixed tailer threshold, gap recording is
+    // unconditional, no percentage heuristic).
     assert_rejects("ingest", "ingest.backpressure_threshold", |c| {
         c.ingest.backpressure_threshold = c.ingest.backpressure_threshold.wrapping_add(1);
     });
@@ -126,9 +162,32 @@ fn ingest_fields_are_not_silently_ignored() {
         c.ingest.gap_detection_threshold_percent =
             c.ingest.gap_detection_threshold_percent.wrapping_add(1);
     });
-    assert_rejects("ingest", "ingest.max_segment_bytes", |c| {
-        c.ingest.max_segment_bytes = c.ingest.max_segment_bytes.wrapping_add(1);
+
+    // ft-mgy5t2.17: ingest.max_segment_bytes is now wired into runtime
+    // persistence via Config::effective_tuning(), with fail-closed bounds
+    // (>= 1024) and conflict checks against tuning.ingest.max_persist_segment_bytes.
+    assert_accepts("ingest.max_segment_bytes custom ceiling", |c| {
+        c.ingest.max_segment_bytes = 4096;
     });
+    assert_rejects("ingest", "ingest.max_segment_bytes", |c| {
+        c.ingest.max_segment_bytes = 512;
+    });
+    assert_rejects("ingest", "ingest.max_segment_bytes", |c| {
+        c.ingest.max_segment_bytes = 4096;
+        c.tuning.ingest.max_persist_segment_bytes = 8192;
+    });
+    let mut seg_cfg = Config::default();
+    seg_cfg.ingest.max_segment_bytes = 4096;
+    assert_eq!(
+        seg_cfg.effective_max_persist_segment_bytes(),
+        4096,
+        "ingest.max_segment_bytes must propagate to effective_max_persist_segment_bytes"
+    );
+    assert_eq!(
+        seg_cfg.effective_tuning().ingest.max_persist_segment_bytes,
+        4096,
+        "ingest.max_segment_bytes must propagate to effective_tuning().ingest.max_persist_segment_bytes"
+    );
 }
 
 #[test]
@@ -146,10 +205,37 @@ fn workflows_audit_steps_is_not_silently_ignored() {
 
 #[test]
 fn inert_workspace_sync_direction_and_pack_extra_are_not_silently_ignored() {
-    // ft-l3m07: three more parsed keys have no production consumer.
-    assert_rejects("general", "general.workspace", |c| {
-        c.general.workspace = Some("team-a".to_string());
+    // ft-mgy5t2.17: general.workspace is now wired into Config::resolve_workspace_root
+    // (precedence: --workspace > FT_WORKSPACE > general.workspace > cwd);
+    // whitespace-only values still fail closed.
+    assert_accepts("general.workspace non-empty path", |c| {
+        c.general.workspace = Some("/tmp/ft-conformance-workspace".to_string());
     });
+    assert_rejects("general", "general.workspace", |c| {
+        c.general.workspace = Some("   ".to_string());
+    });
+    if std::env::var_os("FT_WORKSPACE").is_none() {
+        let mut ws_cfg = Config::default();
+        ws_cfg.general.workspace = Some("/tmp/ft-conformance-workspace".to_string());
+        let resolved = ws_cfg
+            .resolve_workspace_root(None)
+            .expect("resolve configured general.workspace");
+        assert!(
+            resolved.ends_with("ft-conformance-workspace"),
+            "general.workspace must take effect in Config::resolve_workspace_root(None); got {}",
+            resolved.display()
+        );
+        let explicit = ws_cfg
+            .resolve_workspace_root(Some(std::path::Path::new("/tmp/ft-explicit-override")))
+            .expect("explicit CLI workspace override");
+        assert!(
+            explicit.ends_with("ft-explicit-override"),
+            "explicit --workspace must override general.workspace; got {}",
+            explicit.display()
+        );
+    }
+
+    // ft-l3m07: remaining two parsed keys have no production consumer.
     assert_rejects("sync", "sync.targets[backup].default_direction", |c| {
         c.sync
             .targets

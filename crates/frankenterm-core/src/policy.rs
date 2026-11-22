@@ -4822,27 +4822,11 @@ impl PolicyEngine {
         .with_block_recent_gap(config.block_recent_gap)
         .with_trauma_guard_config(config.trauma_guard.clone())
         .with_policy_rules(config.rules.clone())
-        .with_decision_log_config(config.decision_log.clone());
+        .with_decision_log_config(config.decision_log.clone())
+        .with_redaction_config(&config.redaction);
         engine.quarantine_registry = QuarantineRegistry::from_config(&config.quarantine);
         engine.audit_chain = AuditChain::from_config(&config.audit_chain);
         engine.compliance_engine = ComplianceEngine::from_config(&config.compliance);
-        engine.redactor = match Redactor::with_custom_patterns_and_placeholder(
-            &config.redaction.patterns,
-            Some(config.redaction.placeholder.as_str()),
-        ) {
-            Ok(redactor) => redactor,
-            Err(err) => {
-                record_policy_engine_config_fallback();
-                tracing::warn!(
-                    target: "ft::policy",
-                    event = "policy_engine_config_fallback",
-                    section = "safety.redaction",
-                    error = %err,
-                    "Operator-supplied [safety.redaction] pattern failed to compile; falling back to built-in Redactor catalog (ft-mgy5t2.17)"
-                );
-                Redactor::new()
-            }
-        };
         engine.credential_broker =
             ConnectorCredentialBroker::from_config(&config.credential_broker);
         engine.credential_broker_config = config.credential_broker.clone();
@@ -4943,6 +4927,43 @@ impl PolicyEngine {
     #[must_use]
     pub fn with_command_gate_config(mut self, command_gate: CommandGateConfig) -> Self {
         self.command_gate = command_gate;
+        self
+    }
+
+    /// Configure runtime redaction from `[safety.redaction]` (`patterns` + `placeholder`)
+    /// while always preserving the built-in secret catalog.
+    ///
+    /// If an unvalidated custom pattern fails to compile, logs a structured
+    /// warning, increments the config-fallback counter, and falls back to the
+    /// built-in secret catalog while still honoring any non-empty placeholder.
+    #[must_use]
+    pub fn with_redaction_config(mut self, redaction: &crate::config::RedactionConfig) -> Self {
+        let placeholder = {
+            let trimmed = redaction.placeholder.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+        self.redactor = match Redactor::with_custom_patterns_and_placeholder(
+            &redaction.patterns,
+            placeholder,
+        ) {
+            Ok(redactor) => redactor,
+            Err(err) => {
+                record_policy_engine_config_fallback();
+                tracing::warn!(
+                    target: "ft::policy",
+                    event = "policy_engine_config_fallback",
+                    section = "safety.redaction",
+                    error = %err,
+                    "Operator-supplied [safety.redaction] pattern failed to compile; falling back to built-in Redactor catalog (ft-mgy5t2.17)"
+                );
+                Redactor::with_custom_patterns_and_placeholder(&[], placeholder)
+                    .unwrap_or_else(|_| Redactor::new())
+            }
+        };
         self
     }
 
@@ -12402,6 +12423,30 @@ mod tests {
         );
         assert!(builtin_out.contains("[CUSTOM_SCRUBBED]"), "{builtin_out}");
         assert!(!builtin_out.contains("sk-abc"), "{builtin_out}");
+
+        // Direct PolicyEngine::new(...).with_redaction_config(...) builder path
+        // (used across CLI command handlers) must honor custom patterns and
+        // treat `$0` in the placeholder literally (NoExpand).
+        let mut literal_cfg = crate::config::RedactionConfig::default();
+        literal_cfg
+            .patterns
+            .push(r"CORP_SECRET_[0-9]{8}".to_string());
+        literal_cfg.placeholder = "[MASKED:$0]".to_string();
+        let builder_engine = PolicyEngine::new(10, 100, false).with_redaction_config(&literal_cfg);
+        assert_eq!(
+            builder_engine.redact_secrets("k=CORP_SECRET_12345678"),
+            "k=[MASKED:$0]"
+        );
+
+        // Unvalidated invalid custom pattern falls back safely to built-in
+        // catalog while still preserving a valid custom placeholder.
+        let mut bad_cfg = crate::config::RedactionConfig::default();
+        bad_cfg.patterns.push("[unclosed".to_string());
+        bad_cfg.placeholder = "[SAFE_FALLBACK]".to_string();
+        let fallback_engine = PolicyEngine::new(10, 100, false).with_redaction_config(&bad_cfg);
+        let fallback_out = fallback_engine
+            .redact_secrets("key=sk-abc123456789012345678901234567890123456789012345678901");
+        assert_eq!(fallback_out, "key=[SAFE_FALLBACK]");
     }
 
     #[test]

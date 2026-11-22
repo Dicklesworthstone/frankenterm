@@ -61,6 +61,48 @@ with tempfile.TemporaryDirectory(prefix="ft-rc4-g102-test-") as td:
         "verdict": "pass" if (p2.returncode == 1 and hit2) else "fail",
     })
 
+    # Planted negative 3: array-of-tables wildcard [[sync.targets]] default_direction
+    r_bad3 = td_path / "README_bad_sync_dir.md"
+    r_bad3.write_text(readme_src + "\n```toml\n[[sync.targets]]\nname = \"backup\"\ndefault_direction = \"pull\"\n```\n")
+    p3 = subprocess.run(["bash", str(gate_sh), "--json", "--readme", str(r_bad3)], capture_output=True, text=True)
+    out3 = json.loads(p3.stdout)
+    hit3 = any(v["unconsumed_inventory_key"] == "sync.targets[].default_direction" for v in out3.get("violations", []))
+    results.append({
+        "case_id": "neg_planted_unconsumed_sync_array_table",
+        "expected_exit": 1,
+        "actual_exit": p3.returncode,
+        "detected": hit3,
+        "verdict": "pass" if (p3.returncode == 1 and hit3) else "fail",
+    })
+
+    # Planted negative 4: placeholder wildcard [patterns.pack_overrides.<pack>] extra
+    r_bad4 = td_path / "README_bad_pack_extra.md"
+    r_bad4.write_text(readme_src + "\n```toml\n[patterns.pack_overrides.core]\nextra = { threshold = 3 }\n```\n")
+    p4 = subprocess.run(["bash", str(gate_sh), "--json", "--readme", str(r_bad4)], capture_output=True, text=True)
+    out4 = json.loads(p4.stdout)
+    hit4 = any(v["unconsumed_inventory_key"] == "patterns.pack_overrides.<pack>.extra" for v in out4.get("violations", []))
+    results.append({
+        "case_id": "neg_planted_unconsumed_pack_override_wildcard",
+        "expected_exit": 1,
+        "actual_exit": p4.returncode,
+        "detected": hit4,
+        "verdict": "pass" if (p4.returncode == 1 and hit4) else "fail",
+    })
+
+    # Planted negative 5: dotted inline key (e.g. daemon.socket_path under [search])
+    r_bad5 = td_path / "README_bad_dotted.md"
+    r_bad5.write_text(readme_src + "\n```toml\n[search]\ndaemon.socket_path = \"/tmp/custom.sock\"\n```\n")
+    p5 = subprocess.run(["bash", str(gate_sh), "--json", "--readme", str(r_bad5)], capture_output=True, text=True)
+    out5 = json.loads(p5.stdout)
+    hit5 = any(v["unconsumed_inventory_key"] == "search.daemon.socket_path" for v in out5.get("violations", []))
+    results.append({
+        "case_id": "neg_planted_unconsumed_dotted_toml_key",
+        "expected_exit": 1,
+        "actual_exit": p5.returncode,
+        "detected": hit5,
+        "verdict": "pass" if (p5.returncode == 1 and hit5) else "fail",
+    })
+
 # Positive 2: scripts/release-gates.sh --list includes "readme config wiring"
 p_list = subprocess.run(["bash", str(root / "scripts/release-gates.sh"), "--list"], capture_output=True, text=True, check=True)
 results.append({

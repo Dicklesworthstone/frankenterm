@@ -867,6 +867,32 @@ pub struct Redactor {
     placeholder: Option<String>,
 }
 
+/// Maximum compiled regex size (bytes) permitted for operator-supplied
+/// `[safety.redaction].patterns` entries (prevents startup OOM / ReDoS).
+const MAX_CUSTOM_REDACTION_REGEX_SIZE_BYTES: usize = 1 << 20;
+
+/// Compile and validate a single operator-supplied `[safety.redaction]` regex.
+///
+/// Rejects blank strings, oversized regexes, invalid regex syntax, and
+/// zero-width / empty-matching patterns (such as `a*` or `(?:)`) which would
+/// otherwise match every character boundary and corrupt terminal/audit output.
+pub fn compile_custom_redaction_pattern(raw: &str) -> Result<Regex, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("pattern must not be empty or whitespace-only".to_string());
+    }
+    let regex = regex::RegexBuilder::new(trimmed)
+        .size_limit(MAX_CUSTOM_REDACTION_REGEX_SIZE_BYTES)
+        .build()
+        .map_err(|err| err.to_string())?;
+    if regex.is_match("") {
+        return Err(format!(
+            "pattern '{trimmed}' matches the empty string and would corrupt all output"
+        ));
+    }
+    Ok(regex)
+}
+
 impl Redactor {
     /// Create a new redactor with default settings.
     #[must_use]
@@ -898,13 +924,10 @@ impl Redactor {
     pub fn with_custom_patterns_and_placeholder(
         patterns: &[String],
         placeholder: Option<&str>,
-    ) -> Result<Self, regex::Error> {
+    ) -> Result<Self, String> {
         let mut custom_patterns = Vec::with_capacity(patterns.len());
         for raw in patterns {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                custom_patterns.push(Regex::new(trimmed)?);
-            }
+            custom_patterns.push(compile_custom_redaction_pattern(raw)?);
         }
         let placeholder = placeholder
             .map(str::trim)
@@ -973,8 +996,13 @@ impl Redactor {
 
                 // The observer sees precisely the input and regex used by this
                 // replace_all, including markers emitted by preceding passes.
+                // Use `NoExpand` so `$0`/`$1` in an operator-configured
+                // placeholder can never expand and re-emit the raw secret.
                 observe(pattern.name, pattern.regex, &result, replacement.len());
-                result = pattern.regex.replace_all(&result, &replacement).to_string();
+                result = pattern
+                    .regex
+                    .replace_all(&result, regex::NoExpand(replacement.as_str()))
+                    .to_string();
             }
         }
 
@@ -988,7 +1016,9 @@ impl Redactor {
                 default_marker.to_string()
             };
             observe("custom_pattern", custom, &result, replacement.len());
-            result = custom.replace_all(&result, &replacement).to_string();
+            result = custom
+                .replace_all(&result, regex::NoExpand(replacement.as_str()))
+                .to_string();
         }
 
         result
@@ -1000,7 +1030,10 @@ impl Redactor {
         SECRET_PATTERNS
             .iter()
             .any(|pattern| pattern.regex.is_match(text))
-            || self.custom_patterns.iter().any(|regex| regex.is_match(text))
+            || self
+                .custom_patterns
+                .iter()
+                .any(|regex| regex.is_match(text))
     }
 
     /// Detect all secrets in text and return their locations.
@@ -1032,6 +1065,16 @@ impl Redactor {
                 let overlaps = detections.iter().any(|&(_, s, e)| start < e && end > s);
                 if !overlaps {
                     detections.push((pattern.name, start, end));
+                }
+            }
+        }
+
+        for custom in &self.custom_patterns {
+            for mat in custom.find_iter(text) {
+                let (start, end) = (mat.start(), mat.end());
+                let overlaps = detections.iter().any(|&(_, s, e)| start < e && end > s);
+                if !overlaps {
+                    detections.push(("custom_pattern", start, end));
                 }
             }
         }

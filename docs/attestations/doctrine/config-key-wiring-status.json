@@ -80,11 +80,11 @@
     },
     {
       "key": "general.workspace",
-      "status": "parsed_but_unconsumed",
-      "consumer": "none",
-      "evidence": "workspace_layout resolves the workspace from --workspace, FT_WORKSPACE, or the current directory; nothing reads this field",
-      "tracking_bead": "ft-l3m07",
-      "validation": "Config::validate rejects a set value as parsed but no-effect"
+      "status": "consumed",
+      "consumer": "crate::config::Config::resolve_workspace_root",
+      "evidence": "Config::resolve_workspace_root resolves CLI --workspace > FT_WORKSPACE > general.workspace > cwd (with tilde expansion and physical_operator_root); workspace_resolution_uses_config_general_workspace_with_precedence verifies live resolution and precedence",
+      "tracking_bead": "ft-mgy5t2.17",
+      "validation": "Config::validate accepts non-empty general.workspace paths and rejects empty or whitespace-only values"
     },
     {
       "key": "sync.targets[].default_direction",
@@ -105,8 +105,8 @@
     {
       "key": "safety.redaction",
       "status": "consumed",
-      "consumer": "crate::policy::PolicyEngine::from_safety_config -> crate::redactor::Redactor::with_custom_patterns_and_placeholder",
-      "evidence": "PolicyEngine builds an owned Redactor from safety.redaction.patterns and safety.redaction.placeholder; policy_engine_wires_safety_redaction_custom_patterns_and_placeholder verifies runtime effect while enabled/redact_audit/redact_segments remain fail-closed mandatory-true",
+      "consumer": "crate::policy::PolicyEngine::{from_safety_config,with_redaction_config} + crate::config::RedactionConfig::build_redactor -> crate::redactor::Redactor::with_custom_patterns_and_placeholder",
+      "evidence": "PolicyEngine (all CLI/daemon entrypoints) and RedactionConfig::build_redactor build owned Redactors from safety.redaction.patterns and safety.redaction.placeholder with NoExpand literal placeholders; policy_engine_wires_safety_redaction_custom_patterns_and_placeholder and redaction_config_build_redactor_honors_custom_patterns_literal_placeholder_and_fallback verify runtime effect while enabled/redact_audit/redact_segments remain fail-closed mandatory-true",
       "tracking_bead": "ft-mgy5t2.17",
       "validation": "Config::validate accepts valid custom regex patterns and non-empty placeholders, rejects invalid regexes/empty placeholders, and keeps enabled/redact_audit/redact_segments=false fail-closed"
     },
@@ -168,11 +168,11 @@
     },
     {
       "key": "ingest.max_segment_bytes",
-      "status": "parsed_but_unconsumed",
-      "consumer": "none",
-      "evidence": "the persistence segment ceiling comes from tuning.ingest.max_persist_segment_bytes, not this field",
-      "tracking_bead": "ft-ta5as",
-      "validation": "Config::validate rejects non-default values fail-closed"
+      "status": "consumed",
+      "consumer": "crate::config::Config::effective_tuning -> crate::runtime::ObservationRuntime::with_tuning",
+      "evidence": "Config::effective_max_persist_segment_bytes and Config::effective_tuning propagate ingest.max_segment_bytes into tuning.ingest.max_persist_segment_bytes for persistence truncation; validate_and_resolve_ingest_max_segment_bytes verifies bounds, conflict rejection, and runtime ceiling propagation",
+      "tracking_bead": "ft-mgy5t2.17",
+      "validation": "Config::validate enforces >= 1024 and fails closed if ingest.max_segment_bytes conflicts with a customized tuning.ingest.max_persist_segment_bytes"
     }
   ]
 }
