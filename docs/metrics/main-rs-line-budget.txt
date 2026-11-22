@@ -1,0 +1,4 @@
+# Hard line-count ceiling for crates/frankenterm/src/main.rs
+# Enforced by scripts/check-main-rs-ratchet.sh via scripts/release-gates.sh (ft-mgy5t2.25).
+# Lower this integer monotonically as command families are extracted under ft-mgy5t2.25 / ft-xxfwy.26.
+142328

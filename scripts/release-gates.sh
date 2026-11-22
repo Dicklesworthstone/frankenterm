@@ -97,6 +97,7 @@ gate "codec version release notes"               "scripts/check_codec_version_re
 gate "readme counts"                             "bash scripts/stamp-readme-counts.sh --check"
 gate "readme consistency"                        "bash scripts/check-readme-consistency.sh"
 gate "readme config wiring"                      "bash scripts/check-readme-config-wiring.sh"
+gate "main.rs line-count ratchet"                "bash scripts/check-main-rs-ratchet.sh"
 gate "vendored provenance"                       "bash scripts/check-provenance.sh"
 cargo_gate "ftui guardrails"                     "scripts/check_ftui_guardrails.sh"
 cargo_gate "ftui tests"                          "scripts/check_ftui_tests.sh"

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  FrankenTerm `ft watch` macOS LaunchAgent template (ft-mgy5t2.15 / RC4.G101).
+  Substitute __FT_BIN__, __FT_WORKSPACE__, and __HOME__ before placing under
+  ~/Library/LaunchAgents/com.frankenterm.watch.plist, lint with plutil, then
+  load via launchctl bootstrap and check scripts/dogfood-status.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.frankenterm.watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__FT_BIN__</string>
+    <string>--workspace</string>
+    <string>__FT_WORKSPACE__</string>
+    <string>watch</string>
+    <string>--foreground</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FT_WORKSPACE</key>
+    <string>__FT_WORKSPACE__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.local/bin:__HOME__/.cargo/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/FrankenTerm/ft-watch.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/FrankenTerm/ft-watch.err.log</string>
+</dict>
+</plist>

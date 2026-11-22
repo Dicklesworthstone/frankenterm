@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "kind": "cli-family-extraction-manifest",
+  "bead_id": "ft-mgy5t2.25",
+  "successor_epic_child": "ft-xxfwy.26",
+  "generated_at": "2026-11-21",
+  "ratchet_gate": "scripts/check-main-rs-ratchet.sh",
+  "ratchet_budget_file": "docs/metrics/main-rs-line-budget.txt",
+  "bisimulation_oracle": "scripts/check-cli-help-bisimulation.sh",
+  "baseline_before_wave1_lines": 149163,
+  "current_main_rs_lines": 142328,
+  "wave1_completed": [
+    {
+      "family": "attestation",
+      "target_module": "crates/frankenterm/src/attestation.rs",
+      "lines_extracted": 326,
+      "main_rs_after": 148837,
+      "help_subtrees": ["attestation", "attestation verify", "attestation retract", "attestation retractions", "attestation show"]
+    },
+    {
+      "family": "mobile",
+      "target_module": "crates/frankenterm/src/mobile.rs",
+      "lines_extracted": 205,
+      "main_rs_after": 148632,
+      "help_subtrees": ["mobile", "mobile attach", "mobile init", "mobile show", "mobile export", "mobile source", "mobile themes"]
+    },
+    {
+      "family": "doctor",
+      "target_module": "crates/frankenterm/src/doctor.rs",
+      "lines_extracted": 491,
+      "main_rs_after": 148141,
+      "help_subtrees": ["doctor"]
+    }
+  ],
+  "wave2_completed": [
+    {
+      "family": "storage",
+      "target_module": "crates/frankenterm/src/storage_cmd.rs",
+      "lines_extracted": 150,
+      "help_subtrees": ["storage", "storage advise"]
+    },
+    {
+      "family": "learn",
+      "target_module": "crates/frankenterm/src/learn_cmd.rs",
+      "lines_extracted": 215,
+      "help_subtrees": ["learn"]
+    },
+    {
+      "family": "backup",
+      "target_module": "crates/frankenterm/src/backup.rs",
+      "lines_extracted": 308,
+      "main_rs_after": 147468,
+      "help_subtrees": ["backup", "backup export", "backup import"]
+    }
+  ],
+  "wave3_completed": [
+    {
+      "family": "db",
+      "target_module": "crates/frankenterm/src/db_cmd.rs",
+      "lines_extracted": 421,
+      "help_subtrees": ["db", "db migrate", "db check", "db repair", "db stats"]
+    },
+    {
+      "family": "rules",
+      "target_module": "crates/frankenterm/src/rules_cmd.rs",
+      "lines_extracted": 203,
+      "help_subtrees": ["rules", "rules list", "rules test", "rules show", "rules profile"]
+    },
+    {
+      "family": "notify",
+      "target_module": "crates/frankenterm/src/notify_cmd.rs",
+      "lines_extracted": 546,
+      "main_rs_after": 146298,
+      "help_subtrees": ["notify", "notify test"]
+    }
+  ],
+  "wave4_completed": [
+    {
+      "family": "config",
+      "target_module": "crates/frankenterm/src/config_cmd.rs",
+      "lines_extracted": 1215,
+      "main_rs_after": 145083,
+      "help_subtrees": ["config", "config validate", "config show", "config profile"]
+    },
+    {
+      "family": "auth",
+      "target_module": "crates/frankenterm/src/auth_cmd.rs",
+      "lines_extracted": 1189,
+      "main_rs_after": 143894,
+      "help_subtrees": ["auth", "auth test", "auth status", "auth bootstrap"]
+    }
+  ],
+  "wave5_completed": [
+    {
+      "family": "tx",
+      "target_module": "crates/frankenterm/src/tx_cmd.rs",
+      "lines_extracted": 830,
+      "main_rs_after": 143075,
+      "help_subtrees": ["tx", "tx plan", "tx run", "tx rollback", "tx show", "tx reconcile"]
+    },
+    {
+      "family": "mission",
+      "target_module": "crates/frankenterm/src/mission_cmd.rs",
+      "lines_extracted": 747,
+      "main_rs_after": 142328,
+      "help_subtrees": ["mission", "mission plan", "mission status", "mission explain", "mission run", "mission pause", "mission resume", "mission abort"]
+    }
+  ],
+  "next_waves_greedy_marginal_gain": [
+    {
+      "rank": 1,
+      "family": "session",
+      "handler_anchor": "handle_session_command",
+      "approx_start_line": 79800,
+      "approx_span_lines": 2240,
+      "proposed_module": "crates/frankenterm/src/session_cmd.rs",
+      "isolation_score": "high",
+      "help_subtrees": ["session"]
+    },
+    {
+      "rank": 2,
+      "family": "snapshot",
+      "handler_anchor": "handle_snapshot_command",
+      "approx_start_line": 78680,
+      "approx_span_lines": 1120,
+      "proposed_module": "crates/frankenterm/src/snapshot_cmd.rs",
+      "isolation_score": "high",
+      "help_subtrees": ["snapshot"]
+    },
+    {
+      "rank": 3,
+      "family": "workflow",
+      "handler_anchor": "WorkflowCommands",
+      "approx_start_line": 6325,
+      "approx_span_lines": 540,
+      "proposed_module": "crates/frankenterm/src/workflow_cmd.rs",
+      "isolation_score": "medium",
+      "help_subtrees": ["workflow"]
+    },
+    {
+      "rank": 4,
+      "family": "steer",
+      "handler_anchor": "SteerCommands",
+      "approx_start_line": 6360,
+      "approx_span_lines": 380,
+      "proposed_module": "crates/frankenterm/src/steer_cmd.rs",
+      "isolation_score": "medium",
+      "help_subtrees": ["steer"]
+    }
+  ]
+}
