@@ -3954,7 +3954,7 @@ impl IpcScope {
 }
 
 /// IPC authentication token configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IpcAuthToken {
     /// Token value (shared secret).
@@ -3965,6 +3965,17 @@ pub struct IpcAuthToken {
 
     /// Optional expiry timestamp (epoch ms).
     pub expires_at_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for IpcAuthToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IpcAuthToken")
+            .field("token", &"[REDACTED]")
+            .field("scopes", &self.scopes)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 impl Default for IpcAuthToken {
@@ -4027,10 +4038,7 @@ impl IpcConfig {
                 return Err("ipc.tokens[].token must not be empty".to_string());
             }
             if !seen.insert(token.token.clone()) {
-                return Err(format!(
-                    "ipc.tokens contains duplicate token value: {}",
-                    token.token
-                ));
+                return Err("ipc.tokens contains duplicate token values".to_string());
             }
         }
 
@@ -11373,6 +11381,60 @@ retention_tiers = []
             scopes: vec![IpcScope::All],
             expires_at_ms: None,
         }
+    }
+
+    #[test]
+    fn ipc_config_duplicate_token_errors_do_not_disclose_shared_secrets() {
+        // Arbitrary shared secrets need not match any secret-scanning pattern.
+        let secret = "opaque-ipc-auth-canary\nforged-diagnostic";
+        let ipc = ipc_config_with(
+            0o600,
+            "ipc.sock",
+            vec![ipc_token(secret), ipc_token(secret)],
+        );
+        let error = ipc.validate().expect_err("duplicate token must reject");
+        assert_eq!(error, "ipc.tokens contains duplicate token values");
+
+        let config = Config {
+            ipc,
+            ..Config::default()
+        };
+        let error = config.validate().expect_err("duplicate token must reject");
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(rendered.contains("ipc.tokens contains duplicate token values"));
+            assert!(!rendered.contains("opaque-ipc-auth-canary"));
+            assert!(!rendered.contains("forged-diagnostic"));
+        }
+    }
+
+    #[test]
+    fn ipc_token_debug_redacts_shared_secret_in_nested_config() {
+        let secret = "opaque-ipc-debug-canary";
+        let token = IpcAuthToken {
+            token: secret.to_string(),
+            scopes: vec![IpcScope::Read],
+            expires_at_ms: Some(1234),
+        };
+        let rendered = format!("{token:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("Read"));
+        assert!(rendered.contains("1234"));
+        assert!(!rendered.contains(secret));
+
+        let config = Config {
+            ipc: ipc_config_with(0o600, "ipc.sock", vec![token.clone()]),
+            ..Config::default()
+        };
+        for rendered in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(rendered.contains("[REDACTED]"));
+            assert!(!rendered.contains(secret));
+        }
+        // Configuration serialization must still preserve credentials for
+        // round trips; only diagnostic rendering is redacted.
+        let serialized = serde_json::to_string(&token).expect("serialize IPC token");
+        let restored: IpcAuthToken = serde_json::from_str(&serialized).expect("parse IPC token");
+        assert_eq!(restored, token);
+        config.validate().expect("a unique token remains valid");
     }
 
     #[test]
