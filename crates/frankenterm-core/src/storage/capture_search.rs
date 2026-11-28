@@ -21,9 +21,46 @@ use crate::storage_backend_trait::{SqlCell, StorageBackend, ToSqlValue};
 /// The most results one capture search returns. A larger limit is an error
 /// here, so callers that take a limit from a request clamp it to this.
 pub const CAPTURE_SEARCH_MAX_RESULTS: usize = 1_000;
+/// Stable storage error detail for a cursor whose capture authority changed.
+pub const CAPTURE_SEARCH_CURSOR_EXPIRED: &str = "capture search cursor expired";
+/// Stable storage error detail for a structurally invalid page cursor.
+pub const CAPTURE_SEARCH_CURSOR_INVALID: &str = "invalid capture search cursor";
 const CAPTURE_AUTHORITY_COLUMNS: &str =
     "(SELECT cursor_epoch FROM segment_stream_state WHERE singleton = 1),
      (SELECT max_segment_id FROM segment_stream_state WHERE singleton = 1)";
+
+/// Exclusive position in newest-first captured history. Segment IDs break
+/// timestamp ties without relying on a mutable BM25 score or an offset.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSearchPosition {
+    pub captured_at: i64,
+    pub segment_id: i64,
+}
+
+/// One captured-history traversal, including its initial insertion horizon.
+///
+/// This is storage state, not an authorization credential. Remote adapters
+/// must authenticate it and bind it to the query and effective pane scope.
+/// Retention and redaction may change retained rows between page requests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSearchCursor {
+    pub cursor_epoch: String,
+    pub max_segment_id: i64,
+    pub before: Option<CaptureSearchPosition>,
+}
+
+/// A bounded newest-first page. Saving `page_cursor` allows revisiting the
+/// page with the same insertion horizon, including the first page.
+/// Results are unranked: their score is zero instead of a corpus-wide BM25
+/// value that could reveal changes outside the authorized pane scope.
+#[derive(Debug, Clone)]
+pub struct CaptureSearchPage {
+    pub results: Vec<CaptureSearchResult>,
+    pub page_cursor: CaptureSearchCursor,
+    pub next_cursor: Option<CaptureSearchCursor>,
+}
 
 /// Exact address of a detection's retained output. Decimal strings preserve
 /// all SQLite integer bits in browser clients.
@@ -156,6 +193,307 @@ impl StorageHandle {
         })
         .await
     }
+
+    /// Page retained matches by `(captured_at DESC, id DESC)` rather than by
+    /// relevance. New appends cannot move the insertion horizon established
+    /// by the first page. Every request applies its pane/zone/time scope
+    /// before selecting the page, and reads capture authority and text in
+    /// one SQL statement. A replaced database invalidates the cursor even
+    /// when the replacement contains no matching rows.
+    pub async fn search_captures_page_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        query: &str,
+        options: SearchOptions,
+        cursor: Option<CaptureSearchCursor>,
+    ) -> Result<CaptureSearchPage> {
+        Self::checkpoint_storage_operation(cx, "search_captures_page")?;
+        validate_capture_search_page(&options, cursor.as_ref())?;
+        let db_path = Arc::clone(&self.db_path);
+        let provider = Arc::clone(&self.backend_provider);
+        let query = query.to_string();
+        let read_cx = cx.clone();
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            Self::checkpoint_storage_operation(&read_cx, "search_captures_page")?;
+            let page = super::with_provider_fresh_read_backend(
+                provider.as_ref(),
+                db_path.as_str(),
+                |backend| search_captures_page_backend(backend, &query, &options, cursor.as_ref()),
+            )?;
+            Self::checkpoint_storage_operation(&read_cx, "search_captures_page")?;
+            Ok(page)
+        })
+        .await
+    }
+}
+
+fn canonical_capture_search_epoch(epoch: &str) -> bool {
+    epoch.len() == 32
+        && epoch
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_capture_search_page(
+    options: &SearchOptions,
+    cursor: Option<&CaptureSearchCursor>,
+) -> Result<usize> {
+    options.validate_pane_scope()?;
+    let limit = options.limit.unwrap_or(100);
+    if !(1..=CAPTURE_SEARCH_MAX_RESULTS).contains(&limit) {
+        return Err(StorageError::FtsQueryError(
+            "capture search page limit must be between 1 and 1000".to_string(),
+        )
+        .into());
+    }
+    if cursor.is_some_and(|cursor| {
+        !canonical_capture_search_epoch(&cursor.cursor_epoch)
+            || cursor.max_segment_id < 0
+            || cursor.before.as_ref().is_some_and(|before| {
+                before.captured_at < 0
+                    || before.segment_id <= 0
+                    || before.segment_id > cursor.max_segment_id
+            })
+    }) {
+        return Err(StorageError::Database(CAPTURE_SEARCH_CURSOR_INVALID.to_string()).into());
+    }
+    Ok(limit)
+}
+
+fn search_captures_page_backend(
+    backend: &dyn StorageBackend,
+    query: &str,
+    options: &SearchOptions,
+    cursor: Option<&CaptureSearchCursor>,
+) -> Result<CaptureSearchPage> {
+    let limit = validate_capture_search_page(options, cursor)?;
+    ensure_fts_search_ready_backend(backend)?;
+
+    // Scope the initial horizon as well as the returned rows. In particular,
+    // an inaccessible pane cannot affect the continuation's metadata.
+    let mut scope_sql =
+        String::from("SELECT COALESCE(MAX(s.id), 0) FROM output_segments s WHERE 1=1");
+    let mut params = Vec::new();
+    append_search_filter_backend_params(&mut scope_sql, &mut params, options)?;
+    params.push(match cursor {
+        Some(cursor) => ToSqlValue::Integer(cursor.max_segment_id),
+        None => ToSqlValue::Null,
+    });
+    let horizon_param = params.len();
+    params.push(ToSqlValue::Text(query));
+    let query_param = params.len();
+    let mut page_sql = format!(
+        "SELECT s.id, s.captured_at
+         FROM output_segments s
+         JOIN output_segments_fts ON s.id = output_segments_fts.rowid
+         WHERE output_segments_fts MATCH ?{query_param}
+           AND s.id <= COALESCE(?{horizon_param}, (SELECT scoped_max FROM search_snapshot))"
+    );
+    append_search_filter_backend_params(&mut page_sql, &mut params, options)?;
+    if let Some(cursor) = cursor {
+        params.push(ToSqlValue::Text(&cursor.cursor_epoch));
+        let epoch_param = params.len();
+        // Refuse a stale source before hydrating any of its text. The
+        // authority sentinel still lets the decoder report explicit expiry.
+        page_sql.push_str(&format!(
+            " AND (SELECT cursor_epoch FROM search_snapshot) = ?{epoch_param}
+              AND (SELECT max_segment_id FROM search_snapshot) >= ?{horizon_param}"
+        ));
+    }
+    if let Some(before) = cursor.and_then(|cursor| cursor.before.as_ref()) {
+        params.push(ToSqlValue::Integer(before.captured_at));
+        let time_param = params.len();
+        params.push(ToSqlValue::Integer(before.segment_id));
+        let id_param = params.len();
+        page_sql.push_str(&format!(
+            " AND (s.captured_at < ?{time_param}
+                    OR (s.captured_at = ?{time_param} AND s.id < ?{id_param}))"
+        ));
+    }
+    params.push(ToSqlValue::Integer(usize_to_i64(limit + 1, "limit")?));
+    let limit_param = params.len();
+    page_sql.push_str(&format!(
+        " ORDER BY s.captured_at DESC, s.id DESC LIMIT ?{limit_param}"
+    ));
+
+    let include_snippets = options.include_snippets.unwrap_or(true);
+    let include_highlights = include_snippets && options.include_highlights.unwrap_or(true);
+    let (snippet_column, highlight_column) = if include_snippets {
+        params.push(ToSqlValue::Text(
+            options.highlight_prefix.as_deref().unwrap_or(">>>"),
+        ));
+        let prefix_param = params.len();
+        params.push(ToSqlValue::Text(
+            options.highlight_suffix.as_deref().unwrap_or("<<<"),
+        ));
+        let suffix_param = params.len();
+        params.push(ToSqlValue::Integer(usize_to_i64(
+            options.snippet_max_tokens.unwrap_or(64),
+            "max_tokens",
+        )?));
+        let tokens_param = params.len();
+        (
+            format!(
+                "snippet(output_segments_fts, 0, ?{prefix_param}, ?{suffix_param}, '...', ?{tokens_param})"
+            ),
+            if include_highlights {
+                format!("highlight(output_segments_fts, 0, ?{prefix_param}, ?{suffix_param})")
+            } else {
+                "NULL".to_string()
+            },
+        )
+    } else {
+        ("NULL".to_string(), "NULL".to_string())
+    };
+
+    // MATERIALIZED bounds snippet/highlight work to limit + 1 hits. The
+    // sentinel reads authority even on an empty page, and UNION ALL keeps
+    // authority, ordering, and text on the same SQLite snapshot. No unscoped
+    // FTS syntax-probe query runs before the authorized search.
+    let sql = format!(
+        "WITH search_snapshot AS MATERIALIZED (
+             SELECT cursor_epoch, max_segment_id, ({scope_sql}) AS scoped_max
+             FROM segment_stream_state WHERE singleton = 1
+         ), search_page AS MATERIALIZED ({page_sql})
+         SELECT 0 AS row_kind, s.id AS id, s.pane_id, s.seq, s.content,
+                s.content_len, s.content_hash, s.captured_at AS captured_at,
+                {snippet_column} AS snippet, {highlight_column} AS highlight,
+                0.0 AS score,
+                NULL AS cursor_epoch, NULL AS max_segment_id, NULL AS scoped_max
+         FROM search_page AS page
+         CROSS JOIN output_segments AS s ON s.id = page.id
+         CROSS JOIN output_segments_fts ON output_segments_fts.rowid = s.id
+         WHERE output_segments_fts MATCH ?{query_param}
+         UNION ALL
+         SELECT 1 AS row_kind, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, cursor_epoch, max_segment_id, scoped_max
+         FROM search_snapshot
+         ORDER BY row_kind ASC, captured_at DESC, id DESC"
+    );
+    let rows = backend
+        .query_map_cells(&sql, &params)
+        .map_err(|err| StorageError::FtsQueryError(format!("Capture search page failed: {err}")))?;
+    decode_capture_search_page(rows, options, cursor, limit)
+}
+
+fn decode_capture_search_page(
+    rows: Vec<Vec<SqlCell>>,
+    options: &SearchOptions,
+    cursor: Option<&CaptureSearchCursor>,
+    limit: usize,
+) -> Result<CaptureSearchPage> {
+    if rows.len() > limit + 2 {
+        return Err(StorageError::Database("oversized capture search page".to_string()).into());
+    }
+    let mut results = Vec::with_capacity(rows.len().min(limit + 1));
+    let mut authority = None;
+    for row in &rows {
+        let reader = CellRowReader::new(row);
+        let kind = reader
+            .i64(0)
+            .map_err(|err| storage_backend_error("Read capture search row kind", err))?;
+        match kind {
+            0 if authority.is_none() => {
+                let cells = row.get(1..11).ok_or_else(|| {
+                    StorageError::Database("invalid capture search row".to_string())
+                })?;
+                results.push(search_result_from_backend_cells(cells)?);
+            }
+            1 if authority.is_none() => {
+                authority = Some((
+                    reader
+                        .string(11)
+                        .map_err(|err| storage_backend_error("Read capture search epoch", err))?,
+                    reader.i64(12).map_err(|err| {
+                        storage_backend_error("Read capture search high-water mark", err)
+                    })?,
+                    reader.i64(13).map_err(|err| {
+                        storage_backend_error("Read capture search scoped high-water mark", err)
+                    })?,
+                ));
+            }
+            _ => {
+                return Err(
+                    StorageError::Database("invalid capture search page".to_string()).into(),
+                );
+            }
+        }
+    }
+    let (epoch, high_water, scoped_high_water) = authority
+        .ok_or_else(|| StorageError::Database("missing capture search authority".to_string()))?;
+    if !canonical_capture_search_epoch(&epoch)
+        || high_water < 0
+        || scoped_high_water < 0
+        || scoped_high_water > high_water
+    {
+        return Err(StorageError::Database("invalid capture search authority".to_string()).into());
+    }
+    if cursor.is_some_and(|cursor| {
+        cursor.cursor_epoch != epoch || cursor.max_segment_id > high_water
+    }) {
+        return Err(StorageError::Database(CAPTURE_SEARCH_CURSOR_EXPIRED.to_string()).into());
+    }
+    let page_cursor = cursor.cloned().unwrap_or_else(|| CaptureSearchCursor {
+        cursor_epoch: epoch,
+        max_segment_id: scoped_high_water,
+        before: None,
+    });
+    let mut previous = page_cursor.before.clone();
+    for result in &results {
+        let segment = &result.segment;
+        if segment.id <= 0
+            || segment.id > page_cursor.max_segment_id
+            || segment.captured_at < 0
+            || !result.score.is_finite()
+            || options
+                .pane_id
+                .is_some_and(|pane_id| pane_id != segment.pane_id)
+            || options
+                .pane_ids
+                .as_ref()
+                .is_some_and(|panes| !panes.contains(segment.pane_id))
+            || options.since.is_some_and(|since| segment.captured_at < since)
+            || options.until.is_some_and(|until| segment.captured_at > until)
+            || previous.as_ref().is_some_and(|previous| {
+                (segment.captured_at, segment.id) >= (previous.captured_at, previous.segment_id)
+            })
+        {
+            return Err(
+                StorageError::Database("inconsistent capture search page".to_string()).into(),
+            );
+        }
+        previous = Some(CaptureSearchPosition {
+            captured_at: segment.captured_at,
+            segment_id: segment.id,
+        });
+    }
+    let has_more = results.len() > limit;
+    results.truncate(limit);
+    let next_cursor = if has_more {
+        let last = results.last().ok_or_else(|| {
+            StorageError::Database("missing capture search continuation boundary".to_string())
+        })?;
+        Some(CaptureSearchCursor {
+            before: Some(CaptureSearchPosition {
+                captured_at: last.segment.captured_at,
+                segment_id: last.segment.id,
+            }),
+            ..page_cursor.clone()
+        })
+    } else {
+        None
+    };
+    Ok(CaptureSearchPage {
+        results: results
+            .into_iter()
+            .map(|result| CaptureSearchResult {
+                result,
+                cursor_epoch: page_cursor.cursor_epoch.clone(),
+            })
+            .collect(),
+        page_cursor,
+        next_cursor,
+    })
 }
 
 fn search_captures_backend(
@@ -359,6 +697,301 @@ mod tests {
         )
         .unwrap();
         backend
+    }
+
+    fn append_history_fixture(
+        backend: &RusqliteBackend,
+        id: i64,
+        pane_id: i64,
+        captured_at: i64,
+        zone_type: &str,
+    ) {
+        execute_typed(
+            backend,
+            "INSERT OR IGNORE INTO panes (pane_id, domain, first_seen_at, last_seen_at, observed)
+             VALUES (?1, 'local', 1000, 1000, 1)",
+            &[ToSqlValue::Integer(pane_id)],
+        )
+        .unwrap();
+        execute_typed(
+            backend,
+            "INSERT INTO output_segments
+             (id, pane_id, seq, content, content_len, captured_at, zone_type)
+             VALUES (?1, ?2, ?1, 'needle retained', 15, ?3, ?4)",
+            &[
+                ToSqlValue::Integer(id),
+                ToSqlValue::Integer(pane_id),
+                ToSqlValue::Integer(captured_at),
+                ToSqlValue::Text(zone_type),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn page_ids(page: &CaptureSearchPage) -> Vec<i64> {
+        page.results
+            .iter()
+            .map(|hit| hit.result.segment.id)
+            .collect()
+    }
+
+    #[test]
+    fn history_pages_preserve_timestamp_ties_and_exclude_concurrent_appends() {
+        let backend = fixture("needle original");
+        append_history_fixture(&backend, 2, 7, 2000, "output");
+        append_history_fixture(&backend, 3, 7, 2000, "output");
+        append_history_fixture(&backend, 4, 7, 3000, "output");
+        let options = SearchOptions {
+            limit: Some(2),
+            pane_id: Some(7),
+            include_highlights: Some(false),
+            ..SearchOptions::default()
+        };
+        let first = search_captures_page_backend(&backend, "needle", &options, None).unwrap();
+        assert_eq!(page_ids(&first), [4, 3]);
+        assert_eq!(first.page_cursor.max_segment_id, 4);
+        assert!(first.page_cursor.before.is_none());
+        assert!(first.results.iter().all(|hit| {
+            hit.cursor_epoch == first.page_cursor.cursor_epoch
+                && hit
+                    .result
+                    .snippet
+                    .as_ref()
+                    .is_some_and(|text| text.contains(">>>needle<<<"))
+                && hit.result.highlight.is_none()
+                && hit.result.score == 0.0
+        }));
+
+        // Both a backdated append and a newly captured row must wait until
+        // the next search, despite sorting on different sides of the cursor.
+        append_history_fixture(&backend, 5, 7, 1500, "output");
+        append_history_fixture(&backend, 6, 7, 4000, "output");
+        let second = search_captures_page_backend(
+            &backend,
+            "needle",
+            &options,
+            first.next_cursor.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(page_ids(&second), [2, 1]);
+        assert_eq!(second.page_cursor.max_segment_id, 4);
+        assert!(second.next_cursor.is_none());
+        let previous = search_captures_page_backend(
+            &backend,
+            "needle",
+            &options,
+            Some(&first.page_cursor),
+        )
+        .unwrap();
+        assert_eq!(page_ids(&previous), [4, 3]);
+        assert_eq!(previous.page_cursor, first.page_cursor);
+        let fresh = search_captures_page_backend(&backend, "needle", &options, None).unwrap();
+        assert_eq!(page_ids(&fresh), [6, 4]);
+        assert_eq!(fresh.page_cursor.max_segment_id, 6);
+    }
+
+    #[test]
+    fn history_page_scope_precedes_horizon_lookahead_and_snippets() {
+        let backend = fixture("needle original");
+        append_history_fixture(&backend, 2, 7, 2000, "output");
+        append_history_fixture(&backend, 3, 8, 3000, "output");
+        append_history_fixture(&backend, 4, 7, 2000, "prompt");
+        append_history_fixture(&backend, 5, 7, 2500, "output");
+        append_history_fixture(&backend, 6, 8, 4000, "output");
+        for snippets in [false, true] {
+            let options = SearchOptions {
+                limit: Some(1),
+                pane_id: Some(7),
+                pane_ids: Some(crate::storage_pane_id_set::PaneIdSet::from_iter([7])),
+                since: Some(1500),
+                until: Some(3000),
+                zone_type: Some("output".to_string()),
+                include_snippets: Some(snippets),
+                highlight_prefix: Some("[[".to_string()),
+                highlight_suffix: Some("]]".to_string()),
+                ..SearchOptions::default()
+            };
+            let first = search_captures_page_backend(&backend, "needle", &options, None).unwrap();
+            assert_eq!(page_ids(&first), [5]);
+            assert_eq!(first.page_cursor.max_segment_id, 5);
+            assert_eq!(first.results[0].result.snippet.is_some(), snippets);
+            assert_eq!(first.results[0].result.highlight.is_some(), snippets);
+            if snippets {
+                assert_eq!(
+                    first.results[0].result.snippet.as_deref(),
+                    Some("[[needle]] retained")
+                );
+            }
+            let second = search_captures_page_backend(
+                &backend,
+                "needle",
+                &options,
+                first.next_cursor.as_ref(),
+            )
+            .unwrap();
+            assert_eq!(page_ids(&second), [2]);
+            assert!(second.next_cursor.is_none());
+            let denied = SearchOptions {
+                pane_ids: Some(crate::storage_pane_id_set::PaneIdSet::from_iter([8])),
+                ..options
+            };
+            let empty = search_captures_page_backend(&backend, "needle", &denied, None).unwrap();
+            assert!(empty.results.is_empty());
+            assert!(empty.next_cursor.is_none());
+            assert_eq!(empty.page_cursor.max_segment_id, 0);
+        }
+    }
+
+    #[test]
+    fn history_page_authority_survives_empty_results_and_rejects_replacement() {
+        let backend = fixture("needle original");
+        let options = SearchOptions::default();
+        let empty = search_captures_page_backend(&backend, "absent", &options, None).unwrap();
+        assert!(empty.results.is_empty());
+        assert!(empty.next_cursor.is_none());
+        assert_eq!(empty.page_cursor.max_segment_id, 1);
+        let replacement = fixture("different retained output");
+        let error = search_captures_page_backend(
+            &replacement,
+            "absent",
+            &options,
+            Some(&empty.page_cursor),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::Storage(StorageError::Database(message))
+                if message == CAPTURE_SEARCH_CURSOR_EXPIRED
+        ));
+
+        // Retention may remove the anchor. Its exclusive ordering key still
+        // names a safe continuation; no recycled ID is inferred as live.
+        append_history_fixture(&backend, 2, 7, 2000, "output");
+        let limited = SearchOptions {
+            limit: Some(1),
+            ..SearchOptions::default()
+        };
+        let first = search_captures_page_backend(&backend, "needle", &limited, None).unwrap();
+        backend
+            .execute("DELETE FROM output_segments WHERE id = 2")
+            .unwrap();
+        let after_retention = search_captures_page_backend(
+            &backend,
+            "needle",
+            &limited,
+            first.next_cursor.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(page_ids(&after_retention), [1]);
+        assert!(after_retention.next_cursor.is_none());
+
+        backend.execute("DELETE FROM output_segments").unwrap();
+        let drained = search_captures_page_backend(
+            &backend,
+            "needle",
+            &limited,
+            Some(&first.page_cursor),
+        )
+        .unwrap();
+        assert!(drained.results.is_empty());
+        assert_eq!(drained.page_cursor.max_segment_id, 2);
+    }
+
+    #[test]
+    fn history_page_bounds_and_cursor_shapes_fail_closed() {
+        let backend = fixture("needle original");
+        let options = SearchOptions::default();
+        let first = search_captures_page_backend(&backend, "needle", &options, None).unwrap();
+        for limit in [0, CAPTURE_SEARCH_MAX_RESULTS + 1, usize::MAX] {
+            let options = SearchOptions {
+                limit: Some(limit),
+                ..SearchOptions::default()
+            };
+            assert!(search_captures_page_backend(&backend, "needle", &options, None).is_err());
+        }
+        for invalid in [
+            CaptureSearchCursor {
+                cursor_epoch: "not-an-epoch".to_string(),
+                ..first.page_cursor.clone()
+            },
+            CaptureSearchCursor {
+                max_segment_id: -1,
+                ..first.page_cursor.clone()
+            },
+            CaptureSearchCursor {
+                before: Some(CaptureSearchPosition {
+                    captured_at: -1,
+                    segment_id: 1,
+                }),
+                ..first.page_cursor.clone()
+            },
+            CaptureSearchCursor {
+                before: Some(CaptureSearchPosition {
+                    captured_at: 1000,
+                    segment_id: 0,
+                }),
+                ..first.page_cursor.clone()
+            },
+            CaptureSearchCursor {
+                before: Some(CaptureSearchPosition {
+                    captured_at: 1000,
+                    segment_id: 2,
+                }),
+                ..first.page_cursor.clone()
+            },
+        ] {
+            let error = search_captures_page_backend(&backend, "needle", &options, Some(&invalid))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::Error::Storage(StorageError::Database(message))
+                    if message == CAPTURE_SEARCH_CURSOR_INVALID
+            ));
+        }
+        let ahead = CaptureSearchCursor {
+            max_segment_id: 2,
+            ..first.page_cursor
+        };
+        assert!(matches!(
+            search_captures_page_backend(&backend, "needle", &options, Some(&ahead)),
+            Err(crate::Error::Storage(StorageError::Database(message)))
+                if message == CAPTURE_SEARCH_CURSOR_EXPIRED
+        ));
+        assert!(matches!(
+            search_captures_page_backend(&backend, "\"unterminated", &options, None),
+            Err(crate::Error::Storage(StorageError::FtsQueryError(_)))
+        ));
+    }
+
+    #[test]
+    fn history_page_keeps_large_segment_ids_exact_and_requires_empty_page_authority() {
+        let backend = fixture("needle original");
+        append_history_fixture(&backend, i64::MAX, 7, 2000, "output");
+        let options = SearchOptions {
+            limit: Some(1),
+            include_snippets: Some(false),
+            ..SearchOptions::default()
+        };
+        let first = search_captures_page_backend(&backend, "needle", &options, None).unwrap();
+        assert_eq!(page_ids(&first), [i64::MAX]);
+        assert_eq!(first.page_cursor.max_segment_id, i64::MAX);
+        let next = first.next_cursor.unwrap();
+        assert_eq!(next.before.as_ref().unwrap().segment_id, i64::MAX);
+        assert_eq!(
+            serde_json::from_str::<CaptureSearchCursor>(&serde_json::to_string(&next).unwrap())
+                .unwrap(),
+            next
+        );
+        let second =
+            search_captures_page_backend(&backend, "needle", &options, Some(&next)).unwrap();
+        assert_eq!(page_ids(&second), [1]);
+        backend
+            .execute_batch(
+                "DROP TRIGGER segment_stream_state_delete_guard;
+                 DELETE FROM segment_stream_state;",
+            )
+            .unwrap();
+        assert!(search_captures_page_backend(&backend, "absent", &options, None).is_err());
     }
 
     #[test]

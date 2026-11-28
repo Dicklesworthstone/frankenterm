@@ -319,6 +319,10 @@ pub use schema_ddl::{SCHEMA_SQL, SCHEMA_VERSION};
 mod capture_identity;
 mod capture_search;
 pub use capture_identity::PaneCaptureIdentity;
+pub use capture_search::{
+    CAPTURE_SEARCH_CURSOR_EXPIRED, CAPTURE_SEARCH_CURSOR_INVALID, CaptureSearchCursor,
+    CaptureSearchPage, CaptureSearchPosition,
+};
 #[cfg(feature = "web")]
 pub(crate) use capture_search::CAPTURE_SEARCH_MAX_RESULTS;
 
