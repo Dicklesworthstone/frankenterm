@@ -7696,6 +7696,8 @@ where
 }
 
 const SNAPSHOT_SQLITE_IN_LIST_CHUNK: usize = 900;
+const SNAPSHOT_AUXILIARY_LOCK_WAIT: Duration = Duration::from_secs(5);
+const SNAPSHOT_AUXILIARY_LOCK_POLL: Duration = Duration::from_millis(5);
 // Snapshot correlation consumes only a stable rule ID and a small structured
 // session hint. These caps bound corrupt/legacy event rows before SQLite moves
 // their text into Rust.
@@ -7712,6 +7714,7 @@ struct SnapshotAuxiliaryProjection {
 /// in tests without changing the connection, SQL, or transaction boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotAuxiliaryReadStep {
+    ReadAdmissionBusy,
     DetectionRow,
     DetectionChunk,
     DetectionsComplete,
@@ -7754,6 +7757,64 @@ fn snapshot_auxiliary_database_error(cx: &crate::cx::Cx, error: rusqlite::Error)
     snapshot_cx_checkpoint(cx)
         .err()
         .unwrap_or_else(|| SnapshotError::Database(error.to_string()))
+}
+
+fn snapshot_auxiliary_lock_wait_remaining(
+    cx: &crate::cx::Cx,
+    started: Instant,
+    max_wait: Duration,
+) -> std::result::Result<Duration, SnapshotError> {
+    snapshot_cx_checkpoint(cx)?;
+    let mut remaining = max_wait.saturating_sub(started.elapsed());
+    if let Some(deadline) = cx.budget().deadline {
+        let now = crate::runtime_async::timer_now_with_cx(cx);
+        if now >= deadline {
+            return Err(SnapshotError::DeadlineExceeded);
+        }
+        remaining = remaining.min(Duration::from_nanos(deadline.duration_since(now)));
+    }
+    if remaining.is_zero() {
+        return Err(SnapshotError::Database(
+            "snapshot auxiliary read lock wait timed out".to_string(),
+        ));
+    }
+    Ok(remaining)
+}
+
+/// Acquire the first read generation without an opaque SQLite busy sleep.
+/// Progress callbacks do not run while SQLite waits for locks. A blocking
+/// worker must therefore regain control between short waits to observe its
+/// caller's cancellation and earlier deadline. Only this initial read is
+/// retried: after it succeeds, every dataset must remain on that generation.
+fn pin_snapshot_auxiliary_read(
+    cx: &crate::cx::Cx,
+    conn: &Connection,
+    max_wait: Duration,
+    observe: &mut impl FnMut(SnapshotAuxiliaryReadStep),
+) -> std::result::Result<(), SnapshotError> {
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|error| snapshot_auxiliary_database_error(cx, error))?;
+    let started = Instant::now();
+    loop {
+        snapshot_auxiliary_lock_wait_remaining(cx, started, max_wait)?;
+        let result = conn
+            .query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
+            .optional();
+        // A stop that arrived while SQLite was executing wins over both a
+        // successful read and a generic lock error.
+        snapshot_auxiliary_lock_wait_remaining(cx, started, max_wait)?;
+        match result {
+            Ok(_) => return Ok(()),
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                observe(SnapshotAuxiliaryReadStep::ReadAdmissionBusy);
+                let remaining = snapshot_auxiliary_lock_wait_remaining(cx, started, max_wait)?;
+                // SQLITE_BUSY can return immediately, including during WAL
+                // recovery. Bound retries without consuming a CPU in a spin.
+                std::thread::sleep(remaining.min(SNAPSHOT_AUXILIARY_LOCK_POLL));
+            }
+            Err(error) => return Err(snapshot_auxiliary_database_error(cx, error)),
+        }
+    }
 }
 
 fn load_snapshot_auxiliary_sync(
@@ -7814,9 +7875,7 @@ fn load_snapshot_auxiliary_on_conn(
     // BEGIN is deferred. Pin the read generation explicitly, including when
     // `events` does not exist and its prepare would otherwise be the first
     // read. Every later chunk and both datasets share this snapshot.
-    tx.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
-        .optional()
-        .map_err(|error| snapshot_auxiliary_database_error(cx, error))?;
+    pin_snapshot_auxiliary_read(cx, &tx, SNAPSHOT_AUXILIARY_LOCK_WAIT, &mut observe)?;
     snapshot_cx_checkpoint(cx)?;
     let detections_by_pane = load_snapshot_detections_in_transaction(
         cx,
@@ -16361,6 +16420,134 @@ mod tests {
             load_snapshot_auxiliary_on_conn(&cx, reader, &pane_ids, 0, true, |_| {}),
             Err(SnapshotError::Database(detail)) if detail.contains("at least two SQLite variables")
         ));
+    }
+
+    fn setup_contended_auxiliary_projection() -> (tempfile::NamedTempFile, Connection, Connection) {
+        let (tmp, writer) = setup_auxiliary_projection_db(1);
+        // Ordinary WAL writes do not block readers. An exclusive rollback-
+        // journal transaction exercises actual SQLite read-lock contention.
+        writer.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+        let reader = open_snapshot_query_conn(tmp.path().to_str().unwrap()).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        (tmp, writer, reader)
+    }
+
+    #[test]
+    fn auxiliary_snapshot_lock_wait_preserves_context_stop() {
+        for (kind, expected) in [
+            (CancelKind::User, "cancelled"),
+            (CancelKind::Deadline, "deadline_exceeded"),
+            (CancelKind::PollQuota, "poll_quota_exhausted"),
+            (CancelKind::CostBudget, "cost_budget_exhausted"),
+        ] {
+            let (_tmp, writer, reader) = setup_contended_auxiliary_projection();
+            let cx = crate::cx::Cx::for_testing();
+            let mut busy_count = 0;
+            let started = Instant::now();
+            let result = load_snapshot_auxiliary_on_conn(&cx, reader, &[0], 0, true, |step| {
+                assert_eq!(step, SnapshotAuxiliaryReadStep::ReadAdmissionBusy);
+                busy_count += 1;
+                cx.cancel_with(kind, Some("stop auxiliary read while SQLite is locked"));
+            });
+            let elapsed = started.elapsed();
+            writer.execute_batch("ROLLBACK;").unwrap();
+            assert_eq!(busy_count, 1, "a stopped read must not retry or emit rows");
+            assert_eq!(result.unwrap_err().diagnostic_class(), expected);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "cancellation must not wait for the old five-second busy timeout: {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_snapshot_lock_wait_recovers_before_reading_either_dataset() {
+        let (_tmp, writer, reader) = setup_contended_auxiliary_projection();
+        writer
+            .execute_batch(
+                "UPDATE events SET rule_id = 'codex-after-lock', detected_at = 20;
+                 INSERT INTO output_segments
+                     (pane_id, seq, content, content_len, captured_at)
+                 VALUES (0, 1, 'after lock', 10, 20);",
+            )
+            .unwrap();
+        let cx = crate::cx::Cx::for_testing();
+        let mut busy_count = 0;
+        let mut saw_rows = false;
+        let projection = load_snapshot_auxiliary_on_conn(&cx, reader, &[0], 0, true, |step| {
+            if step == SnapshotAuxiliaryReadStep::ReadAdmissionBusy {
+                assert!(!saw_rows, "never restart a partially read generation");
+                busy_count += 1;
+                writer.execute_batch("COMMIT;").unwrap();
+            } else {
+                saw_rows = true;
+            }
+        })
+        .unwrap();
+        assert_eq!(busy_count, 1);
+        assert!(saw_rows);
+        assert_eq!(projection.detections_by_pane[&0].rule_id, "codex-after-lock");
+        assert_eq!(projection.scrollback_refs[&0].output_segments_seq, 1);
+        assert_eq!(projection.scrollback_refs[&0].retained_segment_count, 2);
+    }
+
+    #[test]
+    fn auxiliary_snapshot_lock_wait_observes_the_callers_deadline() {
+        let (_tmp, writer, reader) = setup_contended_auxiliary_projection();
+        let clock = Arc::new(asupersync::time::VirtualClock::starting_at(
+            asupersync::Time::from_millis(100),
+        ));
+        let driver = asupersync::time::TimerDriverHandle::with_virtual_clock(clock.clone());
+        let identity = crate::cx::Cx::for_testing();
+        let cx = crate::cx::Cx::new_with_drivers(
+            identity.region_id(),
+            identity.task_id(),
+            asupersync::Budget::new().with_deadline(asupersync::Time::from_millis(101)),
+            None,
+            None,
+            None,
+            Some(driver),
+            None,
+        );
+        let mut busy_count = 0;
+        let result = load_snapshot_auxiliary_on_conn(&cx, reader, &[0], 0, true, |step| {
+            assert_eq!(step, SnapshotAuxiliaryReadStep::ReadAdmissionBusy);
+            busy_count += 1;
+            clock.advance(1_000_000);
+        });
+        writer.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(busy_count, 1, "the earlier deadline must prevent a retry");
+        assert!(matches!(result, Err(SnapshotError::DeadlineExceeded)));
+    }
+
+    #[test]
+    fn auxiliary_snapshot_lock_retries_share_one_total_wait_budget() {
+        let (_tmp, writer, mut reader) = setup_contended_auxiliary_projection();
+        let cx = crate::cx::Cx::for_testing();
+        let tx = reader
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .unwrap();
+        let max_wait = Duration::from_millis(25);
+        let started = Instant::now();
+        let mut busy_count = 0;
+        let result = pin_snapshot_auxiliary_read(&cx, &tx, max_wait, &mut |step| {
+            assert_eq!(step, SnapshotAuxiliaryReadStep::ReadAdmissionBusy);
+            busy_count += 1;
+        });
+        let elapsed = started.elapsed();
+        drop(tx);
+        writer.execute_batch("ROLLBACK;").unwrap();
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Database(detail)) if detail.contains("lock wait timed out")
+        ));
+        assert!(busy_count > 0);
+        assert!(busy_count < 50, "busy retries must not spin: {busy_count}");
+        assert!(elapsed >= max_wait);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "each retry must spend the original wait budget: {elapsed:?}"
+        );
     }
 
     #[test]
