@@ -17,6 +17,10 @@ function hit(segment_id = 3, overrides = {}) {
     snippet: "synthetic needle", capture_cursor: captureCursor(segment_id, overrides.pane_id ?? 7), ...overrides };
 }
 const envelope = (rows = [hit()]) => JSON.stringify({ ok: true, data: { results: rows, total: rows.length } });
+const pageEnvelope = (rows, cursor, nextCursor = null, limit = 2, fields = {}) => JSON.stringify({
+  ok: true, data: { results: rows, total: rows.length, order: "newest", limit,
+    page_cursor: cursor, next_cursor: nextCursor, ...fields },
+});
 function fixture() {
   let next = 0;
   const timers = new Map();
@@ -65,16 +69,38 @@ test("raw FTS is opt-in; empty filters are omitted, not coerced to zero", async 
   for (const key of ["pane_id", "since", "until", "offset"]) assert.equal(calls[0].url.searchParams.has(key), false);
 });
 
-test("exact i64/u64 identities survive JSON numbers beyond 2^53", async () => {
+test("query admission bounds the transmitted FTS text after phrase escaping", async () => {
+  for (const query of ["x".repeat(2047), '"'.repeat(1024), 'x'.repeat(2045) + '"']) {
+    const f = fixture();
+    assert.equal(await f.search.search({ query }), false);
+    assert.equal(f.calls.length, 0, "oversized encoded queries never reach the reader");
+    assert.match(f.search.snapshot().error, /Shorten the query/);
+    assert.match(f.search.snapshot().error, /phrase mode/);
+  }
+  for (const input of [
+    { query: "x".repeat(2046) }, { query: '"'.repeat(1023) },
+    { query: " " + "x".repeat(2046) + " " },
+    { query: "x".repeat(2048), mode: "fts" },
+    { query: "🧪".repeat(1024) }, { query: "界".repeat(2046) },
+  ]) {
+    const f = await answer(input, envelope([]));
+    assert.equal(f.ok, true);
+    const transmitted = f.calls[0].url.searchParams.get("q");
+    assert.ok([...transmitted].length <= 2048, "the server counts Unicode scalars, not UTF-16 units");
+    assert.ok(new TextEncoder().encode(transmitted).byteLength <= 8192);
+  }
+});
+
+test("exact storage identities survive JSON numbers beyond 2^53", async () => {
   // Construct the wire text explicitly; JSON.stringify(Number) would round it.
-  const wire = `{"ok":true,"data":{"total":1,"results":[{"segment_id":9223372036854775807,"pane_id":18446744073709551615,"captured_at":9007199254740993,"content_len":9007199254740995,"score":0,"snippet":"literal 123","capture_cursor":"${captureCursor("9223372036854775807", "18446744073709551615")}"}]}}`;
-  const { search, ok, calls } = await answer({ query: "literal", paneId: "18446744073709551615", sinceMs: "9007199254740993" }, wire);
+  const wire = `{"ok":true,"data":{"total":1,"results":[{"segment_id":9223372036854775807,"pane_id":9223372036854775807,"captured_at":9007199254740993,"content_len":9007199254740995,"score":0,"snippet":"literal 123","capture_cursor":"${captureCursor("9223372036854775807", "9223372036854775807")}"}]}}`;
+  const { search, ok, calls } = await answer({ query: "literal", paneId: "9223372036854775807", sinceMs: "9007199254740993" }, wire);
   assert.equal(ok, true);
-  assert.equal(calls[0].url.searchParams.get("pane_id"), "18446744073709551615");
+  assert.equal(calls[0].url.searchParams.get("pane_id"), "9223372036854775807");
   assert.deepEqual(search.snapshot().hits[0], {
-    segmentId: "9223372036854775807", paneId: "18446744073709551615", capturedAt: "9007199254740993",
+    segmentId: "9223372036854775807", paneId: "9223372036854775807", capturedAt: "9007199254740993",
     contentLength: "9007199254740995",
-    captureCursor: captureCursor("9223372036854775807", "18446744073709551615"),
+    captureCursor: captureCursor("9223372036854775807", "9223372036854775807"),
     score: 0, snippet: "literal 123",
   });
 });
@@ -87,7 +113,7 @@ test("capture provenance is required and cannot retarget a result or admit a par
     captureCursor(3).replace(":pane:7:", ":pane:07:"),
     captureCursor(3).replace(/:2$/, ":02"),
     captureCursor(3, 7, OUTPUT_EPOCH.toUpperCase()),
-    captureCursor(3) + "\0", captureCursor(3) + "\r\n",
+    captureCursor(3) + "\0", captureCursor(3) + "\n", captureCursor(3) + "\r\n",
     `delta-v2:${OUTPUT_EPOCH}:pane:7:9223372036854775808`,
     "x".repeat(129),
   ];
@@ -109,8 +135,10 @@ test("invalid input cancels prior work and never reaches the reader", async () =
     {}, { query: " " }, { query: "a".repeat(2049) }, { query: "a\0b" },
     { query: "a", mode: "unknown" }, { query: "a", paneId: "-1" },
     { query: "a", paneId: "18446744073709551616" }, { query: "a", paneId: 7 },
+    { query: "a", paneId: "9223372036854775808" }, { query: "a", paneId: "18446744073709551615" },
     { query: "a", sinceMs: "1e3" }, { query: "a", untilMs: "9223372036854775808" },
     { query: "a", sinceMs: "12", untilMs: "11" }, { query: "a", limit: 201 }, { query: "a", limit: 0.5 },
+    { query: "a", order: "oldest" }, { query: "a", order: null },
   ];
   for (const input of invalid) {
     const { search, calls, timers } = fixture();
@@ -221,6 +249,180 @@ test("synchronous reader failure is finite and releases its timer", async () => 
   assert.equal(search.snapshot().error.includes("private"), false);
 });
 
+test("newest pages keep exact frozen cursors and original filters while replacing the visible page", async () => {
+  const f = await answer({ query: 'error OR "usage limit"', mode: "fts", paneId: "007",
+    sinceMs: "900", untilMs: "1100", limit: 50, order: "newest" },
+  pageEnvelope([hit(9), hit(8)], "frozen:first", "frozen:older", 2));
+  assert.equal(f.ok, true);
+  const first = f.search.snapshot();
+  assert.equal(f.calls[0].url.searchParams.get("order"), "newest");
+  assert.equal(f.calls[0].url.searchParams.has("cursor"), false);
+  assert.equal(first.paging.pageNumber, 1);
+  assert.equal(first.paging.limit, 2, "server may clamp requested page size");
+  assert.equal(first.paging.canPrevious, false);
+
+  const next = f.search.nextPage(first.version);
+  await flush();
+  const params = f.calls[1].url.searchParams;
+  assert.equal(params.get("cursor"), "frozen:older");
+  assert.equal(params.get("limit"), "50", "keep original request, not effective clamp");
+  for (const key of ["q", "pane_id", "since", "until", "order"]) {
+    assert.equal(params.get(key), f.calls[0].url.searchParams.get(key), key);
+  }
+  assert.equal(f.search.hit(0, first.version), null, "old result actions retire before page loading");
+  assert.equal(await f.search.nextPage(), false, "one page request owns the cursor");
+  f.calls[1].resolve(pageEnvelope([hit(7), hit(6)], "frozen:older", null, 2));
+  assert.equal(await next, true);
+  assert.deepEqual(f.search.snapshot().hits.map((row) => row.segmentId), ["7", "6"]);
+  assert.equal(f.search.snapshot().paging.pageNumber, 2);
+  assert.equal(f.search.snapshot().paging.canPrevious, true);
+  assert.equal(await f.search.nextPage(), false);
+
+  const back = f.search.previousPage();
+  await flush();
+  assert.equal(f.calls[2].url.searchParams.get("cursor"), "frozen:first", "first page is re-read at its original boundary");
+  f.calls[2].resolve(pageEnvelope([hit(9), hit(8)], "frozen:first", "frozen:older", 2));
+  assert.equal(await back, true);
+  assert.equal(f.search.snapshot().paging.pageNumber, 1);
+  assert.equal(f.search.snapshot().paging.canPrevious, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test("ranked search never presents unsupported paging as a continuation", async () => {
+  const f = await answer({ query: "error" }, envelope([hit(9), hit(8)]));
+  assert.equal(f.calls[0].url.searchParams.has("order"), false);
+  assert.equal(f.search.snapshot().paging, null);
+  assert.equal(await f.search.nextPage(), false);
+  assert.equal(await f.search.previousPage(), false);
+  assert.equal(f.calls.length, 1);
+});
+
+test("paging requires the explicit bounded server contract before accepting any hit", async () => {
+  const invalid = [
+    envelope([hit(9), hit(8)]),
+    pageEnvelope([hit(9), hit(8)], "first", null, 2, { order: "relevance" }),
+    pageEnvelope([hit(9), hit(8)], "first", null, 0),
+    pageEnvelope([hit(9), hit(8)], "first", null, 3),
+    pageEnvelope([hit(9), hit(8)], "first", null, 1),
+    pageEnvelope([hit(9), hit(8)], "first", null, 1.5),
+    pageEnvelope([hit(9), hit(8)], "first", undefined, 2, { next_cursor: undefined }),
+    pageEnvelope([hit(9), hit(8)], "first", "first", 2),
+    pageEnvelope([hit(9)], "first", "older", 2),
+    pageEnvelope([hit(8), hit(9)], "first", null, 2),
+    pageEnvelope([hit(9), hit(8, { captured_at: 1001 })], "first", null, 2),
+    pageEnvelope([hit(9), hit(8, { capture_cursor: captureCursor(8, 7, "a".repeat(32)) })], "first", null, 2),
+  ];
+  for (const cursor of [null, undefined, "", "x".repeat(1025), "private\n", "bad token", "x\0y", 123]) {
+    invalid.push(pageEnvelope([hit(9), hit(8)], cursor, null, 2));
+    if (cursor !== null) invalid.push(pageEnvelope([hit(9), hit(8)], "first", null, 2, { next_cursor: cursor }));
+  }
+  for (const body of invalid) {
+    const f = await answer({ query: "error", order: "newest", limit: 2 }, body);
+    assert.equal(f.ok, false, body.slice(0, 160));
+    assert.equal(f.search.snapshot().hits.length, 0);
+    assert.equal(f.search.snapshot().paging, null);
+    assert.equal(await f.search.nextPage(), false);
+  }
+});
+
+test("empty newest result has a real reusable page boundary and no invented next page", async () => {
+  const f = await answer({ query: "error", order: "newest" }, pageEnvelope([], "frozen:empty"));
+  assert.equal(f.ok, true);
+  assert.equal(f.search.snapshot().paging.cursor, "frozen:empty");
+  assert.equal(f.search.snapshot().paging.nextCursor, null);
+  assert.equal(await f.search.nextPage(), false);
+});
+
+test("malformed, overlapping, cross-epoch and wrong-page continuations keep the last admitted page", async () => {
+  const invalid = [
+    pageEnvelope([hit(7)], "wrong-page", null),
+    pageEnvelope([hit(7)], "older", null, 1),
+    pageEnvelope([hit(8)], "older"),
+    pageEnvelope([hit(9)], "older"),
+    pageEnvelope([hit(7, { captured_at: 1001 })], "older"),
+    pageEnvelope([hit(7, { capture_cursor: captureCursor(7, 7, "f".repeat(32)) })], "older"),
+    pageEnvelope([hit(7), hit(6)], "older", "first"),
+    "PRIVATE proxy diagnostics",
+  ];
+  for (const body of invalid) {
+    const f = await answer({ query: "error", order: "newest", limit: 2 }, pageEnvelope([hit(9), hit(8)], "first", "older"));
+    const first = f.search.snapshot();
+    const pending = f.search.nextPage(); await flush();
+    f.calls[1].resolve(body);
+    assert.equal(await pending, false);
+    const kept = f.search.snapshot();
+    assert.equal(kept.status, "ready");
+    assert.equal(kept.hits, first.hits);
+    assert.equal(kept.paging, first.paging);
+    assert.notEqual(kept.version, first.version);
+    assert.equal(f.search.hit(0, first.version), null);
+    assert.match(kept.error, /current page is kept/);
+    assert.doesNotMatch(kept.error, /PRIVATE/);
+    const retry = f.search.nextPage(); await flush();
+    assert.equal(f.calls[2].url.searchParams.get("cursor"), "older");
+    f.calls[2].resolve(pageEnvelope([hit(7)], "older"));
+    assert.equal(await retry, true);
+    assert.equal(f.search.snapshot().error, null);
+  }
+});
+
+test("cancellation and deadlines retire a page request without losing its accepted predecessor", async () => {
+  for (const action of ["cancel", "timeout"]) {
+    const f = await answer({ query: "error", order: "newest", limit: 2 }, pageEnvelope([hit(9), hit(8)], "first", "older"));
+    const pending = f.search.nextPage(); await flush();
+    if (action === "cancel") f.search.cancel();
+    else [...f.timers.values()][0].fn();
+    assert.equal(await pending, false);
+    assert.equal(f.calls[1].signal.aborted, true);
+    assert.equal(f.search.snapshot().status, "ready");
+    assert.equal(f.search.snapshot().paging.pageNumber, 1);
+    assert.equal(f.search.snapshot().paging.nextCursor, "older");
+    assert.equal(f.timers.size, 0);
+    f.calls[1].resolve(pageEnvelope([hit(7)], "older")); await flush();
+    assert.deepEqual(f.search.snapshot().hits.map((row) => row.segmentId), ["9", "8"]);
+  }
+});
+
+test("new queries and clearing revoke page cursors and ignore an old continuation", async () => {
+  for (const action of ["search", "clear"]) {
+    const f = await answer({ query: "old", order: "newest", limit: 2 }, pageEnvelope([hit(9), hit(8)], "first", "older"));
+    const pending = f.search.nextPage(); await flush();
+    let replacement;
+    if (action === "search") replacement = f.search.search({ query: "new" });
+    else f.search.clear();
+    assert.equal(await pending, false);
+    assert.equal(f.calls[1].signal.aborted, true);
+    f.calls[1].resolve(pageEnvelope([hit(7)], "older")); await flush();
+    if (replacement) { f.calls[2].resolve(envelope([hit(99)])); assert.equal(await replacement, true); }
+    assert.equal(f.search.snapshot().paging, null);
+    assert.equal(await f.search.previousPage(), false);
+    assert.equal(await f.search.nextPage(), false);
+  }
+});
+
+test("page history stays bounded while next continues past its previous-page window", async () => {
+  const f = await answer({ query: "error", order: "newest", limit: 1 }, pageEnvelope([hit(500)], "page:1", "page:2", 1));
+  for (let page = 2; page <= 140; page += 1) {
+    const pending = f.search.nextPage(); await flush();
+    f.calls.at(-1).resolve(pageEnvelope([hit(501 - page)], `page:${page}`, `page:${page + 1}`, 1));
+    assert.equal(await pending, true);
+    assert.equal(f.search.snapshot().hits.length, 1, "retained hits never accumulate across pages");
+  }
+  assert.equal(f.search.snapshot().paging.pageNumber, 140);
+  assert.equal(f.search.snapshot().paging.previousOmitted, true);
+  for (let page = 139; page >= 13; page -= 1) {
+    const pending = f.search.previousPage(); await flush();
+    assert.equal(f.calls.at(-1).url.searchParams.get("cursor"), `page:${page}`);
+    f.calls.at(-1).resolve(pageEnvelope([hit(501 - page)], `page:${page}`, `page:${page + 1}`, 1));
+    assert.equal(await pending, true);
+  }
+  assert.equal(f.search.snapshot().paging.pageNumber, 13);
+  assert.equal(f.search.snapshot().paging.canPrevious, false);
+  assert.equal(await f.search.previousPage(), false);
+  f.search.clear();
+  assert.equal(f.timers.size, 0);
+});
+
 const saved = (overrides = {}) => ({ id: "saved-errors", name: "Build failures", query: "error OR panic",
   pane_id: 7, limit: 37, since_mode: "fixed", since_ms: 1001, enabled: true, ...overrides });
 const bookmark = (overrides = {}) => ({ pane_id: 7, alias: "build", tags: ["prod"], description: "Build host", ...overrides });
@@ -270,12 +472,15 @@ test("saved items retain exact pane identities and the real fixed or last-run se
 test("unsupported saved settings are retained with an explicit refusal instead of broadening scope", async () => {
   const f = await loadLibrary(collection("saved_searches", [
     saved({ since_mode: "relative" }), saved({ id: "large", limit: 201 }),
-    saved({ id: "manual", enabled: false }),
-  ]));
+    saved({ id: "manual", enabled: false }), saved({ id: "out-of-range" }),
+  ]).replace('"id":"out-of-range","name":"Build failures","query":"error OR panic","pane_id":7',
+    '"id":"out-of-range","name":"Build failures","query":"error OR panic","pane_id":9223372036854775808'));
   assert.equal(f.ok, true);
   assert.match(f.library.snapshot().savedSearches.items[0].unavailable, /time mode/);
   assert.match(f.library.snapshot().savedSearches.items[1].unavailable, /201/);
   assert.equal(f.library.snapshot().savedSearches.items[2].unavailable, null, "disabled schedules can still be searched manually");
+  assert.match(f.library.snapshot().savedSearches.items[3].unavailable, /captured-history limit/);
+  assert.equal(f.library.snapshot().savedSearches.items[3].paneId, "9223372036854775808", "unsupported identity remains exact for diagnosis");
 });
 
 test("invalid saved-search responses fail as a whole while bookmarks remain usable", async () => {

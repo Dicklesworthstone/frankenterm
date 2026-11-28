@@ -5,18 +5,24 @@
 
 use super::error::{json_err, json_ok};
 use super::extractors::{
-    parse_bool, parse_i64, parse_limit, parse_pane_filter, query_text, redact_json_value,
-    request_runtime_limits, require_storage,
+    SearchOrder, SearchRequestQuery, parse_bool, parse_i64, parse_limit, parse_pane_filter,
+    parse_search_request, query_text, redact_json_value, request_runtime_limits, require_storage,
 };
 use super::middleware::AppState;
 use crate::VERSION;
 use crate::policy::Redactor;
-use crate::storage::{CaptureSearchResult, EventQuery, PaneRecord, SearchOptions};
+use crate::storage::{
+    CAPTURE_SEARCH_CURSOR_EXPIRED, CAPTURE_SEARCH_CURSOR_INVALID, CaptureSearchCursor,
+    CaptureSearchResult, EventQuery, PaneRecord, SearchOptions,
+};
 use crate::ui_query;
 use crate::web_framework::{QueryString, Request, Response, StatusCode};
+use hmac::{Hmac, KeyInit, Mac};
+use rand::{TryRng, rngs::SysRng};
 use serde::Serialize;
+use sha2::Sha256;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // =============================================================================
 // /health
@@ -358,6 +364,141 @@ pub(super) struct SearchResponse {
     pub(super) total: usize,
 }
 
+/// A bounded page of retained matches, ordered by capture time and segment ID.
+/// The horizon excludes new appends; retention and redaction may still change
+/// retained history. This is not an immutable snapshot of original bytes.
+#[derive(Serialize)]
+struct PagedSearchResponse {
+    results: Vec<SearchHit>,
+    total: usize,
+    order: &'static str,
+    limit: usize,
+    page_cursor: String,
+    next_cursor: Option<String>,
+}
+
+const SEARCH_CURSOR_PREFIX: &str = "search-v1";
+const SEARCH_CURSOR_MAX_BYTES: usize = 1024;
+static SEARCH_CURSOR_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+
+/// The token authenticates its position AND the exact effective request. It
+/// contains neither the query nor a publicly testable digest of a secret query.
+/// It is a pagination receipt, not authorization: the normal web middleware
+/// still admits every request. Restarting this process expires old receipts.
+fn search_cursor_key() -> Option<&'static [u8; 32]> {
+    SEARCH_CURSOR_KEY
+        .get_or_init(|| {
+            let mut key = [0_u8; 32];
+            SysRng.try_fill_bytes(&mut key).ok().map(|()| key)
+        })
+        .as_ref()
+}
+
+fn search_cursor_mac(
+    key: &[u8; 32],
+    request: &SearchRequestQuery,
+    payload: &[u8],
+) -> std::result::Result<Hmac<Sha256>, ()> {
+    let binding = serde_json::to_vec(&(
+        "newest",
+        &request.query,
+        request.pane_id,
+        request.since,
+        request.until,
+        request.limit,
+    ))
+    .map_err(|_| ())?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| ())?;
+    mac.update(b"frankenterm.capture-search.cursor.v1\0");
+    mac.update(&(binding.len() as u64).to_be_bytes());
+    mac.update(&binding);
+    mac.update(payload);
+    Ok(mac)
+}
+
+fn encode_search_cursor(
+    key: &[u8; 32],
+    request: &SearchRequestQuery,
+    cursor: &CaptureSearchCursor,
+) -> std::result::Result<String, ()> {
+    let payload = serde_json::to_vec(cursor).map_err(|_| ())?;
+    let tag = search_cursor_mac(key, request, &payload)?
+        .finalize()
+        .into_bytes();
+    let token = format!(
+        "{SEARCH_CURSOR_PREFIX}:{}:{}",
+        hex::encode(payload),
+        hex::encode(tag)
+    );
+    if token.len() > SEARCH_CURSOR_MAX_BYTES {
+        return Err(());
+    }
+    Ok(token)
+}
+
+fn decode_search_cursor(
+    key: &[u8; 32],
+    request: &SearchRequestQuery,
+    token: &str,
+) -> std::result::Result<CaptureSearchCursor, ()> {
+    if token.len() > SEARCH_CURSOR_MAX_BYTES {
+        return Err(());
+    }
+    let mut parts = token.split(':');
+    if parts.next() != Some(SEARCH_CURSOR_PREFIX) {
+        return Err(());
+    }
+    let payload = parts.next().ok_or(())?;
+    let tag = parts.next().ok_or(())?;
+    if payload.is_empty() || tag.len() != 64 || parts.next().is_some() {
+        return Err(());
+    }
+    let payload = hex::decode(payload).map_err(|_| ())?;
+    let tag = hex::decode(tag).map_err(|_| ())?;
+    search_cursor_mac(key, request, &payload)?
+        .verify_slice(&tag)
+        .map_err(|_| ())?;
+    serde_json::from_slice(&payload).map_err(|_| ())
+}
+
+fn invalid_search_cursor() -> Response {
+    json_err(
+        StatusCode::BAD_REQUEST,
+        "invalid_search_cursor",
+        "Search cursor is invalid for this request or the server restarted. Run the search again.",
+    )
+}
+
+fn search_failure(error: crate::error::Error) -> Response {
+    use crate::error::{Error, StorageError};
+    match error {
+        Error::Storage(StorageError::Database(message))
+            if message == CAPTURE_SEARCH_CURSOR_EXPIRED =>
+        {
+            json_err(
+                StatusCode::CONFLICT,
+                "search_cursor_expired",
+                "The capture database changed. Run the search again.",
+            )
+        }
+        Error::Storage(StorageError::Database(message))
+            if message == CAPTURE_SEARCH_CURSOR_INVALID =>
+        {
+            invalid_search_cursor()
+        }
+        Error::Storage(StorageError::FtsQueryError(_)) => json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_query",
+            "The search query or options are invalid. Check the FTS query and try again.",
+        ),
+        _ => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "Search could not read retained capture. Retry the search or check storage health.",
+        ),
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct SearchHit {
     pub(super) segment_id: i64,
@@ -415,24 +556,17 @@ pub(super) fn handle_search(
     let qs = QueryString::parse(&qs_raw);
     let runtime_limits = request_runtime_limits(req);
 
-    let pane_id = match parse_pane_filter(&qs) {
-        Ok(pane_id) => pane_id,
+    let request = match parse_search_request(&qs, runtime_limits) {
+        Ok(request) => request,
         Err(response) => return Box::pin(async move { response }),
     };
-    // The history panel builds this with URLSearchParams, so a space arrives
-    // as `+` and most punctuation percent-encoded.
-    let query_str = query_text(&qs, "q").map(Cow::into_owned);
     let options = SearchOptions {
-        // web.max_list_limit may be configured above what one capture search
-        // returns, and a larger limit fails the search instead of capping it.
-        limit: Some(
-            parse_limit(&qs, runtime_limits).min(crate::storage::CAPTURE_SEARCH_MAX_RESULTS),
-        ),
-        pane_id,
+        limit: Some(request.limit),
+        pane_id: request.pane_id,
         pane_ids: None,
         zone_type: None,
-        since: parse_i64(&qs, "since"),
-        until: parse_i64(&qs, "until"),
+        since: request.since,
+        until: request.until,
         include_snippets: Some(true),
         include_highlights: Some(false),
         snippet_max_tokens: Some(64),
@@ -441,24 +575,72 @@ pub(super) fn handle_search(
     };
 
     Box::pin(async move {
-        let query = match query_str {
-            Some(q) if !q.is_empty() => q,
-            _ => {
-                return json_err(
-                    StatusCode::BAD_REQUEST,
-                    "missing_query",
-                    "Query parameter 'q' is required",
-                );
-            }
-        };
         let (storage, redactor) = match result {
             Ok(s) => s,
             Err(resp) => return resp,
         };
         // ft-xbnl0.2.3 tick 257: cx-first web search handler.
         let search_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+        if request.order == SearchOrder::Newest {
+            let Some(key) = search_cursor_key() else {
+                return json_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "search_cursor_unavailable",
+                    "Search pagination is unavailable. Try relevance search or restart the server.",
+                );
+            };
+            let cursor = match request.cursor.as_deref() {
+                Some(token) => match decode_search_cursor(key, &request, token) {
+                    Ok(cursor) => Some(cursor),
+                    Err(()) => return invalid_search_cursor(),
+                },
+                None => None,
+            };
+            let page = match storage
+                .search_captures_page_with_cx(&search_cx, &request.query, options, cursor)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => return search_failure(error),
+            };
+            let page_cursor = match &request.cursor {
+                // Echo the exact authenticated token for deterministic back
+                // navigation, including a page shortened by retention.
+                Some(token) => token.clone(),
+                None => match encode_search_cursor(key, &request, &page.page_cursor) {
+                    Ok(token) => token,
+                    Err(()) => return Response::internal_error(),
+                },
+            };
+            let next_cursor = match page
+                .next_cursor
+                .as_ref()
+                .map(|cursor| encode_search_cursor(key, &request, cursor))
+                .transpose()
+            {
+                Ok(cursor) => cursor,
+                Err(()) => return Response::internal_error(),
+            };
+            let hits = match page
+                .results
+                .into_iter()
+                .map(|hit| SearchHit::from_result(hit, &redactor))
+                .collect::<crate::error::Result<Vec<_>>>()
+            {
+                Ok(hits) => hits,
+                Err(error) => return search_failure(error),
+            };
+            return json_ok(PagedSearchResponse {
+                total: hits.len(),
+                results: hits,
+                order: "newest",
+                limit: request.limit,
+                page_cursor,
+                next_cursor,
+            });
+        }
         let hits = storage
-            .search_captures_with_cx(&search_cx, &query, options)
+            .search_captures_with_cx(&search_cx, &request.query, options)
             .await
             .and_then(|results| {
                 results
@@ -474,11 +656,7 @@ pub(super) fn handle_search(
                     total,
                 })
             }
-            Err(e) => json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                format!("Search failed: {e}"),
-            ),
+            Err(error) => search_failure(error),
         }
     })
 }
@@ -1299,6 +1477,188 @@ mod tests {
             assert_eq!(json["data"]["results"][0]["content_len"], 18);
 
             storage.shutdown().await.expect("shutdown storage");
+        });
+    }
+
+    fn paging_request_for_test(query: &str) -> SearchRequestQuery {
+        parse_search_request(
+            &QueryString::parse(query),
+            super::super::resolve_runtime_limits(None),
+        )
+        .unwrap_or_else(|_| panic!("valid search request"))
+    }
+
+    #[test]
+    fn search_cursor_authenticates_position_and_every_effective_filter() {
+        let key = [7_u8; 32];
+        let request = paging_request_for_test(
+            "q=private-needle&order=newest&pane_id=5&since=10&until=99&limit=2",
+        );
+        let cursor = CaptureSearchCursor {
+            cursor_epoch: "0123456789abcdef0123456789abcdef".to_string(),
+            max_segment_id: i64::MAX,
+            before: Some(crate::storage::CaptureSearchPosition {
+                captured_at: 88,
+                segment_id: i64::MAX - 1,
+            }),
+        };
+        let token = encode_search_cursor(&key, &request, &cursor).unwrap();
+        assert!(token.len() <= SEARCH_CURSOR_MAX_BYTES);
+        assert_eq!(decode_search_cursor(&key, &request, &token), Ok(cursor));
+        let payload = hex::decode(token.split(':').nth(1).unwrap()).unwrap();
+        assert!(!String::from_utf8(payload).unwrap().contains("private-needle"));
+        for changed in [
+            "q=other&order=newest&pane_id=5&since=10&until=99&limit=2",
+            "q=private-needle&order=newest&pane_id=6&since=10&until=99&limit=2",
+            "q=private-needle&order=newest&since=10&until=99&limit=2",
+            "q=private-needle&order=newest&pane_id=5&since=11&until=99&limit=2",
+            "q=private-needle&order=newest&pane_id=5&since=10&until=98&limit=2",
+            "q=private-needle&order=newest&pane_id=5&since=10&until=99&limit=3",
+        ] {
+            assert!(
+                decode_search_cursor(&key, &paging_request_for_test(changed), &token).is_err(),
+                "cursor must be bound to every effective query option"
+            );
+        }
+        assert!(decode_search_cursor(&[8_u8; 32], &request, &token).is_err());
+        let mut tampered = token.clone();
+        let last = if token.ends_with('0') { "1" } else { "0" };
+        tampered.replace_range(tampered.len() - 1.., last);
+        for invalid in [
+            String::new(),
+            tampered,
+            format!("{token}:extra"),
+            "x".repeat(SEARCH_CURSOR_MAX_BYTES + 1),
+            format!("search-v1:gg:{}", "0".repeat(64)),
+        ] {
+            assert!(decode_search_cursor(&key, &request, &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn paged_search_errors_never_disclose_storage_or_query_text() {
+        use crate::error::{Error, StorageError};
+        for error in [
+            StorageError::Database("private-query-marker".to_string()),
+            StorageError::FtsQueryError("private-query-marker".to_string()),
+        ] {
+            let response = response_json(search_failure(Error::Storage(error)));
+            assert_eq!(response["ok"], false);
+            assert!(!response.to_string().contains("private-query-marker"));
+        }
+    }
+
+    #[test]
+    fn handle_newest_search_pages_retained_history_without_admitting_later_appends() {
+        run_async_test(async {
+            let (_dir, storage) = temp_storage().await;
+            storage.upsert_pane(sample_pane(5)).await.unwrap();
+            storage.upsert_pane(sample_pane(6)).await.unwrap();
+            let mut original = Vec::new();
+            for index in 0..5 {
+                original.push(
+                    storage
+                        .append_segment(5, &format!("needle match {index}"), None)
+                        .await
+                        .unwrap(),
+                );
+            }
+            storage
+                .append_segment(6, "needle outside the requested pane", None)
+                .await
+                .unwrap();
+            original.sort_by_key(|segment| {
+                std::cmp::Reverse((segment.captured_at, segment.id))
+            });
+            let expected: Vec<i64> = original.iter().map(|segment| segment.id).collect();
+            let base = "q=needle&pane_id=5&order=newest&limit=2";
+            let first = response_json(
+                handle_search(&make_request("/search", Some(base), Some(storage.clone()))).await,
+            );
+            assert_eq!(first["ok"], true);
+            assert_eq!(first["data"]["order"], "newest");
+            assert_eq!(first["data"]["limit"], 2);
+            assert_eq!(first["data"]["total"], 2);
+            let first_cursor = first["data"]["page_cursor"].as_str().unwrap().to_string();
+            let late = storage
+                .append_segment(5, "needle arrived after the search began", None)
+                .await
+                .unwrap();
+            let mut page = first;
+            let mut found = Vec::new();
+            let mut page_count = 0;
+            loop {
+                page_count += 1;
+                assert!(page_count <= 3, "pagination must make progress");
+                for hit in page["data"]["results"].as_array().unwrap() {
+                    assert_eq!(hit["pane_id"], 5);
+                    found.push(hit["segment_id"].as_i64().unwrap());
+                }
+                let Some(cursor) = page["data"]["next_cursor"].as_str() else {
+                    break;
+                };
+                let query = format!("{base}&cursor={cursor}");
+                let next = response_json(
+                    handle_search(&make_request("/search", Some(&query), Some(storage.clone())))
+                        .await,
+                );
+                assert_eq!(next["ok"], true);
+                assert_eq!(next["data"]["page_cursor"], cursor);
+                page = next;
+            }
+            assert_eq!(found, expected);
+            assert!(!found.contains(&late.id));
+
+            // Going back uses the original horizon even after a new capture.
+            let back_query = format!("{base}&cursor={first_cursor}");
+            let back = response_json(
+                handle_search(&make_request(
+                    "/search",
+                    Some(&back_query),
+                    Some(storage.clone()),
+                ))
+                .await,
+            );
+            assert_eq!(back["data"]["results"][0]["segment_id"], expected[0]);
+            assert_eq!(back["data"]["page_cursor"], first_cursor);
+
+            let wrong_scope = format!("q=needle&pane_id=6&order=newest&limit=2&cursor={first_cursor}");
+            let denied = handle_search(&make_request(
+                "/search",
+                Some(&wrong_scope),
+                Some(storage.clone()),
+            ))
+            .await;
+            assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response_json(denied)["error_code"], "invalid_search_cursor");
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn handle_newest_search_binds_empty_pages_to_the_database_epoch() {
+        run_async_test(async {
+            let (_first_dir, storage) = temp_storage().await;
+            let (_second_dir, replacement) = temp_storage().await;
+            let base = "q=absent&order=newest&limit=2";
+            let first = response_json(
+                handle_search(&make_request("/search", Some(base), Some(storage.clone()))).await,
+            );
+            assert_eq!(first["ok"], true);
+            assert_eq!(first["data"]["total"], 0);
+            assert!(first["data"]["next_cursor"].is_null());
+            let cursor = first["data"]["page_cursor"].as_str().unwrap();
+            let query = format!("{base}&cursor={cursor}");
+            let replay = handle_search(&make_request(
+                "/search",
+                Some(&query),
+                Some(replacement.clone()),
+            ))
+            .await;
+            assert_eq!(replay.status(), StatusCode::CONFLICT);
+            assert_eq!(response_json(replay)["error_code"], "search_cursor_expired");
+            storage.shutdown().await.unwrap();
+            replacement.shutdown().await.unwrap();
         });
     }
 

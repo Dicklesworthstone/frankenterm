@@ -138,18 +138,26 @@
     <label for="history-mode">Query mode
       <select id="history-mode"><option value="phrase">Phrase</option><option value="fts">FTS syntax</option></select>
     </label>
+    <label for="history-order">Result order
+      <select id="history-order"><option value="relevance">Relevance (capped)</option><option value="newest">Newest first (paged)</option></select>
+    </label>
     <label for="history-pane">Pane ID (blank = all retained panes)
       <input id="history-pane" type="text" inputmode="numeric" maxlength="20" pattern="[0-9]{1,20}" autocomplete="off">
     </label>
     <label for="history-since">From local time<input id="history-since" type="datetime-local" step="0.001"></label>
     <label for="history-until">Through local time<input id="history-until" type="datetime-local" step="0.001"></label>
-    <label for="history-limit">Maximum results
+    <label for="history-limit">Results per request
       <input id="history-limit" type="number" min="1" max="200" step="1" value="50" required>
     </label>
     <div class="output-toolbar"><button type="submit">Search</button><button id="history-cancel" type="button" disabled>Cancel request</button></div>
   </form>
   <p id="history-status" role="status" aria-live="polite"></p>
-  <p id="history-note">Open a captured segment to inspect that historical result without following a current pane. Deleted or changed captures appear unavailable. Opening current output is a separate action: the pane may no longer exist or its ID may have been reused. Use Return to search results to inspect another match without repeating the query. All views are read-only. Results are capped, not paginated; narrow the query for older matches. Close or Escape clears this search.</p>
+  <nav id="history-pages" class="output-toolbar" aria-label="Captured-history pages" hidden>
+    <button id="history-page-previous" type="button" disabled>Previous page</button>
+    <button id="history-page-next" type="button" disabled>Next page</button>
+    <span id="history-page-status" role="status" aria-live="polite"></span>
+  </nav>
+  <p id="history-note">Open a captured segment to inspect that historical result without following a current pane. Deleted or changed captures appear unavailable. Opening current output is a separate action: the pane may no longer exist or its ID may have been reused. Use Return to search results to inspect another match without repeating the query. All views are read-only. Relevance returns a capped ranked set; Newest first pages through older retained matches without including captures added after the search began. Previous pages are re-read, so retention can remove matches. Close or Escape clears this search.</p>
   <ol id="history-results" aria-label="Ranked captured-history matches"></ol>
 </dialog>
 <div id="error" role="alert" hidden></div>

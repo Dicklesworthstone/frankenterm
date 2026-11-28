@@ -4156,6 +4156,31 @@ FrankenTerm spans four surfaces on one shared terminal/mux/codec substrate (hone
 | **Native iOS + Mac Exporter + Air-Gapped QR** | `apps/ios/`, `apps/apple/`, `apps/macos/FrankenTermExport/`, `crates/frankenterm-mobile-*`, `crates/frankenterm-machines/` | **iOS 1.0 approved on App Store Connect; notarized `FrankenTerm-Exporter.dmg` live on `companion-appstore` channel**. Encrypted animated QR (`FTAG`/`FTQR1` + RFC 9180 HPKE) implemented; unified multi-client lease (`ft-mgy5t2.21`) & fountain adversarial qualification (`ft-mgy5t2.23`) tracked in RC4. | `FrankenTerm.app` (iOS), `FrankenTermExport.app`, `ft mobile` |
 | **Browser FrankenTerm (WASM)** | `crates/frankenterm-browser-ui/`, `crates/frankenterm-terminal-wire/` | **Loopback read-only preview**. Authenticated Tailscale Serve mode, interactive WebSocket pane attach with unified controller lease, live OpenAPI discovery, and DSR WASM packaging are tracked in `ft-browser-frankenterm-7z4il` / `ft-mgy5t2.27`. | `ft web` |
 
+### Browse older captured search matches
+
+In the browser history panel, **Relevance** keeps the existing capped ranked
+search. Select **Newest first (paged)** to browse older retained matches with
+**Next page** and **Previous page**. Each page replaces the previous results;
+the tab retains at most 128 page cursors for back navigation, and forward
+browsing can continue beyond that bound. The panel displays the effective page
+size if the server caps the requested limit.
+
+The first page fixes an insertion horizon. New captures do not shift subsequent
+pages, including when returning to the first page. Retention and redaction can
+still remove or change retained matches: this is a view of retained capture,
+not an immutable archive. Run **Search** again to include newly captured output.
+Failed or cancelled navigation preserves the last accepted page. Editing the
+query or filters requires a new search before navigating further.
+
+The read-only HTTP form is `/search?q=...&order=newest&limit=50`, with optional
+`pane_id`, `since`, and `until` filters. Its response adds `order`, `limit`,
+`page_cursor`, and nullable `next_cursor` to the existing `results` and
+page-local `total` fields. Send the opaque cursor back with the same query and
+filters; it is authenticated against those effective options and the capture
+database identity. Invalid or changed filters fail explicitly. A replaced
+database or restarted server requires a fresh search. Every page remains
+subject to the existing web authentication, redaction, and read-only boundary.
+
 ### Substrate audit discipline (extended)
 
 Beyond the seven defect families catalogued earlier, the audit discipline has produced a set of meta-rules that future code follows:

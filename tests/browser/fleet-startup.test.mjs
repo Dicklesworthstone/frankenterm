@@ -67,6 +67,7 @@ function fixture(t, options = {}) {
   doc.getElementById = (id) => nodes.get(id);
   const get = (id) => nodes.get(id);
   get("history-mode").value = "phrase"; get("history-limit").value = "50";
+  get("history-order").value = "relevance";
   get("pane-output-follow").checked = true;
   if (options.hugeViewport) get("fleet-viewport").clientWidth = get("fleet-viewport").clientHeight = 100_000;
   const host = new Events();

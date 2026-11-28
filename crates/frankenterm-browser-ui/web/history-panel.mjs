@@ -46,6 +46,7 @@ export function mountHistorySearch({
   const form = element("history-search-form");
   const query = element("history-query");
   const mode = element("history-mode");
+  const order = element("history-order");
   const pane = element("history-pane");
   const since = element("history-since");
   const until = element("history-until");
@@ -54,6 +55,10 @@ export function mountHistorySearch({
   const results = element("history-results");
   const cancel = element("history-cancel");
   const closeButton = element("history-close");
+  const pageControls = element("history-pages");
+  const previousPage = element("history-page-previous");
+  const nextPage = element("history-page-next");
+  const pageStatus = element("history-page-status");
   const libraryLoad = element("history-library-load");
   const libraryCancel = element("history-library-cancel");
   const libraryFilter = element("history-library-filter");
@@ -70,6 +75,7 @@ export function mountHistorySearch({
   let libraryViewVersion = 0;
   let inputError = null;
   let savedSince = null;
+  let criteriaEdited = false;
 
   function hideResults() {
     opened = false;
@@ -77,6 +83,9 @@ export function mountHistorySearch({
     results.replaceChildren();
     status.textContent = "";
     cancel.disabled = true;
+    pageControls.hidden = true;
+    previousPage.disabled = nextPage.disabled = true;
+    pageStatus.textContent = "";
     form.setAttribute("aria-busy", "false");
     libraryViewVersion += 1;
     savedList.replaceChildren();
@@ -90,6 +99,7 @@ export function mountHistorySearch({
     search.clear();
     library.clear();
     savedSince = null;
+    criteriaEdited = false;
     loadedSearch.textContent = "";
     libraryFilter.value = "";
     libraryLoad.textContent = "Load saved items";
@@ -120,10 +130,12 @@ export function mountHistorySearch({
     inputError = null;
     query.value = saved.query;
     mode.value = "fts";
+    order.value = "relevance";
     pane.value = saved.paneId ?? "";
     since.value = dateValue;
     until.value = "";
     limit.value = saved.limit;
+    criteriaEdited = false;
     // datetime-local cannot distinguish the two occurrences of a time when
     // daylight saving ends. Keep the exact stored instant until this field is
     // edited, including its millisecond precision.
@@ -203,6 +215,15 @@ export function mountHistorySearch({
     savedStatus.textContent = state.savedSearches.error ?? `${shownSearches} of ${state.savedSearches.items.length} saved searches shown.`;
     bookmarkStatus.textContent = state.bookmarks.error ?? `${shownBookmarks} of ${state.bookmarks.items.length} bookmarks shown.`;
   }
+  function renderPageControls(state) {
+    pageControls.hidden = state.criteria?.order !== "newest";
+    previousPage.disabled = state.status !== "ready" || criteriaEdited || !state.paging?.canPrevious;
+    nextPage.disabled = state.status !== "ready" || criteriaEdited || !state.paging?.nextCursor;
+    pageStatus.textContent = criteriaEdited && state.criteria?.order === "newest"
+      ? "Search again to apply the changed form before paging."
+      : state.paging ? `Page ${state.paging.pageNumber} · newest captures first${state.paging.previousOmitted
+        ? " · earlier navigation was released; Search starts a new history" : ""}` : "";
+  }
   function render() {
     if (!opened) return;
     const renderedVersion = ++viewVersion;
@@ -210,13 +231,23 @@ export function mountHistorySearch({
     results.replaceChildren();
     form.setAttribute("aria-busy", String(state.status === "loading"));
     cancel.disabled = state.status !== "loading";
+    renderPageControls(state);
+    results.setAttribute("aria-label", state.criteria?.order === "newest"
+      ? "Captured-history matches, newest first" : "Ranked captured-history matches");
     if (state.status !== "ready") {
       status.textContent = inputError ?? state.error ?? (state.status === "loading" ? "Searching retained capture…"
         : state.status === "cancelled" ? "Search cancelled." : "Search all retained panes, or narrow by pane and capture time.");
       return;
     }
-    const cap = state.hits.length >= state.criteria.limit ? " Requested result limit reached; narrow the query or raise the limit." : "";
-    status.textContent = `${state.hits.length} ranked matches returned.${cap} This is not a total-match count; the server may apply a lower limit.`;
+    if (state.paging !== null) {
+      status.textContent = (state.error ? `${state.error} ` : "")
+        + `${state.hits.length} matches on this page (up to ${state.paging.limit}). `
+        + (state.paging.nextCursor === null ? "No further retained matches in this search. " : "Next page shows older matches. ")
+        + "New captures are excluded until you search again; retention may remove older matches.";
+    } else {
+      const cap = state.hits.length >= state.criteria.limit ? " Requested result limit reached; narrow the query or raise the limit." : "";
+      status.textContent = `${state.hits.length} ranked matches returned.${cap} This is not a total-match count; the server may apply a lower limit.`;
+    }
     for (const [index, hit] of state.hits.entries()) {
       const item = doc.createElement("li");
       const heading = doc.createElement("p");
@@ -267,19 +298,34 @@ export function mountHistorySearch({
     try {
       input = { query: query.value, mode: mode.value, paneId: pane.value.trim(),
         sinceMs: savedSince?.value === since.value ? savedSince.millis : localTime(since.value),
-        untilMs: localTime(until.value), limit: Number(limit.value) };
+        untilMs: localTime(until.value), limit: Number(limit.value), order: order.value };
     } catch (error) {
-      search.cancel();
+      search.clear();
       inputError = error.message;
       render();
       return;
     }
     inputError = null;
+    criteriaEdited = false;
     const pending = search.search(input);
     render();
     void pending.then(render);
   });
   cancel.addEventListener("click", () => { search.cancel(); render(); });
+  function changePage(direction) {
+    if (!opened || criteriaEdited || (direction === "previous" ? previousPage.disabled : nextPage.disabled)) return;
+    const state = search.snapshot();
+    const pending = direction === "previous" ? search.previousPage(state.version) : search.nextPage(state.version);
+    render();
+    void pending.then(render);
+  }
+  previousPage.addEventListener("click", () => changePage("previous"));
+  nextPage.addEventListener("click", () => changePage("next"));
+  for (const field of [query, mode, pane, since, until, limit, order]) {
+    const changed = () => { criteriaEdited = true; if (opened) renderPageControls(search.snapshot()); };
+    field.addEventListener("input", changed);
+    field.addEventListener("change", changed);
+  }
   libraryLoad.addEventListener("click", () => {
     if (!opened) return;
     const pending = library.load();

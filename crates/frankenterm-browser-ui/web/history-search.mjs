@@ -5,6 +5,7 @@ const I64_MAX = 9_223_372_036_854_775_807n;
 const MAX_BODY_CHARS = 8 * 1024 * 1024;
 const MAX_SNIPPET_CHARS = 16 * 1024;
 const MAX_SAVED_ITEMS = 500;
+const MAX_PAGE_CURSORS = 128;
 
 function decimal(value, maximum = I64_MAX) {
   if (typeof value !== "string" || !/^[0-9]{1,20}$/.test(value)) return null;
@@ -15,16 +16,27 @@ function decimal(value, maximum = I64_MAX) {
 function captureCursorFor(value, paneId, segmentId) {
   if (typeof value !== "string" || value.length > 128) return null;
   const match = /^delta-v2:([0-9a-f]{32}):pane:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,18})$/.exec(value);
-  if (!match || match[2] !== paneId || decimal(match[2], U64_MAX) === null
+  if (!match || match[0] !== value || match[2] !== paneId || decimal(match[2], U64_MAX) === null
       || decimal(match[3]) === null || BigInt(match[3]) + 1n !== BigInt(segmentId)) return null;
   return value;
 }
 
-function criteriaFor({ query, mode = "phrase", paneId = "", sinceMs = "", untilMs = "", limit = 50 } = {}) {
+function ftsQuery(query, mode) {
+  // FTS5 quoted phrases double embedded quotes. Validate this exact transmitted
+  // text, since a UI-sized phrase can otherwise exceed the server's query cap.
+  return mode === "phrase" ? `"${query.replaceAll('"', '""')}"` : query;
+}
+
+function criteriaFor({ query, mode = "phrase", paneId = "", sinceMs = "", untilMs = "", limit = 50, order = "relevance" } = {}) {
   if (typeof query !== "string" || !query.trim() || query.length > 2048 || query.includes("\0")) {
     throw new Error("Enter a query of 1–2048 characters.");
   }
   if (!["phrase", "fts"].includes(mode)) throw new Error("Choose phrase or FTS query mode.");
+  const transmitted = ftsQuery(query.trim(), mode);
+  if ([...transmitted].length > 2048 || new TextEncoder().encode(transmitted).byteLength > 8192) {
+    throw new Error("The encoded search exceeds 2048 characters or 8192 bytes. Shorten the query; phrase mode adds quotes and doubles embedded quotes.");
+  }
+  if (!["relevance", "newest"].includes(order)) throw new Error("Choose relevance or newest-first ordering.");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("Result limit must be 1–200.");
   const optional = (value, maximum, message) => {
     if (value === "") return null;
@@ -32,20 +44,22 @@ function criteriaFor({ query, mode = "phrase", paneId = "", sinceMs = "", untilM
     if (parsed === null) throw new Error(message);
     return parsed;
   };
-  const pane = optional(paneId, U64_MAX, "Pane ID must be an unsigned 64-bit integer.");
+  const pane = optional(paneId, I64_MAX, "Pane ID must be between 0 and 9223372036854775807 for captured-history search.");
   const since = optional(sinceMs, I64_MAX, "Invalid start time.");
   const until = optional(untilMs, I64_MAX, "Invalid end time.");
   if (since !== null && until !== null && BigInt(since) > BigInt(until)) {
     throw new Error("Start time must not follow end time.");
   }
-  return Object.freeze({ query: query.trim(), mode, paneId: pane, sinceMs: since, untilMs: until, limit });
+  return Object.freeze({ query: query.trim(), mode, paneId: pane, sinceMs: since, untilMs: until, limit, order });
 }
 
-function searchPath(criteria) {
+function searchPath(criteria, cursor = null) {
   // FTS5 quoted phrases escape embedded quotes by doubling them. This is a
   // tokenized phrase search, NOT an exact byte substring search. Raw FTS is opt-in.
-  const q = criteria.mode === "phrase" ? `"${criteria.query.replaceAll('"', '""')}"` : criteria.query;
+  const q = ftsQuery(criteria.query, criteria.mode);
   const params = new URLSearchParams({ q, limit: String(criteria.limit) });
+  if (criteria.order === "newest") params.set("order", "newest");
+  if (cursor !== null) params.set("cursor", cursor);
   for (const [key, value] of [["pane_id", criteria.paneId], ["since", criteria.sinceMs], ["until", criteria.untilMs]]) {
     if (value !== null) params.set(key, value);
   }
@@ -64,14 +78,33 @@ function decodedBody(body) {
   return { value, exact };
 }
 
-function decodeResults(body, criteria) {
+function pageCursor(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[^\x21-\x7e]/.test(value);
+}
+
+function decodeResults(body, criteria, requestedCursor = null) {
   const { value, exact } = decodedBody(body);
   if (value?.ok !== true || !Array.isArray(value.data?.results)
       || value.data.results.length > criteria.limit || value.data.total !== value.data.results.length) {
     throw new Error("invalid response");
   }
+  let paging = null;
+  if (criteria.order === "newest") {
+    const page = value.data;
+    if (page.order !== "newest" || !Number.isSafeInteger(page.limit) || page.limit < 1
+        || page.limit > criteria.limit || page.results.length > page.limit
+        || !pageCursor(page.page_cursor)
+        || (requestedCursor !== null && page.page_cursor !== requestedCursor)
+        || (page.next_cursor !== null && (!pageCursor(page.next_cursor)
+          || page.next_cursor === page.page_cursor || page.results.length !== page.limit))) {
+      throw new Error("invalid search page");
+    }
+    paging = { cursor: page.page_cursor, nextCursor: page.next_cursor, limit: page.limit };
+  }
   const seen = new Set();
-  return Object.freeze(value.data.results.map((row, index) => {
+  let previous = null;
+  let captureEpoch = null;
+  const hits = Object.freeze(value.data.results.map((row, index) => {
     const raw = exact.data.results[index];
     const integer = (key, max = I64_MAX) => typeof row?.[key] === "number" ? decimal(raw?.[key], max) : null;
     const segmentId = integer("segment_id");
@@ -90,9 +123,20 @@ function decodeResults(body, criteria) {
       throw new Error("invalid hit");
     }
     seen.add(segmentId);
+    if (paging !== null) {
+      const epoch = captureCursor.split(":")[1];
+      if ((captureEpoch !== null && captureEpoch !== epoch)
+          || (previous !== null && (BigInt(capturedAt) > BigInt(previous.capturedAt)
+            || (capturedAt === previous.capturedAt && BigInt(segmentId) >= BigInt(previous.segmentId))))) {
+        throw new Error("invalid search page order");
+      }
+      captureEpoch = epoch;
+      previous = { capturedAt, segmentId };
+    }
     return Object.freeze({ segmentId, paneId, capturedAt, contentLength, captureCursor,
       score: row.score, snippet: row.snippet ?? "" });
   }));
+  return { hits, paging };
 }
 
 function savedCollection(body, key) {
@@ -136,6 +180,8 @@ function decodeSavedSearches(body) {
     const sinceMs = sinceMode === "fixed" ? fixed : lastRun;
     const unavailable = !["fixed", "last_run"].includes(sinceMode)
       ? "This saved search uses a time mode the viewer does not support. Review it with ft."
+      : paneId !== null && BigInt(paneId) > I64_MAX
+        ? "This saved pane ID exceeds the captured-history limit of 9223372036854775807. Review the saved search with ft."
       : BigInt(limit) > 200n
         ? `The saved result limit is ${limit}; this viewer supports at most 200. Review the saved search with ft.` : null;
     return Object.freeze({ id, name, query, paneId, limit, sinceMode, sinceMs, enabled: row.enabled, unavailable });
@@ -230,63 +276,132 @@ export function createHistorySearch({ readBody, setTimer = globalThis.setTimeout
   let flight = null;
   let version = 0;
   let dirty = true;
-  let state = Object.freeze({ status: "idle", version, criteria: null, hits: Object.freeze([]), error: null });
+  let pageTrail = [];
+  let pageIndex = 0;
+  let pageOffset = 0;
+  let state = Object.freeze({ status: "idle", version, criteria: null, hits: Object.freeze([]), paging: null, error: null });
   const publish = (next) => { state = Object.freeze({ ...next, version }); dirty = true; };
+  function clearPages() {
+    pageTrail = [];
+    pageIndex = pageOffset = 0;
+  }
   function retire() {
     version += 1;
     const old = flight;
     flight = null;
     if (old) { clearTimer(old.timer); old.controller.abort(); }
   }
+  async function requestPage(criteria, cursor = null, previous = null, direction = null) {
+    const batch = { controller: new AbortController(), timer: null, previous };
+    flight = batch;
+    publish({ status: "loading", criteria, hits: Object.freeze([]), paging: previous?.paging ?? null, error: null });
+    let onAbort;
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(new Error("search deadline"));
+      batch.controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    batch.timer = setTimer(() => batch.controller.abort(), timeoutMs);
+    try {
+      const body = await Promise.race([
+        Promise.resolve().then(() => {
+          if (batch.controller.signal.aborted) throw new Error("search cancelled");
+          return readBody(searchPath(criteria, cursor), batch.controller.signal);
+        }), cancelled,
+      ]);
+      if (flight !== batch) return false;
+      if (batch.controller.signal.aborted) throw new Error("search deadline");
+      const decoded = decodeResults(body, criteria, cursor);
+      let paging = null;
+      if (decoded.paging !== null) {
+        const page = decoded.paging;
+        let trail = previous === null ? [page.cursor] : pageTrail.slice();
+        let index = previous === null ? 0 : pageIndex;
+        let offset = previous === null ? 0 : pageOffset;
+        if (previous !== null) {
+          if (page.limit !== previous.paging.limit) throw new Error("page limit changed");
+          const first = decoded.hits[0];
+          const last = previous.hits.at(-1);
+          if (first && last && (first.captureCursor.split(":")[1] !== last.captureCursor.split(":")[1]
+              || (direction === "next" && (BigInt(first.capturedAt) > BigInt(last.capturedAt)
+                || (first.capturedAt === last.capturedAt && BigInt(first.segmentId) >= BigInt(last.segmentId)))))) {
+            throw new Error("page history changed");
+          }
+          if (direction === "next") {
+            trail = trail.slice(0, index + 1);
+            trail.push(page.cursor);
+            index += 1;
+            if (trail.length > MAX_PAGE_CURSORS) { trail.shift(); index -= 1; offset += 1; }
+          } else index -= 1;
+        }
+        if (page.nextCursor !== null && trail.slice(0, index + 1).includes(page.nextCursor)) {
+          throw new Error("search cursor cycle");
+        }
+        // Store only bounded page-start cursors, never an accumulating set of
+        // captured text. A previous page is re-read against its original
+        // frozen high-water mark; retention may still remove its old rows.
+        pageTrail = trail;
+        pageIndex = index;
+        pageOffset = offset;
+        paging = Object.freeze({ ...page, pageNumber: offset + index + 1,
+          canPrevious: index > 0, previousOmitted: offset > 0 });
+      }
+      publish({ status: "ready", criteria, hits: decoded.hits, paging, error: null });
+      return true;
+    } catch (_) {
+      if (flight !== batch) return false;
+      if (previous !== null) {
+        publish({ ...previous, error: batch.controller.signal.aborted
+          ? "Page request timed out. The current page is kept; retry or narrow the search."
+          : "The requested page could not be verified. The current page is kept; retry or choose Search again if history or server settings changed." });
+      } else {
+        publish({ status: "error", criteria, hits: Object.freeze([]), paging: null, error: batch.controller.signal.aborted
+          ? "Search timed out. Narrow the query or time range and try again."
+          : "Search failed or returned an invalid response. Check the query and server availability." });
+      }
+      return false;
+    } finally {
+      clearTimer(batch.timer);
+      batch.controller.signal.removeEventListener("abort", onAbort);
+      if (flight === batch) flight = null;
+    }
+  }
+  function navigate(direction, expectedVersion) {
+    if (state.status !== "ready" || state.version !== expectedVersion || state.paging === null
+        || (direction === "next" ? state.paging.nextCursor === null : !state.paging.canPrevious)) {
+      return Promise.resolve(false);
+    }
+    const previous = state;
+    const cursor = direction === "next" ? state.paging.nextCursor : pageTrail[pageIndex - 1];
+    retire();
+    return requestPage(previous.criteria, cursor, previous, direction);
+  }
   return {
     async search(input) {
       retire();
+      clearPages();
       let criteria;
       try { criteria = criteriaFor(input); }
       catch (error) {
-        publish({ status: "error", criteria: null, hits: Object.freeze([]), error: error.message });
+        publish({ status: "error", criteria: null, hits: Object.freeze([]), paging: null, error: error.message });
         return false;
       }
-      const batch = { controller: new AbortController(), timer: null };
-      flight = batch;
-      publish({ status: "loading", criteria, hits: Object.freeze([]), error: null });
-      let onAbort;
-      const cancelled = new Promise((_, reject) => {
-        onAbort = () => reject(new Error("search deadline"));
-        batch.controller.signal.addEventListener("abort", onAbort, { once: true });
-      });
-      batch.timer = setTimer(() => batch.controller.abort(), timeoutMs);
-      try {
-        const body = await Promise.race([
-          Promise.resolve().then(() => {
-            if (batch.controller.signal.aborted) throw new Error("search cancelled");
-            return readBody(searchPath(criteria), batch.controller.signal);
-          }), cancelled,
-        ]);
-        if (flight !== batch) return false;
-        if (batch.controller.signal.aborted) throw new Error("search deadline");
-        const hits = decodeResults(body, criteria);
-        publish({ status: "ready", criteria, hits, error: null });
-        return true;
-      } catch (_) {
-        if (flight !== batch) return false;
-        publish({ status: "error", criteria, hits: Object.freeze([]), error: batch.controller.signal.aborted
-          ? "Search timed out. Narrow the query or time range and try again."
-          : "Search failed or returned an invalid response. Check the query and server availability." });
-        return false;
-      } finally {
-        clearTimer(batch.timer);
-        batch.controller.signal.removeEventListener("abort", onAbort);
-        if (flight === batch) flight = null;
-      }
+      return requestPage(criteria);
     },
+    nextPage(expectedVersion = state.version) { return navigate("next", expectedVersion); },
+    previousPage(expectedVersion = state.version) { return navigate("previous", expectedVersion); },
     cancel() {
+      const previous = flight?.previous;
       retire();
-      publish({ status: "cancelled", criteria: null, hits: Object.freeze([]), error: null });
+      if (previous) publish({ ...previous, error: "Page request cancelled. The current page is kept." });
+      else {
+        clearPages();
+        publish({ status: "cancelled", criteria: null, hits: Object.freeze([]), paging: null, error: null });
+      }
     },
     clear() {
       retire();
-      publish({ status: "idle", criteria: null, hits: Object.freeze([]), error: null });
+      clearPages();
+      publish({ status: "idle", criteria: null, hits: Object.freeze([]), paging: null, error: null });
     },
     snapshot() { return state; },
     takeUpdate() { if (!dirty) return null; dirty = false; return state; },

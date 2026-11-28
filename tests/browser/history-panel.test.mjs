@@ -11,6 +11,10 @@ const flush = async () => { for (let n = 0; n < 20; n++) await Promise.resolve()
 const hit = (id = 3, pane = 7, snippet = "captured needle") => ({ segment_id: id, pane_id: pane,
   score: -0.5, captured_at: 1000, content_len: 24, snippet, capture_cursor: captureCursor(id, pane) });
 const envelope = (rows = [hit()]) => JSON.stringify({ ok: true, data: { results: rows, total: rows.length } });
+const pageEnvelope = (rows, cursor, nextCursor = null, limit = 2) => JSON.stringify({
+  ok: true, data: { results: rows, total: rows.length, order: "newest", limit,
+    page_cursor: cursor, next_cursor: nextCursor },
+});
 class Node {
   constructor(tag = "div") { this.tag = tag; this.listeners = new Map(); this.children = []; this.attrs = {}; this.value = ""; this.textContent = ""; this.open = false; this.disabled = false; }
   addEventListener(type, callback) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(callback); }
@@ -34,6 +38,7 @@ function fixture() {
     readBody(path, signal) { let resolve; const promise = new Promise((r) => { resolve = r; }); calls.push({ path, signal, resolve }); return promise; } });
   const get = (id) => nodes.get(id);
   get("history-mode").value = "phrase";
+  get("history-order").value = "relevance";
   get("history-limit").value = "50";
   const submit = async (query = "needle") => {
     get("history-query").value = query;
@@ -307,6 +312,110 @@ test("queued navigation-close events cannot clear reopened results or a replacem
   f.panel.close();
 });
 
+test("newest search exposes bounded chronological paging and preserves its exact page on capture return", async () => {
+  const f = fixture();
+  f.get("history-order").value = "newest";
+  await f.submit();
+  assert.equal(new URL(f.calls[0].path, "https://example.test").searchParams.get("order"), "newest");
+  f.calls[0].resolve(pageEnvelope([hit(9), hit(8)], "first", "older")); await flush();
+  assert.equal(f.get("history-pages").hidden, false);
+  assert.equal(f.get("history-page-previous").disabled, true);
+  assert.equal(f.get("history-page-next").disabled, false);
+  assert.match(f.get("history-page-status").textContent, /Page 1/);
+  assert.match(f.get("history-status").textContent, /up to 2/);
+  assert.match(f.get("history-status").textContent, /New captures are excluded/);
+  assert.equal(f.get("history-results").attrs["aria-label"], "Captured-history matches, newest first");
+  const firstAction = f.get("history-results").children[0].children[2];
+
+  f.get("history-page-next").emit("click"); await flush();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.get("history-page-next").disabled, true);
+  assert.equal(f.get("history-page-previous").disabled, true);
+  firstAction.emit("click"); assert.deepEqual(f.captures, []);
+  f.calls[1].resolve(pageEnvelope([hit(7)], "older")); await flush();
+  assert.match(f.get("history-page-status").textContent, /Page 2/);
+  assert.equal(f.get("history-page-previous").disabled, false);
+  assert.equal(f.get("history-page-next").disabled, true);
+  assert.match(f.get("history-status").textContent, /No further retained matches/);
+  firstAction.emit("click"); assert.deepEqual(f.captures, []);
+  f.get("history-results").children[0].children[2].emit("click");
+  assert.equal(f.captures[0].segmentId, "7");
+  assert.equal(f.get("history-pages").hidden, true);
+  f.panel.open();
+  assert.match(f.get("history-page-status").textContent, /Page 2/);
+  assert.equal(f.calls.length, 2, "returning keeps the accepted current page without refetching");
+  f.get("history-page-previous").emit("click"); await flush();
+  assert.equal(new URL(f.calls[2].path, "https://example.test").searchParams.get("cursor"), "first");
+  f.calls[2].resolve(pageEnvelope([hit(9), hit(8)], "first", "older")); await flush();
+  assert.match(f.get("history-page-status").textContent, /Page 1/);
+  assert.equal(f.get("history-results").children.length, 2);
+  f.panel.close();
+});
+
+test("editing any search criterion requires applying it before continuing the old page", async () => {
+  for (const [id, value, event] of [
+    ["history-query", "different", "input"], ["history-pane", "8", "input"],
+    ["history-mode", "fts", "change"], ["history-order", "relevance", "change"],
+    ["history-since", "2026-01-01T12:00", "input"], ["history-until", "2026-02-01T12:00", "input"],
+    ["history-limit", "20", "input"],
+  ]) {
+    const f = fixture(); f.get("history-order").value = "newest";
+    await f.submit(); f.calls[0].resolve(pageEnvelope([hit(9), hit(8)], "first", "older")); await flush();
+    f.get(id).value = value; f.get(id).emit(event);
+    assert.equal(f.get("history-page-next").disabled, true, id);
+    assert.match(f.get("history-page-status").textContent, /changed form/);
+    f.get("history-page-next").emit("click"); await flush();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.get("history-results").children.length, 2, "edits do not retarget the displayed results");
+    f.panel.close();
+  }
+});
+
+test("failed and cancelled page loads keep usable results with a retryable continuation", async () => {
+  const f = fixture(); f.get("history-order").value = "newest";
+  await f.submit(); f.calls[0].resolve(pageEnvelope([hit(9), hit(8)], "first", "older")); await flush();
+  f.get("history-page-next").emit("click"); await flush();
+  f.calls[1].resolve("private backend diagnostics"); await flush();
+  assert.match(f.get("history-status").textContent, /current page is kept/);
+  assert.doesNotMatch(f.get("history-status").textContent, /private/);
+  assert.equal(f.get("history-results").children.length, 2);
+  assert.equal(f.get("history-page-next").disabled, false);
+  f.get("history-page-next").emit("click"); await flush();
+  assert.equal(new URL(f.calls[2].path, "https://example.test").searchParams.get("cursor"), "older");
+  f.get("history-cancel").emit("click"); await flush();
+  assert.equal(f.calls[2].signal.aborted, true);
+  assert.match(f.get("history-status").textContent, /cancelled/);
+  assert.match(f.get("history-page-status").textContent, /Page 1/);
+  assert.equal(f.get("history-page-next").disabled, false);
+  f.calls[2].resolve(pageEnvelope([hit(7)], "older")); await flush();
+  assert.match(f.get("history-results").children[0].children[0].textContent, /segment 9/);
+  f.panel.close();
+});
+
+test("new searches and session suspension discard all old page history and late actions", async () => {
+  const f = fixture(); f.get("history-order").value = "newest";
+  await f.submit(); f.calls[0].resolve(pageEnvelope([hit(9), hit(8)], "first", "older")); await flush();
+  f.get("history-page-next").emit("click"); await flush();
+  await f.submit("different");
+  assert.equal(f.calls[1].signal.aborted, true);
+  assert.equal(new URL(f.calls[2].path, "https://example.test").searchParams.has("cursor"), false);
+  f.calls[1].resolve(pageEnvelope([hit(7)], "older"));
+  f.calls[2].resolve(pageEnvelope([hit(6), hit(5)], "new-first", "new-older")); await flush();
+  assert.match(f.get("history-page-status").textContent, /Page 1/);
+  const action = f.get("history-results").children[0].children[2];
+  f.get("history-page-next").emit("click"); await flush();
+  f.panel.suspend();
+  assert.equal(f.calls[3].signal.aborted, true);
+  f.calls[3].resolve(pageEnvelope([hit(4)], "new-older")); await flush();
+  f.panel.open();
+  assert.equal(f.get("history-pages").hidden, true);
+  assert.equal(f.get("history-page-next").disabled, true);
+  assert.equal(f.get("history-page-previous").disabled, true);
+  assert.equal(f.get("history-results").children.length, 0);
+  action.emit("click"); assert.deepEqual(f.captures, []);
+  f.panel.close();
+});
+
 const saved = (overrides = {}) => ({ id: "saved-errors", name: "Build failures", query: "error OR panic",
   pane_id: 7, limit: 37, since_mode: "fixed", since_ms: 1001, enabled: true, ...overrides });
 const bookmark = (overrides = {}) => ({ pane_id: 7, alias: "build", tags: ["prod"], description: "Build host", ...overrides });
@@ -324,13 +433,13 @@ test("configured saved search fills raw FTS, exact pane, precise start and non-p
   const f = fixture();
   const start = Date.parse("2026-11-01T06:30:00.123Z");
   const wire = collection("saved_searches", [saved({ since_ms: start })])
-    .replace('"pane_id":7', '"pane_id":18446744073709551615');
+    .replace('"pane_id":7', '"pane_id":9223372036854775807');
   await loadItems(f, wire);
   f.get("history-until").value = "2026-01-01T01:00";
   f.get("history-saved-list").children[0].children[2].emit("click");
   assert.equal(f.get("history-query").value, "error OR panic");
   assert.equal(f.get("history-mode").value, "fts");
-  assert.equal(f.get("history-pane").value, "18446744073709551615");
+  assert.equal(f.get("history-pane").value, "9223372036854775807");
   assert.equal(f.get("history-limit").value, "37");
   assert.equal(f.get("history-until").value, "", "a previous query's end boundary must not narrow the saved search");
   assert.match(f.get("history-loaded-search").textContent, /fixed start: 2026-11-01T06:30:00.123Z/);
@@ -338,10 +447,24 @@ test("configured saved search fills raw FTS, exact pane, precise start and non-p
   f.get("history-search-form").emit("submit"); await flush();
   const params = new URL(f.calls[2].path, "https://example.test/").searchParams;
   assert.equal(params.get("q"), "error OR panic");
-  assert.equal(params.get("pane_id"), "18446744073709551615");
+  assert.equal(params.get("pane_id"), "9223372036854775807");
   assert.equal(params.get("since"), String(start));
   assert.equal(params.get("until"), null);
   assert.equal(params.get("limit"), "37");
+  f.panel.close();
+});
+
+test("saved searches above the storage pane limit remain visible without a runnable action", async () => {
+  const f = fixture();
+  await loadItems(f, collection("saved_searches", [saved()])
+    .replace('"pane_id":7', '"pane_id":9223372036854775808'));
+  const item = f.get("history-saved-list").children[0];
+  assert.match(item.children[0].textContent, /Pane 9223372036854775808/);
+  assert.equal(item.children[2].disabled, true);
+  assert.match(item.children[3].textContent, /captured-history limit/);
+  item.children[2].emit("click");
+  assert.equal(f.get("history-query").value, "");
+  assert.equal(f.calls.length, 2, "the saved item cannot issue an invalid search");
   f.panel.close();
 });
 

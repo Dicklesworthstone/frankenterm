@@ -160,6 +160,222 @@ pub(super) fn parse_limit(qs: &QueryString<'_>, limits: WebRuntimeLimits) -> usi
         .min(limits.max_list_limit)
 }
 
+/// Relevance is a finite search; chronological searches may be continued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchOrder {
+    Relevance,
+    Newest,
+}
+
+/// Validated search scope. Raw query and cursor text are deliberately not Debug.
+pub(super) struct SearchRequestQuery {
+    pub(super) query: String,
+    pub(super) pane_id: Option<u64>,
+    pub(super) since: Option<i64>,
+    pub(super) until: Option<i64>,
+    pub(super) limit: usize,
+    pub(super) order: SearchOrder,
+    pub(super) cursor: Option<String>,
+}
+
+fn invalid_search_parameter(code: &'static str, message: &'static str) -> Response {
+    json_err(StatusCode::BAD_REQUEST, code, message)
+}
+
+/// Decode one bounded form value without the framework's lossy UTF-8 fallback.
+/// A malformed escape or byte sequence must not change a search or its scope.
+fn decode_search_parameter(raw: &str, max_bytes: usize) -> Result<String, Response> {
+    let invalid = || {
+        invalid_search_parameter(
+            "invalid_search_parameters",
+            "Search parameters must use valid bounded UTF-8 form encoding",
+        )
+    };
+    if raw.len() > max_bytes.saturating_mul(3) {
+        return Err(invalid());
+    }
+    let mut decoded = Vec::with_capacity(raw.len().min(max_bytes));
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = match byte {
+            b'+' => b' ',
+            b'%' => {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
+                };
+                let high = bytes.next().and_then(digit).ok_or_else(invalid)?;
+                let low = bytes.next().and_then(digit).ok_or_else(invalid)?;
+                (high << 4) | low
+            }
+            byte => byte,
+        };
+        if byte == 0 || decoded.len() == max_bytes {
+            return Err(invalid());
+        }
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).map_err(|_| invalid())
+}
+
+fn search_decimal(raw: &str, code: &'static str) -> Result<i64, Response> {
+    if raw.is_empty() || raw.len() > 19 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_search_parameter(
+            code,
+            "Search IDs and times must be nonnegative signed 64-bit decimal integers",
+        ));
+    }
+    raw.parse().map_err(|_| {
+        invalid_search_parameter(
+            code,
+            "Search IDs and times must be nonnegative signed 64-bit decimal integers",
+        )
+    })
+}
+
+/// Parse one unambiguous search request before storage or cursor validation.
+///
+/// Unlike permissive list helpers, a malformed filter cannot become an absent
+/// filter. Decode parameter names as well as values so escaped aliases cannot
+/// conceal duplicate scopes. Reject truncation at the framework's 256-pair cap.
+pub(super) fn parse_search_request(
+    qs: &QueryString<'_>,
+    limits: WebRuntimeLimits,
+) -> Result<SearchRequestQuery, Response> {
+    if qs
+        .raw()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .take(257)
+        .count()
+        > 256
+    {
+        return Err(invalid_search_parameter(
+            "too_many_query_parameters",
+            "At most 256 query parameters are supported",
+        ));
+    }
+
+    let mut values: [Option<String>; 7] = std::array::from_fn(|_| None);
+    for (raw_key, raw_value) in qs.pairs() {
+        // The longest recognized key has seven ASCII bytes. Unknown keys do
+        // not affect this contract, but cannot conceal a recognized alias.
+        if raw_key.len() > 21 {
+            continue;
+        }
+        let key = decode_search_parameter(raw_key, 21)?;
+        let (index, max_bytes) = match key.as_str() {
+            "q" => (0, 8192),
+            "pane_id" => (1, 19),
+            "since" => (2, 19),
+            "until" => (3, 19),
+            "limit" => (4, 20),
+            "order" => (5, 9),
+            "cursor" => (6, 1024),
+            _ => continue,
+        };
+        if values[index].is_some() {
+            return Err(invalid_search_parameter(
+                "duplicate_search_parameter",
+                "Each search parameter must occur at most once",
+            ));
+        }
+        values[index] = Some(decode_search_parameter(raw_value, max_bytes)?);
+    }
+    let [query, pane_id, since, until, limit, order, cursor] = values;
+    let query = query.ok_or_else(|| {
+        invalid_search_parameter("missing_query", "Query parameter 'q' is required")
+    })?;
+    if query.trim().is_empty() {
+        return Err(invalid_search_parameter(
+            "missing_query",
+            "Query parameter 'q' is required",
+        ));
+    }
+    if query.chars().count() > 2048 {
+        return Err(invalid_search_parameter(
+            "invalid_search_query",
+            "The search query must contain 1 to 2048 characters",
+        ));
+    }
+
+    let pane_id = pane_id
+        .as_deref()
+        .map(|value| search_decimal(value, "invalid_pane_id"))
+        .transpose()?
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| {
+            invalid_search_parameter("invalid_pane_id", "The pane ID is outside the storage range")
+        })?;
+    let since = since
+        .as_deref()
+        .map(|value| search_decimal(value, "invalid_search_time"))
+        .transpose()?;
+    let until = until
+        .as_deref()
+        .map(|value| search_decimal(value, "invalid_search_time"))
+        .transpose()?;
+    if matches!((since, until), (Some(start), Some(end)) if start > end) {
+        return Err(invalid_search_parameter(
+            "invalid_search_time",
+            "Search start time must not follow end time",
+        ));
+    }
+
+    let invalid_limit = || {
+        invalid_search_parameter(
+            "invalid_search_limit",
+            "The search result limit must be a positive decimal integer",
+        )
+    };
+    let requested_limit = match limit {
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid_limit());
+            }
+            value.parse::<usize>().map_err(|_| invalid_limit())?
+        }
+        None => limits.default_list_limit,
+    };
+    let limit = requested_limit
+        .min(limits.max_list_limit)
+        .min(crate::storage::CAPTURE_SEARCH_MAX_RESULTS);
+    if limit == 0 {
+        return Err(invalid_limit());
+    }
+    let order = match order.as_deref() {
+        None | Some("relevance") => SearchOrder::Relevance,
+        Some("newest") => SearchOrder::Newest,
+        _ => {
+            return Err(invalid_search_parameter(
+                "invalid_search_order",
+                "Search order must be relevance or newest",
+            ));
+        }
+    };
+    if cursor
+        .as_ref()
+        .is_some_and(|value| value.trim().is_empty() || order != SearchOrder::Newest)
+    {
+        return Err(invalid_search_parameter(
+            "invalid_search_cursor",
+            "A nonempty continuation cursor requires newest search order",
+        ));
+    }
+    Ok(SearchRequestQuery {
+        query,
+        pane_id,
+        since,
+        until,
+        limit,
+        order,
+        cursor,
+    })
+}
+
 /// Parse a `u64` query parameter by key.
 ///
 /// Test-only since 6aa3f7d3a retired the SSE `since_id` fallback, its last
@@ -468,13 +684,195 @@ fn redact_json_value_with_depth(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_bool, parse_i64, parse_limit, parse_pane_filter, parse_u64, redact_json_value,
+        SearchOrder, parse_bool, parse_i64, parse_limit, parse_pane_filter, parse_search_request,
+        parse_u64, redact_json_value,
     };
     use crate::policy::Redactor;
     use crate::web_framework::QueryString;
 
     fn default_limits() -> crate::web::WebRuntimeLimits {
         crate::web::resolve_runtime_limits(None)
+    }
+
+    fn search_error(query: &str) -> serde_json::Value {
+        let response = parse_search_request(&QueryString::parse(query), default_limits())
+            .err()
+            .expect("invalid search must fail before querying storage");
+        assert_eq!(
+            response.status(),
+            crate::web_framework::StatusCode::BAD_REQUEST
+        );
+        match response.body_ref() {
+            crate::web_framework::FrameworkResponseBody::Bytes(bytes) => {
+                serde_json::from_slice(bytes).expect("finite JSON error")
+            }
+            _ => panic!("expected a buffered error response"),
+        }
+    }
+
+    #[test]
+    fn search_request_preserves_defaults_and_decodes_every_scoping_value() {
+        let defaults = parse_search_request(&QueryString::parse("q=needle"), default_limits())
+            .unwrap_or_else(|_| panic!("default finite search"));
+        assert_eq!(defaults.query, "needle");
+        assert_eq!(defaults.order, SearchOrder::Relevance);
+        assert_eq!(defaults.limit, default_limits().default_list_limit);
+        assert!(defaults.pane_id.is_none());
+        assert!(defaults.since.is_none());
+        assert!(defaults.until.is_none());
+        assert!(defaults.cursor.is_none());
+
+        let request = parse_search_request(
+            &QueryString::parse(
+                "%71=%22panic+on+%F0%9F%92%A5%22&pane%5Fid=%30%30%37&since=%31&until=%33&limit=%32&order=%6Eewest&cursor=a%3Ab",
+            ),
+            default_limits(),
+        )
+        .unwrap_or_else(|_| panic!("encoded scope"));
+        assert_eq!(request.query, "\"panic on 💥\"");
+        assert_eq!(request.pane_id, Some(7));
+        assert_eq!(request.since, Some(1));
+        assert_eq!(request.until, Some(3));
+        assert_eq!(request.limit, 2);
+        assert_eq!(request.order, SearchOrder::Newest);
+        assert_eq!(request.cursor.as_deref(), Some("a:b"));
+
+        let bounds = parse_search_request(
+            &QueryString::parse(
+                "q=needle&pane_id=9223372036854775807&since=0&until=9223372036854775807&unrelated=ignored",
+            ),
+            default_limits(),
+        )
+        .unwrap_or_else(|_| panic!("exact storage integer boundaries"));
+        assert_eq!(bounds.pane_id, Some(i64::MAX as u64));
+        assert_eq!(bounds.since, Some(0));
+        assert_eq!(bounds.until, Some(i64::MAX));
+    }
+
+    #[test]
+    fn search_request_never_broadens_malformed_scope_or_accepts_duplicate_aliases() {
+        for query in [
+            "q=needle&pane_id",
+            "q=needle&pane_id=9223372036854775808",
+            "q=needle&pane_id=18446744073709551615",
+            "q=needle&since=",
+            "q=needle&until=",
+            "q=needle&since=-1",
+            "q=needle&until=%2B1",
+            "q=needle&since=+1",
+            "q=needle&since=1%20",
+            "q=needle&since=1.5",
+            "q=needle&since=1e2",
+            "q=needle&since=0x10",
+            "q=needle&until=9223372036854775808",
+            "q=needle&since=2&until=1",
+            "q=needle&order=unknown",
+        ] {
+            let error = search_error(query);
+            assert_eq!(error["ok"], false);
+        }
+        for query in [
+            "q=needle&%71=needle",
+            "q=needle&q=other",
+            "q=needle&pane_id=7&pane%5Fid=7",
+            "q=needle&since=1&%73ince=1",
+            "q=needle&until=1&until=2",
+            "q=needle&limit=1&%6Cimit=2",
+            "q=needle&order=newest&%6Frder=newest",
+            "q=needle&order=newest&cursor=one&%63ursor=two",
+        ] {
+            assert_eq!(search_error(query)["error_code"], "duplicate_search_parameter");
+        }
+        for query in ["", "q=", "q=+++"] {
+            assert_eq!(search_error(query)["error_code"], "missing_query");
+        }
+        let equal = parse_search_request(
+            &QueryString::parse("q=needle&pane_id=0&since=0&until=0"),
+            default_limits(),
+        )
+        .unwrap_or_else(|_| panic!("zero pane and inclusive equal time bounds"));
+        assert_eq!(equal.pane_id, Some(0));
+        assert_eq!(equal.since, equal.until);
+    }
+
+    #[test]
+    fn search_request_bounds_decoding_and_rejects_invalid_utf8_without_echoing_secrets() {
+        for query in [
+            "q=private-secret%",
+            "q=private-secret%0",
+            "q=private-secret%GG",
+            "q=private-secret%FF",
+            "q=private-secret%C0%AF",
+            "q=private-secret%ED%A0%80",
+            "q=private-secret%00",
+        ] {
+            let error = search_error(query);
+            assert!(!error.to_string().contains("private-secret"));
+            assert_eq!(error["error_code"], "invalid_search_parameters");
+        }
+        let unicode = format!("q={}", "💥".repeat(2048));
+        assert!(parse_search_request(&QueryString::parse(&unicode), default_limits()).is_ok());
+        let replacement_character = parse_search_request(
+            &QueryString::parse("q=%EF%BF%BD"),
+            default_limits(),
+        )
+        .unwrap_or_else(|_| panic!("a real Unicode replacement character is valid query text"));
+        assert_eq!(replacement_character.query, "\u{fffd}");
+        assert_eq!(
+            search_error(&format!("q={}", "a".repeat(2049)))["error_code"],
+            "invalid_search_query"
+        );
+        assert_eq!(
+            search_error(&format!("q={}", "%61".repeat(8193)))["error_code"],
+            "invalid_search_parameters"
+        );
+    }
+
+    #[test]
+    fn search_request_enforces_positive_limits_and_clamps_the_effective_page_size() {
+        for value in ["", "0", "-1", "+1", "%2B1", "1.0", "1e2", "NaN", "18446744073709551616"] {
+            assert_eq!(
+                search_error(&format!("q=needle&limit={value}"))["error_code"],
+                "invalid_search_limit"
+            );
+        }
+        let mut limits = default_limits();
+        limits.max_list_limit = 7;
+        limits.default_list_limit = 3;
+        let request = parse_search_request(&QueryString::parse("q=needle&limit=99"), limits)
+            .unwrap_or_else(|_| panic!("clamp to operator ceiling"));
+        assert_eq!(request.limit, 7);
+        limits.max_list_limit = 2000;
+        limits.default_list_limit = 1500;
+        let request = parse_search_request(&QueryString::parse("q=needle"), limits)
+            .unwrap_or_else(|_| panic!("clamp default to storage ceiling"));
+        assert_eq!(request.limit, crate::storage::CAPTURE_SEARCH_MAX_RESULTS);
+        limits.max_list_limit = 0;
+        assert!(parse_search_request(&QueryString::parse("q=needle&limit=1"), limits).is_err());
+    }
+
+    #[test]
+    fn search_request_requires_bounded_chronological_cursors_and_no_truncated_queries() {
+        for query in [
+            "q=needle&cursor=opaque",
+            "q=needle&order=relevance&cursor=opaque",
+            "q=needle&order=newest&cursor=",
+            "q=needle&order=newest&cursor=+++",
+        ] {
+            assert_eq!(search_error(query)["error_code"], "invalid_search_cursor");
+        }
+        let at_limit = format!("q=needle&order=newest&cursor={}", "%61".repeat(1024));
+        assert!(parse_search_request(&QueryString::parse(&at_limit), default_limits()).is_ok());
+        let over_limit = format!("q=needle&order=newest&cursor={}", "a".repeat(1025));
+        assert_eq!(search_error(&over_limit)["error_code"], "invalid_search_parameters");
+        let at_limit = format!("{}q=needle", "x=1&".repeat(255));
+        assert!(parse_search_request(&QueryString::parse(&at_limit), default_limits()).is_ok());
+        for query in [
+            format!("{}q=needle", "x=1&".repeat(256)),
+            format!("q=needle&{}pane_id=7", "x=1&".repeat(255)),
+        ] {
+            assert_eq!(search_error(&query)["error_code"], "too_many_query_parameters");
+        }
     }
 
     // ── parse_limit ──────────────────────────────────────────────────
