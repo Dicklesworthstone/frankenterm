@@ -1129,6 +1129,18 @@ for that pane ID and follow incoming captures. **Load retained history** replays
 from the beginning. API clients can request a window of 1–128 segments with
 `/stream/deltas?pane_id=7&recent=32`. Reconnect with the cursor from the last
 received frame to continue at the same position.
+
+For a verified historical result, **Load earlier output** shows the output
+immediately before the selected segment, including text that did not match the
+search. The inspector and historical pins each show one page of up to 32
+segments and 64 KiB of redacted text. Further requests move backward within the
+same capture lifetime; missing boundaries stop navigation instead of switching
+to a reused pane ID. Known capture gaps and truncated segments remain visible.
+Reaching the earliest retained row does not establish that the original
+beginning survived. **Return to selected segment** reloads the anchor before
+forward following is available again. **Cancel context request** leaves the
+currently displayed text in place.
+
 Each pin retains at most 128 Ki UTF-16 code units and 1,024
 chunks, with visible gap and truncation notices. Pins stay in this browser tab's
 memory, suspend their streams when the page is hidden, and clear on sign-out.
@@ -1142,7 +1154,8 @@ until pins or tabs close. These are captured-text views; native terminal input
 and geometry remain outside this preview.
 
 ```bash
-RCH_CARGO_WRAPPER_BYPASS=1 scripts/build-browser-ui.sh /tmp/ft-ui    # needs the wasm32 target and wasm-bindgen 0.2.128
+# Run the build on an admitted RCH worker or configured DSR build host.
+scripts/build-browser-ui.sh /tmp/ft-ui    # needs the wasm32 target and wasm-bindgen 0.2.128
 ft web --ui-dir /tmp/ft-ui/site                                       # then open http://127.0.0.1:9999/ui/
 ```
 

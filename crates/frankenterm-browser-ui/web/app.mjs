@@ -1049,11 +1049,16 @@ export function mountFleetApp({
     document: doc, apiRoot,
     createOutput: () => createPaneOutput({
       apiRoot, EventSourceImpl, setTimer, clearTimer, maxChars: 128 * 1024, maxChunks: 1024,
+      readBody: (path, signal) => active ? readSnapshot(path, apiRoot, fetchImpl, signal, 8 * 1024 * 1024)
+        : Promise.reject(new Error("viewer suspended")),
     }),
   });
   const inspector = mountPaneOutput({
     document: doc, apiRoot,
-    output: createPaneOutput({ apiRoot, EventSourceImpl, setTimer, clearTimer }),
+    output: createPaneOutput({ apiRoot, EventSourceImpl, setTimer, clearTimer,
+      readBody: (path, signal) => active ? readSnapshot(path, apiRoot, fetchImpl, signal, 8 * 1024 * 1024)
+        : Promise.reject(new Error("viewer suspended")),
+    }),
     onPin: pinnedOutputs.pin,
     onOpen() { cancelInspection(); pinnedOutputs.showAll(); },
     restoreFocus: () => {

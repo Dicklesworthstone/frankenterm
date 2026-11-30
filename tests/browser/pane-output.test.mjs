@@ -845,6 +845,7 @@ test("invalid bounds are rejected before a source can be opened", () => {
 const CONTROL_IDS = [
   "workspace", "pane-output", "pane-output-title", "pane-output-status", "pane-output-warnings",
   "pane-output-text", "pane-output-follow", "pane-output-pause", "pane-output-history", "pane-output-recent",
+  "pane-output-earlier", "pane-output-context-cancel", "pane-output-anchor",
   "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
   "pane-output-hint", "pane-output-search", "pane-output-find-form", "pane-output-previous",
   "pane-output-find-status", "terminal",
@@ -1304,6 +1305,224 @@ function capturedDelta(source, hit, content, overrides = {}) {
   source.emit("delta", overrides.payload ?? payload,
     overrides.cursor ?? deltaCursor(hit.segmentId, hit.paneId, overrides.epoch ?? OUTPUT_EPOCH));
 }
+
+const flushContext = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
+function contextReply({ hit = captureHit(), rows = [{ id: "10", seq: "13", content: "before " },
+  { id: "11", seq: "14", content: "the failure" }], before = hit.segmentId, next = "10", sequence = "15",
+  paneUuid = OUTPUT_EPOCH, hasGaps = false, prefixMissing = false } = {}) {
+  return JSON.stringify({ ok: true, data: {
+    anchor: { segment_id: hit.segmentId, pane_id: hit.paneId, pane_uuid: paneUuid,
+      captured_at: hit.capturedAt, content_len: hit.contentLength, capture_cursor: hit.captureCursor, seq: sequence },
+    before_id: before, next_before_id: next, has_gaps: hasGaps, retained_prefix_missing: prefixMissing,
+    segments: rows.map((row) => ({ segment_id: row.id, pane_id: hit.paneId, pane_uuid: paneUuid,
+      seq: row.seq, captured_at: "900", content_len: String(new TextEncoder().encode(row.content).byteLength),
+      content: row.content, truncated: row.truncated ?? false })),
+  } });
+}
+function contextFixture({ panel = false, hit = captureHit(), sequence = "15", ...options } = {}) {
+  const reads = [];
+  const readBody = (path, signal) => {
+    let resolve, reject;
+    const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+    reads.push({ path, signal, resolve, reject });
+    return promise;
+  };
+  const f = panel ? panelFixture({ ...options, readBody }) : fixture({ ...options, readBody });
+  if (panel) f.panel.openCapture(hit);
+  else f.output.selectCapture(hit);
+  capturedDelta(f.latest(), hit, "selected diagnostic", { paneUuid: OUTPUT_EPOCH, sequence });
+  if (panel) f.panel.render();
+  return { ...f, reads, hit };
+}
+
+test("earlier context pages bind the original capture and retain its forward replay cursor", async () => {
+  const f = contextFixture();
+  const anchor = f.output.snapshot().capture;
+  const pending = f.output.loadEarlier();
+  assert.equal(await f.output.loadEarlier(), false, "only one context request can run");
+  await flushContext();
+  assert.equal(f.reads.length, 1);
+  const url = new URL(f.reads[0].path, "https://example.test/prefix/");
+  assert.equal(url.pathname, "/prefix/captures/context");
+  assert.equal(url.searchParams.get("cursor"), f.hit.captureCursor);
+  for (const [key, value] of Object.entries({ pane_id: "7", pane_uuid: OUTPUT_EPOCH, anchor_id: "12",
+    captured_at: "1000", content_len: "90", before_id: "12", limit: "32" })) assert.equal(url.searchParams.get(key), value);
+  assert.equal(f.output.snapshot().text, "selected diagnostic", "keep the current view while loading");
+  assert.equal(f.output.followCapture(), false, "no forward stream may start during context loading");
+  f.reads[0].resolve(contextReply());
+  assert.equal(await pending, true);
+  const first = f.output.snapshot();
+  assert.equal(first.text, "before the failure");
+  assert.equal(first.capture, anchor);
+  assert.equal(first.resumeCursor, deltaCursor("12"));
+  assert.equal(first.sequence, "15");
+  assert.equal(first.context.beforeId, "10");
+  assert.equal(first.context.hasGaps, false);
+  assert.equal(f.output.followCapture(), false, "return to the selected segment before following");
+  const older = f.output.loadEarlier(); await flushContext();
+  assert.equal(new URL(f.reads[1].path, url).searchParams.get("before_id"), "10");
+  f.reads[1].resolve(contextReply({ before: "10", rows: [{ id: "7", seq: "11", content: "earliest" },
+    { id: "8", seq: "12", content: " retained" }], next: null, prefixMissing: true }));
+  assert.equal(await older, true);
+  assert.equal(f.output.snapshot().text, "earliest retained", "pages replace instead of accumulating");
+  assert.equal(f.output.snapshot().context.hasMore, false);
+  assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(f.sources.length, 1, "context reads do not open a live subscription");
+  assert.equal(f.output.returnToCapture(), true);
+  assert.equal(f.output.snapshot().context, null);
+  assert.equal(f.latest().url.searchParams.get("cursor"), f.hit.captureCursor);
+  capturedDelta(f.latest(), f.hit, "selected diagnostic again", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
+  assert.equal(f.output.followCapture(), true);
+  assertResume(f.latest(), "12");
+  assert.equal(f.output.snapshot().text, "selected diagnostic again");
+  f.output.close();
+});
+
+test("context identities stay exact beyond JavaScript's integer range", async () => {
+  const hit = captureHit({ paneId: "18446744073709551615", segmentId: "9223372036854775807",
+    capturedAt: "9007199254740993", contentLength: "9007199254740995" });
+  const f = contextFixture({ hit, sequence: "9007199254740995" });
+  const pending = f.output.loadEarlier(); await flushContext();
+  const params = new URL(f.reads[0].path, "http://example.test").searchParams;
+  assert.equal(params.get("pane_id"), hit.paneId);
+  assert.equal(params.get("anchor_id"), hit.segmentId);
+  assert.equal(params.get("captured_at"), hit.capturedAt);
+  const older = "9223372036854775806";
+  f.reads[0].resolve(contextReply({ hit, sequence: "9007199254740995",
+    rows: [{ id: older, seq: "9007199254740994", content: "exact older capture" }], next: older }));
+  assert.equal(await pending, true);
+  assert.equal(f.output.snapshot().context.beforeId, older);
+  assert.equal(f.output.snapshot().context.hasGaps, false);
+  f.output.close();
+});
+
+test("invalid or retargeted context pages never replace the admitted capture", async () => {
+  const mutations = [
+    (d) => { d.anchor.segment_id = "11"; }, (d) => { d.anchor.pane_id = "8"; },
+    (d) => { d.anchor.pane_uuid = "b".repeat(32); }, (d) => { d.anchor.seq = "16"; },
+    (d) => { d.anchor.captured_at = "1001"; }, (d) => { d.anchor.content_len = "91"; },
+    (d) => { d.anchor.capture_cursor = deltaCursor("11", "7", OTHER_OUTPUT_EPOCH); },
+    (d) => { d.before_id = "11"; }, (d) => { d.before_id = 12; },
+    (d) => { d.segments[1].segment_id = "12"; }, (d) => { d.segments[1].segment_id = "10"; },
+    (d) => { d.segments.reverse(); }, (d) => { d.segments[1].seq = "12"; },
+    (d) => { d.segments[1].seq = "15"; },
+    (d) => { d.segments[1].pane_uuid = null; }, (d) => { d.segments[1].pane_id = "8"; },
+    (d) => { d.segments[1].captured_at = "-1"; }, (d) => { d.segments[1].content_len = "01"; },
+    (d) => { d.segments[1].content = 123; }, (d) => { d.segments[1].truncated = undefined; },
+    (d) => { d.next_before_id = "11"; }, (d) => { d.next_before_id = 10; },
+    (d) => { d.next_before_id = "10\n"; }, (d) => { d.has_gaps = null; },
+    (d) => { d.retained_prefix_missing = undefined; },
+    (d) => { d.segments[1].content = "界".repeat(21846); },
+    (d) => { d.segments = Array(33).fill(d.segments[0]); },
+  ];
+  const invalid = mutations.map((mutate) => {
+    const value = JSON.parse(contextReply()); mutate(value.data); return JSON.stringify(value);
+  });
+  invalid.push("private proxy diagnostic", "null", JSON.stringify({ ok: false, error: "private" }),
+    contextReply({ rows: [], next: "10" }), " ".repeat(8 * 1024 * 1024 + 1));
+  for (const body of invalid) {
+    const f = contextFixture();
+    const pending = f.output.loadEarlier(); await flushContext();
+    f.reads[0].resolve(body);
+    assert.equal(await pending, false);
+    assert.equal(f.output.snapshot().text, "selected diagnostic");
+    assert.equal(f.output.snapshot().context.status, "error");
+    assert.doesNotMatch(f.output.snapshot().context.error, /private/);
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.sources.length, 1);
+    f.output.close();
+  }
+});
+
+test("context cancellation, timeout, suspension and replacement retire reads without stale text", async () => {
+  for (const action of ["cancel", "timeout", "suspend", "close", "replace", "anchor"]) {
+    const f = contextFixture();
+    const pending = f.output.loadEarlier(); await flushContext();
+    const deadline = [...f.timers.values()][0].fn;
+    if (action === "cancel") f.output.cancelEarlier();
+    if (action === "timeout") deadline();
+    if (action === "suspend") f.output.suspend();
+    if (action === "close") f.output.close();
+    if (action === "replace") f.output.select("8");
+    if (action === "anchor") f.output.returnToCapture();
+    assert.equal(f.reads[0].signal.aborted, true);
+    f.reads[0].resolve(contextReply());
+    assert.equal(await pending, false);
+    assert.notEqual(f.output.snapshot().text, "before the failure");
+    if (["cancel", "timeout", "suspend"].includes(action)) assert.equal(f.output.snapshot().text, "selected diagnostic");
+    if (action === "timeout") assert.match(f.output.snapshot().context.error, /timed out/);
+    if (action === "suspend") {
+      f.output.restore();
+      assert.equal(f.reads.length, 1, "restoring a page never resubmits a context read");
+    }
+    f.output.close();
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test("context gaps, truncation and empty pages stay explicit and preserve bounded text", async () => {
+  const f = contextFixture({ maxChars: 3 });
+  const pending = f.output.loadEarlier(); await flushContext();
+  f.reads[0].resolve(contextReply({ rows: [{ id: "11", seq: "9", content: "prefix😀ab", truncated: true }],
+    next: "11", prefixMissing: true }));
+  assert.equal(await pending, true);
+  const state = f.output.snapshot();
+  assert.equal(state.text, "ab", "never retain a lone UTF-16 surrogate");
+  assert.equal(state.context.hasGaps, true, "detect a missing boundary sequence even if server did not flag it");
+  assert.equal(state.context.truncated, true);
+  assert.equal(state.context.retainedPrefixMissing, true);
+  assert.equal(state.context.continuationBlocked, true);
+  assert.equal(await f.output.loadEarlier(), false, "do not skip rows whose text the client discarded");
+  f.output.close();
+  const empty = contextFixture();
+  const noRows = empty.output.loadEarlier(); await flushContext();
+  empty.reads[0].resolve(contextReply({ rows: [], next: null, prefixMissing: true }));
+  assert.equal(await noRows, true);
+  assert.equal(empty.output.snapshot().text, "selected diagnostic");
+  assert.equal(empty.output.snapshot().context.hasMore, false);
+  empty.output.close();
+});
+
+test("context requires a completed, identified historical capture and a bounded reader", async () => {
+  const f = fixture({ readBody() { throw new Error("must not read"); } });
+  assert.equal(await f.output.loadEarlier(), false);
+  f.output.select("7");
+  assert.equal(await f.output.loadEarlier(), false);
+  f.output.selectCapture(captureHit());
+  assert.equal(await f.output.loadEarlier(), false);
+  capturedDelta(f.latest(), captureHit(), "unidentified");
+  assert.equal(await f.output.loadEarlier(), false);
+  f.output.close();
+  assert.throws(() => fixture({ readBody: {} }), /invalid context reader/);
+});
+
+test("inspector context controls load literal earlier text and return to the exact selected segment", async () => {
+  const f = contextFixture({ panel: true });
+  const earlier = f.nodes["pane-output-earlier"];
+  assert.equal(earlier.hidden, false);
+  assert.equal(earlier.disabled, false);
+  earlier.emit("click"); await flushContext();
+  assert.equal(f.nodes["pane-output-context-cancel"].hidden, false);
+  assert.equal(f.nodes["pane-output-history"].disabled, true);
+  f.reads[0].resolve(contextReply({ rows: [{ id: "11", seq: "14", content: "<b>earlier context</b>", truncated: true }],
+    next: null, hasGaps: true, prefixMissing: true }));
+  await flushContext();
+  assert.equal(f.nodes["pane-output-text"].value, "<b>earlier context</b>");
+  assert.match(f.nodes["pane-output-title"].textContent, /earlier captured output/);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /capture gaps/);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /incomplete/);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /original beginning of this capture is not verified/);
+  assert.equal(earlier.disabled, true);
+  assert.equal(f.nodes["pane-output-pin"].disabled, true);
+  f.nodes["pane-output-anchor"].emit("click");
+  assert.equal(f.latest().url.searchParams.get("cursor"), f.hit.captureCursor);
+  assert.equal(f.nodes["pane-output-text"].value, "");
+  capturedDelta(f.latest(), f.hit, "original hit", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
+  f.panel.render();
+  assert.equal(f.nodes["pane-output-history"].disabled, false);
+  assert.equal(f.nodes["pane-output-text"].value, "original hit");
+  f.panel.close();
+});
 
 test("historical selection requires an exact search-bound cursor before retiring the current view", () => {
   const f = fixture(); f.output.select("7"); delta(f.latest(), "9", "keep live view");

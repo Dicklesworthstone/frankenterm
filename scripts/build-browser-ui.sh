@@ -9,9 +9,9 @@
 #
 # Usage: scripts/build-browser-ui.sh <new-output-dir>
 # Needs cargo, the wasm32-unknown-unknown target for the pinned toolchain, and
-# the wasm-bindgen CLI at the version both locks pin. wasm-bindgen runs on this
-# host, so build the wasm here too: RCH_CARGO_WRAPPER_BYPASS=1 when the rch
-# cargo shim is installed.
+# the wasm-bindgen CLI at the version both locks pin. Run the complete package
+# build on an admitted RCH worker or the configured DSR build host, with both
+# the pinned compiler and matching wasm-bindgen available there.
 set -euo pipefail
 
 fail() { printf 'build-browser-ui: %s\n' "$*" >&2; exit 1; }
@@ -52,7 +52,7 @@ mkdir "$out/renderer-source" "$out/site" "$out/site/pkg" "$out/site/fonts"
 target=${CARGO_TARGET_DIR:-$out/target}
 
 curl --fail --location --silent --show-error \
-  --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' \
+  --user-agent 'frankenterm-agent (+https://github.com/Dicklesworthstone/frankenterm)' \
   --output "$out/renderer.tar.gz" \
   "https://codeload.github.com/Dicklesworthstone/frankentui/tar.gz/$renderer_revision"
 actual=$(shasum -a 256 "$out/renderer.tar.gz" | awk '{ print $1 }')

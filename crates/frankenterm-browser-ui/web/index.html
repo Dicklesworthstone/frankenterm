@@ -79,6 +79,11 @@
       <button id="pane-output-history" type="button" title="Replace this view by replaying retained history from the beginning; large histories may take time.">Load retained history</button>
       <label><input id="pane-output-follow" type="checkbox" checked> Follow output</label>
     </div>
+    <div class="output-toolbar">
+      <button id="pane-output-earlier" type="button" hidden disabled>Load earlier output</button>
+      <button id="pane-output-context-cancel" type="button" hidden disabled>Cancel context request</button>
+      <button id="pane-output-anchor" type="button" hidden disabled>Return to selected segment</button>
+    </div>
     <p id="pane-output-warnings" role="status" hidden></p>
     <form id="pane-output-find-form" class="output-toolbar">
       <label for="pane-output-search">Find text</label>
@@ -89,7 +94,7 @@
     <span id="pane-output-find-help">Literal, case-sensitive search. Following output pauses while finding text; Resume continues from the received cursor.</span>
     <span id="pane-output-find-status" role="status"></span>
     <textarea id="pane-output-text" readonly spellcheck="false" wrap="off" aria-label="Captured pane output, read-only" aria-describedby="pane-output-status pane-output-warnings"></textarea>
-    <p class="output-note">Bounded captured text, not a terminal emulator. Selecting text pauses the stream and holds the displayed text steady for copying. Clear the selection to show any newer received text; Resume continues from the last received cursor. Escape closes this view. Deleted history and database replacement cannot be recovered here.</p>
+    <p class="output-note">Bounded captured text, not a terminal emulator. Selecting text pauses the stream and holds the displayed text steady for copying. Clear the selection to show any newer received text; Resume continues from the last received cursor. Historical captures offer earlier output from the same recorded pane lifetime, one bounded page at a time. Return to the selected segment before following its subsequent output. Escape closes this view. Deleted history and database replacement cannot be recovered here.</p>
   </section>
   <section id="pinned-output" aria-labelledby="pinned-output-title" hidden>
     <div class="output-toolbar">

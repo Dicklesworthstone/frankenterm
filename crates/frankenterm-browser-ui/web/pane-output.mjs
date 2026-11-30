@@ -4,6 +4,8 @@ const U64_MAX = 18_446_744_073_709_551_615n;
 const I64_MAX = 9_223_372_036_854_775_807n;
 const RETRY_MAX_MS = 30_000;
 const RECENT_SEGMENTS = 32;
+const CONTEXT_SEGMENTS = 32;
+const CONTEXT_BODY_MAX_CHARS = 8 * 1024 * 1024;
 
 function unsigned(value, maximum) {
   if (typeof value !== "string" || !/^[0-9]{1,20}$/.test(value)) return null;
@@ -53,6 +55,63 @@ function safeSuffix(text, limit) {
   return text.slice(start);
 }
 
+// Context is a finite read of older rows from the selected capture lifetime.
+// Validate the entire page before replacing any displayed text; the original
+// search hit remains the anchor after paging backwards several times.
+function decodeCaptureContext(body, capture, paneUuid, anchorSequence, beforeId, beforeSequence) {
+  if (typeof body !== "string" || body.length > CONTEXT_BODY_MAX_CHARS) throw new Error("invalid context size");
+  const frame = JSON.parse(body);
+  const data = frame?.data;
+  const integer = (value, maximum = I64_MAX) =>
+    typeof value === "string" && unsigned(value, maximum) === value ? value : null;
+  const anchor = data?.anchor;
+  if (frame?.ok !== true || !anchor || !Array.isArray(data.segments)
+      || data.segments.length > CONTEXT_SEGMENTS
+      || integer(anchor.segment_id) !== capture.segmentId
+      || integer(anchor.pane_id, U64_MAX) !== capture.paneId
+      || integer(anchor.captured_at) !== capture.capturedAt
+      || integer(anchor.content_len, U64_MAX) !== capture.contentLength
+      || integer(anchor.seq, U64_MAX) !== anchorSequence
+      || anchor.pane_uuid !== paneUuid || anchor.capture_cursor !== capture.captureCursor
+      || integer(data.before_id) !== beforeId
+      || typeof data.has_gaps !== "boolean" || typeof data.retained_prefix_missing !== "boolean") {
+    throw new Error("invalid context identity");
+  }
+  let lastId = null;
+  let lastSequence = null;
+  let hasGaps = data.has_gaps;
+  let totalBytes = 0;
+  const rows = data.segments.map((row) => {
+    const id = integer(row?.segment_id);
+    const sequence = integer(row?.seq, U64_MAX);
+    if (id === null || id === "0" || sequence === null
+        || integer(row?.pane_id, U64_MAX) !== capture.paneId
+        || integer(row?.captured_at) === null
+        || integer(row?.content_len, U64_MAX) === null
+        || row.pane_uuid !== paneUuid || typeof row.content !== "string"
+        || typeof row.truncated !== "boolean"
+        || BigInt(id) >= BigInt(beforeId)
+        || (beforeSequence !== null && BigInt(sequence) >= BigInt(beforeSequence))
+        || (lastId !== null && BigInt(id) <= BigInt(lastId))
+        || (lastSequence !== null && BigInt(sequence) <= BigInt(lastSequence))) {
+      throw new Error("invalid context row");
+    }
+    if (lastSequence !== null && BigInt(sequence) !== BigInt(lastSequence) + 1n) hasGaps = true;
+    lastId = id;
+    lastSequence = sequence;
+    totalBytes += new TextEncoder().encode(row.content).byteLength;
+    if (totalBytes > 65536) throw new Error("oversized context page");
+    return { id, sequence, content: row.content, truncated: row.truncated };
+  });
+  const next = data.next_before_id;
+  if (next !== null && (typeof next !== "string" || unsigned(next, I64_MAX) !== next
+      || rows.length === 0 || next !== rows[0].id)) throw new Error("invalid context continuation");
+  if (lastSequence !== null && beforeSequence !== null
+      && BigInt(lastSequence) + 1n !== BigInt(beforeSequence)) hasGaps = true;
+  return { rows, nextBeforeId: next, hasGaps, truncated: rows.some((row) => row.truncated),
+    retainedPrefixMissing: data.retained_prefix_missing };
+}
+
 export function createPaneOutput({
   apiRoot,
   EventSourceImpl = globalThis.EventSource,
@@ -63,6 +122,7 @@ export function createPaneOutput({
   maxFrameChars = 1024 * 1024,
   captureTimeoutMs = 10_000,
   readyTimeoutMs = 10_000,
+  readBody = null,
 } = {}) {
   for (const [limit, cap] of [[maxChars, 8 * 1024 * 1024], [maxChunks, 32768], [maxFrameChars, 8 * 1024 * 1024], [captureTimeoutMs, 60_000], [readyTimeoutMs, 60_000]]) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > cap) {
@@ -70,6 +130,7 @@ export function createPaneOutput({
     }
   }
   const root = new URL(apiRoot);
+  if (readBody !== null && typeof readBody !== "function") throw new Error("invalid context reader");
   let pane = null;
   let source = null;
   let timer = null;
@@ -82,6 +143,8 @@ export function createPaneOutput({
   // lifetime. Manual numeric-ID selection intentionally spans lifetimes.
   let captureProvenance = null;
   let capturePending = false;
+  let contextFlight = null;
+  let context = null;
   let generation = 0;
   let retryMs = 1000;
   let paused = false;
@@ -133,6 +196,13 @@ export function createPaneOutput({
     timer = null;
     if (captureTimer !== null) clearTimer(captureTimer);
     captureTimer = null;
+    if (contextFlight !== null) {
+      const previous = contextFlight;
+      contextFlight = null;
+      clearTimer(previous.timer);
+      previous.controller.abort();
+      context = Object.freeze({ ...context, status: "cancelled", error: "Earlier-output request cancelled. The displayed capture was kept." });
+    }
     const previous = source;
     source = null;
     if (previous) previous.close();
@@ -449,6 +519,7 @@ export function createPaneOutput({
       text, discardedChars, gapNotifications: gaps, unanchored, error, capture, followFromSegment,
       captureIdentified: captureProvenance !== null, paneUuid: captureProvenance,
       sequence: receivedSequence, sequenceDiscontinuities, sequenceRestarted, retainedPrefixMissing,
+      context, contextAvailable: readBody !== null,
     };
   }
 
@@ -459,6 +530,7 @@ export function createPaneOutput({
     followFromSegment = null;
     captureProvenance = paneUuid;
     capturePending = target !== null;
+    context = null;
     history = Boolean(retainedHistory);
     recent = recentHistory;
     paused = false;
@@ -524,10 +596,89 @@ export function createPaneOutput({
     // terminal that later reuses its pane ID, so it is not followed.
     followCapture() {
       if (status !== "historical" || capture === null || suspended || captureProvenance === null
+          || contextFlight !== null || context?.pageLoaded
           || receivedCursor?.segment !== capture.segmentId || receivedSequence === null) return false;
       followFromSegment = capture.segmentId;
       capture = null;
+      context = null;
       open();
+      return true;
+    },
+    // Each request replaces the transcript with one bounded older page. It
+    // never advances the selected segment's SSE cursor or turns a historical
+    // read into a current numeric-pane subscription.
+    async loadEarlier() {
+      if (readBody === null || status !== "historical" || capture === null || suspended
+          || captureProvenance === null || contextFlight !== null || context?.hasMore === false) return false;
+      const selected = capture;
+      const paneUuid = captureProvenance;
+      const previous = context ?? { pageLoaded: false, beforeId: selected.segmentId,
+        beforeSequence: receivedSequence, hasMore: true, hasGaps: false, retainedPrefixMissing: false };
+      const expected = generation;
+      const batch = { controller: new AbortController(), timer: null };
+      contextFlight = batch;
+      context = Object.freeze({ ...previous, status: "loading", error: null });
+      dirty = true;
+      const current = () => contextFlight === batch && generation === expected && capture === selected && !suspended;
+      let onAbort;
+      const cancelled = new Promise((_, reject) => {
+        onAbort = () => reject(new Error("context cancelled"));
+        batch.controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      batch.timer = setTimer(() => batch.controller.abort(), captureTimeoutMs);
+      try {
+        const params = new URLSearchParams({ cursor: selected.captureCursor, anchor_id: selected.segmentId,
+          pane_id: selected.paneId, pane_uuid: paneUuid, captured_at: selected.capturedAt,
+          content_len: selected.contentLength, before_id: previous.beforeId, limit: String(CONTEXT_SEGMENTS) });
+        const body = await Promise.race([
+          Promise.resolve().then(() => {
+            if (batch.controller.signal.aborted) throw new Error("context cancelled");
+            return readBody(`captures/context?${params}`, batch.controller.signal);
+          }), cancelled,
+        ]);
+        if (!current()) return false;
+        if (batch.controller.signal.aborted) throw new Error("context deadline");
+        const page = decodeCaptureContext(body, selected, paneUuid, receivedSequence, previous.beforeId, previous.beforeSequence);
+        if (page.rows.length > 0) {
+          chunks = [];
+          chars = discardedChars = 0;
+          text = "";
+          textDirty = false;
+          for (const row of page.rows) append(row.content);
+          context = Object.freeze({ status: "ready", pageLoaded: true,
+            firstId: page.rows[0].id, lastId: page.rows.at(-1).id, count: page.rows.length,
+            beforeId: page.nextBeforeId ?? page.rows[0].id, beforeSequence: page.rows[0].sequence,
+            hasMore: page.nextBeforeId !== null && discardedChars === 0, hasGaps: page.hasGaps,
+            truncated: page.truncated, continuationBlocked: discardedChars > 0,
+            retainedPrefixMissing: page.retainedPrefixMissing, error: null });
+        } else {
+          context = Object.freeze({ ...previous, status: "ready", hasMore: false,
+            hasGaps: previous.hasGaps || page.hasGaps, retainedPrefixMissing: page.retainedPrefixMissing, error: null });
+        }
+        dirty = true;
+        return true;
+      } catch (_) {
+        if (!current()) return false;
+        context = Object.freeze({ ...previous, status: "error", error: batch.controller.signal.aborted
+          ? "Earlier-output request timed out. The displayed capture was kept; retry when the server is available."
+          : "Earlier output could not be verified. The displayed capture was kept; retry or search again if retained history changed." });
+        dirty = true;
+        return false;
+      } finally {
+        clearTimer(batch.timer);
+        batch.controller.signal.removeEventListener("abort", onAbort);
+        if (contextFlight === batch) contextFlight = null;
+      }
+    },
+    cancelEarlier() {
+      if (contextFlight === null) return;
+      retire();
+      dirty = true;
+    },
+    returnToCapture() {
+      if (capture === null || suspended || context === null) return false;
+      const target = Object.freeze({ ...capture, paneUuid: captureProvenance });
+      startSelection(target.paneId, true, target);
       return true;
     },
     pause() {
@@ -570,6 +721,7 @@ export function createPaneOutput({
       followFromSegment = null;
       captureProvenance = null;
       capturePending = false;
+      context = null;
       received = null;
       receivedCursor = null;
       receivedSequence = null;
@@ -601,13 +753,21 @@ function outputNotices(state, holdingSelection) {
   const notices = [];
   if (holdingSelection) notices.push("Output is paused to keep selected text stable. Clear the selection to show any newer received text; Resume continues the stream.");
   if (state.discardedChars) notices.push(state.capture !== null
-    ? "This captured segment exceeds the view limit; only its bounded suffix is shown."
+    ? state.context?.pageLoaded ? "This context page exceeds the view limit; only its bounded suffix is shown."
+      : "This captured segment exceeds the view limit; only its bounded suffix is shown."
     : "Older text was discarded from this bounded view.");
   if (state.gapNotifications) notices.push(`${state.gapNotifications} capture-gap or bus-lag notifications; continuity is not guaranteed.`);
   if (state.sequenceDiscontinuities) notices.push(`${state.sequenceDiscontinuities} stored capture sequence discontinuities detected; output between retained segments may be missing. Load retained history to recover what remains.`);
   if (state.sequenceRestarted) notices.push("Capture sequence restarted or moved backwards; this view may span different capture histories.");
   if (state.retainedPrefixMissing) notices.push("Retained history starts after the beginning of capture; earlier output is unavailable in this view.");
   if (state.unanchored) notices.push("Reconnected before a received cursor existed; earlier output may be missing. Load retained history to recover what remains.");
+  if (state.context?.status === "loading") notices.push("Loading earlier output. The displayed capture is kept until the next page is verified.");
+  if (state.context?.continuationBlocked) notices.push("Earlier navigation stopped because this view discarded part of the context page. Return to the selected segment to avoid skipping unshown output.");
+  else if (state.context?.hasMore === false) notices.push("No earlier retained output; the original beginning of this capture is not verified.");
+  if (state.context?.truncated) notices.push("A captured segment exceeded the context byte limit; only its redacted suffix is shown. This context is incomplete.");
+  if (state.context?.hasGaps) notices.push("The earlier context contains capture gaps; adjacent displayed text may not be continuous.");
+  if (state.context?.retainedPrefixMissing) notices.push("The beginning of this capture history is unavailable in retained storage.");
+  if (state.context?.error) notices.push(state.context.error);
   if (state.error) notices.push(state.error);
   return notices;
 }
@@ -639,6 +799,9 @@ export function mountPaneOutput({
   const pause = element("pane-output-pause");
   const historyButton = element("pane-output-history");
   const recentButton = element("pane-output-recent");
+  const earlierButton = element("pane-output-earlier");
+  const contextCancel = element("pane-output-context-cancel");
+  const anchorButton = element("pane-output-anchor");
   const closeButton = element("pane-output-close");
   const pinButton = element("pane-output-pin");
   const openButton = element("pane-output-open");
@@ -680,9 +843,12 @@ export function mountPaneOutput({
     }
     panel.hidden = !opened;
     workspace.dataset.outputOpen = String(opened);
-    setText(title, historical ? `Pane ${state.paneId} — captured segment ${state.capture.segmentId}`
+    setText(title, historical ? state.context?.pageLoaded ? `Pane ${state.paneId} — earlier captured output`
+      : `Pane ${state.paneId} — captured segment ${state.capture.segmentId}`
       : opened ? `Pane ${state.paneId} — captured output` : "Captured output");
-    const captureStatus = state.status === "historical" ? "Historical capture loaded"
+    const captureStatus = state.context?.pageLoaded
+      ? `Earlier segments ${state.context.firstId}–${state.context.lastId} · selected segment ${state.capture.segmentId}`
+      : state.status === "historical" ? "Historical capture loaded"
       : state.status === "loading" ? "Loading historical capture" : "Historical capture unavailable";
     const streamStart = state.followFromSegment !== null ? `from captured segment ${state.followFromSegment}`
       : state.history ? "following retained history" : state.recent
@@ -691,16 +857,26 @@ export function mountPaneOutput({
       : opened ? `${state.status} · read-only · ${streamStart}` : "");
     setText(historyButton, historical ? "Follow captured output from here" : "Load retained history");
     const unidentified = historical && state.status === "historical" && !state.captureIdentified;
-    const historyTitle = unidentified
+    const historyTitle = state.context?.pageLoaded || state.context?.status === "loading"
+      ? "Return to the selected segment before following its subsequent captures."
+      : unidentified
       ? "This capture has no recorded capture identity, so later output could come from another terminal that reused the pane ID."
       : historical
         ? "Read subsequent captures for this pane, starting after the displayed segment."
         : "Replace this view by replaying retained history from the beginning; large histories may take time.";
     if (historyButton.title !== historyTitle) historyButton.title = historyTitle;
-    historyButton.disabled = historical && (state.status !== "historical" || state.suspended || unidentified);
+    historyButton.disabled = historical && (state.status !== "historical" || state.suspended || unidentified
+      || state.context?.pageLoaded || state.context?.status === "loading");
+    earlierButton.hidden = !historical;
+    earlierButton.disabled = !historical || state.status !== "historical" || state.suspended
+      || !state.captureIdentified || !state.contextAvailable || state.context?.status === "loading" || state.context?.hasMore === false;
+    contextCancel.hidden = state.context?.status !== "loading";
+    contextCancel.disabled = contextCancel.hidden || state.suspended;
+    anchorButton.hidden = !historical || state.context === null;
+    anchorButton.disabled = anchorButton.hidden || state.suspended;
     recentButton.hidden = historical || state.followFromSegment !== null;
     recentButton.disabled = recentButton.hidden || state.suspended || !opened;
-    pinButton.disabled = !opened || state.suspended || (historical && state.status !== "historical");
+    pinButton.disabled = !opened || state.suspended || (historical && (state.status !== "historical" || state.context?.pageLoaded));
     setText(pinButton, historical ? "Pin this capture" : "Pin pane output");
     follow.disabled = historical;
     pause.disabled = historical || state.terminal;
@@ -853,10 +1029,30 @@ export function mountPaneOutput({
     const state = output.snapshot();
     if (state.paneId !== null && !recentButton.disabled) show(state.paneId, { recentHistory: true, paneUuid: state.paneUuid });
   });
+  earlierButton.addEventListener("click", () => {
+    if (earlierButton.disabled) return;
+    const selected = output.snapshot().capture;
+    transcript.setSelectionRange(0, 0);
+    const pending = output.loadEarlier();
+    render();
+    void pending.then((loaded) => {
+      if (output.snapshot().capture !== selected) return;
+      if (loaded) transcript.setSelectionRange(0, 0);
+      render();
+      if (loaded) transcript.scrollTop = 0;
+    });
+  });
+  contextCancel.addEventListener("click", () => { output.cancelEarlier(); render(); });
+  anchorButton.addEventListener("click", () => {
+    if (!anchorButton.disabled && output.returnToCapture()) {
+      presentSelection("Reading the selected historical segment again.", false);
+    }
+  });
   closeButton.addEventListener("click", close);
   pinButton.addEventListener("click", () => {
     const state = output.snapshot();
-    if (state.paneId === null || state.suspended || (state.capture !== null && state.status !== "historical")) return;
+    if (state.paneId === null || state.suspended || (state.capture !== null
+        && (state.status !== "historical" || state.context?.pageLoaded))) return;
     onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: state.capture });
   });
   follow.addEventListener("change", () => {
@@ -1046,7 +1242,10 @@ export function mountPinnedOutputs({
     follow.type = "checkbox";
     follow.checked = capture === null;
     followLabel.append(follow, make("span", "", " Follow output"));
-    actions.append(pause, recentOutput, history, followLabel);
+    const earlier = make("button", "", "Load earlier output");
+    const contextCancel = make("button", "", "Cancel context request");
+    const anchor = make("button", "", "Return to selected segment");
+    actions.append(pause, recentOutput, history, followLabel, earlier, contextCancel, anchor);
     const stateLine = make("p", "pinned-output-state");
     stateLine.setAttribute("role", "status");
     const warnings = make("p", "pinned-output-warnings");
@@ -1073,7 +1272,9 @@ export function mountPinnedOutputs({
         state = output.takeUpdate() ?? state;
         follow.checked = false;
       }
-      text(stateLine, historical ? `${state.status} · one historical capture · read-only`
+      text(stateLine, historical ? state.context?.pageLoaded
+        ? `Earlier segments ${state.context.firstId}–${state.context.lastId} · selected segment ${state.capture.segmentId} · read-only`
+        : `${state.status} · one historical capture · read-only`
         : `${state.status} · read-only · ${state.history ? "following retained history" : state.recent
           ? `latest ${RECENT_SEGMENTS} retained segments and new output` : "new output since pinning"}`);
       text(pause, state.paused ? "Resume" : "Pause");
@@ -1084,6 +1285,13 @@ export function mountPinnedOutputs({
       recentOutput.disabled = historical || suspended;
       recentOutput.hidden = historical;
       follow.disabled = historical || suspended;
+      earlier.hidden = !historical;
+      earlier.disabled = !historical || state.status !== "historical" || suspended
+        || !state.captureIdentified || !state.contextAvailable || state.context?.status === "loading" || state.context?.hasMore === false;
+      contextCancel.hidden = state.context?.status !== "loading";
+      contextCancel.disabled = contextCancel.hidden || suspended;
+      anchor.hidden = !historical || state.context === null;
+      anchor.disabled = anchor.hidden || suspended;
       focus.disabled = removeButton.disabled = suspended;
       const notices = outputNotices(state, holdingSelection);
       text(warnings, notices.join(" "));
@@ -1122,6 +1330,29 @@ export function mountPinnedOutputs({
     }
     history.addEventListener("click", () => loadHistory({ retainedHistory: true }));
     recentOutput.addEventListener("click", () => loadHistory({ recentHistory: true }));
+    earlier.addEventListener("click", () => {
+      if (!current() || earlier.disabled || suspended) return;
+      transcript.setSelectionRange(0, 0);
+      const pending = output.loadEarlier();
+      render();
+      void pending.then((loaded) => {
+        if (!current()) return;
+        if (loaded) transcript.setSelectionRange(0, 0);
+        render();
+        if (loaded) transcript.scrollTop = 0;
+      });
+    });
+    contextCancel.addEventListener("click", () => {
+      if (!current() || suspended) return;
+      output.cancelEarlier();
+      render();
+    });
+    anchor.addEventListener("click", () => {
+      if (!current() || anchor.disabled || suspended || !output.returnToCapture()) return;
+      transcript.setSelectionRange(0, 0);
+      render();
+      transcript.scrollTop = 0;
+    });
     follow.addEventListener("change", () => {
       if (!current() || suspended || !follow.checked) return;
       transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);

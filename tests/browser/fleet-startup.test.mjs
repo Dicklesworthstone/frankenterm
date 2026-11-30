@@ -153,6 +153,7 @@ function fixture(t, options = {}) {
   const fetchImpl = async (url, init) => {
     const request = { url: new URL(url), ...init }; requests.push(request);
     if (request.url.pathname.endsWith("/events/capture") && options.captureReply) return options.captureReply();
+    if (request.url.pathname.endsWith("/captures/context") && options.contextReply) return options.contextReply(request);
     if (request.url.pathname.endsWith("/search") && options.pendingSearch) return searchGate.promise;
     if (request.url.pathname.endsWith("/search")) return new Response(JSON.stringify({ ok: true, data: {
       results: [{ segment_id: 3, pane_id: 7, pane_uuid: options.searchPaneUuid ?? null, score: -0.5,
@@ -1009,7 +1010,8 @@ function pinnedTile(f, index = 0) {
   const [controls, state, actions, warnings, transcript] = panel.children;
   return { panel, state, warnings, transcript,
     focus: controls.children[1], remove: controls.children[2],
-    pause: actions.children[0], recent: actions.children[1], history: actions.children[2], follow: actions.children[3].children[0] };
+    pause: actions.children[0], recent: actions.children[1], history: actions.children[2], follow: actions.children[3].children[0],
+    earlier: actions.children[4], contextCancel: actions.children[5], anchor: actions.children[6] };
 }
 
 function readyPinned(source, after = "0") {
@@ -1252,6 +1254,58 @@ test("historical pins read the exact capture once and cannot turn into live pane
   assert.equal(tile.transcript.value, "needle");
   f.visibility("hidden"); f.visibility("visible");
   assert.equal(f.sources.filter((source) => !source.closed && source.url.pathname.endsWith("/stream/deltas")).length, 0);
+});
+
+test("pinned historical context uses the existing bounded reader and retires with its tile", async (t) => {
+  let resolve;
+  const reply = () => new Promise((yes) => { resolve = yes; });
+  const f = fixture(t, { contextReply: reply });
+  await f.app.ready; await flush();
+  f.get("history-search-open").emit("click");
+  f.get("history-query").value = "needle";
+  f.get("history-search-form").requestSubmit(); await flush();
+  f.get("history-results").children[0].children[2].emit("click");
+  const capture = { schema: "ft.stream.v1", stream: "deltas", kind: "delta",
+    data: { pane_id: 7, pane_uuid: OUTPUT_EPOCH, segment_id: 3, seq: 2, captured_at: 1000, content_len: 6, content: "needle" } };
+  const original = f.sources.at(-1);
+  readyPinned(original, "2"); original.message("delta", capture, deltaCursor("3")); f.frame();
+  f.get("pane-output-pin").emit("click");
+  const source = f.sources.at(-1);
+  readyPinned(source, "2"); source.message("delta", capture, deltaCursor("3")); f.frame();
+  const tile = pinnedTile(f);
+  assert.equal(tile.earlier.disabled, false);
+  tile.earlier.emit("click"); await flush();
+  const request = f.requests.find((r) => r.url.pathname.endsWith("/captures/context"));
+  assert.equal(request.credentials, "same-origin");
+  assert.equal(request.cache, "no-store");
+  assert.equal(request.url.searchParams.get("cursor"), deltaCursor("2"));
+  assert.equal(request.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  const body = { ok: true, data: {
+    anchor: { segment_id: "3", pane_id: "7", pane_uuid: OUTPUT_EPOCH, seq: "2",
+      captured_at: "1000", content_len: "6", capture_cursor: deltaCursor("2") },
+    before_id: "3", next_before_id: "2", has_gaps: false, retained_prefix_missing: false,
+    segments: [{ segment_id: "2", pane_id: "7", pane_uuid: OUTPUT_EPOCH, seq: "1", captured_at: "900",
+      content_len: "18", content: "<earlier context>", truncated: false }],
+  } };
+  resolve(new Response(JSON.stringify(body))); await flush(); f.frame();
+  assert.equal(tile.transcript.value, "<earlier context>");
+  assert.equal(f.get("pane-output-text").value, "needle", "the inspector and pin retain independent pages");
+  assert.match(tile.state.textContent, /Earlier segments 2–2/);
+  assert.equal(tile.anchor.hidden, false);
+  const connectionCount = f.sources.length;
+  tile.anchor.emit("click");
+  assert.equal(f.sources.length, connectionCount + 1);
+  const anchorSource = f.sources.at(-1);
+  assert.equal(anchorSource.url.searchParams.get("cursor"), deltaCursor("2"));
+  readyPinned(anchorSource, "2"); anchorSource.message("delta", capture, deltaCursor("3")); f.frame();
+  tile.earlier.emit("click"); await flush();
+  const latestRead = f.requests.at(-1);
+  tile.remove.emit("click");
+  assert.equal(latestRead.signal.aborted, true);
+  resolve(new Response(JSON.stringify(body))); await flush();
+  assert.equal(f.get("pinned-output-grid").children.length, 0);
+  assert.equal(tile.transcript.value, "");
+  assert.ok(f.requests.every((r) => r.method === undefined || r.method === "GET"));
 });
 
 test("a pinned capture interrupted by a hidden page or a failed read is read again", async (t) => {
