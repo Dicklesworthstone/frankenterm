@@ -844,6 +844,7 @@ SEE ALSO:
 
     /// Mission planning, bounded pane execution, and lifecycle controls
     #[command(after_help = r#"EXAMPLES:
+    ft mission schedule --request snapshot.json --mission-file draft.json --title 'Work batch' --dry-run
     ft mission plan                    Validate mission contract and compute hash
     ft mission run                     Record a run request in the mission lifecycle
     ft mission resolve-approval <id> --decision approve --reason-code operator.reviewed --expected-token '<token>'
@@ -858,7 +859,8 @@ SEE ALSO:
 NOTES:
     Mission state defaults to .ft/mission/active.json inside the workspace.
     Use --mission-file to operate on an explicit mission artifact.
-    Remove --dry-run to execute the selected, policy-gated pane actions.
+    Schedule creates a Pending-approval draft; it never executes pane actions.
+    For dispatch/drive, remove --dry-run to execute policy-gated pane actions.
     Drive stops before the next action when its admission budget expires;
     an action already running may finish after that deadline."#)]
     Mission {
@@ -6433,6 +6435,60 @@ impl From<MissionApprovalDecisionArg>
 
 #[derive(Subcommand)]
 enum MissionCommands {
+    /// Run one scheduling pass and create a Pending-approval draft; no background loop or execution
+    #[command(
+        long_about = "Run one bounded scheduling pass and create a Pending-approval mission. The request must describe observations from the last five minutes. It does not claim Beads ownership or establish live pane liveness. Only idle Ready/Degraded agents with robot.send capability can receive work; each pane receives at most one assignment. Literal text is stored unchanged and dispatch appends Enter. Use run, resolve-approval and drive separately after reviewing the draft.",
+        after_long_help = r#"Request example (replace observed_at_ms with the actual observation time):
+{
+  "schema_version": 1,
+  "observed_at_ms": 1796054400000,
+  "issues": [
+    {"id":"ft-example","title":"Example task","status":"open",
+     "priority":1,"issue_type":"task","dependencies":[]}
+  ],
+  "agents": [
+    {"pane_id":7,"profile":{"agent_id":"worker-a",
+     "capabilities":["robot.send"],"lane_affinity":[],"current_load":0,
+     "max_parallel_assignments":1,"availability":"Ready"}}
+  ],
+  "actions": [
+    {"bead_id":"ft-example","text":"Work on ft-example using its acceptance criteria."}
+  ]
+}
+Use detailed br show JSON for issues. Dependency refs use id and dependency_type;
+include every referenced node. Raw issues.jsonl uses a different edge shape.
+Snapshot selection is advisory; recheck live ownership before approving work."#
+    )]
+    Schedule {
+        /// JSON snapshot with schema_version=1, observed_at_ms, detailed issues, agents and literal actions (16 MiB max)
+        #[arg(long)]
+        request: PathBuf,
+
+        /// New mission file in an existing workspace directory; existing targets are refused
+        #[arg(long)]
+        mission_file: PathBuf,
+
+        /// Mission ID (default: a new random ID)
+        #[arg(long)]
+        mission_id: Option<String>,
+
+        /// Short operator-authored mission title
+        #[arg(long)]
+        title: String,
+
+        /// Maximum selected assignments (1-100); at most one per supplied idle pane
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        max_assignments: u32,
+
+        /// Preview selection without publication; literal input is omitted from output
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output format: plain or json
+        #[arg(long, short = 'f', default_value = "plain", value_parser = ["plain", "json"])]
+        format: String,
+    },
+
     /// Create a fresh draft with one explicit pane action, pending operator approval
     Create {
         /// New mission JSON file in an existing directory; existing targets are refused
@@ -84596,6 +84652,168 @@ fn mission_authored_assignment_summary(
     summary
 }
 
+#[cfg(feature = "subprocess-bridge")]
+fn mission_schedule_error(
+    error: frankenterm_core::mission_loop::MissionScheduleError,
+) -> MissionCommandError {
+    MissionCommandError {
+        exit_code: MISSION_EXIT_VALIDATION,
+        error_code: error.code(),
+        message: error.to_string(),
+        hint: Some(
+            "Supply a fresh detailed Beads graph, distinct agent/pane bindings and literal actions. The snapshot is advisory; run, approve and drive remain separate steps."
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(feature = "subprocess-bridge")]
+fn run_mission_schedule(
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    mission_path: &Path,
+    request_path: &Path,
+    mission_id: Option<&str>,
+    title: &str,
+    max_assignments: u32,
+    dry_run: bool,
+) -> Result<(serde_json::Value, Vec<String>), MissionCommandError> {
+    use frankenterm_core::mission_loop::{
+        MISSION_SCHEDULE_MAX_INPUT_BYTES, MissionScheduleError, MissionScheduleRequest,
+        schedule_mission_pass,
+    };
+    use frankenterm_core::plan::{Mission, MissionActorRole, MissionProvenance};
+    use frankenterm_core::tx_execution::{MissionRevisionToken, create_mission_contract};
+    use sha2::Digest as _;
+
+    let raw = frankenterm_core::lock::read_file_to_string_bounded(
+        request_path,
+        MISSION_SCHEDULE_MAX_INPUT_BYTES,
+    )
+    .map_err(|_| MissionCommandError {
+        exit_code: MISSION_EXIT_INVALID_INPUT,
+        error_code: "mission.schedule.request_unavailable",
+        message: "The schedule request must be an available regular UTF-8 file of at most 16 MiB."
+            .to_string(),
+        hint: None,
+    })?;
+    let input: MissionScheduleRequest =
+        serde_json::from_str(&raw).map_err(|_| MissionCommandError {
+            exit_code: MISSION_EXIT_INVALID_INPUT,
+            error_code: "mission.schedule.request_invalid",
+            message: "The schedule request does not match the required JSON schema.".to_string(),
+            hint: Some("Use ft mission schedule --help for the request shape.".to_string()),
+        })?;
+    let input_sha256 = format!("{:x}", sha2::Sha256::digest(raw.as_bytes()));
+    let now_ms = mission_now_ms();
+    let plan = schedule_mission_pass(&input, max_assignments as usize, now_ms)
+        .map_err(mission_schedule_error)?;
+    let first = plan
+        .assignments
+        .first()
+        .ok_or_else(|| mission_schedule_error(MissionScheduleError::NoAssignments))?;
+    let draft_request = mission_draft_request(
+        layout,
+        mission_id,
+        title,
+        first.pane_id,
+        &first.text,
+        &first.agent_id,
+    )?;
+    let mut mission =
+        Mission::create_draft(&draft_request, now_ms).map_err(mission_authoring_error)?;
+    let mut assignment_summaries = Vec::new();
+    for (index, selected) in plan.assignments.iter().enumerate() {
+        let authored = if index == 0 {
+            draft_request.initial_assignment.clone()
+        } else {
+            let request = mission_assignment_draft_request(
+                selected.pane_id,
+                &selected.text,
+                &selected.agent_id,
+            );
+            mission = mission
+                .append_assignment(&request, now_ms)
+                .map_err(mission_authoring_error)?;
+            request
+        };
+        mission.candidates[index].requested_by = MissionActorRole::Planner;
+        mission.candidates[index].score = Some(selected.score);
+        mission.candidates[index].rationale = format!(
+            "One-pass planner selected bead {} for explicit agent {}",
+            selected.bead_id, selected.agent_id
+        );
+        mission.assignments[index].assigned_by = MissionActorRole::Planner;
+        let mut summary = mission_authored_assignment_summary(&authored);
+        summary["bead_id"] = serde_json::json!(selected.bead_id);
+        summary["score"] = serde_json::json!(selected.score);
+        assignment_summaries.push(summary);
+    }
+    mission.updated_at_ms = None;
+    mission.provenance = Some(MissionProvenance {
+        bead_id: None,
+        thread_id: None,
+        source_command: Some("ft mission schedule".to_string()),
+        source_sha: Some(input_sha256.clone()),
+    });
+    let projected_token =
+        MissionRevisionToken::from_mission(&mission).map_err(mission_store_error)?;
+    let receipt = if dry_run {
+        None
+    } else {
+        let workspace = layout.root.canonicalize().map_err(|_| {
+            mission_create_store_error(frankenterm_core::tx_execution::MissionStoreError::Authority)
+        })?;
+        Some(
+            create_mission_contract(&workspace, mission_path, &mission)
+                .map_err(mission_create_store_error)?,
+        )
+    };
+    let data = serde_json::json!({
+        "command": "schedule",
+        "mission_file": mission_path.display().to_string(),
+        "mission_id": mission.mission_id,
+        "generation": mission.generation,
+        "lifecycle_state": mission.lifecycle_state.to_string(),
+        "input_sha256": input_sha256,
+        "observed_at_ms": input.observed_at_ms,
+        "decision": plan.decision,
+        "assignments": assignment_summaries,
+        "assignment_count": mission.assignments.len(),
+        "dry_run": dry_run,
+        "persisted": receipt.is_some(),
+        "publication_checks_performed": !dry_run,
+        "action_executed": false,
+        "live_state_validated": false,
+        "revision_token": receipt.as_ref().map(|receipt| &receipt.current),
+        "projected_revision_token": dry_run.then_some(projected_token),
+        "creation": receipt,
+    });
+    let plain_lines = vec![
+        format!(
+            "Mission schedule {}: {}",
+            if dry_run { "preview" } else { "created" },
+            mission.mission_id
+        ),
+        format!("  File: {}", mission_path.display()),
+        format!(
+            "  Selected {} literal actions; lifecycle: planning; approvals: pending",
+            mission.assignments.len()
+        ),
+        "  One snapshot pass; no live ownership or pane-liveness checks and no background loop."
+            .to_string(),
+        "  Input is stored unchanged; dispatch appends Enter. No pane action has executed."
+            .to_string(),
+        if dry_run {
+            "  Preview only: destination existence and publication authority were not checked."
+                .to_string()
+        } else {
+            "  Read status for the token, request run, review each assignment, then use drive."
+                .to_string()
+        },
+    ];
+    Ok((data, plain_lines))
+}
+
 fn run_mission_create(
     layout: &frankenterm_core::config::WorkspaceLayout,
     mission_path: &Path,
@@ -84824,6 +85042,55 @@ async fn handle_mission_command(
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     match command {
+        MissionCommands::Schedule {
+            request,
+            mission_file,
+            mission_id,
+            title,
+            max_assignments,
+            dry_run,
+            format,
+        } => {
+            let output_format = MissionCommandOutputFormat::from_flag(&format);
+            #[cfg(feature = "subprocess-bridge")]
+            {
+                let (data, plain_lines) = run_mission_schedule(
+                    layout,
+                    &mission_file,
+                    &request,
+                    mission_id.as_deref(),
+                    &title,
+                    max_assignments,
+                    dry_run,
+                )
+                .unwrap_or_else(|error| emit_mission_error(output_format, error));
+                emit_mission_success(output_format, data, &plain_lines)?;
+            }
+            #[cfg(not(feature = "subprocess-bridge"))]
+            {
+                let _ = (
+                    request,
+                    mission_file,
+                    mission_id,
+                    title,
+                    max_assignments,
+                    dry_run,
+                );
+                emit_mission_error(
+                    output_format,
+                    MissionCommandError {
+                        exit_code: MISSION_EXIT_VALIDATION,
+                        error_code: "mission.schedule.feature_unavailable",
+                        message: "Mission scheduling is unavailable in this build.".to_string(),
+                        hint: Some(
+                            "Use a default build or enable the subprocess-bridge feature."
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
+        }
+
         MissionCommands::Create {
             mission_file,
             mission_id,
@@ -109856,6 +110123,286 @@ mod tests {
             diag_dir: ft_dir.join("diag"),
         };
         (dir, layout, path)
+    }
+
+    #[cfg(feature = "subprocess-bridge")]
+    fn mission_schedule_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "observed_at_ms": mission_now_ms(),
+            "issues": [
+                {"id":"bead-a","title":"First task","status":"open","priority":0,"issue_type":"task"},
+                {"id":"bead-b","title":"Second task","status":"open","priority":1,"issue_type":"task"}
+            ],
+            "agents": [
+                {"pane_id":7,"profile":{"agent_id":"worker-a","capabilities":["robot.send"],
+                 "lane_affinity":[],"current_load":0,"max_parallel_assignments":8,"availability":"Ready"}},
+                {"pane_id":9,"profile":{"agent_id":"worker-b","capabilities":["robot.send"],
+                 "lane_affinity":[],"current_load":0,"max_parallel_assignments":8,"availability":"Ready"}}
+            ],
+            "actions": [
+                {"bead_id":"bead-a","text":"private-schedule-first\nline two"},
+                {"bead_id":"bead-b","text":"private-schedule-second"}
+            ]
+        })
+    }
+
+    #[test]
+    fn mission_schedule_cli_requires_explicit_snapshot_destination_and_bounded_pass() {
+        let base = [
+            "ft",
+            "mission",
+            "schedule",
+            "--request",
+            "request.json",
+            "--mission-file",
+            "new.json",
+            "--title",
+            "Task",
+        ];
+        assert!(Cli::try_parse_from(["ft", "mission", "schedule"]).is_err());
+        assert!(Cli::try_parse_from(base[..5].iter().copied()).is_err());
+        for limit in ["0", "101"] {
+            let mut args = base.to_vec();
+            args.extend(["--max-assignments", limit]);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let mut args = base.to_vec();
+        args.extend(["--max-assignments", "2", "--dry-run"]);
+        let cli = Cli::try_parse_from(args).expect("explicit bounded scheduling command");
+        assert!(matches!(
+            cli.command.as_deref(),
+            Some(Commands::Mission {
+                command: MissionCommands::Schedule {
+                    max_assignments: 2,
+                    dry_run: true,
+                    ..
+                }
+            })
+        ));
+    }
+
+    #[cfg(all(
+        feature = "subprocess-bridge",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn mission_schedule_publishes_pending_literal_assignments_without_effects_or_overwrite() {
+        use frankenterm_core::plan::{
+            ApprovalState, MissionActorRole, MissionLifecycleState, StepAction,
+        };
+        let (_dir, layout, path) = mission_authoring_fixture();
+        let request_path = layout.root.join("schedule-request.json");
+        let input = mission_schedule_fixture();
+        std::fs::write(&request_path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let (data, plain) = run_mission_schedule(
+            &layout,
+            &path,
+            &request_path,
+            Some("mission:scheduled"),
+            "Scheduled work",
+            10,
+            false,
+        )
+        .expect("publish complete scheduled draft");
+        assert_eq!(data["persisted"], true);
+        assert_eq!(data["assignment_count"], 2);
+        assert_eq!(data["action_executed"], false);
+        assert_eq!(data["live_state_validated"], false);
+        assert_eq!(data["revision_token"]["revision"], "0");
+        assert!(!data.to_string().contains("private-schedule"));
+        assert!(!plain.join("\n").contains("private-schedule"));
+        let mission = load_mission_from_path(&path).expect("published mission");
+        assert_eq!(mission.lifecycle_state, MissionLifecycleState::Planning);
+        assert_eq!(mission.assignments.len(), 2);
+        assert_eq!(
+            mission.provenance.as_ref().unwrap().source_sha.as_deref(),
+            data["input_sha256"].as_str()
+        );
+        for (index, assignment) in mission.assignments.iter().enumerate() {
+            assert!(matches!(
+                assignment.approval_state,
+                ApprovalState::Pending { .. }
+            ));
+            assert!(assignment.outcome.is_none());
+            assert_eq!(assignment.assigned_by, MissionActorRole::Planner);
+            let summary = &data["assignments"][index];
+            let bead_id = summary["bead_id"].as_str().unwrap();
+            let literal = input["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action["bead_id"] == bead_id)
+                .unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(matches!(
+                &mission.candidates[index].action,
+                StepAction::SendText { text, paste_mode: Some(false), .. } if text == literal
+            ));
+            assert!(mission.candidates[index].rationale.contains(bead_id));
+        }
+        let before = std::fs::read(&path).unwrap();
+        let error = run_mission_schedule(
+            &layout,
+            &path,
+            &request_path,
+            None,
+            "Never overwrite",
+            10,
+            false,
+        )
+        .expect_err("destination is no-replace");
+        assert_eq!(error.error_code, "mission.revision_conflict");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!layout.db_path.exists());
+        assert!(!layout.ft_dir.join("mission-dispatch").exists());
+    }
+
+    #[cfg(all(
+        feature = "subprocess-bridge",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn mission_schedule_preview_and_invalid_snapshot_never_publish() {
+        let (_dir, layout, path) = mission_authoring_fixture();
+        let request_path = layout.root.join("schedule-request.json");
+        let mut input = mission_schedule_fixture();
+        std::fs::write(&request_path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let absent_parent = path.with_file_name("missing").join("mission.json");
+        let (preview, _) = run_mission_schedule(
+            &layout,
+            &absent_parent,
+            &request_path,
+            None,
+            "Preview",
+            1,
+            true,
+        )
+        .expect("no destination publication checks during preview");
+        assert_eq!(preview["persisted"], false);
+        assert_eq!(preview["assignment_count"], 1);
+        assert_eq!(preview["publication_checks_performed"], false);
+        assert!(preview["revision_token"].is_null());
+        assert!(preview["projected_revision_token"].is_object());
+        assert!(!absent_parent.exists());
+        input["observed_at_ms"] = serde_json::json!(0);
+        std::fs::write(&request_path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let stale =
+            run_mission_schedule(&layout, &path, &request_path, None, "Stale", 10, false)
+                .expect_err("stale snapshot cannot publish");
+        assert_eq!(stale.error_code, "mission.schedule.stale_snapshot");
+        input = mission_schedule_fixture();
+        input["agents"][1]["pane_id"] = serde_json::json!(7);
+        std::fs::write(&request_path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let duplicate = run_mission_schedule(
+            &layout,
+            &path,
+            &request_path,
+            None,
+            "Duplicate pane",
+            10,
+            false,
+        )
+        .expect_err("duplicate pane cannot publish");
+        assert_eq!(duplicate.error_code, "mission.schedule.invalid_binding");
+        std::fs::write(&request_path, b"{not valid JSON}").unwrap();
+        let malformed = run_mission_schedule(
+            &layout,
+            &path,
+            &request_path,
+            None,
+            "Malformed",
+            10,
+            false,
+        )
+        .expect_err("malformed request cannot publish");
+        assert_eq!(malformed.error_code, "mission.schedule.request_invalid");
+        std::fs::File::create(&request_path)
+            .unwrap()
+            .set_len(frankenterm_core::mission_loop::MISSION_SCHEDULE_MAX_INPUT_BYTES as u64 + 1)
+            .unwrap();
+        let oversized =
+            run_mission_schedule(&layout, &path, &request_path, None, "Oversized", 10, false)
+                .expect_err("oversized source cannot publish");
+        assert_eq!(oversized.error_code, "mission.schedule.request_unavailable");
+        assert!(!path.exists());
+        assert!(!layout.db_path.exists());
+    }
+
+    #[cfg(all(
+        feature = "subprocess-bridge",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn mission_schedule_draft_reaches_existing_approval_and_durable_drive_admission() {
+        run_async_test(async {
+            use frankenterm_core::plan::{
+                MissionAssignmentApprovalDecision, MissionAssignmentApprovalRequest,
+            };
+            let (_dir, layout, path) = mission_authoring_fixture();
+            let request_path = layout.root.join("schedule-request.json");
+            std::fs::write(
+                &request_path,
+                serde_json::to_vec(&mission_schedule_fixture()).unwrap(),
+            )
+            .unwrap();
+            let (created, _) = run_mission_schedule(
+                &layout,
+                &path,
+                &request_path,
+                None,
+                "Planner to driver",
+                2,
+                false,
+            )
+            .expect("scheduled mission");
+            let token = created["revision_token"].to_string();
+            let guard = acquire_mission_mutation(&layout, &path, Some(&token)).unwrap();
+            let mut mission = guard.mission().clone();
+            let transitions = mission_run_transition_plan(&mission).unwrap();
+            apply_mission_transition_plan(
+                &mut mission,
+                &transitions,
+                mission_now_ms(),
+                "cli_run",
+            )
+            .unwrap();
+            let receipt = guard.commit(&mut mission).unwrap();
+            let mut token = serde_json::to_string(&receipt.current).unwrap();
+            for assignment in &mission.assignments {
+                let request = MissionAssignmentApprovalRequest {
+                    assignment_id: assignment.assignment_id.clone(),
+                    decision: MissionAssignmentApprovalDecision::Approve,
+                    actor: "cli-operator".to_string(),
+                    reason_code: "operator.reviewed_schedule".to_string(),
+                };
+                let (approved, _) =
+                    run_mission_approval_resolution(&layout, &path, &token, &request, false)
+                        .expect("explicit approval");
+                token = approved["revision_token"].to_string();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let output = run_mission_drive(
+                &layout,
+                &frankenterm_core::config::Config::default(),
+                None,
+                MissionDriveRequest {
+                    mission_path: &path,
+                    expected_token: &token,
+                    max_assignments: 2,
+                    admission_budget_ms: 300_000,
+                    dry_run: true,
+                },
+            )
+            .await
+            .expect("production drive accepts the planner's approved queue");
+            assert!(output.error.is_none());
+            assert_eq!(output.progress.selected_actions.len(), 2);
+            assert!(output.progress.committed_actions.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!layout.db_path.exists());
+        });
     }
 
     #[test]

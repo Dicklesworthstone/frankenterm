@@ -1,16 +1,14 @@
 //! Mission control-loop engine (ft-1i2ge.3.1).
 //!
-//! # Wiring status (ft-majms) — NOT YET DRIVEN
+//! # Wiring status (ft-majms)
 //!
-//! This engine is implemented and unit-tested but has **no production driver**
-//! today: nothing outside tests constructs a `MissionLoop` or calls `tick()` /
-//! `trigger()` / `evaluate()`. The shipped `ft` binary compiles it (the
-//! `subprocess-bridge` feature is on by default) yet is read-only and does not
-//! own a live mission loop — `ft doctor`'s `shadow_mode_doctor_report` honestly
-//! reports `NoLiveSamples`. The present-tense descriptions below (and the
-//! "the caller drives the loop" note) describe the *intended* behavior once a
-//! driver is wired; real wiring is gated on the mission lifecycle becoming
-//! live (see ft-ok02z, tracked by ft-majms).
+//! `ft mission schedule` drives one bounded planning pass over an explicitly
+//! supplied snapshot and publishes a draft through the existing mission store.
+//! Its selected literal pane actions remain Pending until operator approval;
+//! execution uses the existing durable dispatch/drive path. This is not a
+//! background daemon, a live Beads ownership claim, or a live agent probe.
+//! Persistent cadence, event ingestion, and the shadow/canary sample stream
+//! remain unwired; the standalone doctor still reports `NoLiveSamples`.
 //!
 //! Implements the mission loop cadence and event-triggered reevaluation.
 //! Orchestrates the full planner pipeline:
@@ -380,6 +378,306 @@ impl Default for MissionLoopConfig {
             conflict_detection: ConflictDetectionConfig::default(),
         }
     }
+}
+
+/// Maximum encoded input accepted by the production one-pass scheduler.
+pub const MISSION_SCHEDULE_MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Explicit pane binding for one supplied agent capability snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionScheduleAgent {
+    pub profile: MissionAgentCapabilityProfile,
+    pub pane_id: u64,
+}
+
+/// Literal operator-provided input for a bead. No title or description is
+/// interpreted as terminal input, and no command template is expanded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionScheduleAction {
+    pub bead_id: String,
+    pub text: String,
+}
+
+/// A bounded scheduling snapshot, not evidence of live ownership or liveness.
+///
+/// `issues` uses the detailed `br show --json` shape (dependency refs have an
+/// `id`), not the different dependency shape in the raw Beads JSONL export.
+/// Include every referenced node. The observation timestamp is caller-supplied
+/// and must be no more than five minutes old when this pass begins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionScheduleRequest {
+    pub schema_version: u16,
+    pub observed_at_ms: i64,
+    pub issues: Vec<BeadIssueDetail>,
+    pub agents: Vec<MissionScheduleAgent>,
+    pub actions: Vec<MissionScheduleAction>,
+}
+
+/// A selected action ready for Pending-approval draft authoring. Deliberately
+/// not serializable: command output must not expose the literal pane input.
+#[derive(Debug, Clone)]
+pub struct MissionScheduledAssignment {
+    pub bead_id: String,
+    pub agent_id: String,
+    pub pane_id: u64,
+    pub text: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MissionSchedulePlan {
+    pub decision: MissionDecision,
+    pub assignments: Vec<MissionScheduledAssignment>,
+}
+
+/// Content-free refusals before draft publication or external effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MissionScheduleError {
+    #[error("schedule requires schema version 1 and an assignment limit from 1 to 100")]
+    InvalidRequest,
+    #[error("the supplied observation is negative, in the future, or more than five minutes old")]
+    StaleSnapshot,
+    #[error("the scheduling snapshot exceeds the node, edge, metadata or graph-work budget")]
+    BudgetExceeded,
+    #[error("the supplied graph has invalid, duplicate, missing, partial or cyclic dependency data")]
+    InvalidGraph,
+    #[error("agent/pane bindings or literal bead actions are invalid, duplicate or unknown")]
+    InvalidBinding,
+    #[error("no ready bead with literal input can be assigned to an idle robot.send agent")]
+    NoAssignments,
+}
+
+impl MissionScheduleError {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "mission.schedule.invalid_request",
+            Self::StaleSnapshot => "mission.schedule.stale_snapshot",
+            Self::BudgetExceeded => "mission.schedule.budget_exceeded",
+            Self::InvalidGraph => "mission.schedule.invalid_graph",
+            Self::InvalidBinding => "mission.schedule.invalid_binding",
+            Self::NoAssignments => "mission.schedule.no_assignments",
+        }
+    }
+}
+
+fn schedule_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+/// Run one real planner cycle with explicit, bounded production inputs.
+///
+/// At most one new action is selected for each distinct idle pane, regardless
+/// of a profile's advertised parallel capacity. Busy, paused, rate-limited or
+/// offline agents cannot receive a new action. Missing literal actions form a
+/// solver safety gate before capacity is allocated. The result grants no
+/// authority: callers must author Pending approvals and use durable dispatch.
+pub fn schedule_mission_pass(
+    request: &MissionScheduleRequest,
+    max_assignments: usize,
+    now_ms: i64,
+) -> Result<MissionSchedulePlan, MissionScheduleError> {
+    use crate::beads_types::{BEAD_WORK_GRAPH_MAX_EDGES, BEAD_WORK_GRAPH_MAX_NODES};
+    use crate::plan::{MISSION_AUTHORING_MAX_TEXT_BYTES, MissionAgentAvailability};
+
+    if request.schema_version != 1 || !(1..=100).contains(&max_assignments) {
+        return Err(MissionScheduleError::InvalidRequest);
+    }
+    if request.observed_at_ms < 0
+        || now_ms
+            .checked_sub(request.observed_at_ms)
+            .is_none_or(|age| !(0..=300_000).contains(&age))
+    {
+        return Err(MissionScheduleError::StaleSnapshot);
+    }
+    if request.issues.len() > BEAD_WORK_GRAPH_MAX_NODES
+        || request.agents.len() > 100
+        || request.actions.len() > BEAD_WORK_GRAPH_MAX_NODES
+    {
+        return Err(MissionScheduleError::BudgetExceeded);
+    }
+    let mut nodes = HashMap::new();
+    for (index, issue) in request.issues.iter().enumerate() {
+        if !schedule_identifier(&issue.id)
+            || issue.priority > 4
+            || issue.ingest_warning.is_some()
+            || nodes.insert(issue.id.as_str(), index).is_some()
+            || issue.extra.get("dependency_count").is_some_and(|count| {
+                count.as_u64() != u64::try_from(issue.dependencies.len()).ok()
+            })
+        {
+            return Err(MissionScheduleError::InvalidGraph);
+        }
+        if issue.title.len() > 4096
+            || issue.labels.len() > 64
+            || issue.labels.iter().any(|label| label.len() > 128)
+        {
+            return Err(MissionScheduleError::BudgetExceeded);
+        }
+    }
+    let mut successors = vec![Vec::new(); request.issues.len()];
+    let mut incoming = vec![0usize; request.issues.len()];
+    let mut edges = 0usize;
+    for (index, issue) in request.issues.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for dependency in &issue.dependencies {
+            edges = edges.saturating_add(1);
+            if edges > BEAD_WORK_GRAPH_MAX_EDGES {
+                return Err(MissionScheduleError::BudgetExceeded);
+            }
+            let target = *nodes
+                .get(dependency.id.as_str())
+                .ok_or(MissionScheduleError::InvalidGraph)?;
+            let blocking = match dependency.dependency_type.as_deref() {
+                None | Some("blocks") => true,
+                Some(
+                    "parent-child" | "related" | "discovered-from" | "replies-to"
+                    | "relates-to" | "duplicates" | "supersedes" | "caused-by",
+                ) => false,
+                _ => return Err(MissionScheduleError::InvalidGraph),
+            };
+            if !seen.insert((
+                target,
+                dependency.dependency_type.as_deref().unwrap_or("blocks"),
+            )) {
+                return Err(MissionScheduleError::InvalidGraph);
+            }
+            if blocking {
+                successors[index].push(target);
+                incoming[target] += 1;
+            }
+        }
+    }
+    if request
+        .issues
+        .len()
+        .saturating_mul(request.issues.len().saturating_add(edges))
+        > 20_000_000
+    {
+        return Err(MissionScheduleError::BudgetExceeded);
+    }
+    let mut ready: VecDeque<_> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
+        .collect();
+    let mut visited = 0;
+    while let Some(index) = ready.pop_front() {
+        visited += 1;
+        for &target in &successors[index] {
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                ready.push_back(target);
+            }
+        }
+    }
+    if visited != request.issues.len() {
+        return Err(MissionScheduleError::InvalidGraph);
+    }
+
+    let mut bindings = HashMap::new();
+    let mut panes = HashSet::new();
+    let mut agents = Vec::new();
+    for binding in &request.agents {
+        let profile = &binding.profile;
+        if !schedule_identifier(&profile.agent_id)
+            || bindings.insert(profile.agent_id.as_str(), binding).is_some()
+            || !panes.insert(binding.pane_id)
+            || profile.capabilities.len() > 64
+            || profile.lane_affinity.len() > 64
+            || profile
+                .capabilities
+                .iter()
+                .chain(&profile.lane_affinity)
+                .any(|label| label.len() > 128)
+        {
+            return Err(MissionScheduleError::InvalidBinding);
+        }
+        if profile.current_load == 0
+            && profile.effective_capacity() > 0
+            && matches!(
+                &profile.availability,
+                MissionAgentAvailability::Ready | MissionAgentAvailability::Degraded { .. }
+            )
+            && profile
+                .capabilities
+                .iter()
+                .any(|capability| capability == "robot.send")
+        {
+            let mut idle = profile.clone();
+            idle.max_parallel_assignments = 1;
+            if let MissionAgentAvailability::Degraded {
+                max_parallel_assignments,
+                ..
+            } = &mut idle.availability
+            {
+                *max_parallel_assignments = 1;
+            }
+            agents.push(idle);
+        }
+    }
+    let mut actions = HashMap::new();
+    for action in &request.actions {
+        if !nodes.contains_key(action.bead_id.as_str())
+            || action.text.is_empty()
+            || action.text.len() > MISSION_AUTHORING_MAX_TEXT_BYTES
+            || action.text.contains('\0')
+            || actions.insert(action.bead_id.as_str(), action).is_some()
+        {
+            return Err(MissionScheduleError::InvalidBinding);
+        }
+    }
+    let mut config = MissionLoopConfig::default();
+    config.solver_config.max_assignments = max_assignments;
+    config.safety_envelope.max_assignments_per_cycle = max_assignments;
+    config.solver_config.safety_gates.push(SafetyGate {
+        name: "mission.schedule.no_literal_action".to_string(),
+        denied_bead_ids: request
+            .issues
+            .iter()
+            .filter(|issue| !actions.contains_key(issue.id.as_str()))
+            .map(|issue| issue.id.clone())
+            .collect(),
+    });
+    let decision = MissionLoop::new(config).evaluate(
+        now_ms,
+        MissionTrigger::ManualTrigger {
+            reason: "mission.schedule.explicit_snapshot".to_string(),
+        },
+        &request.issues,
+        &agents,
+        &PlannerExtractionContext::default(),
+    );
+    let mut assignments = Vec::new();
+    for selected in &decision.assignment_set.assignments {
+        let binding = bindings
+            .get(selected.agent_id.as_str())
+            .ok_or(MissionScheduleError::InvalidBinding)?;
+        let action = actions
+            .get(selected.bead_id.as_str())
+            .ok_or(MissionScheduleError::InvalidBinding)?;
+        assignments.push(MissionScheduledAssignment {
+            bead_id: selected.bead_id.clone(),
+            agent_id: selected.agent_id.clone(),
+            pane_id: binding.pane_id,
+            text: action.text.clone(),
+            score: selected.score,
+        });
+    }
+    if assignments.is_empty() {
+        return Err(MissionScheduleError::NoAssignments);
+    }
+    Ok(MissionSchedulePlan {
+        decision,
+        assignments,
+    })
 }
 
 fn rerank_scorer_report(report: &mut ScorerReport, tie_break_epsilon: f64) {
@@ -3056,6 +3354,281 @@ mod tests {
             max_parallel_assignments: 3,
             availability: crate::plan::MissionAgentAvailability::Ready,
         }
+    }
+
+    fn schedule_fixture() -> MissionScheduleRequest {
+        MissionScheduleRequest {
+            schema_version: 1,
+            observed_at_ms: 1_000,
+            issues: vec![
+                sample_detail("bead-a", BeadStatus::Open, 0, &[]),
+                sample_detail("bead-b", BeadStatus::Open, 1, &[]),
+            ],
+            agents: vec![
+                MissionScheduleAgent {
+                    profile: ready_agent("agent-a"),
+                    pane_id: 7,
+                },
+                MissionScheduleAgent {
+                    profile: ready_agent("agent-b"),
+                    pane_id: 9,
+                },
+            ],
+            actions: vec![
+                MissionScheduleAction {
+                    bead_id: "bead-a".to_string(),
+                    text: "literal first\nsecond line".to_string(),
+                },
+                MissionScheduleAction {
+                    bead_id: "bead-b".to_string(),
+                    text: "literal other action".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn schedule_pass_maps_real_planner_selection_to_distinct_literal_pane_actions() {
+        let request = schedule_fixture();
+        let plan = schedule_mission_pass(&request, 100, 1_100).expect("schedule pass");
+        assert_eq!(plan.decision.cycle_id, 1);
+        assert_eq!(plan.assignments.len(), 2);
+        let mut panes = HashSet::new();
+        for assignment in &plan.assignments {
+            assert!(panes.insert(assignment.pane_id));
+            let binding = request
+                .agents
+                .iter()
+                .find(|binding| binding.profile.agent_id == assignment.agent_id)
+                .unwrap();
+            let action = request
+                .actions
+                .iter()
+                .find(|action| action.bead_id == assignment.bead_id)
+                .unwrap();
+            assert_eq!(assignment.pane_id, binding.pane_id);
+            assert_eq!(assignment.text, action.text);
+            assert!(assignment.score.is_finite());
+        }
+        let limited = schedule_mission_pass(&request, 1, 1_100).expect("bounded pass");
+        assert_eq!(limited.assignments.len(), 1);
+        assert_eq!(limited.assignments[0].bead_id, "bead-a");
+    }
+
+    #[test]
+    fn schedule_pass_excludes_unavailable_work_and_gates_missing_text_before_capacity() {
+        let mut request = schedule_fixture();
+        request.agents.truncate(1);
+        request.actions.remove(0);
+        request.issues.extend([
+            sample_detail("owned", BeadStatus::InProgress, 0, &[]),
+            sample_detail("blocked", BeadStatus::Open, 0, &[("owned", "blocks")]),
+            sample_detail("closed", BeadStatus::Closed, 0, &[]),
+            sample_detail("deferred", BeadStatus::Deferred, 0, &[]),
+        ]);
+        for id in ["owned", "blocked", "closed", "deferred"] {
+            request.actions.push(MissionScheduleAction {
+                bead_id: id.to_string(),
+                text: "must not be selected".to_string(),
+            });
+        }
+        let plan = schedule_mission_pass(&request, 10, 1_100).expect("eligible work remains");
+        assert_eq!(plan.assignments.len(), 1);
+        assert_eq!(plan.assignments[0].bead_id, "bead-b");
+        assert!(plan.decision.assignment_set.rejected.iter().any(|rejection| {
+            rejection.bead_id == "bead-a"
+                && rejection.reasons.iter().any(|reason| {
+                    matches!(reason, RejectionReason::SafetyGateDenied { gate_name }
+                        if gate_name == "mission.schedule.no_literal_action")
+                })
+        }));
+    }
+
+    #[test]
+    fn schedule_pass_refuses_duplicate_beads_agents_panes_and_actions() {
+        for duplicate in 0..4 {
+            let mut request = schedule_fixture();
+            match duplicate {
+                0 => request.issues.push(request.issues[0].clone()),
+                1 => request.agents[1].profile.agent_id = "agent-a".to_string(),
+                2 => request.agents[1].pane_id = 7,
+                _ => request.actions.push(request.actions[0].clone()),
+            }
+            assert_eq!(
+                schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+                if duplicate == 0 {
+                    MissionScheduleError::InvalidGraph
+                } else {
+                    MissionScheduleError::InvalidBinding
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_pass_refuses_missing_partial_unsupported_and_closed_cyclic_graphs() {
+        for defect in 0..5 {
+            let mut request = schedule_fixture();
+            match defect {
+                0 => {
+                    request.issues[0] =
+                        sample_detail("bead-a", BeadStatus::Open, 0, &[("missing", "blocks")]);
+                }
+                1 => {
+                    request.issues[0] = sample_detail(
+                        "bead-a",
+                        BeadStatus::Open,
+                        0,
+                        &[("bead-b", "conditional")],
+                    );
+                }
+                2 => {
+                    request.issues[0].ingest_warning =
+                        Some(crate::beads_types::BeadResolverReasonCode::PartialGraphData);
+                }
+                3 => {
+                    request.issues[0]
+                        .extra
+                        .insert("dependency_count".to_string(), serde_json::json!(1));
+                }
+                _ => {
+                    request.issues = vec![
+                        sample_detail("bead-a", BeadStatus::Closed, 0, &[("bead-b", "blocks")]),
+                        sample_detail("bead-b", BeadStatus::Closed, 1, &[("bead-a", "blocks")]),
+                    ];
+                }
+            }
+            assert_eq!(
+                schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+                MissionScheduleError::InvalidGraph
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_pass_never_assigns_busy_or_unavailable_panes() {
+        for unavailable in 0..7 {
+            let mut request = schedule_fixture();
+            request.agents.truncate(1);
+            let profile = &mut request.agents[0].profile;
+            match unavailable {
+                0 => profile.current_load = 1,
+                1 => profile.max_parallel_assignments = 0,
+                2 => profile.capabilities.clear(),
+                3 => {
+                    profile.availability = MissionAgentAvailability::Paused {
+                        reason_code: "test".to_string(),
+                    };
+                }
+                4 => {
+                    profile.availability = MissionAgentAvailability::RateLimited {
+                        reason_code: "test".to_string(),
+                    };
+                }
+                5 => {
+                    profile.availability = MissionAgentAvailability::Offline {
+                        reason_code: "test".to_string(),
+                    };
+                }
+                _ => {
+                    profile.availability = MissionAgentAvailability::Degraded {
+                        reason_code: "test".to_string(),
+                        max_parallel_assignments: 0,
+                    };
+                }
+            }
+            assert_eq!(
+                schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+                MissionScheduleError::NoAssignments
+            );
+        }
+        let mut request = schedule_fixture();
+        request.agents.truncate(1);
+        request.agents[0].profile.availability = MissionAgentAvailability::Degraded {
+            reason_code: "limited".to_string(),
+            max_parallel_assignments: 20,
+        };
+        assert_eq!(
+            schedule_mission_pass(&request, 10, 1_100)
+                .expect("one idle degraded pane")
+                .assignments
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn schedule_pass_rejects_stale_unbounded_or_malformed_requests() {
+        for observed in [-1, 1_101, i64::MIN] {
+            let mut request = schedule_fixture();
+            request.observed_at_ms = observed;
+            assert_eq!(
+                schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+                MissionScheduleError::StaleSnapshot
+            );
+        }
+        assert_eq!(
+            schedule_mission_pass(&schedule_fixture(), 10, 301_001).unwrap_err(),
+            MissionScheduleError::StaleSnapshot
+        );
+        for limit in [0, 101, usize::MAX] {
+            assert_eq!(
+                schedule_mission_pass(&schedule_fixture(), limit, 1_100).unwrap_err(),
+                MissionScheduleError::InvalidRequest
+            );
+        }
+        let mut request = schedule_fixture();
+        request.schema_version = 2;
+        assert_eq!(
+            schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+            MissionScheduleError::InvalidRequest
+        );
+        request = schedule_fixture();
+        request.agents = vec![request.agents[0].clone(); 101];
+        assert_eq!(
+            schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+            MissionScheduleError::BudgetExceeded
+        );
+        for text in [String::new(), "bad\0input".to_string(), "x".repeat(65_537)] {
+            request = schedule_fixture();
+            request.actions[0].text = text;
+            assert_eq!(
+                schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+                MissionScheduleError::InvalidBinding
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_pass_keeps_risk_caps_and_refuses_excessive_graph_work() {
+        let mut request = schedule_fixture();
+        request
+            .issues
+            .push(sample_detail("bead-c", BeadStatus::Open, 2, &[]));
+        request.agents.push(MissionScheduleAgent {
+            profile: ready_agent("agent-c"),
+            pane_id: 11,
+        });
+        request.actions.push(MissionScheduleAction {
+            bead_id: "bead-c".to_string(),
+            text: "third literal action".to_string(),
+        });
+        for issue in &mut request.issues {
+            issue.labels.push("risky".to_string());
+        }
+        let plan = schedule_mission_pass(&request, 100, 1_100).unwrap();
+        assert_eq!(
+            plan.assignments.len(),
+            2,
+            "default risky-action cap remains active"
+        );
+        request.issues = (0..4_500)
+            .map(|index| sample_detail(&format!("work-{index}"), BeadStatus::Open, 1, &[]))
+            .collect();
+        assert_eq!(
+            schedule_mission_pass(&request, 10, 1_100).unwrap_err(),
+            MissionScheduleError::BudgetExceeded
+        );
     }
 
     #[test]
