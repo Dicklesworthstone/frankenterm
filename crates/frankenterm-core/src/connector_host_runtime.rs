@@ -241,9 +241,17 @@ impl FcpDeliverySession {
     }
 
     pub(crate) async fn tick(&mut self, cx: &crate::cx::Cx) -> DeliveryResult<()> {
-        self.deliver_ingress(cx).await?;
-        self.dispatch_pending(cx).await?;
-        self.admit_events(cx).await?;
+        cx.checkpoint().map_err(|_| FcpTransportError::Cancelled)?;
+        // These are independent durable queues. An expired outbound source
+        // cursor, failed settlement, or unavailable ingress notification must
+        // not permanently starve another queue. Each phase keeps its own
+        // cursor/CAS and rechecks effect authority; retain the first failure
+        // for the runtime's bounded backoff without abandoning later phases.
+        // Cancellation still stops the whole tick before any further work.
+        let mut failure = None;
+        Self::retain_tick_failure(cx, &mut failure, self.deliver_ingress(cx).await)?;
+        Self::retain_tick_failure(cx, &mut failure, self.dispatch_pending(cx).await)?;
+        Self::retain_tick_failure(cx, &mut failure, self.admit_events(cx).await)?;
         for offset in 0..self.config.inbound.len() {
             let index = (self.poll_cursor + offset) % self.config.inbound.len();
             cx.checkpoint().map_err(|_| FcpTransportError::Cancelled)?;
@@ -251,13 +259,32 @@ impl FcpDeliverySession {
                 self.next_poll[index] = std::time::Instant::now()
                     + std::time::Duration::from_millis(self.config.inbound[index].poll_interval_ms);
                 self.poll_cursor = (index + 1) % self.config.inbound.len();
-                self.poll_ingress(cx, index).await?;
+                Self::retain_tick_failure(cx, &mut failure, self.poll_ingress(cx, index).await)?;
                 // At most one provider poll per tick. A large subscription
                 // set cannot monopolize the task for N network deadlines.
                 break;
             }
         }
-        self.deliver_ingress(cx).await
+        Self::retain_tick_failure(cx, &mut failure, self.deliver_ingress(cx).await)?;
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn retain_tick_failure(
+        cx: &crate::cx::Cx,
+        failure: &mut Option<FcpDeliveryError>,
+        result: DeliveryResult<()>,
+    ) -> DeliveryResult<()> {
+        cx.checkpoint().map_err(|_| FcpTransportError::Cancelled)?;
+        if let Err(error) = result {
+            if matches!(
+                error,
+                FcpDeliveryError::Transport(FcpTransportError::Cancelled)
+            ) {
+                return Err(error);
+            }
+            failure.get_or_insert(error);
+        }
+        Ok(())
     }
 
     async fn admit_events(&mut self, cx: &crate::cx::Cx) -> DeliveryResult<()> {
@@ -3188,6 +3215,147 @@ mod tests {
             assert_eq!(rows[0].revision, 1);
             drop(first);
             drop(second);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_session_expired_outbound_history_preserves_inbound_progress() {
+        crate::storage::run_storage_async_test(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let (_temp, _safety, storage, mut session) =
+                delivery_session_fixture(&endpoint, 100).await;
+            let cx = crate::cx::for_request();
+            let original_cursor = session.cursor;
+            let original_epoch = session.cursor_epoch.clone();
+            let event_id = record_delivery_fixture_event(&storage).await;
+            assert!(event_id > original_cursor);
+            assert_eq!(storage.delete_events_before(2, 8).await.unwrap(), 1);
+
+            // A real retention hole permanently refuses outbound admission.
+            // It must not stop the independent inbound subscription, and a
+            // failed poll must not hide that original diagnostic or rebase
+            // the outbound cursor past lost history.
+            for _ in 0..2 {
+                session.next_poll[0] = std::time::Instant::now();
+                assert!(matches!(
+                    session.tick(&cx).await,
+                    Err(FcpDeliveryError::State(
+                        "connector_source_history_unavailable"
+                    ))
+                ));
+                assert!(
+                    listener.accept().is_ok(),
+                    "retention refusal must not starve the due inbound poll"
+                );
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+                assert_eq!(session.cursor, original_cursor);
+                assert_eq!(session.cursor_epoch, original_epoch);
+                assert!(session.pending_admission.is_none());
+                assert!(
+                    storage
+                        .get_connector_outbox_with_cx(&cx, &session.generation, false, 8)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            drop(session);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_session_failed_admission_does_not_bypass_global_stop() {
+        use crate::policy_kill_switch_state::{
+            KillSwitchTransition, transition_kill_switch_from_backend,
+        };
+        use crate::policy_quarantine::KillSwitchLevel;
+
+        crate::storage::run_storage_async_test(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let (_temp, _safety, storage, mut session) =
+                delivery_session_fixture(&endpoint, 100).await;
+            let cx = crate::cx::for_request();
+            record_delivery_fixture_event(&storage).await;
+            assert_eq!(storage.delete_events_before(2, 8).await.unwrap(), 1);
+            let backend = crate::storage_backend_trait::RusqliteBackend::open(
+                storage.db_path(),
+                &crate::storage_backend_trait::OpenConfig {
+                    wal_mode: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            transition_kill_switch_from_backend(
+                &backend,
+                KillSwitchTransition::Trip {
+                    level: KillSwitchLevel::EmergencyHalt,
+                    by: "test-operator",
+                    reason: "stop all provider traffic",
+                },
+                1_000,
+            )
+            .unwrap();
+            assert!(matches!(
+                session.tick(&cx).await,
+                Err(FcpDeliveryError::State(
+                    "connector_source_history_unavailable"
+                ))
+            ));
+            assert!(matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            drop(backend);
+            drop(session);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_session_cancelled_tick_does_not_admit_or_poll() {
+        crate::storage::run_storage_async_test(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let (_temp, _safety, storage, mut session) =
+                delivery_session_fixture(&endpoint, 100).await;
+            record_delivery_fixture_event(&storage).await;
+            let original_cursor = session.cursor;
+            let original_poll = session.next_poll[0];
+            let cx = crate::cx::for_testing();
+            cx.cancel_with(crate::outcome::CancelKind::User, Some("connector tick test"));
+            assert!(matches!(
+                session.tick(&cx).await,
+                Err(FcpDeliveryError::Transport(FcpTransportError::Cancelled))
+            ));
+            assert_eq!(session.cursor, original_cursor);
+            assert_eq!(session.next_poll[0], original_poll);
+            assert!(session.pending_admission.is_none());
+            assert!(matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            let live_cx = crate::cx::for_request();
+            assert!(
+                storage
+                    .get_connector_outbox_with_cx(&live_cx, &session.generation, false, 8)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            drop(session);
             storage.shutdown().await.unwrap();
         });
     }
