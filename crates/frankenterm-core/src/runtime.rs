@@ -9904,7 +9904,7 @@ impl ObservationRuntime {
                             break 'native_events;
                         }
                         metrics.record_native_output_batch(item.input_events, item.bytes.len());
-                        emit_native_output_delta(
+                        if !emit_native_output_delta(
                             &loop_cx,
                             item.pane_id,
                             item.bytes,
@@ -9914,7 +9914,11 @@ impl ObservationRuntime {
                             metrics.backpressure_metrics(),
                             &item.producer_guard,
                         )
-                        .await;
+                        .await
+                        {
+                            drain_pending_output_on_shutdown = false;
+                            break 'native_events;
+                        }
                     }
 
                     continue;
@@ -10012,7 +10016,7 @@ impl ObservationRuntime {
                                                 item.input_events,
                                                 item.bytes.len(),
                                             );
-                                            emit_native_output_delta(
+                                            if !emit_native_output_delta(
                                                 &loop_cx,
                                                 item.pane_id,
                                                 item.bytes,
@@ -10022,12 +10026,16 @@ impl ObservationRuntime {
                                                 metrics.backpressure_metrics(),
                                                 &item.producer_guard,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                drain_pending_output_on_shutdown = false;
+                                                break 'native_events;
+                                            }
                                         }
                                         if loop_cx.checkpoint().is_err() {
                                             break 'native_events;
                                         }
-                                        emit_native_output_gap(
+                                        if !emit_native_output_gap(
                                             &loop_cx,
                                             pane_id,
                                             &crate::native_events::native_output_truncation_gap_reason(
@@ -10037,7 +10045,11 @@ impl ObservationRuntime {
                                             &cursors,
                                             &producer_guard,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            drain_pending_output_on_shutdown = false;
+                                            break 'native_events;
+                                        }
                                     }
                                     continue;
                                 }
@@ -10058,7 +10070,7 @@ impl ObservationRuntime {
                                         item.input_events,
                                         item.bytes.len(),
                                     );
-                                    emit_native_output_delta(
+                                    if !emit_native_output_delta(
                                         &loop_cx,
                                         item.pane_id,
                                         item.bytes,
@@ -10068,7 +10080,11 @@ impl ObservationRuntime {
                                         metrics.backpressure_metrics(),
                                         &item.producer_guard,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        drain_pending_output_on_shutdown = false;
+                                        break 'native_events;
+                                    }
                                 }
                                 if dropped_bytes > 0 {
                                     // ft-wtd5g: the wire frame was truncated at the
@@ -10086,7 +10102,7 @@ impl ObservationRuntime {
                                             item.input_events,
                                             item.bytes.len(),
                                         );
-                                        emit_native_output_delta(
+                                        if !emit_native_output_delta(
                                             &loop_cx,
                                             item.pane_id,
                                             item.bytes,
@@ -10096,11 +10112,15 @@ impl ObservationRuntime {
                                             metrics.backpressure_metrics(),
                                             &item.producer_guard,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            drain_pending_output_on_shutdown = false;
+                                            break 'native_events;
+                                        }
                                         if loop_cx.checkpoint().is_err() {
                                             break 'native_events;
                                         }
-                                        emit_native_output_gap(
+                                        if !emit_native_output_gap(
                                             &loop_cx,
                                             pane_id,
                                             &crate::native_events::native_output_truncation_gap_reason(
@@ -10110,7 +10130,11 @@ impl ObservationRuntime {
                                             &cursors,
                                             &item.producer_guard,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            drain_pending_output_on_shutdown = false;
+                                            break 'native_events;
+                                        }
                                     }
                                 }
                             }
@@ -10124,7 +10148,7 @@ impl ObservationRuntime {
                                         item.input_events,
                                         item.bytes.len(),
                                     );
-                                    emit_native_output_delta(
+                                    if !emit_native_output_delta(
                                         &loop_cx,
                                         item.pane_id,
                                         item.bytes,
@@ -10134,13 +10158,17 @@ impl ObservationRuntime {
                                         metrics.backpressure_metrics(),
                                         &item.producer_guard,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        drain_pending_output_on_shutdown = false;
+                                        break 'native_events;
+                                    }
                                 }
 
                                 if loop_cx.checkpoint().is_err() {
                                     break 'native_events;
                                 }
-                                handle_native_event(
+                                if !handle_native_event(
                                     &loop_cx,
                                     event,
                                     &capture_tx,
@@ -10152,13 +10180,17 @@ impl ObservationRuntime {
                                     &capture_authority,
                                     &metrics,
                                 )
-                                .await;
+                                .await
+                                {
+                                    drain_pending_output_on_shutdown = false;
+                                    break 'native_events;
+                                }
                             }
                             _ => {
                                 if loop_cx.checkpoint().is_err() {
                                     break 'native_events;
                                 }
-                                handle_native_event(
+                                if !handle_native_event(
                                     &loop_cx,
                                     event,
                                     &capture_tx,
@@ -10170,7 +10202,11 @@ impl ObservationRuntime {
                                     &capture_authority,
                                     &metrics,
                                 )
-                                .await;
+                                .await
+                                {
+                                    drain_pending_output_on_shutdown = false;
+                                    break 'native_events;
+                                }
                             }
                         }
                     }
@@ -10202,13 +10238,15 @@ impl ObservationRuntime {
             // A graceful shutdown deliberately flushes already-admitted output.
             // Direct Cx cancellation is different: it forbids new output side
             // effects, so dropping the coalescer releases pending guards/data.
+            // Failed publication also disables this flush: later buffered bytes
+            // must never overtake a segment or required gap that was not sent.
             if drain_pending_output_on_shutdown {
                 for item in coalescer.drain_all() {
                     if loop_cx.checkpoint().is_err() {
                         break;
                     }
                     metrics.record_native_output_batch(item.input_events, item.bytes.len());
-                    emit_native_output_delta(
+                    if !emit_native_output_delta(
                         &loop_cx,
                         item.pane_id,
                         item.bytes,
@@ -10218,7 +10256,10 @@ impl ObservationRuntime {
                         metrics.backpressure_metrics(),
                         &item.producer_guard,
                     )
-                    .await;
+                    .await
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -11149,6 +11190,8 @@ impl ObservationRuntime {
 
 #[cfg(feature = "native-wezterm")]
 // Native event handling keeps runtime subsystems explicit at the mux boundary.
+// False requires the native producer to stop without flushing later output.
+// Ignored events and panes that are not being captured are successful no-ops.
 #[allow(clippy::too_many_arguments)]
 async fn handle_native_event(
     runtime_cx: &RuntimeLoopCx,
@@ -11161,9 +11204,9 @@ async fn handle_native_event(
     backpressure: &Arc<BackpressureMetrics>,
     capture_authority: &CaptureAuthority,
     metrics: &RuntimeMetrics,
-) {
+) -> bool {
     if runtime_cx.checkpoint().is_err() {
-        return;
+        return false;
     }
     match event {
         NativeEvent::PaneOutput {
@@ -11174,9 +11217,9 @@ async fn handle_native_event(
         } => {
             let Some(producer_guard) = acquire_native_producer(capture_authority, metrics, pane_id)
             else {
-                return;
+                return true;
             };
-            emit_native_output_delta(
+            if !emit_native_output_delta(
                 runtime_cx,
                 pane_id,
                 data,
@@ -11186,11 +11229,14 @@ async fn handle_native_event(
                 backpressure,
                 &producer_guard,
             )
-            .await;
+            .await
+            {
+                return false;
+            }
             if dropped_bytes > 0 {
                 // ft-wtd5g: mirror the main loop — a truncated frame must leave
                 // an explicit capture gap so replay records the loss.
-                emit_native_output_gap(
+                if !emit_native_output_gap(
                     runtime_cx,
                     pane_id,
                     &crate::native_events::native_output_truncation_gap_reason(dropped_bytes),
@@ -11198,13 +11244,57 @@ async fn handle_native_event(
                     cursors,
                     &producer_guard,
                 )
-                .await;
+                .await
+                {
+                    return false;
+                }
             }
         }
         NativeEvent::StateChange { pane_id, state, .. } => {
             let Some(producer_guard) = acquire_native_producer(capture_authority, metrics, pane_id)
             else {
-                return;
+                return true;
+            };
+            // Unchanged state needs no capture slot. Recheck after reserving
+            // because another capture source can update the shared cursor
+            // while this producer waits for ingress capacity.
+            {
+                let cursors_guard = match cursors.read_with_cx(runtime_cx).await {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        record_runtime_wait_failure(
+                            "native_state_change_cursor_read_lock",
+                            if runtime_cx.checkpoint().is_err() {
+                                runtime_context_failure_kind(runtime_cx)
+                            } else {
+                                RuntimeWaitFailureKind::ContextFailure
+                            },
+                        );
+                        return false;
+                    }
+                };
+                if runtime_cx.checkpoint().is_err() {
+                    return false;
+                }
+                if cursors_guard
+                    .get(&pane_id)
+                    .is_none_or(|cursor| cursor.in_alt_screen == state.is_alt_screen)
+                {
+                    return true;
+                }
+            }
+            let Some(permit) = reserve_native_capture(
+                runtime_cx,
+                capture_tx,
+                pane_id,
+                "native_state_change_capture_reserve",
+            )
+            .await
+            else {
+                if capture_tx.is_closed() && runtime_cx.checkpoint().is_ok() {
+                    backpressure.record_segment_dropped(pane_id);
+                }
+                return false;
             };
             let mut gap_segment = None;
             {
@@ -11219,11 +11309,15 @@ async fn handle_native_event(
                                 RuntimeWaitFailureKind::ContextFailure
                             },
                         );
-                        return;
+                        return false;
                     }
                 };
                 if runtime_cx.checkpoint().is_err() {
-                    return;
+                    return false;
+                }
+                if capture_tx.is_closed() {
+                    backpressure.record_segment_dropped(pane_id);
+                    return false;
                 }
                 if let Some(cursor) = cursors_guard.get_mut(&pane_id) {
                     if cursor.in_alt_screen != state.is_alt_screen {
@@ -11245,17 +11339,21 @@ async fn handle_native_event(
                     Ok(event) => event,
                     Err(error) => {
                         debug!(pane_id, error = %error, "Rejected native state-change gap");
-                        return;
+                        return false;
                     }
                 };
-                if capture_tx.try_send(event).is_err() {
+                if permit.try_send(event).is_err() {
                     // [ft-0e179] Per-pane drop attribution. The aggregate
                     // `segments_dropped` counter was unwired prior to this
                     // change; both the aggregate and the per-pane map are
                     // updated here so dashboards and 3am pivots see the
                     // same drop at the same time.
                     backpressure.record_segment_dropped(pane_id);
-                    debug!(pane_id, "Native event queue full; dropping gap");
+                    debug!(
+                        pane_id,
+                        "Native capture state gap publication failed; stopping producer"
+                    );
+                    return false;
                 }
             }
         }
@@ -11269,7 +11367,7 @@ async fn handle_native_event(
                 match UserVarPayload::decode(&value, true) {
                     Ok(payload) => {
                         if runtime_cx.checkpoint().is_err() {
-                            return;
+                            return false;
                         }
                         let event = Event::UserVarReceived {
                             pane_id,
@@ -11316,7 +11414,7 @@ async fn handle_native_event(
         }
         NativeEvent::PaneDestroyed { pane_id, .. } => {
             if runtime_cx.checkpoint().is_err() {
-                return;
+                return false;
             }
             // Native lifecycle frames do not own cursor/context teardown.
             // Discovery first withdraws the pane from capture publication;
@@ -11344,6 +11442,49 @@ async fn handle_native_event(
             }
         }
     }
+    runtime_cx.checkpoint().is_ok()
+}
+
+/// Retain native output and its ordered gap markers while bounded ingress is
+/// full. Reserve before issuing a cursor sequence or changing terminal state:
+/// dropping a marker here would let later bytes appear continuous downstream.
+/// Upstream pressure is handled by the native listener's bounded queue and
+/// explicit loss markers. A direct Cx cancellation must wake this wait even
+/// when the capture receiver makes no further progress.
+/// A failed reservation requires the caller to stop native publication, even
+/// when a wait-registration failure leaves the shared Cx checkpoint live.
+#[cfg(feature = "native-wezterm")]
+async fn reserve_native_capture<'a>(
+    runtime_cx: &'a RuntimeLoopCx,
+    capture_tx: &'a mpsc::Sender<CaptureEvent>,
+    pane_id: u64,
+    operation: &'static str,
+) -> Option<mpsc::SendPermit<'a, CaptureEvent>> {
+    if runtime_cx.checkpoint().is_err() {
+        return None;
+    }
+    match crate::runtime_async::until_cancelled(runtime_cx, capture_tx.reserve(runtime_cx)).await {
+        Ok(Ok(permit)) if runtime_cx.checkpoint().is_ok() => Some(permit),
+        Ok(Err(mpsc::SendError::Disconnected(()))) => {
+            debug!(
+                pane_id,
+                operation,
+                "Native capture receiver closed before reservation"
+            );
+            None
+        }
+        _ => {
+            record_runtime_wait_failure(
+                operation,
+                if runtime_cx.checkpoint().is_err() {
+                    runtime_context_failure_kind(runtime_cx)
+                } else {
+                    RuntimeWaitFailureKind::ContextFailure
+                },
+            );
+            None
+        }
+    }
 }
 
 #[cfg(feature = "native-wezterm")]
@@ -11356,11 +11497,27 @@ async fn emit_native_output_delta(
     cursors: &Arc<RwLock<HashMap<u64, PaneCursor>>>,
     backpressure: &Arc<BackpressureMetrics>,
     producer_guard: &CaptureProducerGuard,
-) {
-    if data.is_empty() || runtime_cx.checkpoint().is_err() {
-        return;
+) -> bool {
+    if runtime_cx.checkpoint().is_err() {
+        return false;
+    }
+    if data.is_empty() {
+        return true;
     }
 
+    let Some(permit) = reserve_native_capture(
+        runtime_cx,
+        capture_tx,
+        pane_id,
+        "native_output_capture_reserve",
+    )
+    .await
+    else {
+        if capture_tx.is_closed() && runtime_cx.checkpoint().is_ok() {
+            backpressure.record_segment_dropped(pane_id);
+        }
+        return false;
+    };
     let content = String::from_utf8_lossy(&data).to_string();
     let segment = {
         let mut cursors_guard = match cursors.write_with_cx(runtime_cx).await {
@@ -11374,11 +11531,15 @@ async fn emit_native_output_delta(
                         RuntimeWaitFailureKind::ContextFailure
                     },
                 );
-                return;
+                return false;
             }
         };
         if runtime_cx.checkpoint().is_err() {
-            return;
+            return false;
+        }
+        if capture_tx.is_closed() {
+            backpressure.record_segment_dropped(pane_id);
+            return false;
         }
         cursors_guard
             .get_mut(&pane_id)
@@ -11390,17 +11551,19 @@ async fn emit_native_output_delta(
             Ok(event) => event,
             Err(error) => {
                 debug!(pane_id, error = %error, "Rejected native output capture event");
-                return;
+                return false;
             }
         };
-        if capture_tx.try_send(event).is_err() {
-            // [ft-0e179] Output drop is the high-volume case — a pane
-            // producing faster than storage can drain saturates the
-            // capture queue first. Per-pane attribution lets operators
-            // answer "which pane is flooding?" from the drops histogram
-            // without having to cross-reference with rate counters.
+        if permit.try_send(event).is_err() {
+            // Closure may race the final synchronous publication after the
+            // cursor checkpoint. Stop this producer rather than rewind an
+            // issued sequence that persistence may already have reconciled.
             backpressure.record_segment_dropped(pane_id);
-            debug!(pane_id, "Native event queue full; dropping output");
+            debug!(
+                pane_id,
+                "Native capture output publication failed; stopping producer"
+            );
+            return false;
         }
     } else {
         debug!(
@@ -11408,14 +11571,14 @@ async fn emit_native_output_delta(
             "Native output received before cursor initialized; dropping"
         );
     }
+    true
 }
 
 /// ft-wtd5g: inject an explicit capture gap for a pane after a native-output
 /// truncation/drop, so replay/recorder records the loss instead of treating the
 /// holed stream as complete (mirrors the capture-tiering `explicit_gap`
-/// invariant). Best-effort under capture backpressure: if the capture queue is
-/// itself full the gap marker is dropped with a debug line — the truncation is
-/// still surfaced by the upstream `dropped_bytes` accounting.
+/// invariant). The gap waits for bounded ingress capacity before advancing the
+/// cursor, so later output cannot overtake it under capture backpressure.
 #[cfg(feature = "native-wezterm")]
 async fn emit_native_output_gap(
     runtime_cx: &RuntimeLoopCx,
@@ -11424,10 +11587,20 @@ async fn emit_native_output_gap(
     capture_tx: &mpsc::Sender<CaptureEvent>,
     cursors: &Arc<RwLock<HashMap<u64, PaneCursor>>>,
     producer_guard: &CaptureProducerGuard,
-) {
+) -> bool {
     if runtime_cx.checkpoint().is_err() {
-        return;
+        return false;
     }
+    let Some(permit) = reserve_native_capture(
+        runtime_cx,
+        capture_tx,
+        pane_id,
+        "native_output_gap_capture_reserve",
+    )
+    .await
+    else {
+        return false;
+    };
     let gap = {
         let mut cursors_guard = match cursors.write_with_cx(runtime_cx).await {
             Ok(guard) => guard,
@@ -11440,11 +11613,11 @@ async fn emit_native_output_gap(
                         RuntimeWaitFailureKind::ContextFailure
                     },
                 );
-                return;
+                return false;
             }
         };
-        if runtime_cx.checkpoint().is_err() {
-            return;
+        if runtime_cx.checkpoint().is_err() || capture_tx.is_closed() {
+            return false;
         }
         cursors_guard
             .get_mut(&pane_id)
@@ -11456,14 +11629,15 @@ async fn emit_native_output_gap(
                 Ok(event) => event,
                 Err(error) => {
                     debug!(pane_id, error = %error, "Rejected native output gap event");
-                    return;
+                    return false;
                 }
             };
-            if capture_tx.try_send(event).is_err() {
+            if permit.try_send(event).is_err() {
                 debug!(
                     pane_id,
-                    "native output gap marker dropped; capture queue full"
+                    "Native capture output gap publication failed; stopping producer"
                 );
+                return false;
             }
         }
         None => {
@@ -11473,6 +11647,7 @@ async fn emit_native_output_gap(
             );
         }
     }
+    true
 }
 
 #[cfg(all(feature = "vendored", unix))]
@@ -25179,6 +25354,452 @@ mod tests {
 
     #[cfg(feature = "native-wezterm")]
     #[test]
+    fn native_capture_backpressure_preserves_delta_gap_delta_order() {
+        run_async_test(async {
+            let pane_id = 74;
+            let cx = crate::cx::for_testing();
+            let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+            let cursors = Arc::new(RwLock::new(HashMap::from([(
+                pane_id,
+                PaneCursor::new(pane_id),
+            )])));
+            let lease = test_capture_lease(pane_id, CaptureSourceKind::NativePush);
+            let guard = lease.try_acquire_producer(lease.stamp(), pane_id).unwrap();
+            let backpressure = Arc::new(BackpressureMetrics::default());
+            let emitted = emit_native_output_delta(
+                &cx,
+                pane_id,
+                b"before".to_vec(),
+                1,
+                &capture_tx,
+                &cursors,
+                &backpressure,
+                &guard,
+            )
+            .await;
+            assert!(emitted);
+
+            let reason = crate::native_events::native_output_truncation_gap_reason(19);
+            let mut publish = std::pin::pin!(async {
+                assert!(
+                    emit_native_output_gap(&cx, pane_id, &reason, &capture_tx, &cursors, &guard)
+                        .await
+                );
+                emit_native_output_delta(
+                    &cx,
+                    pane_id,
+                    b"after".to_vec(),
+                    2,
+                    &capture_tx,
+                    &cursors,
+                    &backpressure,
+                    &guard,
+                )
+                .await
+            });
+            assert!(futures::poll!(&mut publish).is_pending());
+            assert_eq!(cursors.read().await[&pane_id].next_seq, 1);
+            let before = capture_rx.try_recv().expect("preceding output");
+            assert_eq!(before.segment.content, "before");
+            assert_eq!(before.segment.seq, 0);
+
+            assert!(futures::poll!(&mut publish).is_pending());
+            assert_eq!(
+                cursors.read().await[&pane_id].next_seq, 2,
+                "later output cannot consume a sequence while the gap fills ingress"
+            );
+            let gap = capture_rx
+                .try_recv()
+                .expect("loss marker before later output");
+            assert_eq!(gap.segment.seq, 1);
+            assert!(matches!(
+                &gap.segment.kind,
+                CapturedSegmentKind::Gap { reason: actual } if actual == &reason
+            ));
+
+            assert!(publish.await);
+            let after = capture_rx.try_recv().expect("output after the admitted gap");
+            assert_eq!(after.segment.content, "after");
+            assert_eq!(after.segment.seq, 2);
+            assert_eq!(cursors.read().await[&pane_id].next_seq, 3);
+            assert_eq!(backpressure.panes_with_drops(), 0);
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
+    fn native_capture_cancel_wakes_full_queue_without_advancing_cursor() {
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        run_async_test(async {
+            for gap in [false, true] {
+                let pane_id = 75;
+                let cx = crate::cx::for_testing();
+                let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+                capture_tx
+                    .try_send(test_capture_event_for_pane(pane_id, 0))
+                    .unwrap();
+                let cursors = Arc::new(RwLock::new(HashMap::from([(
+                    pane_id,
+                    PaneCursor::from_seq(pane_id, 41),
+                )])));
+                let lease = test_capture_lease(pane_id, CaptureSourceKind::NativePush);
+                let guard = lease.try_acquire_producer(lease.stamp(), pane_id).unwrap();
+                let backpressure = Arc::new(BackpressureMetrics::default());
+                let mut publish = std::pin::pin!(async {
+                    if gap {
+                        emit_native_output_gap(
+                            &cx,
+                            pane_id,
+                            "lost output",
+                            &capture_tx,
+                            &cursors,
+                            &guard,
+                        )
+                        .await
+                    } else {
+                        emit_native_output_delta(
+                            &cx,
+                            pane_id,
+                            b"waiting output".to_vec(),
+                            1,
+                            &capture_tx,
+                            &cursors,
+                            &backpressure,
+                            &guard,
+                        )
+                        .await
+                    }
+                });
+                let wakes = Arc::new(WakeCount::default());
+                let waker = std::task::Waker::from(Arc::clone(&wakes));
+                {
+                    let mut task_cx = std::task::Context::from_waker(&waker);
+                    assert!(publish.as_mut().poll(&mut task_cx).is_pending());
+                }
+                let before_cancel = wakes.0.load(Ordering::SeqCst);
+                cx.cancel_with(crate::outcome::CancelKind::User, None);
+                assert!(
+                    wakes.0.load(Ordering::SeqCst) > before_cancel,
+                    "cancellation must wake admission without receiver progress"
+                );
+                assert!(!publish.await);
+                assert_eq!(cursors.read().await[&pane_id].next_seq, 41);
+                assert_eq!(capture_rx.try_recv().unwrap().segment.seq, 0);
+                assert!(capture_rx.try_recv().is_err());
+                assert_eq!(backpressure.panes_with_drops(), 0);
+                assert_eq!(
+                    capture_tx
+                        .telemetry_snapshot(pane_id)
+                        .reserved_uncommitted_obligations,
+                    0
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
+    fn native_capture_rechecks_closed_receiver_after_reserved_cursor_wait() {
+        run_async_test(async {
+            for gap in [false, true] {
+                let pane_id = 76;
+                let cx = crate::cx::for_testing();
+                let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+                let cursors = Arc::new(RwLock::new(HashMap::from([(
+                    pane_id,
+                    PaneCursor::from_seq(pane_id, 41),
+                )])));
+                let lease = test_capture_lease(pane_id, CaptureSourceKind::NativePush);
+                let guard = lease.try_acquire_producer(lease.stamp(), pane_id).unwrap();
+                let backpressure = Arc::new(BackpressureMetrics::default());
+                let cursor_guard = cursors.write().await;
+                let mut publish = std::pin::pin!(async {
+                    if gap {
+                        emit_native_output_gap(
+                            &cx,
+                            pane_id,
+                            "lost output",
+                            &capture_tx,
+                            &cursors,
+                            &guard,
+                        )
+                        .await
+                    } else {
+                        emit_native_output_delta(
+                            &cx,
+                            pane_id,
+                            b"waiting output".to_vec(),
+                            1,
+                            &capture_tx,
+                            &cursors,
+                            &backpressure,
+                            &guard,
+                        )
+                        .await
+                    }
+                });
+                assert!(futures::poll!(&mut publish).is_pending());
+                assert_eq!(
+                    capture_tx
+                        .telemetry_snapshot(pane_id)
+                        .reserved_uncommitted_obligations,
+                    1
+                );
+                capture_rx.close();
+                drop(cursor_guard);
+                assert!(!publish.await);
+                assert!(
+                    cx.checkpoint().is_ok(),
+                    "capture failure must stop publication without cancelling the shared context"
+                );
+                assert_eq!(cursors.read().await[&pane_id].next_seq, 41);
+                assert!(capture_rx.try_recv().is_err());
+                assert_eq!(backpressure.panes_with_drops(), usize::from(!gap));
+                assert_eq!(
+                    capture_tx
+                        .telemetry_snapshot(pane_id)
+                        .reserved_uncommitted_obligations,
+                    0
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
+    fn native_state_transition_waits_for_its_gap_but_unchanged_state_does_not() {
+        run_async_test(async {
+            let pane_id = 77;
+            let (_dir, db_path) = temp_db_path();
+            let storage = StorageHandle::new(&db_path).await.unwrap();
+            let cx = crate::cx::for_testing();
+            let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+            capture_tx
+                .try_send(test_capture_event_for_pane(pane_id, 0))
+                .unwrap();
+            let cursors = Arc::new(RwLock::new(HashMap::from([(
+                pane_id,
+                PaneCursor::from_seq(pane_id, 41),
+            )])));
+            let authority = CaptureAuthority::new();
+            let identity = authority.activate_pane(pane_id).unwrap();
+            let _lease = authority
+                .issue_source(identity, CaptureSourceKind::NativePush)
+                .unwrap();
+            let filter = PaneFilterConfig::default();
+            let backpressure = Arc::new(BackpressureMetrics::default());
+            let metrics = RuntimeMetrics::default();
+            let event = |is_alt_screen| NativeEvent::StateChange {
+                pane_id,
+                state: crate::native_events::NativePaneState {
+                    title: String::new(),
+                    rows: 24,
+                    cols: 80,
+                    is_alt_screen,
+                    cursor_row: 0,
+                    cursor_col: 0,
+                },
+                timestamp_ms: 1,
+            };
+            {
+                let mut unchanged = std::pin::pin!(handle_native_event(
+                    &cx,
+                    event(false),
+                    &capture_tx,
+                    &cursors,
+                    &storage,
+                    None,
+                    &filter,
+                    &backpressure,
+                    &authority,
+                    &metrics,
+                ));
+                assert!(matches!(
+                    futures::poll!(&mut unchanged),
+                    std::task::Poll::Ready(true)
+                ));
+            }
+            let mut transition = std::pin::pin!(handle_native_event(
+                &cx,
+                event(true),
+                &capture_tx,
+                &cursors,
+                &storage,
+                None,
+                &filter,
+                &backpressure,
+                &authority,
+                &metrics,
+            ));
+            assert!(futures::poll!(&mut transition).is_pending());
+            {
+                let cursors = cursors.read().await;
+                assert!(!cursors[&pane_id].in_alt_screen);
+                assert_eq!(cursors[&pane_id].next_seq, 41);
+            }
+            let _ = capture_rx.try_recv().unwrap();
+            assert!(transition.await);
+            let gap = capture_rx.try_recv().expect("alt-screen transition gap");
+            assert_eq!(gap.segment.seq, 41);
+            assert!(matches!(
+                gap.segment.kind,
+                CapturedSegmentKind::Gap { ref reason } if reason == "alt_screen_entered"
+            ));
+            assert!(cursors.read().await[&pane_id].in_alt_screen);
+            assert_eq!(backpressure.panes_with_drops(), 0);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
+    fn native_event_capture_failure_requires_stop_without_cancelling_context() {
+        run_async_test(async {
+            let pane_id = 78;
+            let (_dir, db_path) = temp_db_path();
+            let storage = StorageHandle::new(&db_path).await.unwrap();
+            let filter = PaneFilterConfig::default();
+            let events = [
+                (
+                    "output",
+                    NativeEvent::PaneOutput {
+                        pane_id,
+                        data: b"cannot be admitted".to_vec(),
+                        timestamp_ms: 1,
+                        dropped_bytes: 0,
+                    },
+                ),
+                (
+                    "gap",
+                    NativeEvent::PaneOutput {
+                        pane_id,
+                        data: Vec::new(),
+                        timestamp_ms: 2,
+                        dropped_bytes: 19,
+                    },
+                ),
+                (
+                    "state",
+                    NativeEvent::StateChange {
+                        pane_id,
+                        state: crate::native_events::NativePaneState {
+                            title: String::new(),
+                            rows: 24,
+                            cols: 80,
+                            is_alt_screen: true,
+                            cursor_row: 0,
+                            cursor_col: 0,
+                        },
+                        timestamp_ms: 3,
+                    },
+                ),
+            ];
+
+            for (label, event) in events {
+                let cx = crate::cx::for_testing();
+                let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+                capture_rx.close();
+                let cursors = Arc::new(RwLock::new(HashMap::from([(
+                    pane_id,
+                    PaneCursor::from_seq(pane_id, 41),
+                )])));
+                let authority = CaptureAuthority::new();
+                let identity = authority.activate_pane(pane_id).unwrap();
+                let _lease = authority
+                    .issue_source(identity, CaptureSourceKind::NativePush)
+                    .unwrap();
+                let backpressure = Arc::new(BackpressureMetrics::default());
+                let metrics = RuntimeMetrics::default();
+
+                let keep_running = handle_native_event(
+                    &cx,
+                    event,
+                    &capture_tx,
+                    &cursors,
+                    &storage,
+                    None,
+                    &filter,
+                    &backpressure,
+                    &authority,
+                    &metrics,
+                )
+                .await;
+                assert!(!keep_running, "failed {label} must stop native publication");
+                assert!(
+                    cx.checkpoint().is_ok(),
+                    "failed {label} must not cancel unrelated tasks sharing the context"
+                );
+                assert_eq!(cursors.read().await[&pane_id].next_seq, 41);
+                assert!(!cursors.read().await[&pane_id].in_alt_screen);
+                assert!(capture_rx.try_recv().is_err());
+                assert_eq!(
+                    capture_tx
+                        .telemetry_snapshot(pane_id)
+                        .reserved_uncommitted_obligations,
+                    0
+                );
+            }
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
+    fn native_capture_without_cursor_is_a_successful_noop() {
+        run_async_test(async {
+            let pane_id = 79;
+            let cx = crate::cx::for_testing();
+            let (capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>(1);
+            let cursors = Arc::new(RwLock::new(HashMap::<u64, PaneCursor>::new()));
+            let lease = test_capture_lease(pane_id, CaptureSourceKind::NativePush);
+            let guard = lease.try_acquire_producer(lease.stamp(), pane_id).unwrap();
+            let backpressure = Arc::new(BackpressureMetrics::default());
+
+            assert!(
+                emit_native_output_delta(
+                    &cx,
+                    pane_id,
+                    b"before cursor initialization".to_vec(),
+                    1,
+                    &capture_tx,
+                    &cursors,
+                    &backpressure,
+                    &guard,
+                )
+                .await
+            );
+            assert!(
+                emit_native_output_gap(
+                    &cx,
+                    pane_id,
+                    "before cursor initialization",
+                    &capture_tx,
+                    &cursors,
+                    &guard,
+                )
+                .await
+            );
+            assert!(capture_rx.try_recv().is_err());
+            assert!(cursors.read().await.is_empty());
+            assert_eq!(backpressure.panes_with_drops(), 0);
+            assert_eq!(
+                capture_tx
+                    .telemetry_snapshot(pane_id)
+                    .reserved_uncommitted_obligations,
+                0
+            );
+        });
+    }
+
+    #[cfg(feature = "native-wezterm")]
+    #[test]
     fn native_event_precancel_has_no_cursor_queue_or_lifecycle_side_effects() {
         run_async_test(async {
             let pane_id = 73;
@@ -25208,7 +25829,7 @@ mod tests {
                 Some("SECRET native event cancellation"),
             );
 
-            handle_native_event(
+            let output_continues = handle_native_event(
                 &runtime_cx,
                 NativeEvent::PaneOutput {
                     pane_id,
@@ -25226,7 +25847,8 @@ mod tests {
                 &metrics,
             )
             .await;
-            handle_native_event(
+            assert!(!output_continues);
+            let destruction_continues = handle_native_event(
                 &runtime_cx,
                 NativeEvent::PaneDestroyed {
                     pane_id,
@@ -25242,6 +25864,7 @@ mod tests {
                 &metrics,
             )
             .await;
+            assert!(!destruction_continues);
 
             assert_eq!(
                 cursors.read().await.get(&pane_id).map(PaneCursor::last_seq),
