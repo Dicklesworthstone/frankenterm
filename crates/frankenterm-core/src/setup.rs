@@ -113,11 +113,37 @@ impl ShellType {
     /// Get the rc file path for this shell
     #[must_use]
     pub fn rc_file_path(&self) -> Option<PathBuf> {
-        dirs::home_dir().map(|home| match self {
-            Self::Bash => home.join(".bashrc"),
-            Self::Zsh => home.join(".zshrc"),
-            Self::Fish => home.join(".config/fish/config.fish"),
-        })
+        self.rc_file_path_in(
+            dirs::home_dir().as_deref(),
+            std::env::var_os("ZDOTDIR").as_deref().map(Path::new),
+            std::env::var_os("XDG_CONFIG_HOME").as_deref().map(Path::new),
+        )
+    }
+
+    fn rc_file_path_in(
+        &self,
+        home: Option<&Path>,
+        zdotdir: Option<&Path>,
+        xdg_config_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        match self {
+            Self::Bash => Some(home?.join(".bashrc")),
+            Self::Zsh => {
+                // An explicitly empty ZDOTDIR points zsh at /.zshrc. Require
+                // an explicit --rc-path to manage that machine-wide location.
+                let dir = zdotdir
+                    .or(home)
+                    .filter(|dir| !dir.as_os_str().is_empty())?;
+                Some(dir.join(".zshrc"))
+            }
+            Self::Fish => {
+                let dir = xdg_config_home
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(Path::to_owned)
+                    .or_else(|| home.map(|home| home.join(".config")))?;
+                Some(dir.join("fish/config.fish"))
+            }
+        }
     }
 
     /// Get the display name for this shell
@@ -265,7 +291,7 @@ fn create_shell_ft_block(shell: ShellType) -> String {
 pub fn locate_shell_rc(shell: ShellType) -> Result<PathBuf> {
     shell.rc_file_path().ok_or_else(|| {
         Error::SetupError(format!(
-            "Could not determine home directory for {} rc file",
+            "Could not determine the {} startup file. Specify --rc-path explicitly.",
             shell.name()
         ))
     })
@@ -3664,6 +3690,48 @@ export PATH=$HOME/bin:$PATH
         assert_eq!(ShellType::Bash, ShellType::Bash);
         assert_ne!(ShellType::Bash, ShellType::Zsh);
         assert_ne!(ShellType::Zsh, ShellType::Fish);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_rc_locations_follow_the_shells_startup_directories() {
+        let home = Some(Path::new("/home/operator"));
+        let zdotdir = Some(Path::new("/home/operator/dotfiles/zsh"));
+        let xdg = Some(Path::new("/home/operator/preferences"));
+        let resolve = |shell: ShellType| shell.rc_file_path_in(home, zdotdir, xdg).unwrap();
+        assert_eq!(
+            resolve(ShellType::Bash),
+            Path::new("/home/operator/.bashrc")
+        );
+        assert_eq!(
+            resolve(ShellType::Zsh),
+            Path::new("/home/operator/dotfiles/zsh/.zshrc")
+        );
+        assert_eq!(
+            resolve(ShellType::Fish),
+            Path::new("/home/operator/preferences/fish/config.fish")
+        );
+        assert_eq!(
+            ShellType::Zsh.rc_file_path_in(home, None, xdg).unwrap(),
+            Path::new("/home/operator/.zshrc")
+        );
+        assert!(
+            ShellType::Zsh
+                .rc_file_path_in(home, Some(Path::new("")), None)
+                .is_none()
+        );
+        assert_eq!(
+            ShellType::Fish
+                .rc_file_path_in(home, None, Some(Path::new("")))
+                .unwrap(),
+            Path::new("/home/operator/.config/fish/config.fish")
+        );
+        assert_eq!(
+            ShellType::Fish
+                .rc_file_path_in(None, None, Some(Path::new("settings")))
+                .unwrap(),
+            Path::new("settings/fish/config.fish")
+        );
     }
 
     #[test]

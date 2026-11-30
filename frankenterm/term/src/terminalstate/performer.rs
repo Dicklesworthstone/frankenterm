@@ -3491,6 +3491,19 @@ mod tests {
         )
     }
 
+    #[test]
+    fn semantic_command_end_clears_a_previous_exit_code_when_status_is_unknown() {
+        let mut term = make_terminal();
+        for end in [b"\x1b]133;D\x07".as_slice(), b"\x1b]133;D;bad\x1b\\"] {
+            term.advance_bytes(b"\x1b]133;D;23\x07");
+            assert_eq!(term.last_semantic_command_status(), Some(23));
+            term.advance_bytes(end);
+            assert_eq!(term.last_semantic_command_status(), None);
+        }
+        term.advance_bytes(b"\x1b]133;D;0\x07");
+        assert_eq!(term.last_semantic_command_status(), Some(0));
+    }
+
     fn snapshot_line(line: &Line) -> LineSnapshot {
         LineSnapshot {
             text: line.as_str().to_string(),
