@@ -9,9 +9,14 @@ not native process-lifecycle or activation qualification.
 
 import os
 import pathlib
+import http.server
+import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 
@@ -410,6 +415,144 @@ printf 'admitted:%s\n' "$FROM_SOURCE"
         self.assertEqual(result.stdout, "")
         self.assertFalse(self.calls.exists())
         self.assertIn("Offline archive is not one stable bounded", result.stderr)
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("curl") and shutil.which("openssl"),
+    "POSIX descriptor-backed downloads require curl and openssl",
+)
+class InstallerDownloadRetry(unittest.TestCase):
+    """Exercise real curl retries against an owned HTTPS server.
+
+    A first response stalls after writing a partial body. The next response
+    succeeds, so checksum input must contain only the complete final body.
+    The certificate is trusted explicitly; the production HTTPS policy and
+    descriptor-pinned download function run without a mocked transport.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tls_root = pathlib.Path(tempfile.mkdtemp(prefix="ft-download-tls-", dir="/tmp"))
+        cls.certificate = cls.tls_root / "certificate.pem"
+        key = cls.tls_root / "key.pem"
+        config = cls.tls_root / "openssl.cnf"
+        config.write_text("""[req]
+distinguished_name = name
+x509_extensions = extensions
+prompt = no
+[name]
+CN = localhost
+[extensions]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign
+subjectAltName = IP:127.0.0.1
+""")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-days", "1", "-keyout", str(key), "-out", str(cls.certificate),
+             "-config", str(config)],
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.context.load_cert_chain(str(cls.certificate), str(key))
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="ft-download-", dir="/tmp"))
+        self.output = self.root / "release.tar.xz"
+        self.retained = self.root / "retained-partial.tar.xz"
+        self.victim = self.root / "unrelated.txt"
+        self.victim.write_bytes(b"unrelated retained file\n")
+        # curl reads this empty, fixture-owned configuration rather than the
+        # operator's optional ~/.curlrc.
+        (self.root / ".curlrc").write_text("")
+        self.payload = b"complete release archive\n" * 4096
+        self.partial = b"discarded incomplete attempt\n" * 2048
+        self.requests = 0
+        self.release_first_response = threading.Event()
+        self.replace_output = False
+        self.replacement_done = threading.Event()
+        fixture = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                fixture.requests += 1
+                attempt = fixture.requests
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(fixture.payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if attempt == 1:
+                    self.wfile.write(fixture.partial)
+                    self.wfile.flush()
+                    if fixture.replace_output:
+                        deadline = time.monotonic() + 2
+                        while time.monotonic() < deadline:
+                            if fixture.output.exists() and fixture.output.stat().st_size:
+                                fixture.output.rename(fixture.retained)
+                                fixture.output.symlink_to(fixture.victim)
+                                fixture.replacement_done.set()
+                                break
+                            time.sleep(0.01)
+                    fixture.release_first_response.wait(10)
+                else:
+                    self.wfile.write(fixture.payload)
+                    self.wfile.flush()
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.socket = self.context.wrap_socket(self.server.socket, server_side=True)
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+
+    def tearDown(self):
+        self.release_first_response.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=5)
+
+    def download(self, retry):
+        env = os.environ.copy()
+        env.update(
+            FT_INSTALL_TEST_LIBRARY_ONLY="1",
+            CURL_CA_BUNDLE=str(self.certificate),
+            CURL_HOME=str(self.root),
+            NO_PROXY="127.0.0.1",
+            no_proxy="127.0.0.1",
+        )
+        return subprocess.run(
+            ["bash", "-c", r'''source "$1"
+PROXY_ARGS=() QUIET=1
+download_https_bounded "$2" "$3" 1048576 1 "$4"
+''', "installer-download-test", str(INSTALLER),
+             f"https://127.0.0.1:{self.server.server_port}/archive", str(self.output),
+             str(retry)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+
+    def test_timeout_retry_discards_partial_body_before_checksum(self):
+        result = self.download(1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.requests, 2, "a real partial-body retry must occur")
+        self.assertEqual(self.output.read_bytes(), self.payload)
+        self.assertEqual(result.stdout, "")
+
+    def test_disabled_retry_retains_partial_bytes_and_refuses_success(self):
+        result = self.download(0)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.requests, 1)
+        self.assertEqual(self.output.read_bytes(), self.partial)
+
+    def test_retry_cannot_follow_replaced_download_path(self):
+        self.replace_output = True
+        result = self.download(1)
+        self.assertTrue(self.replacement_done.is_set(), "replace after an actual partial write")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.requests, 2)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(self.victim.read_bytes(), b"unrelated retained file\n")
+        self.assertEqual(self.retained.read_bytes(), self.payload)
 
 
 if __name__ == "__main__":

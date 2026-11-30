@@ -690,9 +690,11 @@ download_https_bounded() {
   fi
   # curl's pathname-based -o open would leave a same-UID replacement window
   # between the absence check above and the transfer. Open the output exactly
-  # once with O_EXCL|O_NOFOLLOW, then give curl only that inherited stdout
-  # descriptor. A pathname replacement can make publication fail, but it can
-  # neither redirect authenticated bytes nor make curl overwrite another file.
+  # once with O_EXCL|O_NOFOLLOW, then give curl only that inherited descriptor
+  # as an explicit /dev/fd output. curl cannot discard partial stdout when it
+  # retries a timed-out transfer; an explicit output lets it truncate and seek
+  # the same pinned regular inode before retrying. A pathname replacement can
+  # make publication fail, but cannot redirect bytes or overwrite another file.
   if ! python3 - "$output" "$max_bytes" curl \
     ${curl_args[@]+"${curl_args[@]}"} \
     ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$url" <<'PY'
@@ -710,8 +712,15 @@ try:
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise SystemExit("download output descriptor is not one single-link regular file")
+    output_descriptor = f"/dev/fd/{fd}"
+    if not os.path.exists(output_descriptor):
+        raise SystemExit("descriptor-backed curl output is unavailable")
     try:
-        completed = subprocess.run(command, check=False, stdout=fd, close_fds=True)
+        completed = subprocess.run(
+            [*command, "--output", output_descriptor],
+            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            close_fds=True, pass_fds=(fd,),
+        )
     except OSError as error:
         raise SystemExit(f"could not execute bounded curl transfer: {error}") from error
     os.fsync(fd)
