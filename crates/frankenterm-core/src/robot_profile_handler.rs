@@ -594,18 +594,35 @@ impl<'a, E: ProfileApplyMutationExecutor> ProfileFleetMutationExecutor<'a, E> {
         }
     }
 
-    fn compensate_spawned_after_log_failure(&mut self) -> Result<(), ProfileApplyExecutionError> {
-        while let Some(step_id) = self.spawn_order.last().cloned() {
-            let Some(pane_id) = self.spawned_by_step.get(&step_id).copied() else {
-                self.spawn_order.pop();
+    fn compensate_spawned_after_log_failure(
+        &mut self,
+        retained_panes: &[u64],
+    ) -> Result<(), ProfileApplyExecutionError> {
+        let mut failures = Vec::new();
+        for step_id in self.spawn_order.iter().rev() {
+            let Some(&pane_id) = self.spawned_by_step.get(step_id) else {
                 continue;
             };
-            self.executor.stop_agent(
-                pane_id,
-                "profile apply receipt logging failed; rolling back spawned pane",
-            )?;
-            self.spawned_by_step.remove(&step_id);
-            self.spawn_order.pop();
+            if !retained_panes.contains(&pane_id)
+                && let Err(err) = self.executor.stop_agent(
+                    pane_id,
+                    "profile apply receipt logging failed; rolling back spawned pane",
+                )
+            {
+                failures.push((pane_id, err));
+                continue;
+            }
+            self.spawned_by_step.remove(step_id);
+        }
+        self.spawn_order
+            .retain(|step_id| self.spawned_by_step.contains_key(step_id));
+        if let Some((_, first)) = failures.first() {
+            let details = failures
+                .iter()
+                .map(|(pane_id, err)| format!("pane {pane_id}: {err}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ProfileApplyExecutionError::new(&first.error_code, details));
         }
         Ok(())
     }
@@ -798,34 +815,47 @@ pub fn handle_profile_apply_with_executor<E: ProfileApplyMutationExecutor>(
                     panes_spawned,
                     false,
                 ),
-                Err(ProfilesAppliedLogSqlError::Backend(_)) => {
-                    if let Some(existing) = get_apply_receipt(backend, &content_hash)? {
-                        fleet_executor
-                            .compensate_spawned_after_log_failure()
-                            .map_err(|err| ProfileHandlerError::CompensationFailed {
-                                reason: err.to_string(),
-                            })?;
-                        profile_apply_replay_value(&existing)
-                    } else {
-                        fleet_executor
-                            .compensate_spawned_after_log_failure()
-                            .map_err(|err| ProfileHandlerError::CompensationFailed {
-                                reason: err.to_string(),
-                            })?;
-                        Err(ProfileHandlerError::ApplyFailed {
-                            error_code: "robot.profile.apply_log".to_string(),
-                            reason: "profile apply spawned panes but durable receipt insert failed"
-                                .to_string(),
-                        })
-                    }
-                }
                 Err(err) => {
+                    // A backend error may arrive after the write took effect.
+                    // Resolve ownership before compensating any external effect.
+                    let existing = if matches!(err, ProfilesAppliedLogSqlError::Backend(_)) {
+                        get_apply_receipt(backend, &content_hash).map_err(|read_err| {
+                            ProfileHandlerError::ApplyFailed {
+                                error_code: "robot.profile.apply_log".to_string(),
+                                reason: format!(
+                                    "could not verify receipt {content_hash} after insert error; \
+                                     newly spawned pane IDs {panes_spawned:?} require reconciliation: {read_err}"
+                                ),
+                            }
+                        })?
+                    } else {
+                        None
+                    };
+                    if existing.as_ref() == Some(&apply_receipt) {
+                        return profile_apply_receipt_value(
+                            &profile.name, &content_hash, &receipt, panes_spawned, false,
+                        );
+                    }
+                    let retained_panes = existing
+                        .as_ref()
+                        .map(|winner| winner.panes_spawned.as_slice())
+                        .unwrap_or_default();
                     fleet_executor
-                        .compensate_spawned_after_log_failure()
+                        .compensate_spawned_after_log_failure(retained_panes)
                         .map_err(|err| ProfileHandlerError::CompensationFailed {
                             reason: err.to_string(),
                         })?;
-                    Err(ProfileHandlerError::ApplyLog(err))
+                    match existing {
+                        Some(winner) => profile_apply_replay_value(&winner),
+                        None if matches!(err, ProfilesAppliedLogSqlError::Backend(_)) => {
+                            Err(ProfileHandlerError::ApplyFailed {
+                                error_code: "robot.profile.apply_log".to_string(),
+                                reason: "profile apply spawned panes but durable receipt insert failed"
+                                    .to_string(),
+                            })
+                        }
+                        None => Err(ProfileHandlerError::ApplyLog(err)),
+                    }
                 }
             }
         }
@@ -1740,6 +1770,7 @@ mod tests {
         next_pane_id: u64,
         fail_on_ordinal: Option<u32>,
         fail_stop: bool,
+        fail_stop_for: Option<u64>,
         policy: Option<FleetMutationPolicyDecision>,
     }
 
@@ -1781,7 +1812,7 @@ mod tests {
             reason: &str,
         ) -> Result<(), ProfileApplyExecutionError> {
             self.stopped.push((pane_id, reason.to_string()));
-            if self.fail_stop {
+            if self.fail_stop || self.fail_stop_for == Some(pane_id) {
                 return Err(ProfileApplyExecutionError::new(
                     "robot.profile.mux_compensation_failed",
                     format!("failed to stop pane {pane_id}"),
@@ -2343,6 +2374,99 @@ mod tests {
     }
 
     #[test]
+    fn live_apply_reconciles_a_receipt_written_before_insert_error() {
+        for (pane_json, expected_stops, replay) in [
+            ("[100,101,102]", vec![], false),
+            ("[700,701,702]", vec![102, 101, 100], true),
+            ("[700,101,702]", vec![102, 100], true),
+        ] {
+            let conn = fresh_conn_with_apply_log();
+            insert_agent_profile(&conn, &synth("ready", "r", vec![])).unwrap();
+            // SQLite FAIL preserves writes made earlier in this statement.
+            conn.execute_batch(&format!(
+                "PRAGMA recursive_triggers = OFF;
+                 CREATE TRIGGER competing_receipt BEFORE INSERT ON profiles_applied_log
+                 BEGIN
+                   INSERT INTO profiles_applied_log VALUES (
+                     NEW.content_hash, NEW.profile_name, NEW.profile_updated_at_ms, NEW.count,
+                     '{pane_json}', NEW.recorded_at_ms
+                   );
+                   SELECT RAISE(FAIL, 'insert acknowledgment lost');
+                 END;"
+            ))
+            .unwrap();
+            let mut executor = FakeApplyExecutor::new();
+            let result = handle_profile_apply_with_executor(
+                &json!({"name": "ready", "count": 3}),
+                &conn,
+                &mut executor,
+                1234,
+            )
+            .unwrap();
+            assert_eq!(result["idempotent_replay"], json!(replay));
+            assert_eq!(
+                executor.stopped.iter().map(|s| s.0).collect::<Vec<_>>(),
+                expected_stops
+            );
+        }
+    }
+
+    #[test]
+    fn live_apply_reports_uncertain_panes_when_receipt_cannot_be_decoded() {
+        let conn = fresh_conn_with_apply_log();
+        insert_agent_profile(&conn, &synth("ready", "r", vec![])).unwrap();
+        conn.execute_batch(
+            "PRAGMA recursive_triggers = OFF;
+             CREATE TRIGGER unreadable_receipt BEFORE INSERT ON profiles_applied_log
+             BEGIN
+               INSERT INTO profiles_applied_log VALUES (
+                 NEW.content_hash, NEW.profile_name, NEW.profile_updated_at_ms,
+                 NEW.count, 'broken', NEW.recorded_at_ms
+               );
+               SELECT RAISE(FAIL, 'insert acknowledgment lost');
+             END;"
+        )
+        .unwrap();
+        let mut executor = FakeApplyExecutor::new();
+        let err = handle_profile_apply_with_executor(
+            &json!({"name": "ready", "count": 2}),
+            &conn,
+            &mut executor,
+            1234,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "robot.profile.apply_log");
+        assert!(err.to_string().contains("[100, 101]"));
+        assert!(executor.stopped.is_empty());
+    }
+
+    #[test]
+    fn live_apply_attempts_every_stop_after_a_confirmed_receipt_failure() {
+        let conn = fresh_conn_with_apply_log();
+        insert_agent_profile(&conn, &synth("ready", "r", vec![])).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON profiles_applied_log
+             BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;"
+        )
+        .unwrap();
+        let mut executor = FakeApplyExecutor::new();
+        executor.fail_stop_for = Some(101);
+        let err = handle_profile_apply_with_executor(
+            &json!({"name": "ready", "count": 3}),
+            &conn,
+            &mut executor,
+            1234,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "robot.profile.compensation_failed");
+        assert!(err.to_string().contains("pane 101"));
+        assert_eq!(
+            executor.stopped.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [102, 101, 100]
+        );
+    }
+
+    #[test]
     fn log_failure_compensation_uses_reverse_spawn_order_for_double_digit_steps() {
         let profile = synth("ready", "r", vec![]);
         let env_overrides = HashMap::new();
@@ -2356,7 +2480,7 @@ mod tests {
                 fleet_executor.execute_step(step).expect("spawn step");
             }
             fleet_executor
-                .compensate_spawned_after_log_failure()
+                .compensate_spawned_after_log_failure(&[])
                 .expect("compensate");
         }
 
@@ -2446,7 +2570,7 @@ mod tests {
             fleet_executor.execute_step(step).expect("spawn step");
         }
         let err = fleet_executor
-            .compensate_spawned_after_log_failure()
+            .compensate_spawned_after_log_failure(&[])
             .expect_err("stop failure should surface");
 
         assert_eq!(err.error_code, "robot.profile.mux_compensation_failed");
