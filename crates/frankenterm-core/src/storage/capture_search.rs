@@ -28,8 +28,7 @@ pub const CAPTURE_SEARCH_CURSOR_INVALID: &str = "invalid capture search cursor";
 const CAPTURE_AUTHORITY_COLUMNS: &str =
     "(SELECT cursor_epoch FROM segment_stream_state WHERE singleton = 1),
      (SELECT max_segment_id FROM segment_stream_state WHERE singleton = 1)";
-const CAPTURE_PANE_UUID_COLUMN: &str =
-    "(SELECT c.capture_uuid FROM output_segment_captures c
+const CAPTURE_PANE_UUID_COLUMN: &str = "(SELECT c.capture_uuid FROM output_segment_captures c
       JOIN pane_capture_bindings b ON b.capture_uuid = c.capture_uuid
       WHERE c.segment_id = s.id AND b.pane_id = s.pane_id)";
 const CAPTURE_SCOPE_JOINS: &str =
@@ -259,16 +258,14 @@ fn canonical_capture_search_epoch(epoch: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate_capture_search_scope(
-    options: &SearchOptions,
-    pane_uuid: Option<&str>,
-) -> Result<()> {
+fn validate_capture_search_scope(options: &SearchOptions, pane_uuid: Option<&str>) -> Result<()> {
     options.validate_pane_scope()?;
-    if pane_uuid.is_some_and(|uuid| {
-        options.pane_id.is_none() || !canonical_capture_search_epoch(uuid)
-    }) {
+    if pane_uuid
+        .is_some_and(|uuid| options.pane_id.is_none() || !canonical_capture_search_epoch(uuid))
+    {
         return Err(StorageError::FtsQueryError(
-            "capture UUID must be 32 lowercase hexadecimal digits paired with a pane ID".to_string(),
+            "capture UUID must be 32 lowercase hexadecimal digits paired with a pane ID"
+                .to_string(),
         )
         .into());
     }
@@ -349,10 +346,11 @@ fn search_captures_page_backend(
 
     // Scope the initial horizon as well as the returned rows. In particular,
     // an inaccessible pane cannot affect the continuation's metadata.
+    // Start a scoped horizon from the indexed capture associations. SQLite
+    // may otherwise choose the reusable pane ID first and scan every newer
+    // lifetime before finding this capture's last segment.
     let capture_joins = capture_scope_joins(pane_uuid);
     let mut scope_sql = if pane_uuid.is_some() {
-        // Start from the capture index; a recycled numeric pane can contain
-        // years of unrelated lifetimes and must not force a full pane scan.
         String::from(
             "SELECT COALESCE(MAX(search_capture.segment_id), 0)
              FROM output_segment_captures search_capture
@@ -526,9 +524,9 @@ fn decode_capture_search_page(
     {
         return Err(StorageError::Database("invalid capture search authority".to_string()).into());
     }
-    if cursor.is_some_and(|cursor| {
-        cursor.cursor_epoch != epoch || cursor.max_segment_id > high_water
-    }) {
+    if cursor
+        .is_some_and(|cursor| cursor.cursor_epoch != epoch || cursor.max_segment_id > high_water)
+    {
         return Err(StorageError::Database(CAPTURE_SEARCH_CURSOR_EXPIRED.to_string()).into());
     }
     let page_cursor = cursor.cloned().unwrap_or_else(|| CaptureSearchCursor {
@@ -537,13 +535,13 @@ fn decode_capture_search_page(
         before: None,
     });
     let mut previous = page_cursor.before.clone();
-    for (result, result_pane_uuid) in &results {
+    for (result, capture_uuid) in &results {
         let segment = &result.segment;
-        if pane_uuid.is_some_and(|uuid| result_pane_uuid.as_deref() != Some(uuid))
-            || segment.id <= 0
+        if segment.id <= 0
             || segment.id > page_cursor.max_segment_id
             || segment.captured_at < 0
             || !result.score.is_finite()
+            || pane_uuid.is_some_and(|uuid| capture_uuid.as_deref() != Some(uuid))
             || options
                 .pane_id
                 .is_some_and(|pane_id| pane_id != segment.pane_id)
@@ -551,8 +549,12 @@ fn decode_capture_search_page(
                 .pane_ids
                 .as_ref()
                 .is_some_and(|panes| !panes.contains(segment.pane_id))
-            || options.since.is_some_and(|since| segment.captured_at < since)
-            || options.until.is_some_and(|until| segment.captured_at > until)
+            || options
+                .since
+                .is_some_and(|since| segment.captured_at < since)
+            || options
+                .until
+                .is_some_and(|until| segment.captured_at > until)
             || previous.as_ref().is_some_and(|previous| {
                 (segment.captured_at, segment.id) >= (previous.captured_at, previous.segment_id)
             })
@@ -725,8 +727,7 @@ fn hydrate_captures_backend(
         params.push(ToSqlValue::Integer(*id));
     }
     // Ranking and hydration are distinct reads. Recheck the requested scope
-    // against the actual row returned with its epoch, including mutable zones
-    // and the segment's recorded capture association.
+    // against the actual row returned with its epoch, including mutable zones.
     append_capture_search_filters(&mut sql, &mut params, options, pane_uuid)?;
     let rows = backend
         .query_map_cells(&sql, &params)
@@ -883,7 +884,6 @@ mod tests {
             .collect()
     }
 
-
     const ORIGINAL_CAPTURE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const REPLACEMENT_CAPTURE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -923,27 +923,22 @@ mod tests {
                 include_snippets: Some(snippets),
                 ..SearchOptions::default()
             };
-            let hits = search_captures_backend(
-                &backend,
-                "needle",
-                &options,
-                Some(ORIGINAL_CAPTURE),
-            )
-            .unwrap();
+            let hits =
+                search_captures_backend(&backend, "needle", &options, Some(ORIGINAL_CAPTURE))
+                    .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].result.segment.id, 2);
             assert_eq!(hits[0].pane_uuid.as_deref(), Some(ORIGINAL_CAPTURE));
             assert_eq!(hits[0].result.snippet.is_some(), snippets);
-            let replacement = search_captures_backend(
-                &backend,
-                "needle",
-                &options,
-                Some(REPLACEMENT_CAPTURE),
-            )
-            .unwrap();
+            let replacement =
+                search_captures_backend(&backend, "needle", &options, Some(REPLACEMENT_CAPTURE))
+                    .unwrap();
             assert_eq!(replacement.len(), 1);
             assert_eq!(replacement[0].result.segment.id, 1);
-            assert_eq!(replacement[0].pane_uuid.as_deref(), Some(REPLACEMENT_CAPTURE));
+            assert_eq!(
+                replacement[0].pane_uuid.as_deref(),
+                Some(REPLACEMENT_CAPTURE)
+            );
 
             let all = search_captures_backend(
                 &backend,
@@ -956,7 +951,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(all.len(), 4);
-            assert!(all.iter().any(|hit| hit.result.segment.id == 4 && hit.pane_uuid.is_none()));
+            assert!(
+                all.iter()
+                    .any(|hit| hit.result.segment.id == 4 && hit.pane_uuid.is_none())
+            );
             assert!(all.iter().any(|hit| {
                 hit.result.segment.id == 2 && hit.pane_uuid.as_deref() == Some(ORIGINAL_CAPTURE)
             }));
@@ -990,7 +988,10 @@ mod tests {
         .unwrap();
         assert_eq!(page_ids(&first), [6]);
         assert_eq!(first.page_cursor.max_segment_id, 6);
-        assert_eq!(first.results[0].pane_uuid.as_deref(), Some(ORIGINAL_CAPTURE));
+        assert_eq!(
+            first.results[0].pane_uuid.as_deref(),
+            Some(ORIGINAL_CAPTURE)
+        );
 
         append_history_fixture(&backend, 8, 7, 1000, "output");
         backend
@@ -1010,7 +1011,10 @@ mod tests {
         assert_eq!(page_ids(&second), [2]);
         assert!(second.next_cursor.is_none());
         assert_eq!(second.page_cursor.max_segment_id, 6);
-        assert_eq!(second.results[0].pane_uuid.as_deref(), Some(ORIGINAL_CAPTURE));
+        assert_eq!(
+            second.results[0].pane_uuid.as_deref(),
+            Some(ORIGINAL_CAPTURE)
+        );
         let fresh = search_captures_page_backend(
             &backend,
             "needle",
@@ -1031,14 +1035,41 @@ mod tests {
         };
         for (options, uuid) in [
             (options.clone(), "dddddddddddddddddddddddddddddddd"),
-            (SearchOptions { pane_id: Some(8), ..options.clone() }, ORIGINAL_CAPTURE),
-            (SearchOptions {
-                pane_ids: Some(crate::storage_pane_id_set::PaneIdSet::from_iter([8])),
-                ..options.clone()
-            }, ORIGINAL_CAPTURE),
-            (SearchOptions { since: Some(2500), ..options.clone() }, ORIGINAL_CAPTURE),
-            (SearchOptions { until: Some(1500), ..options.clone() }, ORIGINAL_CAPTURE),
-            (SearchOptions { zone_type: Some("prompt".into()), ..options.clone() }, ORIGINAL_CAPTURE),
+            (
+                SearchOptions {
+                    pane_id: Some(8),
+                    ..options.clone()
+                },
+                ORIGINAL_CAPTURE,
+            ),
+            (
+                SearchOptions {
+                    pane_ids: Some(crate::storage_pane_id_set::PaneIdSet::from_iter([8])),
+                    ..options.clone()
+                },
+                ORIGINAL_CAPTURE,
+            ),
+            (
+                SearchOptions {
+                    since: Some(2500),
+                    ..options.clone()
+                },
+                ORIGINAL_CAPTURE,
+            ),
+            (
+                SearchOptions {
+                    until: Some(1500),
+                    ..options.clone()
+                },
+                ORIGINAL_CAPTURE,
+            ),
+            (
+                SearchOptions {
+                    zone_type: Some("prompt".into()),
+                    ..options.clone()
+                },
+                ORIGINAL_CAPTURE,
+            ),
         ] {
             let hits = search_captures_backend(&backend, "needle", &options, Some(uuid)).unwrap();
             assert!(hits.is_empty());
@@ -1050,13 +1081,20 @@ mod tests {
         }
         for invalid in ["", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "not-a-capture", "é"] {
             assert!(search_captures_backend(&backend, "needle", &options, Some(invalid)).is_err());
-            assert!(search_captures_page_backend(
-                &backend, "needle", &options, Some(invalid), None
-            ).is_err());
+            assert!(
+                search_captures_page_backend(&backend, "needle", &options, Some(invalid), None)
+                    .is_err()
+            );
         }
-        assert!(search_captures_backend(
-            &backend, "needle", &SearchOptions::default(), Some(ORIGINAL_CAPTURE)
-        ).is_err());
+        assert!(
+            search_captures_backend(
+                &backend,
+                "needle",
+                &SearchOptions::default(),
+                Some(ORIGINAL_CAPTURE)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1066,28 +1104,45 @@ mod tests {
             pane_id: Some(7),
             ..SearchOptions::default()
         };
-        let ranked = rank_captures_backend(
-            &backend, "needle", &options, Some(ORIGINAL_CAPTURE), 10
-        ).unwrap();
+        let ranked =
+            rank_captures_backend(&backend, "needle", &options, Some(ORIGINAL_CAPTURE), 10)
+                .unwrap();
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].0, 2);
-        backend.execute_batch(
-            "UPDATE output_segment_captures
+        backend
+            .execute_batch(
+                "UPDATE output_segment_captures
              SET capture_uuid = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' WHERE segment_id = 2;
              UPDATE output_segment_captures
-             SET capture_uuid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE segment_id = 5;"
-        ).unwrap();
+             SET capture_uuid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE segment_id = 5;",
+            )
+            .unwrap();
         let hydrated = hydrate_captures_backend(
-            &backend, "needle", &options, Some(ORIGINAL_CAPTURE), &ranked
-        ).unwrap();
+            &backend,
+            "needle",
+            &options,
+            Some(ORIGINAL_CAPTURE),
+            &ranked,
+        )
+        .unwrap();
         assert!(hydrated.is_empty());
-        let crossed = SearchOptions { pane_id: Some(8), ..options };
-        assert!(search_captures_backend(
-            &backend, "needle", &crossed, Some(ORIGINAL_CAPTURE)
-        ).unwrap().is_empty());
+        let crossed = SearchOptions {
+            pane_id: Some(8),
+            ..options
+        };
+        assert!(
+            search_captures_backend(&backend, "needle", &crossed, Some(ORIGINAL_CAPTURE))
+                .unwrap()
+                .is_empty()
+        );
         let page = search_captures_page_backend(
-            &backend, "needle", &crossed, Some(ORIGINAL_CAPTURE), None
-        ).unwrap();
+            &backend,
+            "needle",
+            &crossed,
+            Some(ORIGINAL_CAPTURE),
+            None,
+        )
+        .unwrap();
         assert!(page.results.is_empty());
         assert_eq!(page.page_cursor.max_segment_id, 0);
     }
@@ -1170,7 +1225,8 @@ mod tests {
                 highlight_suffix: Some("]]".to_string()),
                 ..SearchOptions::default()
             };
-            let first = search_captures_page_backend(&backend, "needle", &options, None, None).unwrap();
+            let first =
+                search_captures_page_backend(&backend, "needle", &options, None, None).unwrap();
             assert_eq!(page_ids(&first), [5]);
             assert_eq!(first.page_cursor.max_segment_id, 5);
             assert_eq!(first.results[0].result.snippet.is_some(), snippets);
@@ -1195,7 +1251,8 @@ mod tests {
                 pane_ids: Some(crate::storage_pane_id_set::PaneIdSet::from_iter([8])),
                 ..options
             };
-            let empty = search_captures_page_backend(&backend, "needle", &denied, None, None).unwrap();
+            let empty =
+                search_captures_page_backend(&backend, "needle", &denied, None, None).unwrap();
             assert!(empty.results.is_empty());
             assert!(empty.next_cursor.is_none());
             assert_eq!(empty.page_cursor.max_segment_id, 0);
@@ -1270,7 +1327,9 @@ mod tests {
                 limit: Some(limit),
                 ..SearchOptions::default()
             };
-            assert!(search_captures_page_backend(&backend, "needle", &options, None, None).is_err());
+            assert!(
+                search_captures_page_backend(&backend, "needle", &options, None, None).is_err()
+            );
         }
         for invalid in [
             CaptureSearchCursor {
@@ -1303,8 +1362,9 @@ mod tests {
                 ..first.page_cursor.clone()
             },
         ] {
-            let error = search_captures_page_backend(&backend, "needle", &options, None, Some(&invalid))
-                .unwrap_err();
+            let error =
+                search_captures_page_backend(&backend, "needle", &options, None, Some(&invalid))
+                    .unwrap_err();
             assert!(matches!(
                 error,
                 crate::Error::Storage(StorageError::Database(message))
@@ -1514,12 +1574,15 @@ mod tests {
             zone_type: Some("output".to_string()),
             ..SearchOptions::default()
         };
-        let ranked = crate::storage::search_fts_rank_stage_backend(&backend, "needle", &options, 10).unwrap();
+        let ranked =
+            crate::storage::search_fts_rank_stage_backend(&backend, "needle", &options, 10)
+                .unwrap();
         assert_eq!(ranked.len(), 1);
         backend
             .execute("UPDATE output_segments SET zone_type = 'prompt'")
             .unwrap();
-        let hydrated = hydrate_captures_backend(&backend, "needle", &options, None, &ranked).unwrap();
+        let hydrated =
+            hydrate_captures_backend(&backend, "needle", &options, None, &ranked).unwrap();
         assert!(
             hydrated.is_empty(),
             "a ranked row that left the scope cannot become a hit"

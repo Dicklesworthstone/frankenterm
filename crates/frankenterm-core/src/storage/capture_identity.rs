@@ -7,11 +7,16 @@
 //! number. Segment associations come from the admitted producer, not `panes`.
 
 use super::{
-    CellRowReader, PaneRecord, Result, Segment, SqlCell, StorageBackend, StorageError, ToSqlValue,
-    WriterTransactionBeginMode, execute_typed, now_ms, query_pane_backend, record_gap_backend,
-    run_writer_transaction, storage_backend_error, u64_to_i64, upsert_pane_backend,
+    CellRowReader, PaneRecord, Result, SEGMENT_STREAM_PAGE_MAX, SEGMENT_STREAM_RECENT_MAX, Segment,
+    SegmentScanQuery, SegmentStreamPage, SegmentStreamSnapshot, SqlCell, StorageBackend,
+    StorageError, StorageHandle, ToSqlValue, WriterTransactionBeginMode, execute_typed, now_ms,
+    query_pane_backend, record_gap_backend, run_writer_transaction, segment_from_backend_cells,
+    segment_stream_snapshot_from_cells, storage_backend_error, u64_to_i64, upsert_pane_backend,
+    usize_to_i64, with_provider_fresh_read_backend,
 };
 use crate::wezterm::MuxPaneIdentity;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const CAPTURE_IDENTITY_SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS pane_capture_bindings (
@@ -78,6 +83,288 @@ pub fn validate_capture_uuid(capture_uuid: &str) -> Result<()> {
         return Err(StorageError::Database("invalid capture UUID".into()).into());
     }
     Ok(())
+}
+
+// All scoped reads start at the capture index. A numeric pane can have many
+// newer lifetimes, so filtering after selecting its recent rows loses the
+// requested capture. The binding's pane must also match the retained segment.
+const CAPTURE_STREAM_FROM: &str = "FROM output_segment_captures captured
+     CROSS JOIN pane_capture_bindings binding
+       ON binding.capture_uuid = captured.capture_uuid
+     CROSS JOIN output_segments s ON s.id = captured.segment_id
+       AND binding.pane_id = s.pane_id
+     WHERE captured.capture_uuid = ?1 AND s.pane_id = ?2";
+
+fn validate_capture_stream_scope(pane_id: Option<u64>, pane_uuid: &str) -> Result<u64> {
+    validate_capture_uuid(pane_uuid)?;
+    let pane_id = pane_id
+        .ok_or_else(|| StorageError::Database("capture stream requires a pane ID".into()))?;
+    u64_to_i64(pane_id, "capture pane_id")?;
+    Ok(pane_id)
+}
+
+fn capture_stream_params(pane_id: u64, pane_uuid: &str) -> Result<Vec<ToSqlValue<'_>>> {
+    validate_capture_stream_scope(Some(pane_id), pane_uuid)?;
+    Ok(vec![
+        ToSqlValue::Text(pane_uuid),
+        ToSqlValue::Integer(u64_to_i64(pane_id, "capture pane_id")?),
+    ])
+}
+
+fn capture_stream_snapshot_select() -> String {
+    format!(
+        "SELECT cursor_epoch, max_segment_id,
+                (SELECT COALESCE(MAX(captured.segment_id), 0)
+                 {CAPTURE_STREAM_FROM}) AS tail_segment_id
+         FROM segment_stream_state WHERE singleton = 1"
+    )
+}
+
+fn capture_stream_page_limit(query: &SegmentScanQuery) -> Result<usize> {
+    let limit = if query.limit == 0 {
+        SEGMENT_STREAM_PAGE_MAX
+    } else {
+        query.limit
+    };
+    if limit > SEGMENT_STREAM_PAGE_MAX || query.after_id.is_some_and(|id| id < 0) {
+        return Err(StorageError::Database("invalid segment stream page bounds".into()).into());
+    }
+    Ok(limit)
+}
+
+impl StorageHandle {
+    /// Read a retained tail for one immutable capture lifetime. With no UUID,
+    /// preserve the numeric-pane or fleet behavior of the existing API.
+    pub async fn get_segment_stream_snapshot_scoped_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: Option<u64>,
+        pane_uuid: Option<&str>,
+    ) -> Result<SegmentStreamSnapshot> {
+        let Some(pane_uuid) = pane_uuid else {
+            return self.get_segment_stream_snapshot_with_cx(cx, pane_id).await;
+        };
+        Self::checkpoint_storage_operation(cx, "get_segment_stream_snapshot_scoped")?;
+        let pane_id = validate_capture_stream_scope(pane_id, pane_uuid)?;
+        let pane_uuid = pane_uuid.to_owned();
+        let db_path = Arc::clone(&self.db_path);
+        let provider = Arc::clone(&self.backend_provider);
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
+                query_capture_stream_snapshot_backend(backend, pane_id, &pane_uuid)
+            })
+        })
+        .await
+    }
+
+    /// Select the exclusive boundary before the newest retained segments of
+    /// this capture, filtering its association before applying the row count.
+    pub async fn get_recent_segment_stream_start_scoped_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+        count: usize,
+        pane_uuid: Option<&str>,
+    ) -> Result<(SegmentStreamSnapshot, i64)> {
+        let Some(pane_uuid) = pane_uuid else {
+            return self
+                .get_recent_segment_stream_start_with_cx(cx, pane_id, count)
+                .await;
+        };
+        Self::checkpoint_storage_operation(cx, "get_recent_segment_stream_start_scoped")?;
+        validate_capture_stream_scope(Some(pane_id), pane_uuid)?;
+        if !(1..=SEGMENT_STREAM_RECENT_MAX).contains(&count) {
+            return Err(StorageError::Database("invalid recent segment count".into()).into());
+        }
+        let pane_uuid = pane_uuid.to_owned();
+        let db_path = Arc::clone(&self.db_path);
+        let provider = Arc::clone(&self.backend_provider);
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
+                query_recent_capture_stream_start_backend(backend, pane_id, count, &pane_uuid)
+            })
+        })
+        .await
+    }
+
+    /// Read one capture's ordered rows, provenance, and stream authority in a
+    /// single statement. Unknown captures return an empty page with authority;
+    /// they never fall back to unidentified or replacement-pane output.
+    pub async fn get_segments_stream_page_scoped_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        query: SegmentScanQuery,
+        pane_uuid: Option<&str>,
+    ) -> Result<SegmentStreamPage> {
+        let Some(pane_uuid) = pane_uuid else {
+            return self.get_segments_stream_page_with_cx(cx, query).await;
+        };
+        Self::checkpoint_storage_operation(cx, "get_segments_stream_page_scoped")?;
+        validate_capture_stream_scope(query.pane_id, pane_uuid)?;
+        capture_stream_page_limit(&query)?;
+        let pane_uuid = pane_uuid.to_owned();
+        let db_path = Arc::clone(&self.db_path);
+        let provider = Arc::clone(&self.backend_provider);
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
+                query_capture_stream_page_backend(backend, &query, &pane_uuid)
+            })
+        })
+        .await
+    }
+}
+
+pub(super) fn query_capture_stream_snapshot_backend(
+    backend: &dyn StorageBackend,
+    pane_id: u64,
+    pane_uuid: &str,
+) -> Result<SegmentStreamSnapshot> {
+    let params = capture_stream_params(pane_id, pane_uuid)?;
+    let rows = backend
+        .query_map_cells(&capture_stream_snapshot_select(), &params)
+        .map_err(|err| storage_backend_error("Query capture stream snapshot", err))?;
+    let [row] = rows.as_slice() else {
+        return Err(StorageError::Database("missing segment stream authority".into()).into());
+    };
+    segment_stream_snapshot_from_cells(row, 0)
+}
+
+pub(super) fn query_recent_capture_stream_start_backend(
+    backend: &dyn StorageBackend,
+    pane_id: u64,
+    count: usize,
+    pane_uuid: &str,
+) -> Result<(SegmentStreamSnapshot, i64)> {
+    if !(1..=SEGMENT_STREAM_RECENT_MAX).contains(&count) {
+        return Err(StorageError::Database("invalid recent segment count".into()).into());
+    }
+    let mut params = capture_stream_params(pane_id, pane_uuid)?;
+    params.push(ToSqlValue::Integer(usize_to_i64(count, "count")?));
+    let snapshot_sql = capture_stream_snapshot_select();
+    let sql = format!(
+        "SELECT authority.*, COALESCE((SELECT captured.segment_id
+             {CAPTURE_STREAM_FROM}
+             ORDER BY captured.segment_id DESC LIMIT 1 OFFSET ?3), 0)
+         FROM ({snapshot_sql}) AS authority"
+    );
+    let rows = backend
+        .query_map_cells(&sql, &params)
+        .map_err(|err| storage_backend_error("Query recent capture stream start", err))?;
+    let [row] = rows.as_slice() else {
+        return Err(StorageError::Database("missing segment stream authority".into()).into());
+    };
+    let snapshot = segment_stream_snapshot_from_cells(row, 0)?;
+    let after_id = CellRowReader::new(row)
+        .i64(3)
+        .map_err(|err| storage_backend_error("Read recent capture stream start", err))?;
+    if after_id < 0 || (after_id != 0 && after_id >= snapshot.tail_segment_id) {
+        return Err(StorageError::Database("invalid recent segment boundary".into()).into());
+    }
+    Ok((snapshot, after_id))
+}
+
+pub(super) fn query_capture_stream_page_backend(
+    backend: &dyn StorageBackend,
+    query: &SegmentScanQuery,
+    pane_uuid: &str,
+) -> Result<SegmentStreamPage> {
+    let pane_id = validate_capture_stream_scope(query.pane_id, pane_uuid)?;
+    let limit = capture_stream_page_limit(query)?;
+    let mut params = capture_stream_params(pane_id, pane_uuid)?;
+    let mut page_sql = format!(
+        "SELECT s.id, s.pane_id, s.seq, s.content, s.content_len, s.content_hash,
+                s.captured_at, captured.capture_uuid
+         {CAPTURE_STREAM_FROM}"
+    );
+    for (column, relation, value) in [
+        ("captured.segment_id", ">", query.after_id),
+        ("s.captured_at", ">=", query.since),
+        ("s.captured_at", "<=", query.until),
+    ] {
+        if let Some(value) = value {
+            params.push(ToSqlValue::Integer(value));
+            page_sql.push_str(&format!(" AND {column} {relation} ?{}", params.len()));
+        }
+    }
+    params.push(ToSqlValue::Integer(usize_to_i64(limit, "limit")?));
+    page_sql.push_str(&format!(
+        " ORDER BY captured.segment_id ASC LIMIT ?{}",
+        params.len()
+    ));
+    let snapshot_sql = capture_stream_snapshot_select();
+    let sql = format!(
+        "WITH capture_page AS MATERIALIZED ({page_sql}),
+              stream_snapshot AS ({snapshot_sql})
+         SELECT 0 AS row_kind, page.id AS id, page.pane_id, page.seq, page.content,
+                page.content_len, page.content_hash, page.captured_at,
+                NULL AS cursor_epoch, NULL AS max_segment_id, NULL AS tail_segment_id,
+                page.capture_uuid AS capture_uuid
+         FROM capture_page AS page
+         UNION ALL
+         SELECT 1 AS row_kind, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                cursor_epoch, max_segment_id, tail_segment_id, NULL
+         FROM stream_snapshot
+         ORDER BY row_kind ASC, id ASC"
+    );
+    let rows = backend
+        .query_map_cells(&sql, &params)
+        .map_err(|err| storage_backend_error("Query capture stream page", err))?;
+    if rows.len() > limit + 1 {
+        return Err(StorageError::Database("oversized segment stream page".into()).into());
+    }
+    let mut segments = Vec::new();
+    let mut capture_uuids = HashMap::new();
+    let mut snapshot = None;
+    for row in &rows {
+        let reader = CellRowReader::new(row);
+        let kind = reader
+            .i64(0)
+            .map_err(|err| storage_backend_error("Read capture stream row kind", err))?;
+        match kind {
+            0 if snapshot.is_none() => {
+                let cells = row
+                    .get(1..8)
+                    .ok_or_else(|| StorageError::Database("invalid segment stream row".into()))?;
+                let segment = segment_from_backend_cells(cells)?;
+                let capture_uuid = reader
+                    .string(11)
+                    .map_err(|err| storage_backend_error("Read capture stream UUID", err))?;
+                if capture_uuid != pane_uuid {
+                    return Err(
+                        StorageError::Database("inconsistent capture stream scope".into()).into(),
+                    );
+                }
+                capture_uuids.insert(segment.id, capture_uuid);
+                segments.push(segment);
+            }
+            1 if snapshot.is_none() => {
+                snapshot = Some(segment_stream_snapshot_from_cells(row, 8)?);
+            }
+            _ => {
+                return Err(StorageError::Database("invalid segment stream page".into()).into());
+            }
+        }
+    }
+    let snapshot = snapshot
+        .ok_or_else(|| StorageError::Database("missing segment stream authority".into()))?;
+    let mut previous_id = query.after_id.unwrap_or(0);
+    for segment in &segments {
+        if segment.id <= previous_id
+            || segment.id > snapshot.max_segment_id
+            || segment.id > snapshot.tail_segment_id
+            || segment.pane_id != pane_id
+            || query.since.is_some_and(|since| segment.captured_at < since)
+            || query.until.is_some_and(|until| segment.captured_at > until)
+        {
+            return Err(StorageError::Database("inconsistent segment stream page".into()).into());
+        }
+        previous_id = segment.id;
+    }
+    Ok(SegmentStreamPage {
+        segments,
+        snapshot,
+        capture_uuids,
+    })
 }
 
 fn from_row(row: &[SqlCell]) -> Result<PaneCaptureIdentity> {

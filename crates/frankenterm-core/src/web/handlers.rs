@@ -1591,7 +1591,10 @@ mod tests {
                 for (uuid, mut expected) in [
                     (
                         old_uuid,
-                        old_segments.iter().map(|segment| segment.id).collect::<Vec<_>>(),
+                        old_segments
+                            .iter()
+                            .map(|segment| segment.id)
+                            .collect::<Vec<_>>(),
                     ),
                     (new_uuid, vec![replacement.id]),
                     (unknown_uuid, Vec::new()),
@@ -1643,13 +1646,14 @@ mod tests {
 
             let base = format!("q=needle&pane_id=5&pane_uuid={old_uuid}&order=newest&limit=1");
             let first = response_json(
-                handle_search(&make_request("/search", Some(&base), Some(storage.clone())))
-                    .await,
+                handle_search(&make_request("/search", Some(&base), Some(storage.clone()))).await,
             );
             assert_eq!(first["ok"], true);
             let cursor = first["data"]["next_cursor"].as_str().unwrap();
             for switched in [
-                format!("q=needle&pane_id=5&pane_uuid={new_uuid}&order=newest&limit=1&cursor={cursor}"),
+                format!(
+                    "q=needle&pane_id=5&pane_uuid={new_uuid}&order=newest&limit=1&cursor={cursor}"
+                ),
                 format!("q=needle&pane_id=5&order=newest&limit=1&cursor={cursor}"),
             ] {
                 let response = handle_search(&make_request(
@@ -1659,12 +1663,19 @@ mod tests {
                 ))
                 .await;
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-                assert_eq!(response_json(response)["error_code"], "invalid_search_cursor");
+                assert_eq!(
+                    response_json(response)["error_code"],
+                    "invalid_search_cursor"
+                );
             }
             let query = format!("{base}&cursor={cursor}");
             let continued = response_json(
-                handle_search(&make_request("/search", Some(&query), Some(storage.clone())))
-                    .await,
+                handle_search(&make_request(
+                    "/search",
+                    Some(&query),
+                    Some(storage.clone()),
+                ))
+                .await,
             );
             assert_eq!(continued["ok"], true);
             assert_eq!(continued["data"]["results"][0]["pane_uuid"], old_uuid);
@@ -1702,7 +1713,11 @@ mod tests {
         assert!(token.len() <= SEARCH_CURSOR_MAX_BYTES);
         assert_eq!(decode_search_cursor(&key, &request, &token), Ok(cursor));
         let payload = hex::decode(token.split(':').nth(1).unwrap()).unwrap();
-        assert!(!String::from_utf8(payload).unwrap().contains("private-needle"));
+        assert!(
+            !String::from_utf8(payload)
+                .unwrap()
+                .contains("private-needle")
+        );
         for changed in [
             "q=other&order=newest&pane_id=5&since=10&until=99&limit=2",
             "q=private-needle&order=newest&pane_id=6&since=10&until=99&limit=2",
@@ -1764,9 +1779,7 @@ mod tests {
                 .append_segment(6, "needle outside the requested pane", None)
                 .await
                 .unwrap();
-            original.sort_by_key(|segment| {
-                std::cmp::Reverse((segment.captured_at, segment.id))
-            });
+            original.sort_by_key(|segment| std::cmp::Reverse((segment.captured_at, segment.id)));
             let expected: Vec<i64> = original.iter().map(|segment| segment.id).collect();
             let base = "q=needle&pane_id=5&order=newest&limit=2";
             let first = response_json(
@@ -1796,8 +1809,12 @@ mod tests {
                 };
                 let query = format!("{base}&cursor={cursor}");
                 let next = response_json(
-                    handle_search(&make_request("/search", Some(&query), Some(storage.clone())))
-                        .await,
+                    handle_search(&make_request(
+                        "/search",
+                        Some(&query),
+                        Some(storage.clone()),
+                    ))
+                    .await,
                 );
                 assert_eq!(next["ok"], true);
                 assert_eq!(next["data"]["page_cursor"], cursor);
@@ -1819,7 +1836,8 @@ mod tests {
             assert_eq!(back["data"]["results"][0]["segment_id"], expected[0]);
             assert_eq!(back["data"]["page_cursor"], first_cursor);
 
-            let wrong_scope = format!("q=needle&pane_id=6&order=newest&limit=2&cursor={first_cursor}");
+            let wrong_scope =
+                format!("q=needle&pane_id=6&order=newest&limit=2&cursor={first_cursor}");
             let denied = handle_search(&make_request(
                 "/search",
                 Some(&wrong_scope),

@@ -286,7 +286,16 @@ pub(super) fn parse_search_request(
         }
         values[index] = Some(decode_search_parameter(raw_value, max_bytes)?);
     }
-    let [query, pane_id, since, until, limit, order, cursor, pane_uuid] = values;
+    let [
+        query,
+        pane_id,
+        since,
+        until,
+        limit,
+        order,
+        cursor,
+        pane_uuid,
+    ] = values;
     let query = query.ok_or_else(|| {
         invalid_search_parameter("missing_query", "Query parameter 'q' is required")
     })?;
@@ -310,7 +319,10 @@ pub(super) fn parse_search_request(
         .map(u64::try_from)
         .transpose()
         .map_err(|_| {
-            invalid_search_parameter("invalid_pane_id", "The pane ID is outside the storage range")
+            invalid_search_parameter(
+                "invalid_pane_id",
+                "The pane ID is outside the storage range",
+            )
         })?;
     if pane_uuid.as_deref().is_some_and(|uuid| {
         pane_id.is_none()
@@ -449,6 +461,45 @@ pub(super) fn parse_pane_filter(
         pane_id = Some(value.parse::<u64>().map_err(|_| invalid())?);
     }
     Ok(pane_id)
+}
+
+/// Bind an optional recorded capture to its numeric pane without allowing an
+/// empty, duplicated, or encoded scope to turn into a broader output stream.
+pub(super) fn parse_capture_stream_filter(
+    qs: &QueryString<'_>,
+) -> Result<(Option<u64>, Option<String>), Response> {
+    let pane_id = parse_pane_filter(qs)?;
+    let invalid = || {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_pane_uuid",
+            "pane_uuid must occur once, contain 32 lowercase hexadecimal characters, and accompany a storage pane_id",
+        )
+    };
+    let mut pane_uuid = None;
+    for (key, value) in qs.pairs() {
+        if key.len() > 27 {
+            continue;
+        }
+        let key = decode_search_parameter(key, 27).map_err(|_| invalid())?;
+        if key != "pane_uuid" {
+            continue;
+        }
+        if pane_uuid.is_some() {
+            return Err(invalid());
+        }
+        let value = decode_search_parameter(value, 32).map_err(|_| invalid())?;
+        if value.len() != 32
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || pane_id.and_then(|pane| i64::try_from(pane).ok()).is_none()
+        {
+            return Err(invalid());
+        }
+        pane_uuid = Some(value);
+    }
+    Ok((pane_id, pane_uuid))
 }
 
 /// The value of a text query parameter, percent-decoded.
@@ -699,14 +750,53 @@ fn redact_json_value_with_depth(
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchOrder, parse_bool, parse_i64, parse_limit, parse_pane_filter, parse_search_request,
-        parse_u64, redact_json_value,
+        SearchOrder, parse_bool, parse_capture_stream_filter, parse_i64, parse_limit,
+        parse_pane_filter, parse_search_request, parse_u64, redact_json_value,
     };
     use crate::policy::Redactor;
     use crate::web_framework::QueryString;
 
     fn default_limits() -> crate::web::WebRuntimeLimits {
         crate::web::resolve_runtime_limits(None)
+    }
+
+    #[test]
+    fn capture_stream_filter_preserves_exact_encoded_identity() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        for key in ["pane_uuid", "pane%5Fuuid", "%70%61%6e%65%5f%75%75%69%64"] {
+            let query = format!("pane%5Fid=7&{key}=%30123456789abcdef0123456789abcdef&recent=32");
+            let (pane, capture) = parse_capture_stream_filter(&QueryString::parse(&query))
+                .unwrap_or_else(|_| panic!("encoded capture scope"));
+            assert_eq!(pane, Some(7));
+            assert_eq!(capture.as_deref(), Some(uuid));
+        }
+        assert_eq!(
+            parse_capture_stream_filter(&QueryString::parse(""))
+                .unwrap_or_else(|_| panic!("unscoped stream")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn capture_stream_filter_never_broadens_invalid_or_ambiguous_identity() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        for query in [
+            format!("pane_uuid={uuid}"),
+            format!("pane_id=9223372036854775808&pane_uuid={uuid}"),
+            "pane_id=7&pane_uuid=".to_owned(),
+            "pane_id=7&pane_uuid".to_owned(),
+            "pane_id=7&pane_uuid=0123456789ABCDEF0123456789ABCDEF".to_owned(),
+            format!("pane_id=7&pane_uuid={uuid}%00"),
+            "pane_id=7&pane_uuid=%FF".to_owned(),
+            format!("pane_id=7&pane_uuid={uuid}&pane%5Fuuid={uuid}"),
+            format!("pane_id=7&pane%5Fid=8&pane_uuid={uuid}"),
+            format!("{}pane_id=7&pane_uuid={uuid}", "ignored=1&".repeat(255)),
+        ] {
+            assert!(
+                parse_capture_stream_filter(&QueryString::parse(&query)).is_err(),
+                "{query}"
+            );
+        }
     }
 
     fn search_error(query: &str) -> serde_json::Value {
@@ -797,7 +887,10 @@ mod tests {
             "q=needle&order=newest&%6Frder=newest",
             "q=needle&order=newest&cursor=one&%63ursor=two",
         ] {
-            assert_eq!(search_error(query)["error_code"], "duplicate_search_parameter");
+            assert_eq!(
+                search_error(query)["error_code"],
+                "duplicate_search_parameter"
+            );
         }
         for query in ["", "q=", "q=+++"] {
             assert_eq!(search_error(query)["error_code"], "missing_query");
@@ -840,7 +933,10 @@ mod tests {
         }
         for alias in ["pane_uuid", "pane%5Fuuid", encoded_name] {
             let query = format!("q=needle&pane_id=7&pane_uuid={uuid}&{alias}={uuid}");
-            assert_eq!(search_error(&query)["error_code"], "duplicate_search_parameter");
+            assert_eq!(
+                search_error(&query)["error_code"],
+                "duplicate_search_parameter"
+            );
         }
     }
 
@@ -861,11 +957,11 @@ mod tests {
         }
         let unicode = format!("q={}", "💥".repeat(2048));
         assert!(parse_search_request(&QueryString::parse(&unicode), default_limits()).is_ok());
-        let replacement_character = parse_search_request(
-            &QueryString::parse("q=%EF%BF%BD"),
-            default_limits(),
-        )
-        .unwrap_or_else(|_| panic!("a real Unicode replacement character is valid query text"));
+        let replacement_character =
+            parse_search_request(&QueryString::parse("q=%EF%BF%BD"), default_limits())
+                .unwrap_or_else(|_| {
+                    panic!("a real Unicode replacement character is valid query text")
+                });
         assert_eq!(replacement_character.query, "\u{fffd}");
         assert_eq!(
             search_error(&format!("q={}", "a".repeat(2049)))["error_code"],
@@ -879,7 +975,17 @@ mod tests {
 
     #[test]
     fn search_request_enforces_positive_limits_and_clamps_the_effective_page_size() {
-        for value in ["", "0", "-1", "+1", "%2B1", "1.0", "1e2", "NaN", "18446744073709551616"] {
+        for value in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "%2B1",
+            "1.0",
+            "1e2",
+            "NaN",
+            "18446744073709551616",
+        ] {
             assert_eq!(
                 search_error(&format!("q=needle&limit={value}"))["error_code"],
                 "invalid_search_limit"
@@ -913,14 +1019,20 @@ mod tests {
         let at_limit = format!("q=needle&order=newest&cursor={}", "%61".repeat(1024));
         assert!(parse_search_request(&QueryString::parse(&at_limit), default_limits()).is_ok());
         let over_limit = format!("q=needle&order=newest&cursor={}", "a".repeat(1025));
-        assert_eq!(search_error(&over_limit)["error_code"], "invalid_search_parameters");
+        assert_eq!(
+            search_error(&over_limit)["error_code"],
+            "invalid_search_parameters"
+        );
         let at_limit = format!("{}q=needle", "x=1&".repeat(255));
         assert!(parse_search_request(&QueryString::parse(&at_limit), default_limits()).is_ok());
         for query in [
             format!("{}q=needle", "x=1&".repeat(256)),
             format!("q=needle&{}pane_id=7", "x=1&".repeat(255)),
         ] {
-            assert_eq!(search_error(&query)["error_code"], "too_many_query_parameters");
+            assert_eq!(
+                search_error(&query)["error_code"],
+                "too_many_query_parameters"
+            );
         }
     }
 

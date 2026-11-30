@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { mountFleetApp } from "../../crates/frankenterm-browser-ui/web/app.mjs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
-const deltaCursor = (id, pane = "7") => `delta-v2:${OUTPUT_EPOCH}:pane:${pane}:${id}`;
+const deltaCursor = (id, pane = "7", paneUuid = null) => paneUuid === null
+  ? `delta-v2:${OUTPUT_EPOCH}:pane:${pane}:${id}`
+  : `delta-v3:${OUTPUT_EPOCH}:pane:${pane}:capture:${paneUuid}:${id}`;
 
 const flush = async () => { for (let n = 0; n < 60; n++) await Promise.resolve(); };
 const deferred = () => {
@@ -302,12 +304,13 @@ test("an attributed search hit fences historical inspection against another capt
   f.get("history-search-form").requestSubmit(); await flush();
   f.get("history-results").children[0].children[2].emit("click");
   const source = f.sources.at(-1);
-  const cursor = deltaCursor("2");
+  assert.equal(source.url.searchParams.get("pane_uuid"), uuid);
+  const cursor = deltaCursor("2", "7", uuid);
   source.message("ready", { schema: "ft.stream.v1", stream: "deltas", kind: "ready",
-    data: { pane_id: 7, resume_after_id: 2, cursor } }, cursor);
+    data: { pane_id: 7, pane_uuid: uuid, gap_scope: "unavailable", resume_after_id: 2, cursor } }, cursor);
   source.message("delta", { schema: "ft.stream.v1", stream: "deltas", kind: "delta",
     data: { pane_id: 7, pane_uuid: "b".repeat(32), segment_id: 3, seq: 0,
-      captured_at: 1000, content_len: 6, content: "needle" } }, deltaCursor("3"));
+      captured_at: 1000, content_len: 6, content: "needle" } }, deltaCursor("3", "7", uuid));
   f.frame();
   assert.equal(source.closed, true);
   assert.equal(f.get("pane-output-text").value, "");
@@ -919,7 +922,7 @@ test("triggering output resolves the exact event even after its pane has closed"
   const source = f.sources.at(-1);
   assert.equal(source.url.searchParams.get("cursor"), cursor);
   readyPinned(source, "899");
-  source.emit("delta", { lastEventId: deltaCursor("900", pane),
+  source.emit("delta", { lastEventId: deltaCursor("900", pane, uuid),
     data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"delta","data":{"pane_id":${pane},"pane_uuid":"${uuid}","segment_id":900,"seq":42,"captured_at":1000,"content_len":12,"content":"original row"}}` });
   f.frame();
   assert.equal(f.get("pane-output-text").value, "original row");
@@ -1016,9 +1019,10 @@ function pinnedTile(f, index = 0) {
 
 function readyPinned(source, after = "0") {
   const pane = source.url.searchParams.get("pane_id");
-  const cursor = deltaCursor(after, pane);
+  const paneUuid = source.url.searchParams.get("pane_uuid");
+  const cursor = deltaCursor(after, pane, paneUuid);
   source.emit("ready", {
-    data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"ready","data":{"pane_id":${pane},"resume_after_id":${after},"cursor":${JSON.stringify(cursor)}}}`,
+    data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"ready","data":{"pane_id":${pane},"pane_uuid":${JSON.stringify(paneUuid)},"gap_scope":${JSON.stringify(paneUuid === null ? "pane" : "unavailable")},"resume_after_id":${after},"cursor":${JSON.stringify(cursor)}}}`,
     lastEventId: cursor,
   });
 }
@@ -1027,7 +1031,7 @@ function pinnedDelta(source, id, content, sequence = id, paneUuid = null) {
   const pane = source.url.searchParams.get("pane_id");
   source.emit("delta", {
     data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"delta","data":{"pane_id":${pane},"segment_id":${id},"seq":${sequence},"pane_uuid":${JSON.stringify(paneUuid)},"content":${JSON.stringify(content)}}}`,
-    lastEventId: deltaCursor(id, pane),
+    lastEventId: deltaCursor(id, pane, source.url.searchParams.get("pane_uuid")),
   });
 }
 
@@ -1297,7 +1301,8 @@ test("pinned historical context uses the existing bounded reader and retires wit
   assert.equal(f.sources.length, connectionCount + 1);
   const anchorSource = f.sources.at(-1);
   assert.equal(anchorSource.url.searchParams.get("cursor"), deltaCursor("2"));
-  readyPinned(anchorSource, "2"); anchorSource.message("delta", capture, deltaCursor("3")); f.frame();
+  assert.equal(anchorSource.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  readyPinned(anchorSource, "2"); anchorSource.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
   tile.earlier.emit("click"); await flush();
   const latestRead = f.requests.at(-1);
   tile.remove.emit("click");

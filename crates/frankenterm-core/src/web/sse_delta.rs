@@ -6,7 +6,7 @@
 
 use super::super::error::json_err;
 use super::super::extractors::{
-    parse_pane_filter, query_text, request_runtime_limits, require_storage_and_event_bus,
+    parse_capture_stream_filter, query_text, request_runtime_limits, require_storage_and_event_bus,
 };
 use super::super::{STREAM_CHANNEL_BUFFER, WebRuntimeLimits};
 use super::{
@@ -25,6 +25,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 const DELTA_CURSOR_PREFIX: &str = "delta-v2:";
+const CAPTURE_DELTA_CURSOR_PREFIX: &str = "delta-v3:";
 const INVALID_CURSOR: &str = "invalid_delta_cursor";
 const CURSOR_SCOPE_MISMATCH: &str = "delta_cursor_scope_mismatch";
 
@@ -39,7 +40,10 @@ enum DeltaResume {
     Cursor(DeltaResumeCursor),
     /// A deliberate query against the current database, never a reconnect.
     Bootstrap(i64),
-    Recent { pane_id: u64, count: usize },
+    Recent {
+        pane_id: u64,
+        count: usize,
+    },
 }
 
 fn decimal_u64(value: &str) -> Option<u64> {
@@ -57,7 +61,16 @@ fn segment_id(value: &str) -> Option<i64> {
     decimal_u64(value).and_then(|id| i64::try_from(id).ok())
 }
 
-fn encode_delta_cursor(epoch: &str, pane_filter: Option<u64>, id: i64) -> String {
+fn encode_delta_cursor(
+    epoch: &str,
+    pane_filter: Option<u64>,
+    pane_uuid: Option<&str>,
+    id: i64,
+) -> String {
+    if let Some(uuid) = pane_uuid {
+        let pane = pane_filter.expect("validated capture stream requires a pane");
+        return format!("{CAPTURE_DELTA_CURSOR_PREFIX}{epoch}:pane:{pane}:capture:{uuid}:{id}");
+    }
     match pane_filter {
         Some(pane) => format!("{DELTA_CURSOR_PREFIX}{epoch}:pane:{pane}:{id}"),
         None => format!("{DELTA_CURSOR_PREFIX}{epoch}:all:{id}"),
@@ -69,12 +82,19 @@ fn encode_delta_cursor(epoch: &str, pane_filter: Option<u64>, id: i64) -> String
 fn parse_delta_cursor(
     value: &str,
     pane_filter: Option<u64>,
+    pane_uuid: Option<&str>,
+    allow_pane_bootstrap: bool,
 ) -> Result<DeltaResumeCursor, &'static str> {
     if value.len() > 128 {
         return Err(INVALID_CURSOR);
     }
+    let capture_bound = value.starts_with(CAPTURE_DELTA_CURSOR_PREFIX);
     let suffix = value
-        .strip_prefix(DELTA_CURSOR_PREFIX)
+        .strip_prefix(if capture_bound {
+            CAPTURE_DELTA_CURSOR_PREFIX
+        } else {
+            DELTA_CURSOR_PREFIX
+        })
         .ok_or(INVALID_CURSOR)?;
     let (epoch, scoped_id) = suffix.split_once(':').ok_or(INVALID_CURSOR)?;
     if epoch.len() != 32
@@ -92,6 +112,31 @@ fn parse_delta_cursor(
     } else {
         return Err(INVALID_CURSOR);
     };
+    let id = if capture_bound {
+        let (uuid, id) = id
+            .strip_prefix("capture:")
+            .and_then(|value| value.split_once(':'))
+            .ok_or(INVALID_CURSOR)?;
+        if uuid.len() != 32
+            || !uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(INVALID_CURSOR);
+        }
+        if scope.is_none() || pane_uuid != Some(uuid) {
+            return Err(CURSOR_SCOPE_MISMATCH);
+        }
+        id
+    } else {
+        // Search hits carry a pane-scoped seed from the same capture epoch.
+        // Only an explicit query bootstrap can upgrade it; a reconnect must
+        // retain the exact lifetime acknowledged by its previous ready frame.
+        if pane_uuid.is_some() && !allow_pane_bootstrap {
+            return Err(CURSOR_SCOPE_MISMATCH);
+        }
+        id
+    };
     let id = segment_id(id).ok_or(INVALID_CURSOR)?;
     if scope != pane_filter {
         return Err(CURSOR_SCOPE_MISMATCH);
@@ -104,7 +149,7 @@ fn parse_delta_cursor(
 
 /// Resolve the same pane-scoped cursor used by exact historical reads.
 pub(in crate::web) fn capture_cursor_epoch(value: &str, pane: u64, anchor: i64) -> Option<String> {
-    let cursor = parse_delta_cursor(value, Some(pane)).ok()?;
+    let cursor = parse_delta_cursor(value, Some(pane), None, false).ok()?;
     (cursor.after_id.checked_add(1) == Some(anchor)).then_some(cursor.epoch)
 }
 
@@ -116,6 +161,7 @@ fn parse_delta_resume(
     cursor: Option<&str>,
     since_id: Option<&str>,
     pane_filter: Option<u64>,
+    pane_uuid: Option<&str>,
     recent: Option<&str>,
 ) -> Result<Option<DeltaResume>, &'static str> {
     if let Some(bytes) = last_event_id {
@@ -126,13 +172,13 @@ fn parse_delta_resume(
             .map_err(|_| INVALID_CURSOR)?
             .trim_matches([' ', '\t']);
         if !value.is_empty() {
-            return parse_delta_cursor(value, pane_filter)
+            return parse_delta_cursor(value, pane_filter, pane_uuid, false)
                 .map(DeltaResume::Cursor)
                 .map(Some);
         }
     }
     if let Some(cursor) = cursor {
-        return parse_delta_cursor(cursor, pane_filter)
+        return parse_delta_cursor(cursor, pane_filter, pane_uuid, true)
             .map(DeltaResume::Cursor)
             .map(Some);
     }
@@ -161,17 +207,20 @@ fn delta_frame_to_sse(
     seq: u64,
     epoch: &str,
     pane_filter: Option<u64>,
+    pane_uuid: Option<&str>,
     persisted_segment_id: Option<i64>,
     frame: serde_json::Value,
 ) -> Option<SseEvent> {
     frame_to_sse(kind, seq, frame).map(|mut event| {
-        event.id = persisted_segment_id.map(|id| encode_delta_cursor(epoch, pane_filter, id));
+        event.id =
+            persisted_segment_id.map(|id| encode_delta_cursor(epoch, pane_filter, pane_uuid, id));
         event
     })
 }
 
 struct DeltaStreamState {
     pane_filter: Option<u64>,
+    pane_uuid: Option<String>,
     epoch: String,
     after_id: i64,
     observed_high_water: i64,
@@ -185,12 +234,14 @@ struct DeltaStreamState {
 impl DeltaStreamState {
     fn new(
         pane_filter: Option<u64>,
+        pane_uuid: Option<String>,
         cursor: DeltaResumeCursor,
         limits: WebRuntimeLimits,
         max_hz: u64,
     ) -> Self {
         Self {
             pane_filter,
+            pane_uuid,
             epoch: cursor.epoch,
             // Both fresh and resumed streams use a committed ID boundary.
             // Capture timestamps can move backwards while IDs advance.
@@ -223,7 +274,12 @@ impl DeltaStreamState {
         tx: &mpsc::Sender<SseEvent>,
         reason: &'static str,
     ) {
-        let resume_cursor = encode_delta_cursor(&self.epoch, self.pane_filter, self.after_id);
+        let resume_cursor = encode_delta_cursor(
+            &self.epoch,
+            self.pane_filter,
+            self.pane_uuid.as_deref(),
+            self.after_id,
+        );
         let _ = self
             .emit(
                 cx,
@@ -257,6 +313,7 @@ impl DeltaStreamState {
             self.seq,
             &self.epoch,
             self.pane_filter,
+            self.pane_uuid.as_deref(),
             persisted_segment_id,
             frame,
         ) else {
@@ -315,7 +372,10 @@ impl DeltaStreamState {
                 && segments.iter().all(|segment| {
                     let valid = segment.id > previous
                         && segment.id <= page.snapshot.max_segment_id
-                        && self.pane_filter.is_none_or(|pane| segment.pane_id == pane);
+                        && self.pane_filter.is_none_or(|pane| segment.pane_id == pane)
+                        && self.pane_uuid.as_deref().is_none_or(|uuid| {
+                            page.capture_uuids.get(&segment.id).map(String::as_str) == Some(uuid)
+                        });
                     previous = segment.id;
                     valid
                 });
@@ -379,8 +439,8 @@ pub fn handle_stream_deltas(
 ) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
     let qs_raw = req.query().unwrap_or("").to_string();
     let qs = QueryString::parse(&qs_raw);
-    let pane_filter = match parse_pane_filter(&qs) {
-        Ok(pane_id) => pane_id,
+    let (pane_filter, pane_uuid) = match parse_capture_stream_filter(&qs) {
+        Ok(scope) => scope,
         Err(response) => return Box::pin(async move { response }),
     };
     // Browser reconnects send the cursor through URLSearchParams, encoded.
@@ -390,6 +450,7 @@ pub fn handle_stream_deltas(
         cursor.as_deref(),
         qs.get("since_id"),
         pane_filter,
+        pane_uuid.as_deref(),
         qs.get("recent"),
     ) {
         Ok(cursor) => cursor,
@@ -398,7 +459,7 @@ pub fn handle_stream_deltas(
                 json_err(
                     StatusCode::BAD_REQUEST,
                     code,
-                    "Use a scoped delta-v2 cursor, since_id, or recent=1..128 with a pane_id",
+                    "Use a matching delta-v2 or capture-bound delta-v3 cursor, since_id, or recent=1..128 with a pane_id",
                 )
             });
         }
@@ -449,11 +510,20 @@ pub fn handle_stream_deltas(
         let mut subscriber = event_bus.subscribe_deltas();
         let start = match &resume_after {
             Some(DeltaResume::Recent { pane_id, count }) => storage
-                .get_recent_segment_stream_start_with_cx(&stream_cx, *pane_id, *count)
+                .get_recent_segment_stream_start_scoped_with_cx(
+                    &stream_cx,
+                    *pane_id,
+                    *count,
+                    pane_uuid.as_deref(),
+                )
                 .await
                 .map(|(snapshot, after_id)| (snapshot, after_id, Some(*count))),
             _ => storage
-                .get_segment_stream_snapshot_with_cx(&stream_cx, pane_filter)
+                .get_segment_stream_snapshot_scoped_with_cx(
+                    &stream_cx,
+                    pane_filter,
+                    pane_uuid.as_deref(),
+                )
                 .await
                 .map(|snapshot| {
                     let after_id = snapshot.tail_segment_id;
@@ -484,7 +554,8 @@ pub fn handle_stream_deltas(
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
         let producer = async move {
             let child_cx = stream_cx;
-            let mut state = DeltaStreamState::new(pane_filter, cursor, limits, max_hz);
+            let mut state =
+                DeltaStreamState::new(pane_filter, pane_uuid.clone(), cursor, limits, max_hz);
             // A named terminal frame is observable by EventSource, unlike
             // an HTTP error body. It never adopts or acknowledges a new epoch.
             if let Some(reason) = state.discontinuity(&snapshot) {
@@ -502,9 +573,19 @@ pub fn handle_stream_deltas(
                 json!({
                     "max_hz": max_hz,
                     "pane_id": pane_filter,
+                    "pane_uuid": pane_uuid.as_deref(),
                     "resume_after_id": state.after_id,
-                    "cursor": encode_delta_cursor(&state.epoch, pane_filter, state.after_id),
-                    "cursor_format": "delta-v2",
+                    "cursor": encode_delta_cursor(
+                        &state.epoch, pane_filter, pane_uuid.as_deref(), state.after_id,
+                    ),
+                    "cursor_format": if pane_uuid.is_some() { "delta-v3" } else { "delta-v2" },
+                    "gap_scope": if pane_uuid.is_some() {
+                        "unavailable"
+                    } else if pane_filter.is_some() {
+                        "pane"
+                    } else {
+                        "all"
+                    },
                     "recent_segments": recent_count,
                     "recovery": "retained_segments_only",
                 }),
@@ -517,6 +598,7 @@ pub fn handle_stream_deltas(
                 state.seq,
                 &state.epoch,
                 pane_filter,
+                pane_uuid.as_deref(),
                 Some(state.after_id),
                 ready,
             ) else {
@@ -540,7 +622,13 @@ pub fn handle_stream_deltas(
             if !state
                 .catch_up(
                     &child_cx,
-                    |query| storage.get_segments_stream_page_with_cx(&child_cx, query),
+                    |query| {
+                        storage.get_segments_stream_page_scoped_with_cx(
+                            &child_cx,
+                            query,
+                            pane_uuid.as_deref(),
+                        )
+                    },
                     &redactor,
                     &tx,
                 )
@@ -560,7 +648,13 @@ pub fn handle_stream_deltas(
                     if !state
                         .catch_up(
                             &child_cx,
-                            |query| storage.get_segments_stream_page_with_cx(&child_cx, query),
+                            |query| {
+                                storage.get_segments_stream_page_scoped_with_cx(
+                                    &child_cx,
+                                    query,
+                                    pane_uuid.as_deref(),
+                                )
+                            },
                             &redactor,
                             &tx,
                         )
@@ -585,7 +679,13 @@ pub fn handle_stream_deltas(
                         if !state
                             .catch_up(
                                 &child_cx,
-                                |query| storage.get_segments_stream_page_with_cx(&child_cx, query),
+                                |query| {
+                                    storage.get_segments_stream_page_scoped_with_cx(
+                                        &child_cx,
+                                        query,
+                                        pane_uuid.as_deref(),
+                                    )
+                                },
                                 &redactor,
                                 &tx,
                             )
@@ -602,7 +702,11 @@ pub fn handle_stream_deltas(
                         reason,
                         detected_at_ms,
                     })) => {
-                        if pane_filter.is_some_and(|pane| pane != pane_id) {
+                        // These bus events identify only a reusable pane
+                        // number. Never label a successor's capture loss as
+                        // evidence about this recorded lifetime. The ready
+                        // frame explicitly reports this provenance limit.
+                        if pane_uuid.is_some() || pane_filter.is_some_and(|pane| pane != pane_id) {
                             task::yield_now().await;
                             continue;
                         }
@@ -645,7 +749,13 @@ pub fn handle_stream_deltas(
                         if !state
                             .catch_up(
                                 &child_cx,
-                                |query| storage.get_segments_stream_page_with_cx(&child_cx, query),
+                                |query| {
+                                    storage.get_segments_stream_page_scoped_with_cx(
+                                        &child_cx,
+                                        query,
+                                        pane_uuid.as_deref(),
+                                    )
+                                },
                                 &redactor,
                                 &tx,
                             )
@@ -689,6 +799,8 @@ mod tests {
     use crate::storage::Segment;
 
     const TEST_EPOCH: &str = "0123456789abcdef0123456789abcdef";
+    const TEST_CAPTURE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_CAPTURE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn cursor(after_id: i64) -> DeltaResumeCursor {
         DeltaResumeCursor {
@@ -698,7 +810,11 @@ mod tests {
     }
 
     fn token(pane: Option<u64>, id: i64) -> String {
-        encode_delta_cursor(TEST_EPOCH, pane, id)
+        encode_delta_cursor(TEST_EPOCH, pane, None, id)
+    }
+
+    fn capture_token(id: i64) -> String {
+        encode_delta_cursor(TEST_EPOCH, Some(7), Some(TEST_CAPTURE), id)
     }
 
     fn page(segments: Vec<Segment>) -> SegmentStreamPage {
@@ -746,7 +862,7 @@ mod tests {
         let mut limits = super::super::super::resolve_runtime_limits(None);
         limits.stream_scan_limit = 2;
         limits.stream_scan_max_pages = 1;
-        let mut state = DeltaStreamState::new(Some(7), cursor(0), limits, 50);
+        let mut state = DeltaStreamState::new(Some(7), None, cursor(0), limits, 50);
         state.min_interval = Duration::ZERO;
         state
     }
@@ -1230,35 +1346,212 @@ mod tests {
         );
         for pane in [None, Some(0), Some(7), Some(u64::MAX)] {
             for id in [0, 1, 9001, i64::MAX] {
-                assert_eq!(parse_delta_cursor(&token(pane, id), pane), Ok(cursor(id)));
+                assert_eq!(
+                    parse_delta_cursor(&token(pane, id), pane, None, false),
+                    Ok(cursor(id))
+                );
             }
         }
     }
 
     #[test]
-    fn delta_resume_header_supersedes_bootstrap_query_but_empty_header_does_not() {
-        assert_eq!(parse_delta_resume(None, None, None, None, None), Ok(None));
+    fn capture_cursor_binds_epoch_pane_lifetime_and_full_integer_position() {
+        for id in [0, 1, i64::MAX] {
+            let token = capture_token(id);
+            assert_eq!(
+                token,
+                format!("delta-v3:{TEST_EPOCH}:pane:7:capture:{TEST_CAPTURE}:{id}")
+            );
+            assert_eq!(
+                parse_delta_cursor(&token, Some(7), Some(TEST_CAPTURE), false),
+                Ok(cursor(id))
+            );
+            for (pane, uuid) in [
+                (None, Some(TEST_CAPTURE)),
+                (Some(8), Some(TEST_CAPTURE)),
+                (Some(7), Some(OTHER_CAPTURE)),
+                (Some(7), None),
+            ] {
+                assert_eq!(
+                    parse_delta_cursor(&token, pane, uuid, true),
+                    Err(CURSOR_SCOPE_MISMATCH)
+                );
+            }
+        }
+        let largest = encode_delta_cursor(TEST_EPOCH, Some(u64::MAX), Some(TEST_CAPTURE), i64::MAX);
+        assert!(largest.len() <= 128);
         assert_eq!(
-            parse_delta_resume(None, None, Some("0"), None, None),
+            parse_delta_cursor(&largest, Some(u64::MAX), Some(TEST_CAPTURE), false),
+            Ok(cursor(i64::MAX))
+        );
+        for malformed in [
+            format!("delta-v3:{TEST_EPOCH}:all:capture:{TEST_CAPTURE}:1"),
+            format!("delta-v3:{TEST_EPOCH}:pane:7:{TEST_CAPTURE}:1"),
+            format!(
+                "delta-v3:{TEST_EPOCH}:pane:7:capture:{}:1",
+                TEST_CAPTURE.to_uppercase()
+            ),
+            format!("delta-v3:{TEST_EPOCH}:pane:7:capture:{TEST_CAPTURE}:01"),
+            format!("delta-v3:{TEST_EPOCH}:pane:7:capture:{TEST_CAPTURE}:1:2"),
+        ] {
+            assert!(parse_delta_cursor(&malformed, Some(7), Some(TEST_CAPTURE), true).is_err());
+        }
+    }
+
+    #[test]
+    fn capture_resume_upgrades_query_seed_but_never_downgrades_a_received_cursor() {
+        let seed = token(Some(7), 9);
+        assert_eq!(
+            parse_delta_resume(None, Some(&seed), None, Some(7), Some(TEST_CAPTURE), None),
+            Ok(Some(DeltaResume::Cursor(cursor(9))))
+        );
+        assert_eq!(
+            parse_delta_resume(
+                Some(seed.as_bytes()),
+                None,
+                Some("0"),
+                Some(7),
+                Some(TEST_CAPTURE),
+                None
+            ),
+            Err(CURSOR_SCOPE_MISMATCH)
+        );
+        let received = capture_token(12);
+        assert_eq!(
+            parse_delta_resume(
+                Some(received.as_bytes()),
+                Some(&seed),
+                Some("0"),
+                Some(7),
+                Some(TEST_CAPTURE),
+                Some("32"),
+            ),
+            Ok(Some(DeltaResume::Cursor(cursor(12))))
+        );
+        for uuid in [None, Some(OTHER_CAPTURE)] {
+            assert_eq!(
+                parse_delta_resume(None, Some(&received), None, Some(7), uuid, None),
+                Err(CURSOR_SCOPE_MISMATCH)
+            );
+        }
+    }
+
+    #[test]
+    fn capture_stream_rejects_a_mixed_or_unidentified_page_before_any_delivery() {
+        run_async(|| async {
+            for foreign in [None, Some(OTHER_CAPTURE)] {
+                let cx = crate::cx::for_request();
+                let mut state = state();
+                state.pane_uuid = Some(TEST_CAPTURE.to_owned());
+                let mut invalid = page(vec![segment(1), segment(2)]);
+                invalid.capture_uuids.insert(1, TEST_CAPTURE.to_owned());
+                if let Some(uuid) = foreign {
+                    invalid.capture_uuids.insert(2, uuid.to_owned());
+                }
+                let mut pending = Some(invalid);
+                let (tx, rx) = mpsc::channel(4);
+                assert!(
+                    !state
+                        .catch_up(
+                            &cx,
+                            |_| std::future::ready(Ok(pending.take().expect("one rejected page"))),
+                            &Redactor::new(),
+                            &tx,
+                        )
+                        .await
+                );
+                assert_eq!(state.after_id, 0);
+                drop(tx);
+                let frames = drain(rx);
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].event_type.as_deref(), Some("error"));
+                assert!(frames[0].id.is_none());
+                assert!(
+                    frames[0]
+                        .data
+                        .as_deref()
+                        .unwrap()
+                        .contains("invalid_segment_page")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn capture_stream_delivers_bound_cursors_and_keeps_discontinuities_in_scope() {
+        run_async(|| async {
+            let cx = crate::cx::for_request();
+            let mut state = state();
+            state.pane_uuid = Some(TEST_CAPTURE.to_owned());
+            let mut scoped = page(vec![segment(1)]);
+            scoped.capture_uuids.insert(1, TEST_CAPTURE.to_owned());
+            let mut pending = Some(scoped);
+            let (tx, rx) = mpsc::channel(4);
+            assert!(
+                state
+                    .catch_up(
+                        &cx,
+                        |_| std::future::ready(Ok(pending.take().expect("one bounded page"))),
+                        &Redactor::new(),
+                        &tx,
+                    )
+                    .await
+            );
+            assert_eq!(state.after_id, 1);
+            state
+                .emit_discontinuity(&cx, &tx, "cursor_epoch_mismatch")
+                .await;
+            drop(tx);
+            let frames = drain(rx);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].id.as_deref(), Some(capture_token(1).as_str()));
+            let value: serde_json::Value =
+                serde_json::from_str(frames[0].data.as_deref().unwrap()).unwrap();
+            assert_eq!(value["data"]["pane_uuid"], TEST_CAPTURE);
+            assert!(frames[1].id.is_none());
+            let discontinuity: serde_json::Value =
+                serde_json::from_str(frames[1].data.as_deref().unwrap()).unwrap();
+            assert_eq!(discontinuity["data"]["resume_cursor"], capture_token(1));
+        });
+    }
+
+    #[test]
+    fn delta_resume_header_supersedes_bootstrap_query_but_empty_header_does_not() {
+        assert_eq!(
+            parse_delta_resume(None, None, None, None, None, None),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_delta_resume(None, None, Some("0"), None, None, None),
             Ok(Some(DeltaResume::Bootstrap(0)))
         );
         assert_eq!(
-            parse_delta_resume(Some(b""), None, Some("91"), Some(7), None),
+            parse_delta_resume(Some(b""), None, Some("91"), Some(7), None, None),
             Ok(Some(DeltaResume::Bootstrap(91)))
         );
-        assert_eq!(parse_delta_resume(Some(b" \t"), None, None, None, None), Ok(None));
+        assert_eq!(
+            parse_delta_resume(Some(b" \t"), None, None, None, None, None),
+            Ok(None)
+        );
         let query = token(Some(7), 91);
         let header = format!(" {} \t", token(Some(7), 95));
         assert_eq!(
-            parse_delta_resume(Some(header.as_bytes()), Some(&query), Some("0"), Some(7), None),
+            parse_delta_resume(
+                Some(header.as_bytes()),
+                Some(&query),
+                Some("0"),
+                Some(7),
+                None,
+                None
+            ),
             Ok(Some(DeltaResume::Cursor(cursor(95))))
         );
         assert_eq!(
-            parse_delta_resume(Some(b""), Some(&query), Some("0"), Some(7), None),
+            parse_delta_resume(Some(b""), Some(&query), Some("0"), Some(7), None, None),
             Ok(Some(DeltaResume::Cursor(cursor(91))))
         );
         assert_eq!(
-            parse_delta_resume(None, Some("invalid"), Some("0"), Some(7), None),
+            parse_delta_resume(None, Some("invalid"), Some("0"), Some(7), None, None),
             Err(INVALID_CURSOR)
         );
         // The browser retains its original URL; a valid received header is
@@ -1269,6 +1562,7 @@ mod tests {
                 Some("invalid"),
                 Some("invalid"),
                 Some(7),
+                None,
                 Some("invalid"),
             ),
             Ok(Some(DeltaResume::Cursor(cursor(95)))),
@@ -1278,7 +1572,7 @@ mod tests {
     #[test]
     fn recent_delta_bootstrap_is_bounded_scoped_and_subordinate_to_received_cursor() {
         assert_eq!(
-            parse_delta_resume(None, None, None, Some(7), Some("32")),
+            parse_delta_resume(None, None, None, Some(7), None, Some("32")),
             Ok(Some(DeltaResume::Recent {
                 pane_id: 7,
                 count: 32
@@ -1286,20 +1580,27 @@ mod tests {
         );
         for value in ["0", "129", "1.0", "01", ""] {
             assert_eq!(
-                parse_delta_resume(None, None, None, Some(7), Some(value)),
+                parse_delta_resume(None, None, None, Some(7), None, Some(value)),
                 Err("invalid_recent_segments")
             );
         }
         assert_eq!(
-            parse_delta_resume(None, None, None, None, Some("32")),
+            parse_delta_resume(None, None, None, None, None, Some("32")),
             Err("invalid_recent_segments")
         );
         assert_eq!(
-            parse_delta_resume(None, None, Some("0"), Some(7), Some("32")),
+            parse_delta_resume(None, None, Some("0"), Some(7), None, Some("32")),
             Err("invalid_recent_segments")
         );
         assert_eq!(
-            parse_delta_resume(None, Some(&token(Some(7), 95)), None, Some(7), Some("32")),
+            parse_delta_resume(
+                None,
+                Some(&token(Some(7), 95)),
+                None,
+                Some(7),
+                None,
+                Some("32")
+            ),
             Ok(Some(DeltaResume::Cursor(cursor(95))))
         );
     }
@@ -1335,6 +1636,7 @@ mod tests {
                     Some("0"),
                     None,
                     None,
+                    None,
                 ),
                 Err(INVALID_CURSOR),
                 "{value}"
@@ -1352,29 +1654,29 @@ mod tests {
             "9223372036854775808",
         ] {
             assert_eq!(
-                parse_delta_resume(None, None, Some(value), None, None),
+                parse_delta_resume(None, None, Some(value), None, None, None),
                 Err(INVALID_CURSOR),
                 "{value}"
             );
         }
         assert_eq!(
-            parse_delta_resume(Some(&[0xff]), None, Some("0"), None, None),
+            parse_delta_resume(Some(&[0xff]), None, Some("0"), None, None, None),
             Err(INVALID_CURSOR)
         );
         assert_eq!(
-            parse_delta_resume(Some(&[b'1'; 129]), None, None, None, None),
+            parse_delta_resume(Some(&[b'1'; 129]), None, None, None, None, None),
             Err(INVALID_CURSOR)
         );
         assert_eq!(
-            parse_delta_cursor(&token(Some(7), 17), Some(8)),
+            parse_delta_cursor(&token(Some(7), 17), Some(8), None, false),
             Err(CURSOR_SCOPE_MISMATCH)
         );
         assert_eq!(
-            parse_delta_cursor(&token(Some(7), 17), None),
+            parse_delta_cursor(&token(Some(7), 17), None, None, false),
             Err(CURSOR_SCOPE_MISMATCH)
         );
         assert_eq!(
-            parse_delta_cursor(&token(None, 17), Some(7)),
+            parse_delta_cursor(&token(None, 17), Some(7), None, false),
             Err(CURSOR_SCOPE_MISMATCH)
         );
     }
@@ -1382,13 +1684,15 @@ mod tests {
     #[test]
     fn delta_ready_and_data_use_persisted_ids_and_other_frames_never_reset_them() {
         let ready =
-            delta_frame_to_sse("ready", 1, TEST_EPOCH, Some(7), Some(9000), json!({})).unwrap();
+            delta_frame_to_sse("ready", 1, TEST_EPOCH, Some(7), None, Some(9000), json!({}))
+                .unwrap();
         assert_eq!(ready.id.as_deref(), Some(token(Some(7), 9000).as_str()));
         let delta = delta_frame_to_sse(
             "delta",
             2,
             TEST_EPOCH,
             Some(7),
+            None,
             Some(9001),
             json!({"seq": 2}),
         )
@@ -1402,7 +1706,7 @@ mod tests {
         assert!(!bytes.lines().any(|line| line == "id: 2"));
         for kind in ["gap", "lag", "error", "cursor_discontinuity"] {
             let control =
-                delta_frame_to_sse(kind, 9002, TEST_EPOCH, Some(7), None, json!({})).unwrap();
+                delta_frame_to_sse(kind, 9002, TEST_EPOCH, Some(7), None, None, json!({})).unwrap();
             assert_eq!(control.id, None, "{kind}");
             let text = String::from_utf8(control.to_bytes()).unwrap();
             assert!(!text.lines().any(|line| line.starts_with("id:")), "{text}");
@@ -1416,7 +1720,7 @@ mod tests {
             let mut limits = super::super::super::resolve_runtime_limits(None);
             limits.stream_scan_limit = 2;
             limits.stream_scan_max_pages = 1;
-            let mut resumed = DeltaStreamState::new(Some(7), cursor(4), limits, 50);
+            let mut resumed = DeltaStreamState::new(Some(7), None, cursor(4), limits, 50);
             resumed.min_interval = Duration::ZERO;
             let (tx, rx) = mpsc::channel(8);
             let mut queries = Vec::new();
@@ -1478,7 +1782,7 @@ mod tests {
         run_async(|| async {
             let cx = crate::cx::for_request();
             let limits = super::super::super::resolve_runtime_limits(None);
-            let mut fresh = DeltaStreamState::new(Some(7), cursor(4), limits, 50);
+            let mut fresh = DeltaStreamState::new(Some(7), None, cursor(4), limits, 50);
             fresh.min_interval = Duration::ZERO;
             let (tx, rx) = mpsc::channel(2);
             assert!(
@@ -1531,7 +1835,7 @@ mod tests {
             limits.stream_scan_limit = 8;
             let (tx, rx) = mpsc::channel(8);
             let producer = Box::pin(async move {
-                let mut initial = DeltaStreamState::new(Some(7), cursor(0), limits, 50);
+                let mut initial = DeltaStreamState::new(Some(7), None, cursor(0), limits, 50);
                 initial.min_interval = Duration::ZERO;
                 assert!(
                     initial
@@ -1574,12 +1878,19 @@ mod tests {
             );
             drop(stream); // The unread frames 2 and 3 disappear with this body.
 
-            let resume =
-                parse_delta_resume(Some(received_id.as_bytes()), None, None, Some(7), None).unwrap();
+            let resume = parse_delta_resume(
+                Some(received_id.as_bytes()),
+                None,
+                None,
+                Some(7),
+                None,
+                None,
+            )
+            .unwrap();
             let Some(DeltaResume::Cursor(resume)) = resume else {
                 panic!("received cursor must stay epoch-bound");
             };
-            let mut resumed = DeltaStreamState::new(Some(7), resume, limits, 50);
+            let mut resumed = DeltaStreamState::new(Some(7), None, resume, limits, 50);
             resumed.min_interval = Duration::ZERO;
             let (tx, rx) = mpsc::channel(8);
             assert!(
@@ -1615,7 +1926,7 @@ mod tests {
         run_async(|| async {
             let cx = crate::cx::for_request();
             let limits = super::super::super::resolve_runtime_limits(None);
-            let mut resumed = DeltaStreamState::new(None, cursor(91), limits, 50);
+            let mut resumed = DeltaStreamState::new(None, None, cursor(91), limits, 50);
             resumed.min_interval = Duration::ZERO;
             let (tx, rx) = mpsc::channel(1);
             assert!(

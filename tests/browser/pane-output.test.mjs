@@ -6,10 +6,12 @@ import { readFileSync } from "node:fs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
 const OTHER_OUTPUT_EPOCH = "ffffffffffffffffffffffffffffffff";
-const deltaCursor = (id, pane = "7", epoch = OUTPUT_EPOCH) => `delta-v2:${epoch}:pane:${pane}:${id}`;
+const deltaCursor = (id, pane = "7", epoch = OUTPUT_EPOCH, paneUuid = null) => paneUuid === null
+  ? `delta-v2:${epoch}:pane:${pane}:${id}`
+  : `delta-v3:${epoch}:pane:${pane}:capture:${paneUuid}:${id}`;
 
-function assertResume(source, id, pane = "7") {
-  assert.equal(source.url.searchParams.get("cursor"), deltaCursor(id, pane));
+function assertResume(source, id, pane = "7", paneUuid = null) {
+  assert.equal(source.url.searchParams.get("cursor"), deltaCursor(id, pane, OUTPUT_EPOCH, paneUuid));
   assert.equal(source.url.searchParams.has("since_id"), false);
 }
 
@@ -64,9 +66,9 @@ function fixture(options = {}) {
 }
 
 // The server writes resume_after_id as an integer token, even above 2^53.
-function readyPayload(pane, resume, epoch = OUTPUT_EPOCH) {
-  const cursor = deltaCursor(resume, pane, epoch);
-  return `{"schema":"ft.stream.v1","stream":"deltas","kind":"ready","data":{"pane_id":${pane},"resume_after_id":${resume},"cursor":${JSON.stringify(cursor)}}}`;
+function readyPayload(pane, resume, epoch = OUTPUT_EPOCH, paneUuid = null) {
+  const cursor = deltaCursor(resume, pane, epoch, paneUuid);
+  return `{"schema":"ft.stream.v1","stream":"deltas","kind":"ready","data":{"pane_id":${pane},"pane_uuid":${JSON.stringify(paneUuid)},"gap_scope":${JSON.stringify(paneUuid === null ? "pane" : "unavailable")},"resume_after_id":${resume},"cursor":${JSON.stringify(cursor)}}}`;
 }
 
 function control(source, kind, data = { pane_id: 7 }, inheritedId) {
@@ -74,7 +76,7 @@ function control(source, kind, data = { pane_id: 7 }, inheritedId) {
     const token = source.url.searchParams.get("cursor");
     const after = source.lastDelta ?? token?.split(":").at(-1) ?? source.url.searchParams.get("since_id") ?? "0";
     const epoch = source.lastEpoch ?? token?.split(":")[1] ?? OUTPUT_EPOCH;
-    source.emit(kind, readyPayload(data.pane_id, after, epoch), inheritedId);
+    source.emit(kind, readyPayload(data.pane_id, after, epoch, source.url.searchParams.get("pane_uuid")), inheritedId);
     return;
   }
   source.emit(kind, JSON.stringify({ schema: "ft.stream.v1", stream: "deltas", kind, data }), inheritedId);
@@ -97,7 +99,8 @@ function delta(source, id, content, pane = "7", overrides = {}) {
     `"content":${JSON.stringify(content)}}}`;
   source.lastDelta = id;
   source.lastEpoch = overrides.epoch ?? OUTPUT_EPOCH;
-  source.emit("delta", overrides.payload ?? payload, overrides.cursor ?? deltaCursor(id, pane, source.lastEpoch));
+  source.emit("delta", overrides.payload ?? payload,
+    overrides.cursor ?? deltaCursor(id, pane, source.lastEpoch, source.url.searchParams.get("pane_uuid")));
 }
 
 test("selection opens one pane-scoped, read-only live stream", () => {
@@ -140,6 +143,113 @@ test("fresh ready checkpoints survive quiet reconnect, pause and suspension with
       assert.equal(f.output.snapshot().text, "after quiet disconnect");
       assert.equal(f.output.snapshot().sequenceDiscontinuities, 0);
       assert.equal(f.output.snapshot().retainedPrefixMissing, false);
+      assert.equal(f.timers.size, 0);
+    }
+  }
+});
+
+test("capture-bound output keeps its UUID and exact v3 checkpoint across every reconnect path", () => {
+  const pane = "18446744073709551615", baseline = "9223372036854775806";
+  for (const action of ["native", "replacement", "pause", "suspend"]) {
+    const f = fixture({ defaultPaneUuid: OUTPUT_EPOCH });
+    f.output.select(pane, { paneUuid: OUTPUT_EPOCH });
+    const first = f.latest();
+    assert.equal(first.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+    first.emit("ready", readyPayload(pane, baseline, OUTPUT_EPOCH, OUTPUT_EPOCH));
+    assert.equal(f.output.snapshot().resumeCursor, deltaCursor(baseline, pane, OUTPUT_EPOCH, OUTPUT_EPOCH));
+    if (action === "native") first.fail(false);
+    else if (action === "replacement") { first.fail(); f.retry(); }
+    else if (action === "pause") { f.output.pause(); f.output.resume(); }
+    else { f.output.suspend(); f.output.restore(); }
+    const resumed = f.latest();
+    assert.equal(resumed.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+    if (action !== "native") assertResume(resumed, baseline, pane, OUTPUT_EPOCH);
+    resumed.emit("ready", readyPayload(pane, baseline, OUTPUT_EPOCH, OUTPUT_EPOCH));
+    delta(resumed, "9223372036854775807", "selected capture", pane, { sequence: "80" });
+    assert.equal(f.output.snapshot().text, "selected capture");
+    assert.equal(f.output.snapshot().cursor, "9223372036854775807");
+    assert.equal(f.output.snapshot().paneUuid, OUTPUT_EPOCH);
+    assert.equal(f.output.snapshot().status, "connected");
+  }
+});
+
+test("a scoped ready must confirm both the requested capture and a capture-bound cursor", () => {
+  for (const change of [
+    (data) => { delete data.pane_uuid; },
+    (data) => { data.pane_uuid = null; },
+    (data) => { data.pane_uuid = OTHER_OUTPUT_EPOCH; },
+    (data) => { data.pane_uuid = `${OUTPUT_EPOCH}\n`; },
+    (data) => { data.cursor = deltaCursor("9"); },
+    (data) => { data.cursor = deltaCursor("9", "7", OUTPUT_EPOCH, OTHER_OUTPUT_EPOCH); },
+  ]) {
+    const f = fixture(); f.output.select("7", { paneUuid: OUTPUT_EPOCH });
+    const payload = JSON.parse(readyPayload("7", "9", OUTPUT_EPOCH, OUTPUT_EPOCH));
+    change(payload.data);
+    f.latest().emit("ready", JSON.stringify(payload), payload.data.cursor);
+    assert.equal(f.latest().closed, true);
+    assert.equal(f.output.snapshot().resumeCursor, null);
+    assert.equal(f.output.snapshot().text, "");
+    assert.equal(f.output.snapshot().terminal, true);
+  }
+  const f = fixture(); f.output.select("7");
+  f.latest().emit("ready", readyPayload("7", "9", OUTPUT_EPOCH, OUTPUT_EPOCH));
+  assert.equal(f.output.snapshot().terminal, true, "numeric-only selection cannot silently acquire a capture scope");
+  assert.equal(f.output.snapshot().resumeCursor, null);
+});
+
+test("capture scope is applied to recent and full history before any output is admitted", () => {
+  for (const recentHistory of [false, true]) {
+    for (const paneUuid of [OUTPUT_EPOCH, OTHER_OUTPUT_EPOCH, null]) {
+      const f = fixture();
+      f.output.select("7", { paneUuid: OUTPUT_EPOCH, recentHistory, retainedHistory: !recentHistory });
+      const source = f.latest();
+      assert.equal(source.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+      assert.equal(source.url.searchParams.get(recentHistory ? "recent" : "since_id"), recentHistory ? "32" : "0");
+      const payload = JSON.parse(readyPayload("7", recentHistory ? "40" : "0", OUTPUT_EPOCH, OUTPUT_EPOCH));
+      if (recentHistory) payload.data.recent_segments = 32;
+      source.emit("ready", JSON.stringify(payload));
+      delta(source, "41", "older selected capture", "7", { sequence: "850", paneUuid });
+      if (paneUuid === OUTPUT_EPOCH) {
+        assert.equal(f.output.snapshot().text, "older selected capture");
+        assert.equal(f.output.snapshot().retainedPrefixMissing, false,
+          "a later registration can begin at a nonzero per-pane sequence");
+        f.output.pause(); f.output.resume();
+        assertResume(f.latest(), "41", "7", OUTPUT_EPOCH);
+        assert.equal(f.latest().url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+        assert.equal(f.latest().url.searchParams.has("recent"), false);
+      } else {
+        assert.equal(f.output.snapshot().text, "");
+        assert.equal(f.output.snapshot().terminal, true,
+          "a scoped server must not advance through another lifetime before its first match");
+        assert.equal(f.output.snapshot().cursor, recentHistory ? "40" : "0");
+      }
+    }
+  }
+});
+
+test("bound streams reject cursor downgrades and capture switches without changing accepted output", () => {
+  for (const scope of [null, OTHER_OUTPUT_EPOCH]) {
+    for (const kind of ["ready", "delta", "gap", "lag", "error", "cursor_discontinuity"]) {
+      const f = fixture({ defaultPaneUuid: OUTPUT_EPOCH });
+      f.output.select("7", { paneUuid: OUTPUT_EPOCH });
+      const source = f.latest(); delta(source, "9", "keep this capture", "7", { sequence: "4" });
+      const wrong = deltaCursor("9", "7", OUTPUT_EPOCH, scope);
+      if (kind === "ready") {
+        source.fail(false);
+        const payload = JSON.parse(readyPayload("7", "9", OUTPUT_EPOCH, OUTPUT_EPOCH));
+        payload.data.cursor = wrong;
+        source.emit(kind, JSON.stringify(payload), wrong);
+      } else if (kind === "delta") {
+        delta(source, "10", "untrusted content", "7", { sequence: "5", cursor: deltaCursor("10", "7", OUTPUT_EPOCH, scope) });
+      } else if (kind === "cursor_discontinuity") {
+        control(source, kind, { code: "delta_cursor_discontinuity", terminal: true,
+          reason: "high_water_regressed", resume_cursor: wrong });
+      } else control(source, kind, { pane_id: 7, code: "storage_error" }, wrong);
+      assert.equal(source.closed, true, `${kind}:${scope}`);
+      assert.equal(f.output.snapshot().terminal, true);
+      assert.equal(f.output.snapshot().text, "keep this capture");
+      assert.equal(f.output.snapshot().resumeCursor, deltaCursor("9", "7", OUTPUT_EPOCH, OUTPUT_EPOCH));
+      assert.equal(f.output.snapshot().sequence, "4");
       assert.equal(f.timers.size, 0);
     }
   }
@@ -941,7 +1051,7 @@ test("recent output loads the selected pane's tail, then resumes from the delive
   assert.equal(source.url.searchParams.get("pane_id"), "7");
   assert.equal(source.url.searchParams.get("recent"), "32");
   assert.equal(source.url.searchParams.has("since_id"), false);
-  const ready = JSON.parse(readyPayload("7", "40"));
+  const ready = JSON.parse(readyPayload("7", "40", OUTPUT_EPOCH, OUTPUT_EPOCH));
   ready.data.recent_segments = 32;
   source.emit("ready", JSON.stringify(ready));
   delta(source, "44", "already captured", "7", { sequence: "401" });
@@ -951,7 +1061,7 @@ test("recent output loads the selected pane's tail, then resumes from the delive
   assert.equal(f.output.snapshot().retainedPrefixMissing, false);
   f.output.pause();
   f.output.resume();
-  assertResume(f.latest(), "44");
+  assertResume(f.latest(), "44", "7", OUTPUT_EPOCH);
   assert.equal(f.latest().url.searchParams.has("recent"), false);
   delta(f.latest(), "47", " and new output", "7", { sequence: "402" });
   assert.equal(f.output.snapshot().text, "already captured and new output");
@@ -971,7 +1081,7 @@ test("a terminal output history leaves text readable and offers only explicit re
   delta(f.latest(), "9", "accepted diagnostic");
   control(f.latest(), "cursor_discontinuity", {
     code: "delta_cursor_discontinuity", terminal: true,
-    reason: "cursor_epoch_mismatch", resume_cursor: deltaCursor("9"),
+    reason: "cursor_epoch_mismatch", resume_cursor: deltaCursor("9", "7", OUTPUT_EPOCH, OUTPUT_EPOCH),
   });
   f.panel.render();
   assert.equal(f.nodes["pane-output-text"].value, "accepted diagnostic");
@@ -991,7 +1101,9 @@ test("a terminal output history leaves text readable and offers only explicit re
 });
 
 test("the panel keeps continuity warnings until explicit recovery and reports a pruned history prefix", () => {
-  const f = panelFixture(); f.panel.openSelected();
+  const f = panelFixture();
+  f.nodes["pane-output-id"].value = "7";
+  f.nodes["pane-output-form"].emit("submit");
   delta(f.latest(), "100", "before", "7", { sequence: "10" }); f.panel.render();
   assert.equal(f.nodes["pane-output-warnings"].hidden, true);
   f.nodes["pane-output-pause"].emit("click");
@@ -1022,12 +1134,42 @@ test("the panel keeps continuity warnings until explicit recovery and reports a 
 
   f.panel.openSelected();
   delta(f.latest(), "600", "fresh tail", "7", { sequence: "8" }); f.panel.render();
-  assert.equal(f.nodes["pane-output-warnings"].hidden, true);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /Capture-loss history is unavailable/);
+  assert.doesNotMatch(f.nodes["pane-output-warnings"].textContent, /sequence discontinuities|restarted|earlier output is unavailable/);
   f.nodes["pane-output-close"].emit("click");
   assert.equal(f.output.snapshot().sequence, null);
   assert.equal(f.output.snapshot().sequenceDiscontinuities, 0);
   assert.equal(f.output.snapshot().sequenceRestarted, false);
   assert.equal(f.output.snapshot().retainedPrefixMissing, false);
+});
+
+test("capture-scoped views keep the server's loss-history limitation visible across replay and reconnect", () => {
+  const f = panelFixture(); f.panel.openSelected();
+  delta(f.latest(), "9", "selected output"); f.panel.render();
+  assert.equal(f.output.snapshot().gapScope, "unavailable");
+  const limitation = /Capture-loss history is unavailable for this capture; gaps between stored segments are still checked/;
+  assert.match(f.nodes["pane-output-warnings"].textContent, limitation);
+  f.panel.suspend(); f.panel.restore(); f.panel.render();
+  assert.match(f.nodes["pane-output-warnings"].textContent, limitation);
+  // An older scoped server can omit the capability; that cannot imply
+  // complete capture-loss history or erase the persistent limitation.
+  const ready = JSON.parse(readyPayload("7", "9", OUTPUT_EPOCH, OUTPUT_EPOCH));
+  delete ready.data.gap_scope;
+  f.latest().emit("ready", JSON.stringify(ready)); f.panel.render();
+  assert.match(f.nodes["pane-output-warnings"].textContent, limitation);
+  control(f.latest(), "lag", { missed_count: 1 }); f.panel.render();
+  assert.match(f.nodes["pane-output-warnings"].textContent, /bus-lag/);
+  assert.match(f.nodes["pane-output-warnings"].textContent, limitation);
+  f.nodes["pane-output-history"].emit("click");
+  delta(f.latest(), "8", "retained selected output", "7", { sequence: "40" }); f.panel.render();
+  assert.match(f.nodes["pane-output-warnings"].textContent, limitation);
+  assert.equal(f.output.snapshot().retainedPrefixMissing, false);
+  f.nodes["pane-output-id"].value = "8";
+  f.nodes["pane-output-id"].emit("input");
+  f.nodes["pane-output-form"].emit("submit");
+  delta(f.latest(), "10", "numeric-pane output", "8"); f.panel.render();
+  assert.equal(f.output.snapshot().gapScope, "pane");
+  assert.doesNotMatch(f.nodes["pane-output-warnings"].textContent, limitation);
 });
 
 test("panel search freezes output, selects literal matches, wraps and resumes from its cursor", () => {
@@ -1043,7 +1185,7 @@ test("panel search freezes output, selects literal matches, wraps and resumes fr
   f.nodes["pane-output-find-form"].emit("submit"); assert.equal(area.selectionStart, 0);
   f.nodes["pane-output-previous"].emit("click"); assert.equal(area.selectionStart, 8);
   f.nodes["pane-output-pause"].emit("click");
-  assertResume(f.latest(), "9");
+  assertResume(f.latest(), "9", "7", OUTPUT_EPOCH);
   assert.equal(f.output.snapshot().paused, false);
 });
 
@@ -1122,7 +1264,7 @@ test("clearing copied selection reveals buffered text and explicit resume uses t
   f.nodes["pane-output-pause"].emit("click");
   assert.equal(area.selectionStart, area.selectionEnd);
   assert.equal(f.output.snapshot().paused, false);
-  assertResume(f.latest(), "2");
+  assertResume(f.latest(), "2", "7", OUTPUT_EPOCH);
   delta(f.latest(), "3", "-next"); f.panel.render();
   assert.equal(area.value, "output-next");
 });
@@ -1195,7 +1337,7 @@ test("native copy pause remains explicit across page suspension", () => {
   assert.equal(f.output.snapshot().paused, true);
   f.nodes["pane-output-pause"].emit("click");
   assert.equal(f.output.snapshot().paused, false);
-  assertResume(f.latest(), "1");
+  assertResume(f.latest(), "1", "7", OUTPUT_EPOCH);
 });
 
 test("close and Escape clear sensitive retained output and restore canvas focus", () => {
@@ -1303,7 +1445,8 @@ function capturedDelta(source, hit, content, overrides = {}) {
     ',"captured_at":' + hit.capturedAt + ',"content_len":' + hit.contentLength +
     ',"content":' + JSON.stringify(content) + '}}';
   source.emit("delta", overrides.payload ?? payload,
-    overrides.cursor ?? deltaCursor(hit.segmentId, hit.paneId, overrides.epoch ?? OUTPUT_EPOCH));
+    overrides.cursor ?? deltaCursor(hit.segmentId, hit.paneId, overrides.epoch ?? OUTPUT_EPOCH,
+      source.url.searchParams.get("pane_uuid")));
 }
 
 const flushContext = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
@@ -1373,8 +1516,30 @@ test("earlier context pages bind the original capture and retain its forward rep
   assert.equal(f.latest().url.searchParams.get("cursor"), f.hit.captureCursor);
   capturedDelta(f.latest(), f.hit, "selected diagnostic again", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
   assert.equal(f.output.followCapture(), true);
-  assertResume(f.latest(), "12");
+  assertResume(f.latest(), "12", "7", OUTPUT_EPOCH);
   assert.equal(f.output.snapshot().text, "selected diagnostic again");
+  f.output.close();
+});
+
+test("scoped historical streams keep their original search anchor for earlier context and return", async () => {
+  const hit = captureHit({ paneUuid: OUTPUT_EPOCH });
+  const f = contextFixture({ hit });
+  const admitted = deltaCursor("12", "7", OUTPUT_EPOCH, OUTPUT_EPOCH);
+  assert.equal(f.output.snapshot().resumeCursor, admitted);
+  const pending = f.output.loadEarlier(); await flushContext();
+  const params = new URL(f.reads[0].path, "https://example.test/prefix/").searchParams;
+  assert.equal(params.get("cursor"), hit.captureCursor, "HTTP context keeps its original v2 anchor");
+  assert.equal(params.get("pane_uuid"), OUTPUT_EPOCH);
+  f.reads[0].resolve(contextReply({ hit }));
+  assert.equal(await pending, true);
+  assert.equal(f.output.snapshot().resumeCursor, admitted, "older pages cannot replace the bound continuation cursor");
+  assert.equal(f.output.snapshot().gapScope, "unavailable");
+  assert.equal(f.output.returnToCapture(), true);
+  assert.equal(f.latest().url.searchParams.get("cursor"), hit.captureCursor);
+  assert.equal(f.latest().url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  capturedDelta(f.latest(), hit, "selected again", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
+  assert.equal(f.output.followCapture(), true);
+  assertResume(f.latest(), "12", "7", OUTPUT_EPOCH);
   f.output.close();
 });
 
@@ -1522,6 +1687,72 @@ test("inspector context controls load literal earlier text and return to the exa
   assert.equal(f.nodes["pane-output-history"].disabled, false);
   assert.equal(f.nodes["pane-output-text"].value, "original hit");
   f.panel.close();
+});
+
+test("an attributed search seed upgrades to a bound cursor before its finite read can follow", () => {
+  const f = fixture();
+  const hit = captureHit({ paneUuid: OUTPUT_EPOCH, segmentId: "9007199254740993" });
+  f.output.selectCapture(hit);
+  const source = f.latest();
+  assert.equal(source.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  assert.equal(source.url.searchParams.get("cursor"), hit.captureCursor, "the search API's v2 anchor remains valid bootstrap input");
+  capturedDelta(source, hit, "exact historical match", { paneUuid: OUTPUT_EPOCH, sequence: "400" });
+  assert.equal(source.closed, true);
+  assert.equal(f.output.snapshot().status, "historical");
+  assert.equal(f.output.snapshot().resumeCursor, deltaCursor(hit.segmentId, hit.paneId, OUTPUT_EPOCH, OUTPUT_EPOCH));
+  assert.equal(f.output.followCapture(), true);
+  assertResume(f.latest(), hit.segmentId, hit.paneId, OUTPUT_EPOCH);
+  assert.equal(f.latest().url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  delta(f.latest(), "9007199254740995", " and continuation", hit.paneId,
+    { paneUuid: OUTPUT_EPOCH, sequence: "401" });
+  assert.equal(f.output.snapshot().text, "exact historical match and continuation");
+});
+
+test("a legacy hit can acquire verified capture scope only at its exact admitted position", () => {
+  for (const acknowledged of ["11", "12", "13"]) {
+    const f = fixture(); const hit = captureHit();
+    f.output.selectCapture(hit);
+    capturedDelta(f.latest(), hit, "legacy search match", { paneUuid: OUTPUT_EPOCH, sequence: "40" });
+    assert.equal(f.output.followCapture(), true);
+    const source = f.latest();
+    assert.equal(source.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+    assertResume(source, "12");
+    source.emit("ready", readyPayload("7", acknowledged, OUTPUT_EPOCH, OUTPUT_EPOCH));
+    assert.equal(f.output.snapshot().text, "legacy search match");
+    assert.equal(f.output.snapshot().cursor, "12");
+    if (acknowledged === "12") {
+      assert.equal(f.output.snapshot().resumeCursor, deltaCursor("12", "7", OUTPUT_EPOCH, OUTPUT_EPOCH));
+      f.output.pause(); f.output.resume();
+      assertResume(f.latest(), "12", "7", OUTPUT_EPOCH);
+    } else {
+      assert.equal(source.closed, true);
+      assert.equal(f.output.snapshot().resumeCursor, deltaCursor("12"));
+    }
+  }
+});
+
+test("capture selection keeps the v2 search and context anchor contract before replacing an open view", () => {
+  const f = fixture(); f.output.select("7"); delta(f.latest(), "9", "keep current view");
+  const original = f.latest();
+  const bound = deltaCursor("11", "7", OUTPUT_EPOCH, OUTPUT_EPOCH);
+  for (const hit of [
+    captureHit({ captureCursor: bound }),
+    captureHit({ captureCursor: bound, paneUuid: OUTPUT_EPOCH }),
+    captureHit({ captureCursor: bound, paneUuid: OTHER_OUTPUT_EPOCH }),
+    captureHit({ paneUuid: `${OUTPUT_EPOCH}\n` }),
+    captureHit({ captureCursor: bound.replace("delta-v3:", "delta-v2:"), paneUuid: OUTPUT_EPOCH }),
+    captureHit({ captureCursor: deltaCursor("11").replace("delta-v2:", "delta-v3:"), paneUuid: OUTPUT_EPOCH }),
+    captureHit({ captureCursor: `${bound}\n`, paneUuid: OUTPUT_EPOCH }),
+  ]) {
+    assert.throws(() => f.output.selectCapture(hit), /invalid capture identity/);
+    assert.equal(f.latest(), original);
+    assert.equal(original.closed, false);
+    assert.equal(f.output.snapshot().text, "keep current view");
+  }
+  f.output.selectCapture(captureHit({ paneUuid: OUTPUT_EPOCH }));
+  assert.equal(original.closed, true);
+  assert.equal(f.latest().url.searchParams.get("cursor"), deltaCursor("11"));
+  assert.equal(f.latest().url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
 });
 
 test("historical selection requires an exact search-bound cursor before retiring the current view", () => {
@@ -1942,7 +2173,7 @@ test("following a confirmed search hit resumes its exact stream and keeps the di
   assert.equal(button.textContent, "Load retained history");
   f.output.pause();
   f.output.resume();
-  assertResume(f.latest(), "9007199254740997");
+  assertResume(f.latest(), "9007199254740997", "7", FOLLOWED_CAPTURE);
   capturedDelta(historical, hit, "stale");
   assert.equal(f.output.snapshot().text, "found\nnext\n");
 });
@@ -1959,12 +2190,13 @@ test("following a search hit stops before showing another epoch or a discontinuo
     assert.equal(f.output.followCapture(), true);
     assert.equal(f.output.followCapture(), false, "one action owns one continuation");
     const next = f.latest();
-    if (reason === "epoch") next.emit("ready", readyPayload(hit.paneId, hit.segmentId, OTHER_OUTPUT_EPOCH));
+    if (reason === "epoch") next.emit("ready", readyPayload(hit.paneId, hit.segmentId, OTHER_OUTPUT_EPOCH, FOLLOWED_CAPTURE));
     else delta(next, "19", "other capture", hit.paneId,
       { sequence: reason === "reset" ? "0" : "50", paneUuid: FOLLOWED_CAPTURE });
     assert.equal(next.closed, true);
     assert.equal(f.output.snapshot().text, "verified");
-    assert.equal(f.output.snapshot().resumeCursor, deltaCursor(hit.segmentId));
+    assert.equal(f.output.snapshot().resumeCursor,
+      deltaCursor(hit.segmentId, "7", OUTPUT_EPOCH, reason === "epoch" ? null : FOLLOWED_CAPTURE));
     assert.equal(f.output.snapshot().terminal, true);
     assert.equal(f.timers.size, 0);
   }
@@ -2017,7 +2249,7 @@ test("a capture without a recorded capture UUID is shown but cannot be followed"
 });
 
 test("a delta whose capture UUID is not one is rejected, not treated as unknown", () => {
-  for (const paneUuid of ["ABCDEF0123456789ABCDEF0123456789", "abc", 7, {}]) {
+  for (const paneUuid of ["ABCDEF0123456789ABCDEF0123456789", "abc", `${FOLLOWED_CAPTURE}\n`, 7, {}]) {
     const f = fixture();
     f.output.select("7");
     delta(f.latest(), "9", "kept\n");
@@ -2038,14 +2270,13 @@ test("bound output refuses another pane lifetime before display and retains the 
     assert.equal(f.output.snapshot().text, "");
 
     f.output.select("7", { paneUuid: OUTPUT_EPOCH, retainedHistory: true });
-    delta(f.latest(), "1", "previous", "7", { paneUuid: wrongUuid });
+    delta(f.latest(), "1", "selected", "7", { paneUuid: OUTPUT_EPOCH });
     f.output.pause();
     f.output.resume();
-    assertResume(f.latest(), "1");
-    delta(f.latest(), "2", "selected", "7", { paneUuid: OUTPUT_EPOCH });
-    delta(f.latest(), "3", "replacement", "7", { paneUuid: wrongUuid });
+    assertResume(f.latest(), "1", "7", OUTPUT_EPOCH);
+    delta(f.latest(), "2", "replacement", "7", { paneUuid: wrongUuid });
     assert.equal(f.output.snapshot().terminal, true);
-    assert.equal(f.output.snapshot().cursor, "2");
+    assert.equal(f.output.snapshot().cursor, "1");
     assert.equal(f.output.snapshot().text, "selected");
   }
 });

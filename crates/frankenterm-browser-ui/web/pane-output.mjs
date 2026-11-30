@@ -18,7 +18,7 @@ function unsigned(value, maximum) {
 function captureUuidOf(data) {
   const value = data.pane_uuid;
   if (value === undefined || value === null) return null;
-  if (typeof value === "string" && /^[0-9a-f]{32}$/.test(value)) return value;
+  if (typeof value === "string" && value.length === 32 && /^[0-9a-f]{32}$/.test(value)) return value;
   throw new Error("invalid delta capture provenance");
 }
 
@@ -40,11 +40,12 @@ export function decodeFrame(payload) {
 
 function cursorFor(id, pane, allowZero = false) {
   if (typeof id !== "string" || id.length > 128) return null;
-  const match = /^delta-v2:([0-9a-f]{32}):pane:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,18})$/.exec(id);
-  if (!match || match[0] !== id || unsigned(match[2], U64_MAX) !== pane) return null;
-  const segment = unsigned(match[3], I64_MAX);
+  const match = /^delta-v([23]):([0-9a-f]{32}):pane:(0|[1-9][0-9]{0,19}):(?:capture:([0-9a-f]{32}):)?(0|[1-9][0-9]{0,18})$/.exec(id);
+  if (!match || match[0] !== id || unsigned(match[3], U64_MAX) !== pane
+      || (match[1] === "3") !== (match[4] !== undefined)) return null;
+  const segment = unsigned(match[5], I64_MAX);
   return segment !== null && (allowZero || segment !== "0")
-    ? { token: id, epoch: match[1], segment } : null;
+    ? { token: id, epoch: match[2], segment, paneUuid: match[4] ?? null } : null;
 }
 
 function safeSuffix(text, limit) {
@@ -161,6 +162,7 @@ export function createPaneOutput({
   let error = null;
   let terminal = false;
   let gaps = 0;
+  let gapScope = null;
   let unanchored = false;
   let discardedChars = 0;
   let chunks = [];
@@ -281,7 +283,9 @@ export function createPaneOutput({
     status = capture === null ? "connecting" : "loading";
     dirty = true;
     const url = new URL("stream/deltas", root);
+    const selectedCapture = capture?.paneUuid ?? captureProvenance;
     url.searchParams.set("pane_id", pane);
+    if (selectedCapture !== null) url.searchParams.set("pane_uuid", selectedCapture);
     url.searchParams.set("max_hz", "50");
     if (capture !== null) url.searchParams.set("cursor", capture.captureCursor);
     else if (receivedCursor !== null) url.searchParams.set("cursor", receivedCursor.token);
@@ -322,7 +326,7 @@ export function createPaneOutput({
           const accepted = receivedCursor ?? expectedCaptureCursor;
           const valid = data.code === "delta_cursor_discontinuity" && data.terminal === true
             && ["cursor_epoch_mismatch", "cursor_ahead_of_high_water", "high_water_regressed"].includes(data.reason)
-            && boundary !== null && (accepted === null
+            && boundary !== null && boundary.paneUuid === selectedCapture && (accepted === null
               || (boundary.epoch === accepted.epoch && (capture !== null
                 ? boundary.segment === accepted.segment : BigInt(boundary.segment) <= BigInt(accepted.segment))));
           halt(valid ? `output history changed (${data.reason})` : "output: invalid capture history discontinuity");
@@ -335,6 +339,10 @@ export function createPaneOutput({
         if (["gap", "lag", "error"].includes(message.type) && message.lastEventId) {
           const inherited = cursorFor(message.lastEventId, selectedPane, true);
           if (inherited === null || receivedCursor === null) throw new Error("invalid inherited cursor");
+          if (inherited.paneUuid !== selectedCapture) {
+            halt("output capture scope changed");
+            return;
+          }
           if (inherited.epoch !== receivedCursor.epoch) {
             halt("output capture database changed");
             return;
@@ -343,6 +351,10 @@ export function createPaneOutput({
         }
         if (message.type === "delta") {
           const incoming = cursorFor(message.lastEventId, selectedPane);
+          if (incoming !== null && incoming.paneUuid !== selectedCapture) {
+            halt("output capture scope changed");
+            return;
+          }
           const segment = incoming?.segment ?? null;
           const sequence = unsigned(exact.data.seq, U64_MAX);
           if (segment === null || typeof data.segment_id !== "number" || typeof data.pane_id !== "number"
@@ -354,6 +366,11 @@ export function createPaneOutput({
           const paneUuid = captureUuidOf(data);
           if (receivedCursor === null || incoming.epoch !== receivedCursor.epoch) {
             halt("output capture database changed");
+            return;
+          }
+          if (selectedCapture !== null && paneUuid !== selectedCapture) {
+            if (capture !== null) settleCapture("Capture identity changed or was invalid. Search again; no current pane was opened.");
+            else halt("another capture reused this pane ID or the output has no matching capture identity");
             return;
           }
           if (capture !== null) {
@@ -386,24 +403,6 @@ export function createPaneOutput({
             dirty = true;
             return;
           }
-          // A reused pane ID continues the per-pane seq, so only the capture
-          // UUID shows that later output came from another terminal. A
-          // followed capture always has a known UUID (followCapture refuses
-          // an unknown one), so a different or missing UUID is another capture.
-          if (captureProvenance !== null && paneUuid !== captureProvenance) {
-            // A bounded recent window or full replay can begin before the
-            // selected registration. Advance past those rows without retaining
-            // their text. Once a matching row arrives, the next lifetime ends
-            // the view, including across reconnects.
-            if ((history || recent) && receivedSequence === null) {
-              received = segment;
-              receivedCursor = incoming;
-              dirty = true;
-              return;
-            }
-            halt("another capture reused this pane ID or the output has no matching capture identity");
-            return;
-          }
           // Global segment ids interleave panes; only this pane's stored seq
           // can reveal an omitted range. Keep the last admitted sequence over
           // disconnect, pause and suspension: ephemeral bus gap notifications
@@ -419,9 +418,10 @@ export function createPaneOutput({
               sequenceDiscontinuities = Math.min(Number.MAX_SAFE_INTEGER, sequenceDiscontinuities + 1);
               if (current <= previous) sequenceRestarted = true;
             }
-          } else if (history && sequence !== "0") {
+          } else if (history && selectedCapture === null && sequence !== "0") {
             // Explicit retained-history reads start at the beginning of what
-            // remains, which is not necessarily the beginning of capture.
+            // remains. A scoped capture may start at a nonzero per-pane seq
+            // because earlier registrations used this numeric pane ID.
             retainedPrefixMissing = true;
           }
           append(data.content);
@@ -435,6 +435,14 @@ export function createPaneOutput({
           if (typeof data.pane_id !== "number" || unsigned(exact.data.pane_id, U64_MAX) !== selectedPane) {
             throw new Error("wrong ready pane");
           }
+          if ((data.pane_uuid ?? null) !== selectedCapture) {
+            halt("the server did not confirm the requested capture identity");
+            return;
+          }
+          const expectedGapScope = selectedCapture === null ? "pane" : "unavailable";
+          if (data.gap_scope !== undefined && data.gap_scope !== expectedGapScope) {
+            throw new Error("invalid capture-loss history scope");
+          }
           // Ready establishes the fresh tail even before the first delta.
           // Validate the scoped wire cursor as well as the exact JSON ID:
           // native reconnect may use Last-Event-ID from this checkpoint.
@@ -446,15 +454,23 @@ export function createPaneOutput({
           const expectedResume = expectedCursor?.segment ?? url.searchParams.get("since_id");
           const resume = unsigned(exact.data.resume_after_id, I64_MAX);
           const checkpoint = cursorFor(message.lastEventId, selectedPane, true);
+          if (checkpoint !== null && checkpoint.paneUuid !== selectedCapture) {
+            halt("the server did not bind its replay cursor to the requested capture identity");
+            return;
+          }
           const validCheckpoint = typeof data.resume_after_id === "number" && resume !== null
             && checkpoint?.segment === resume && data.cursor === message.lastEventId;
           if (validCheckpoint && expectedCursor !== null && checkpoint.epoch !== expectedCursor.epoch) {
             halt("output capture database changed");
             return;
           }
+          // A v2 search anchor or a just-inspected legacy hit can bootstrap a
+          // capture-bound stream. Upgrade only at that exact admitted position;
+          // every subsequent checkpoint and delta must retain the v3 scope.
+          const upgradingScope = expectedCursor !== null && expectedCursor.paneUuid !== selectedCapture;
           const safeResume = validCheckpoint
             && (expectedResume === null
-              || (capture !== null ? resume === expectedResume : BigInt(resume) <= BigInt(expectedResume)));
+              || (capture !== null || upgradingScope ? resume === expectedResume : BigInt(resume) <= BigInt(expectedResume)));
           if (!safeResume) {
             reconnect("output replay boundary changed; received cursor unchanged");
             return;
@@ -463,7 +479,10 @@ export function createPaneOutput({
           // replacement without pretending that any transcript was delivered.
           // A finite historical capture acknowledges only its requested row.
           if (capture === null && received === null) received = resume;
-          if (receivedCursor === null) receivedCursor = checkpoint;
+          if (receivedCursor === null || upgradingScope) receivedCursor = checkpoint;
+          // Older ready frames omit this capability. A capture-scoped view
+          // must never imply that numeric-pane loss notices belong to it.
+          gapScope = data.gap_scope ?? expectedGapScope;
           ready = true;
           clearReadyDeadline();
           status = capture === null ? "connected" : "loading";
@@ -516,7 +535,7 @@ export function createPaneOutput({
     return {
       paneId: pane, status, paused, suspended, history, recent, cursor: received,
       resumeCursor: receivedCursor?.token ?? null, terminal,
-      text, discardedChars, gapNotifications: gaps, unanchored, error, capture, followFromSegment,
+      text, discardedChars, gapNotifications: gaps, gapScope, unanchored, error, capture, followFromSegment,
       captureIdentified: captureProvenance !== null, paneUuid: captureProvenance,
       sequence: receivedSequence, sequenceDiscontinuities, sequenceRestarted, retainedPrefixMissing,
       context, contextAvailable: readBody !== null,
@@ -546,6 +565,7 @@ export function createPaneOutput({
     error = null;
     terminal = false;
     gaps = discardedChars = 0;
+    gapScope = null;
     unanchored = false;
     retryMs = 1000;
     // A historical read selected while the page is hidden waits for restore.
@@ -561,7 +581,7 @@ export function createPaneOutput({
       const selected = unsigned(paneId, U64_MAX);
       if (selected === null) throw new Error("invalid pane id");
       if (retainedHistory && recentHistory) throw new Error("choose one history window");
-      if (paneUuid !== null && (typeof paneUuid !== "string" || !/^[0-9a-f]{32}$/.test(paneUuid))) {
+      if (paneUuid !== null && (typeof paneUuid !== "string" || paneUuid.length !== 32 || !/^[0-9a-f]{32}$/.test(paneUuid))) {
         throw new Error("invalid pane capture identity");
       }
       startSelection(selected, retainedHistory, null, recentHistory, paneUuid);
@@ -578,12 +598,15 @@ export function createPaneOutput({
       };
       const boundary = cursorFor(hit?.captureCursor, target.paneId, true);
       if (Object.values(target).some((value) => value === null) || target.segmentId === "0"
-          || boundary === null || BigInt(boundary.segment) !== BigInt(target.segmentId) - 1n) {
+          || boundary === null || boundary.paneUuid !== null
+          || BigInt(boundary.segment) !== BigInt(target.segmentId) - 1n) {
         throw new Error("invalid capture identity");
       }
+      // Search/context anchors remain v2. The confirmed SSE read upgrades its
+      // separate received cursor to v3 without rewriting that HTTP identity.
       target.captureCursor = boundary.token;
       if (hit.paneUuid !== undefined) {
-        if (typeof hit.paneUuid !== "string" || !/^[0-9a-f]{32}$/.test(hit.paneUuid)) throw new Error("invalid capture identity");
+        if (typeof hit.paneUuid !== "string" || hit.paneUuid.length !== 32 || !/^[0-9a-f]{32}$/.test(hit.paneUuid)) throw new Error("invalid capture identity");
         target.paneUuid = hit.paneUuid;
       }
       startSelection(target.paneId, true, Object.freeze(target));
@@ -735,6 +758,7 @@ export function createPaneOutput({
       terminal = false;
       paused = history = recent = unanchored = false;
       gaps = discardedChars = 0;
+      gapScope = null;
       status = "closed";
       dirty = true;
     },
@@ -757,6 +781,7 @@ function outputNotices(state, holdingSelection) {
       : "This captured segment exceeds the view limit; only its bounded suffix is shown."
     : "Older text was discarded from this bounded view.");
   if (state.gapNotifications) notices.push(`${state.gapNotifications} capture-gap or bus-lag notifications; continuity is not guaranteed.`);
+  if (state.gapScope === "unavailable") notices.push("Capture-loss history is unavailable for this capture; gaps between stored segments are still checked.");
   if (state.sequenceDiscontinuities) notices.push(`${state.sequenceDiscontinuities} stored capture sequence discontinuities detected; output between retained segments may be missing. Load retained history to recover what remains.`);
   if (state.sequenceRestarted) notices.push("Capture sequence restarted or moved backwards; this view may span different capture histories.");
   if (state.retainedPrefixMissing) notices.push("Retained history starts after the beginning of capture; earlier output is unavailable in this view.");
