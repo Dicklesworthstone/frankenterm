@@ -3199,6 +3199,98 @@ fn saved_search_roundtrip() {
 }
 
 #[test]
+fn saved_search_alert_and_cursor_commit_together_across_failures_and_retries() {
+    let conn = Connection::open_in_memory().unwrap();
+    initialize_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO panes (pane_id, domain, first_seen_at, last_seen_at, observed)
+         VALUES (1, 'local', 0, 0, 1)",
+        [],
+    )
+    .unwrap();
+    let backend = RusqliteBackend::new(conn).unwrap();
+    let mut search = SavedSearchRecord::new(
+        "builds".to_owned(),
+        "failure".to_owned(),
+        Some(1),
+        20,
+        SAVED_SEARCH_SINCE_MODE_LAST_RUN.to_owned(),
+        None,
+    );
+    search.enabled = true;
+    search.schedule_interval_ms = Some(60_000);
+    insert_saved_search_backend(&backend, &search).unwrap();
+    let read = || {
+        query_saved_search_by_name_backend(&backend, "builds")
+            .unwrap()
+            .unwrap()
+    };
+
+    // Even a first-ever failed query must leave its whole window available.
+    update_saved_search_run_backend(&backend, &search.id, 10, None, Some("read failed")).unwrap();
+    assert_eq!(read().last_run_at, None);
+    assert_eq!(read().last_error.as_deref(), Some("read failed"));
+
+    let mut event = StoredEvent {
+        id: 0,
+        pane_id: u64::MAX, // Refused by record_event_backend after the cursor update.
+        rule_id: "wezterm.saved_search.alert".to_owned(),
+        agent_type: "wezterm".to_owned(),
+        event_type: "saved_search.alert".to_owned(),
+        severity: "info".to_owned(),
+        confidence: 1.0,
+        extracted: None,
+        matched_text: None,
+        segment_id: None,
+        detected_at: 15,
+        dedupe_key: Some("ss_alert:builds:0".to_owned()),
+        handled_at: None,
+        handled_by_workflow_id: None,
+        handled_status: None,
+    };
+    let commit =
+        |event: &StoredEvent| commit_saved_search_alert_backend(&backend, &search.id, 2, event);
+    assert!(commit(&event).is_err());
+    assert_eq!(read().last_run_at, None);
+    assert_eq!(count_events_backend(&backend).unwrap(), 0);
+
+    event.pane_id = 1;
+    let committed = commit(&event).unwrap().unwrap();
+    assert!(committed.inserted_event_id().is_some());
+    assert_eq!(read().last_run_at, Some(15));
+    assert!(read().last_error.is_none());
+    // A later empty/manual result can checkpoint before an older positive
+    // query finishes. Persist the observed alert and keep the newer cursor.
+    update_saved_search_run_backend(&backend, &search.id, 20, Some(0), None).unwrap();
+    event.detected_at = 18;
+    event.dedupe_key = Some("ss_alert:builds:1".to_owned());
+    let late = commit(&event).unwrap().unwrap();
+    assert!(late.inserted_event_id().is_some());
+    assert_eq!(read().last_run_at, Some(20));
+    assert_eq!(read().last_result_count, Some(0));
+
+    // A retry against that alert's original dedupe key cannot publish again.
+    event.detected_at = 22;
+    let duplicate = commit(&event).unwrap().unwrap();
+    assert_eq!(duplicate.event_id(), late.event_id());
+    assert!(duplicate.inserted_event_id().is_none());
+    assert_eq!(read().last_run_at, Some(22));
+    assert_eq!(count_events_backend(&backend).unwrap(), 2);
+
+    update_saved_search_run_backend(&backend, &search.id, 25, None, Some("read failed")).unwrap();
+    assert_eq!(read().last_run_at, Some(22));
+    assert_eq!(read().last_result_count, Some(2));
+    update_saved_search_run_backend(&backend, &search.id, 5, Some(0), None).unwrap();
+    assert_eq!(read().last_run_at, Some(22));
+    assert_eq!(read().last_result_count, Some(2));
+
+    update_saved_search_schedule_backend(&backend, &search.id, false, None).unwrap();
+    event.detected_at = 30;
+    assert!(commit(&event).unwrap().is_none());
+    assert_eq!(read().last_run_at, Some(22));
+}
+
+#[test]
 fn saved_search_query_rejects_negative_pane_id() {
     let mut conn = Connection::open_in_memory().unwrap();
     initialize_schema(&conn).unwrap();

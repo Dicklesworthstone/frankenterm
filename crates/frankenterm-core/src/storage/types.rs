@@ -1530,9 +1530,9 @@ pub struct SavedSearchRecord {
     pub schedule_interval_ms: Option<i64>,
     /// Whether the search is enabled for scheduling.
     pub enabled: bool,
-    /// Last run timestamp (epoch ms).
+    /// Start of the last successful run (epoch ms), used as the next search window.
     pub last_run_at: Option<i64>,
-    /// Last run result count.
+    /// Result count for the last successful run.
     pub last_result_count: Option<i64>,
     /// Last run error (if any).
     pub last_error: Option<String>,

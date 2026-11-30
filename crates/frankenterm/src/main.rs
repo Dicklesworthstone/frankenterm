@@ -50608,29 +50608,16 @@ async fn run_saved_search_scheduler(
             };
 
             let match_count = i64::try_from(results.len()).unwrap_or(i64::MAX);
-
-            if let Err(update_err) = storage
-                .update_saved_search_run(search_id, now, Some(match_count), None)
-                .await
-            {
-                let search_name = bounded_terminal_preview(&search.name, 200, 800);
-                tracing::warn!(
-                    search = %search_name,
-                    error = %update_err,
-                    "Saved search scheduler: failed to persist run metadata"
-                );
-            }
-
-            if match_count <= 0 {
-                continue;
-            }
-
-            // Enforce a simple alert cooldown per saved search to avoid notification storms.
             let last_alert_at = last_alert_at_by_id.get(search_id).copied().unwrap_or(0);
-            if now.saturating_sub(last_alert_at) < ALERT_MIN_INTERVAL_MS {
+            if match_count == 0 || now.saturating_sub(last_alert_at) < ALERT_MIN_INTERVAL_MS {
+                if let Err(err) = storage
+                    .update_saved_search_run_with_cx(&storage_cx, search_id, now, Some(match_count), None)
+                    .await
+                {
+                    tracing::warn!(search = %search_id, error = %err, "Failed to checkpoint saved search");
+                }
                 continue;
             }
-            last_alert_at_by_id.insert(search.id.clone(), now);
 
             // For unscoped searches, bind the alert to the first match's pane.
             let pane_id_for_event = search
@@ -50710,20 +50697,24 @@ async fn run_saved_search_scheduler(
             let storage_cx = frankenterm_core::cx::Cx::current()
                 .unwrap_or_else(frankenterm_core::cx::for_request);
             let outcome = match storage
-                .record_event_outcome_with_cx(&storage_cx, stored_event)
+                .commit_saved_search_alert_with_cx(
+                    &storage_cx, search_id, match_count, stored_event,
+                )
                 .await
             {
-                Ok(outcome) => outcome,
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
                 Err(err) => {
                     tracing::warn!(
                         pane_id = pane_id_for_event,
                         search = %search_id,
                         error = %err,
-                        "Saved search scheduler: failed to record alert event"
+                        "Saved search scheduler: failed to commit alert; retaining search window"
                     );
                     continue;
                 }
             };
+            last_alert_at_by_id.insert(search.id.clone(), now);
 
             if let Some(event_id) = outcome.inserted_event_id() {
                 let delivered = event_bus.publish(Event::PatternDetected {
@@ -151742,23 +151733,32 @@ A  docs/new-proof.md\n";
                 // Drain any queued events (avoid confusing the cooldown test below).
                 while sub.try_recv().is_some() {}
 
-                // Force the search to be due again quickly; the scheduler should run,
-                // but the alert should be suppressed by per-search cooldown.
-                let now = now_ms();
-                let force_due_at = now - 10_000;
-                storage
-                    .update_saved_search_run(&record.id, force_due_at, Some(1), None)
-                    .await
-                    .unwrap();
-
-                // Give the scheduler a chance to tick and update last_run_at.
-                frankenterm_core::runtime_async::sleep(std::time::Duration::from_millis(600)).await;
-                let updated = storage
+                // Add a fresh match and let the next scheduled run complete.
+                // Its advancing cursor proves the cooldown was exercised.
+                let first_cursor = storage
                     .get_saved_search_by_name("errors")
                     .await
                     .unwrap()
+                    .unwrap()
+                    .last_run_at
                     .unwrap();
-                assert!(updated.last_run_at.is_some_and(|v| v >= force_due_at));
+                storage.append_segment(1, "error again", None).await.unwrap();
+                frankenterm_core::runtime_async::timeout(std::time::Duration::from_secs(8), async {
+                    loop {
+                        let updated = storage
+                            .get_saved_search_by_name("errors")
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if updated.last_run_at.is_some_and(|v| v > first_cursor) {
+                            assert!(updated.last_result_count.is_some_and(|n| n >= 1));
+                            break;
+                        }
+                        frankenterm_core::runtime_async::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("expected the next successful search during alert cooldown");
 
                 // No second alert within the cooldown window.
                 let second = frankenterm_core::runtime_async::timeout(
@@ -151817,9 +151817,8 @@ A  docs/new-proof.md\n";
                     std::time::Duration::from_secs(3),
                 )
                 .await;
-                let first_run_at = first
-                    .last_run_at
-                    .expect("expected last_run_at set on error");
+                assert_eq!(first.last_run_at, None);
+                let first_attempt_at = first.updated_at;
 
                 // Interval would make it due again quickly, but backoff should prevent
                 // repeated executions for a short window.
@@ -151829,7 +151828,8 @@ A  docs/new-proof.md\n";
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(second.last_run_at, Some(first_run_at));
+                assert_eq!(second.last_run_at, None);
+                assert_eq!(second.updated_at, first_attempt_at);
                 assert!(second.last_error.is_some());
 
                 shutdown_flag.request();

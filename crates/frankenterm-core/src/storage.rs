@@ -1242,6 +1242,13 @@ enum WriteCommand {
         last_error: Option<String>,
         respond: oneshot::Sender<Result<()>>,
     },
+    /// Commit an alert and its successful saved-search cursor together.
+    CommitSavedSearchAlert {
+        id: String,
+        result_count: i64,
+        event: StoredEvent,
+        respond: oneshot::Sender<Result<Option<EventRecordOutcome>>>,
+    },
     /// Update scheduling settings for a saved search
     UpdateSavedSearchSchedule {
         id: String,
@@ -1550,6 +1557,7 @@ impl std::fmt::Debug for WriteCommand {
             Self::RecordSecretScanReport { .. } => "RecordSecretScanReport",
             Self::InsertSavedSearch { .. } => "InsertSavedSearch",
             Self::UpdateSavedSearchRun { .. } => "UpdateSavedSearchRun",
+            Self::CommitSavedSearchAlert { .. } => "CommitSavedSearchAlert",
             Self::UpdateSavedSearchSchedule { .. } => "UpdateSavedSearchSchedule",
             Self::DeleteSavedSearch { .. } => "DeleteSavedSearch",
             Self::SyncFts { .. } => "SyncFts",
@@ -5647,6 +5655,34 @@ impl StorageHandle {
             )
             .await
             .map_err(|error| Self::writer_send_error("update_saved_search_run", error))?;
+        Self::recv_writer_response_with_cx(cx, rx).await
+    }
+
+    /// Commit an alert together with the successful search window. A removed or
+    /// disabled schedule returns `None` without an event. An overlapping run
+    /// cannot rewind the cursor or suppress an already-observed match.
+    pub async fn commit_saved_search_alert_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        id: &str,
+        result_count: i64,
+        event: StoredEvent,
+    ) -> Result<Option<EventRecordOutcome>> {
+        Self::checkpoint_storage_operation(cx, "commit_saved_search_alert")?;
+        let event = crate::export::redact_event(event, self.redactor());
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send_with_cx(
+                cx,
+                WriteCommand::CommitSavedSearchAlert {
+                    id: id.to_owned(),
+                    result_count,
+                    event,
+                    respond: tx,
+                },
+            )
+            .await
+            .map_err(|error| Self::writer_send_error("commit_saved_search_alert", error))?;
         Self::recv_writer_response_with_cx(cx, rx).await
     }
 
@@ -13348,7 +13384,8 @@ impl StorageIoWriterGate {
                 *pane_id,
                 storage_io_str_bytes(reason),
             )),
-            WriteCommand::RecordEvent { event, .. } => Some(StorageIoWorkItem::new(
+            WriteCommand::RecordEvent { event, .. }
+            | WriteCommand::CommitSavedSearchAlert { event, .. } => Some(StorageIoWorkItem::new(
                 self.next_work_id(),
                 StorageIoClass::WorkflowEvent,
                 storage_io_stored_event_bytes(event),
@@ -14358,6 +14395,9 @@ fn fail_undispatched_write_command(cmd: WriteCommand, failure: &WriterFailure) -
             respond_oneshot_best_effort(respond, failure.result());
             drop_capture_persistence_hold_recovering(capture_hold);
         }
+        WriteCommand::CommitSavedSearchAlert { respond, .. } => {
+            respond_oneshot_best_effort(respond, failure.result());
+        }
         WriteCommand::ReserveEventDelivery { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
@@ -14588,6 +14628,7 @@ fn storage_io_command_name(cmd: &WriteCommand) -> &'static str {
         WriteCommand::AppendSegment { .. } => "AppendSegment",
         WriteCommand::RecordGap { .. } => "RecordGap",
         WriteCommand::RecordEvent { .. } => "RecordEvent",
+        WriteCommand::CommitSavedSearchAlert { .. } => "CommitSavedSearchAlert",
         WriteCommand::RecordAuditAction { .. } => "RecordAuditAction",
         WriteCommand::UpdateAuditActionSubmitReceipt { .. } => "UpdateAuditActionSubmitReceipt",
         WriteCommand::RecordPolicyDenialAudit { .. } => "RecordPolicyDenialAudit",
@@ -14625,6 +14666,9 @@ fn respond_storage_io_rejection(cmd: WriteCommand, message: String) {
         } => {
             respond_oneshot_best_effort(respond, Err(StorageError::Database(message).into()));
             drop_capture_persistence_hold_recovering(capture_hold);
+        }
+        WriteCommand::CommitSavedSearchAlert { respond, .. } => {
+            respond_oneshot_best_effort(respond, Err(StorageError::Database(message).into()));
         }
         WriteCommand::RecordAuditAction { respond, .. } => {
             respond_oneshot_best_effort(respond, Err(StorageError::Database(message).into()));
@@ -20452,6 +20496,18 @@ fn dispatch_write_command_raw(
                 last_run_at,
                 last_result_count,
                 last_error.as_deref(),
+            );
+            respond_oneshot_best_effort(respond, result);
+        }
+        WriteCommand::CommitSavedSearchAlert {
+            id,
+            result_count,
+            event,
+            respond,
+        } => {
+            let respond = WriterResultResponder::new(respond);
+            let result = commit_saved_search_alert_backend(
+                backend, &id, result_count, &event,
             );
             respond_oneshot_best_effort(respond, result);
         }
@@ -26742,9 +26798,12 @@ fn update_saved_search_run_backend(
     let updated = backend
         .query_row_typed(
             "UPDATE saved_searches
-             SET last_run_at = ?1,
-                 last_result_count = ?2,
-                 last_error = ?3,
+             SET last_run_at = CASE WHEN ?3 IS NULL AND (last_run_at IS NULL OR last_run_at <= ?1)
+                                    THEN ?1 ELSE last_run_at END,
+                 last_result_count = CASE WHEN ?3 IS NULL AND (last_run_at IS NULL OR last_run_at <= ?1)
+                                          THEN ?2 ELSE last_result_count END,
+                 last_error = CASE WHEN last_run_at IS NULL OR last_run_at <= ?1
+                                   THEN ?3 ELSE last_error END,
                  updated_at = ?4
              WHERE id = ?5
              RETURNING 1",
@@ -26762,6 +26821,45 @@ fn update_saved_search_run_backend(
         return Err(StorageError::NotFound(format!("Saved search not found: {id}")).into());
     }
     Ok(())
+}
+
+fn commit_saved_search_alert_backend(
+    backend: &dyn StorageBackend,
+    id: &str,
+    result_count: i64,
+    event: &StoredEvent,
+) -> Result<Option<EventRecordOutcome>> {
+    run_writer_transaction(
+        backend,
+        WriterTransactionBeginMode::Immediate,
+        "commit_saved_search_alert",
+        || {
+            // The read, checkpoint and event share the immediate transaction.
+            // A newer no-match or manual run can already have advanced the
+            // cursor; keep that cursor, but still deliver this observed alert
+            // through the usual durable dedupe boundary.
+            let scheduled = backend
+                .query_row_typed(
+                    "SELECT 1 FROM saved_searches
+                     WHERE id = ?1 AND enabled = 1 AND schedule_interval_ms IS NOT NULL",
+                    &[ToSqlValue::Text(id)],
+                )
+                .map_err(|err| {
+                    storage_backend_error("Failed to check saved-search schedule", err)
+                })?;
+            if scheduled.is_none() {
+                return Ok(None);
+            }
+            update_saved_search_run_backend(
+                backend,
+                id,
+                event.detected_at,
+                Some(result_count),
+                None,
+            )?;
+            record_event_backend(backend, event).map(Some)
+        },
+    )
 }
 
 fn update_saved_search_schedule_backend(
