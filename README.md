@@ -1130,16 +1130,31 @@ from the beginning. API clients can request a window of 1–128 segments with
 `/stream/deltas?pane_id=7&recent=32`. Reconnect with the cursor from the last
 received frame to continue at the same position.
 
-For a verified historical result, **Load earlier output** shows the output
-immediately before the selected segment, including text that did not match the
+For a verified historical result, **Load earlier output** and **Load later
+output** show the surrounding output, including text that did not match the
 search. The inspector and historical pins each show one page of up to 32
-segments and 64 KiB of redacted text. Further requests move backward within the
-same capture lifetime; missing boundaries stop navigation instead of switching
-to a reused pane ID. Known capture gaps and truncated segments remain visible.
-Reaching the earliest retained row does not establish that the original
-beginning survived. **Return to selected segment** reloads the anchor before
-forward following is available again. **Cancel context request** leaves the
-currently displayed text in place.
+segments and 64 KiB of redacted text. You can move in either direction across
+the selected segment while keeping its original capture address. The first
+request fixes the last retained segment for that browsing window, so arriving
+output cannot shift later pages. Missing capture boundaries stop navigation;
+reused pane IDs never substitute a different capture.
+
+Known capture gaps and truncated segments remain visible. Reaching the earliest
+retained row does not establish that the original beginning survived, and
+reaching the end of the fixed window does not mean the running pane has stopped.
+**Return to selected segment** reloads the original hit and clears that window,
+allowing a fresh context read or forward following. **Cancel context request**
+leaves the currently displayed text in place. If the browser's own buffer limit
+discards page text, both navigation directions stop rather than skip unshown
+segments.
+
+API clients use `/captures/context` with the original capture cursor and anchor
+metadata, exactly one exclusive `before_id` or `after_id`, and an optional
+`horizon_id`. Retain the response's exact `horizon_id` for subsequent pages in
+either direction. Segments are returned in chronological order; the active
+`next_before_id` or `next_after_id` continues from the last included segment in
+the requested direction. Anchor, boundary and horizon identifiers are decimal
+strings, preserving values beyond JavaScript's safe integer range.
 
 Each pin retains at most 128 Ki UTF-16 code units and 1,024
 chunks, with visible gap and truncation notices. Pins stay in this browser tab's

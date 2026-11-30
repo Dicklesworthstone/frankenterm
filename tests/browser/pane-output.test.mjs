@@ -955,7 +955,7 @@ test("invalid bounds are rejected before a source can be opened", () => {
 const CONTROL_IDS = [
   "workspace", "pane-output", "pane-output-title", "pane-output-status", "pane-output-warnings",
   "pane-output-text", "pane-output-follow", "pane-output-pause", "pane-output-history", "pane-output-recent",
-  "pane-output-earlier", "pane-output-context-cancel", "pane-output-anchor",
+  "pane-output-earlier", "pane-output-later", "pane-output-context-cancel", "pane-output-anchor",
   "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
   "pane-output-hint", "pane-output-search", "pane-output-find-form", "pane-output-previous",
   "pane-output-find-status", "terminal",
@@ -1452,13 +1452,19 @@ function capturedDelta(source, hit, content, overrides = {}) {
 const flushContext = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
 function contextReply({ hit = captureHit(), rows = [{ id: "10", seq: "13", content: "before " },
   { id: "11", seq: "14", content: "the failure" }], before = hit.segmentId, next = "10", sequence = "15",
+  after = null, direction = after === null ? "earlier" : "later", boundarySequence = sequence,
+  horizon = hit.segmentId, horizonSequence = sequence,
   paneUuid = OUTPUT_EPOCH, hasGaps = false, prefixMissing = false } = {}) {
   return JSON.stringify({ ok: true, data: {
     anchor: { segment_id: hit.segmentId, pane_id: hit.paneId, pane_uuid: paneUuid,
       captured_at: hit.capturedAt, content_len: hit.contentLength, capture_cursor: hit.captureCursor, seq: sequence },
-    before_id: before, next_before_id: next, has_gaps: hasGaps, retained_prefix_missing: prefixMissing,
+    direction, before_id: direction === "earlier" ? before : null, after_id: direction === "later" ? after : null,
+    boundary_seq: boundarySequence, horizon_id: horizon, horizon_seq: horizonSequence,
+    next_before_id: direction === "earlier" ? next : null, next_after_id: direction === "later" ? next : null,
+    has_gaps: hasGaps, retained_prefix_missing: prefixMissing,
     segments: rows.map((row) => ({ segment_id: row.id, pane_id: hit.paneId, pane_uuid: paneUuid,
-      seq: row.seq, captured_at: "900", content_len: String(new TextEncoder().encode(row.content).byteLength),
+      seq: row.seq, captured_at: row.id === hit.segmentId ? hit.capturedAt : "900",
+      content_len: row.id === hit.segmentId ? hit.contentLength : String(new TextEncoder().encode(row.content).byteLength),
       content: row.content, truncated: row.truncated ?? false })),
   } });
 }
@@ -1483,6 +1489,7 @@ test("earlier context pages bind the original capture and retain its forward rep
   const anchor = f.output.snapshot().capture;
   const pending = f.output.loadEarlier();
   assert.equal(await f.output.loadEarlier(), false, "only one context request can run");
+  assert.equal(await f.output.loadLater(), false, "the other direction shares the same request owner");
   await flushContext();
   assert.equal(f.reads.length, 1);
   const url = new URL(f.reads[0].path, "https://example.test/prefix/");
@@ -1499,16 +1506,19 @@ test("earlier context pages bind the original capture and retain its forward rep
   assert.equal(first.capture, anchor);
   assert.equal(first.resumeCursor, deltaCursor("12"));
   assert.equal(first.sequence, "15");
-  assert.equal(first.context.beforeId, "10");
+  assert.equal(first.context.firstId, "10");
+  assert.equal(first.context.horizonId, "12");
+  assert.equal(first.context.horizonSequence, "15");
   assert.equal(first.context.hasGaps, false);
   assert.equal(f.output.followCapture(), false, "return to the selected segment before following");
   const older = f.output.loadEarlier(); await flushContext();
   assert.equal(new URL(f.reads[1].path, url).searchParams.get("before_id"), "10");
-  f.reads[1].resolve(contextReply({ before: "10", rows: [{ id: "7", seq: "11", content: "earliest" },
+  assert.equal(new URL(f.reads[1].path, url).searchParams.get("horizon_id"), "12");
+  f.reads[1].resolve(contextReply({ before: "10", boundarySequence: "13", rows: [{ id: "7", seq: "11", content: "earliest" },
     { id: "8", seq: "12", content: " retained" }], next: null, prefixMissing: true }));
   assert.equal(await older, true);
   assert.equal(f.output.snapshot().text, "earliest retained", "pages replace instead of accumulating");
-  assert.equal(f.output.snapshot().context.hasMore, false);
+  assert.equal(f.output.snapshot().context.hasEarlier, false);
   assert.equal(await f.output.loadEarlier(), false);
   assert.equal(f.sources.length, 1, "context reads do not open a live subscription");
   assert.equal(f.output.returnToCapture(), true);
@@ -1518,6 +1528,117 @@ test("earlier context pages bind the original capture and retain its forward rep
   assert.equal(f.output.followCapture(), true);
   assertResume(f.latest(), "12", "7", OUTPUT_EPOCH);
   assert.equal(f.output.snapshot().text, "selected diagnostic again");
+  f.output.close();
+});
+
+test("context navigation reverses across the selected hit without moving its capture or retained horizon", async () => {
+  const f = contextFixture();
+  const anchor = f.output.snapshot().capture;
+  const readPage = async (direction, body) => {
+    const pending = direction === "earlier" ? f.output.loadEarlier() : f.output.loadLater();
+    await flushContext();
+    const request = f.reads.at(-1);
+    request.resolve(contextReply({ horizon: "20", horizonSequence: "20", ...body }));
+    assert.equal(await pending, true);
+    return new URL(request.path, "https://example.test/prefix/").searchParams;
+  };
+  const first = await readPage("earlier", {});
+  assert.equal(first.get("before_id"), "12");
+  assert.equal(first.has("after_id"), false);
+  assert.equal(first.has("horizon_id"), false, "the first verified read establishes the horizon");
+  const oldest = await readPage("earlier", { before: "10", boundarySequence: "13", next: null,
+    rows: [{ id: "7", seq: "11", content: "start " }, { id: "8", seq: "12", content: "here" }] });
+  assert.equal(oldest.get("before_id"), "10");
+  assert.equal(oldest.get("horizon_id"), "20");
+  assert.equal(f.output.snapshot().context.hasEarlier, false);
+  assert.equal(f.output.snapshot().context.hasLater, true, "the boundary just left remains reachable");
+
+  const back = await readPage("later", { after: "8", boundarySequence: "12", next: "12",
+    rows: [{ id: "10", seq: "13", content: "before " }, { id: "11", seq: "14", content: "the failure " },
+      { id: "12", seq: "15", content: "selected diagnostic" }] });
+  assert.equal(back.get("after_id"), "8");
+  assert.equal(back.has("before_id"), false);
+  assert.equal(f.output.snapshot().text, "before the failure selected diagnostic");
+  assert.equal(f.output.snapshot().context.hasEarlier, true);
+  assert.equal(f.output.snapshot().context.hasGaps, false, "global ID gaps are not capture sequence gaps");
+
+  const following = await readPage("later", { after: "12", boundarySequence: "15", next: "14",
+    rows: [{ id: "13", seq: "16", content: "after " }, { id: "14", seq: "17", content: "the failure" }] });
+  assert.equal(following.get("after_id"), "12");
+  assert.equal(f.output.snapshot().text, "after the failure", "each bounded page replaces the old one");
+  await readPage("later", { after: "14", boundarySequence: "17", next: null,
+    rows: [{ id: "18", seq: "18", content: "recovery " }, { id: "19", seq: "19", content: "complete " },
+      { id: "20", seq: "20", content: "at this boundary" }] });
+  assert.equal(f.output.snapshot().context.hasLater, false);
+  assert.equal(await f.output.loadLater(), false, "new writes cannot extend this finite view");
+  assert.equal(f.output.followCapture(), false);
+
+  const reverse = await readPage("earlier", { before: "18", boundarySequence: "18", next: "12",
+    rows: [{ id: "12", seq: "15", content: "selected diagnostic" }, { id: "13", seq: "16", content: "after " },
+      { id: "14", seq: "17", content: "the failure" }] });
+  assert.equal(reverse.get("before_id"), "18", "earlier navigation can begin after the original hit");
+  for (const request of f.reads.slice(1)) {
+    const params = new URL(request.path, "https://example.test/prefix/").searchParams;
+    assert.equal(params.get("horizon_id"), "20");
+    assert.equal(params.get("anchor_id"), "12");
+    assert.equal(params.get("cursor"), f.hit.captureCursor);
+  }
+  assert.equal(f.output.snapshot().capture, anchor);
+  assert.equal(f.output.snapshot().resumeCursor, deltaCursor("12"));
+  assert.equal(f.output.snapshot().sequence, "15");
+  assert.equal(f.sources.length, 1, "navigation opens no live stream");
+  f.output.close();
+});
+
+test("later context starts at the exact hit and reaches a finite horizon before a fresh explicit read", async () => {
+  const f = contextFixture();
+  const pending = f.output.loadLater(); await flushContext();
+  const initial = new URL(f.reads[0].path, "https://example.test/prefix/").searchParams;
+  assert.equal(initial.get("after_id"), "12");
+  assert.equal(initial.has("before_id"), false);
+  assert.equal(initial.has("horizon_id"), false);
+  assert.equal(f.output.snapshot().text, "selected diagnostic");
+  f.reads[0].resolve(contextReply({ after: "12", horizon: "14", horizonSequence: "17", next: null,
+    rows: [{ id: "13", seq: "16", content: "operation " }, { id: "14", seq: "17", content: "finished" }] }));
+  assert.equal(await pending, true);
+  assert.equal(f.output.snapshot().text, "operation finished");
+  assert.equal(f.output.snapshot().context.hasLater, false);
+  assert.equal(f.output.snapshot().context.hasEarlier, true);
+  assert.equal(f.output.followCapture(), false);
+  assert.equal(await f.output.loadLater(), false);
+  assert.equal(f.reads.length, 1);
+
+  assert.equal(f.output.returnToCapture(), true);
+  assert.equal(f.output.snapshot().context, null);
+  capturedDelta(f.latest(), f.hit, "selected diagnostic", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
+  const fresh = f.output.loadLater(); await flushContext();
+  assert.equal(new URL(f.reads[1].path, "https://example.test/prefix/").searchParams.has("horizon_id"), false);
+  f.reads[1].resolve(contextReply({ after: "12", horizon: "15", horizonSequence: "18", next: null,
+    rows: [{ id: "13", seq: "16", content: "operation " }, { id: "14", seq: "17", content: "finished " },
+      { id: "15", seq: "18", content: "and new output arrived" }] }));
+  assert.equal(await fresh, true);
+  assert.equal(f.output.snapshot().text, "operation finished and new output arrived");
+  assert.equal(f.output.snapshot().context.horizonId, "15");
+  f.output.close();
+});
+
+test("empty later context preserves the hit and permits earlier navigation within the same horizon", async () => {
+  const f = contextFixture();
+  const pending = f.output.loadLater(); await flushContext();
+  f.reads[0].resolve(contextReply({ after: "12", rows: [], next: null }));
+  assert.equal(await pending, true);
+  assert.equal(f.output.snapshot().text, "selected diagnostic");
+  assert.equal(f.output.snapshot().context.pageLoaded, false);
+  assert.equal(f.output.snapshot().context.hasLater, false);
+  assert.equal(f.output.snapshot().context.hasEarlier, true);
+  assert.equal(f.output.followCapture(), false, "leaving the finite view requires returning to its anchor");
+  const earlier = f.output.loadEarlier(); await flushContext();
+  const params = new URL(f.reads[1].path, "https://example.test/prefix/").searchParams;
+  assert.equal(params.get("horizon_id"), "12");
+  assert.equal(params.get("before_id"), "12");
+  f.reads[1].resolve(contextReply());
+  assert.equal(await earlier, true);
+  assert.equal(f.output.snapshot().text, "before the failure");
   f.output.close();
 });
 
@@ -1556,7 +1677,7 @@ test("context identities stay exact beyond JavaScript's integer range", async ()
   f.reads[0].resolve(contextReply({ hit, sequence: "9007199254740995",
     rows: [{ id: older, seq: "9007199254740994", content: "exact older capture" }], next: older }));
   assert.equal(await pending, true);
-  assert.equal(f.output.snapshot().context.beforeId, older);
+  assert.equal(f.output.snapshot().context.firstId, older);
   assert.equal(f.output.snapshot().context.hasGaps, false);
   f.output.close();
 });
@@ -1568,6 +1689,12 @@ test("invalid or retargeted context pages never replace the admitted capture", a
     (d) => { d.anchor.captured_at = "1001"; }, (d) => { d.anchor.content_len = "91"; },
     (d) => { d.anchor.capture_cursor = deltaCursor("11", "7", OTHER_OUTPUT_EPOCH); },
     (d) => { d.before_id = "11"; }, (d) => { d.before_id = 12; },
+    (d) => { d.after_id = "12"; }, (d) => { d.direction = "later"; },
+    (d) => { d.direction = undefined; }, (d) => { d.boundary_seq = "14"; },
+    (d) => { d.boundary_seq = 15; }, (d) => { d.horizon_id = "11"; },
+    (d) => { d.horizon_id = "13"; },
+    (d) => { d.horizon_id = 12; }, (d) => { d.horizon_seq = "14"; },
+    (d) => { d.horizon_seq = "16"; }, (d) => { d.next_after_id = "11"; },
     (d) => { d.segments[1].segment_id = "12"; }, (d) => { d.segments[1].segment_id = "10"; },
     (d) => { d.segments.reverse(); }, (d) => { d.segments[1].seq = "12"; },
     (d) => { d.segments[1].seq = "15"; },
@@ -1599,30 +1726,129 @@ test("invalid or retargeted context pages never replace the admitted capture", a
   }
 });
 
-test("context cancellation, timeout, suspension and replacement retire reads without stale text", async () => {
-  for (const action of ["cancel", "timeout", "suspend", "close", "replace", "anchor"]) {
+test("later pages reject changed horizons, boundary sequences, foreign rows and false end markers", async () => {
+  const mutations = [
+    (d) => { d.direction = "earlier"; }, (d) => { d.direction = undefined; },
+    (d) => { d.after_id = "10"; }, (d) => { d.after_id = 11; },
+    (d) => { d.before_id = "11"; }, (d) => { d.boundary_seq = "15"; },
+    (d) => { d.boundary_seq = 14; }, (d) => { d.horizon_id = "21"; },
+    (d) => { d.horizon_seq = "21"; }, (d) => { d.horizon_id = "19"; d.horizon_seq = "19"; },
+    (d) => { d.horizon_seq = 20; }, (d) => { d.segments[0].segment_id = "11"; },
+    (d) => { d.segments[0].seq = "14"; }, (d) => { d.segments[0].pane_uuid = "f".repeat(32); },
+    (d) => { d.segments[0].captured_at = "1001"; }, (d) => { d.segments[0].content_len = "91"; },
+    (d) => { d.segments[0].seq = "16"; }, (d) => { d.segments[1].segment_id = "21"; },
+    (d) => { d.segments[1].seq = "21"; }, (d) => { d.segments[1].seq = "20"; },
+    (d) => { d.segments.reverse(); },
+    (d) => { d.next_before_id = "12"; }, (d) => { d.next_after_id = "12"; },
+    (d) => { d.next_after_id = null; }, (d) => { d.next_after_id = "13\n"; },
+    (d) => { d.segments = []; d.next_after_id = null; },
+  ];
+  for (const mutate of mutations) {
     const f = contextFixture();
-    const pending = f.output.loadEarlier(); await flushContext();
-    const deadline = [...f.timers.values()][0].fn;
-    if (action === "cancel") f.output.cancelEarlier();
-    if (action === "timeout") deadline();
-    if (action === "suspend") f.output.suspend();
-    if (action === "close") f.output.close();
-    if (action === "replace") f.output.select("8");
-    if (action === "anchor") f.output.returnToCapture();
-    assert.equal(f.reads[0].signal.aborted, true);
-    f.reads[0].resolve(contextReply());
+    const initial = f.output.loadEarlier(); await flushContext();
+    f.reads[0].resolve(contextReply({ horizon: "20", horizonSequence: "20" }));
+    assert.equal(await initial, true);
+    const pending = f.output.loadLater(); await flushContext();
+    const value = JSON.parse(contextReply({ after: "11", boundarySequence: "14", horizon: "20", horizonSequence: "20", next: "13",
+      rows: [{ id: "12", seq: "15", content: "selected diagnostic" }, { id: "13", seq: "16", content: "later" }] }));
+    mutate(value.data);
+    f.reads[1].resolve(JSON.stringify(value));
     assert.equal(await pending, false);
-    assert.notEqual(f.output.snapshot().text, "before the failure");
-    if (["cancel", "timeout", "suspend"].includes(action)) assert.equal(f.output.snapshot().text, "selected diagnostic");
-    if (action === "timeout") assert.match(f.output.snapshot().context.error, /timed out/);
-    if (action === "suspend") {
-      f.output.restore();
-      assert.equal(f.reads.length, 1, "restoring a page never resubmits a context read");
-    }
-    f.output.close();
+    const state = f.output.snapshot();
+    assert.equal(state.text, "before the failure", "an invalid forward page must not destroy the visible earlier page");
+    assert.equal(state.context.status, "error");
+    assert.equal(state.context.firstId, "10");
+    assert.equal(state.context.lastId, "11");
+    assert.equal(state.context.horizonId, "20");
+    assert.equal(state.context.horizonSequence, "20");
+    assert.equal(state.resumeCursor, deltaCursor("12"));
     assert.equal(f.timers.size, 0);
+    f.output.close();
   }
+});
+
+test("later navigation preserves exact i64 segment IDs and u64 sequences beyond Number precision", async () => {
+  const hit = captureHit({ paneId: "18446744073709551615", segmentId: "9223372036854775805",
+    capturedAt: "9007199254740993", contentLength: "9007199254740995" });
+  const f = contextFixture({ hit, sequence: "9007199254740993" });
+  const pending = f.output.loadLater(); await flushContext();
+  assert.equal(new URL(f.reads[0].path, "https://example.test").searchParams.get("after_id"), hit.segmentId);
+  f.reads[0].resolve(contextReply({ hit, sequence: "9007199254740993", after: hit.segmentId,
+    horizon: "9223372036854775807", horizonSequence: "9007199254740995", next: "9223372036854775806",
+    rows: [{ id: "9223372036854775806", seq: "9007199254740994", content: "exact later capture" }] }));
+  assert.equal(await pending, true);
+  assert.equal(f.output.snapshot().context.lastId, "9223372036854775806");
+  assert.equal(f.output.snapshot().context.horizonId, "9223372036854775807");
+  assert.equal(f.output.snapshot().context.horizonSequence, "9007199254740995");
+  assert.equal(f.output.snapshot().context.hasGaps, false);
+  const last = f.output.loadLater(); await flushContext();
+  const params = new URL(f.reads[1].path, "https://example.test").searchParams;
+  assert.equal(params.get("after_id"), "9223372036854775806");
+  assert.equal(params.get("horizon_id"), "9223372036854775807");
+  f.reads[1].resolve(contextReply({ hit, sequence: "9007199254740993", after: "9223372036854775806",
+    boundarySequence: "9007199254740994", horizon: "9223372036854775807", horizonSequence: "9007199254740995", next: null,
+    rows: [{ id: "9223372036854775807", seq: "9007199254740995", content: "the exact boundary" }] }));
+  assert.equal(await last, true);
+  assert.equal(f.output.snapshot().text, "the exact boundary");
+  assert.equal(f.output.snapshot().context.hasLater, false);
+  f.output.close();
+});
+
+test("context cancellation, timeout, suspension and replacement retire reads without stale text", async () => {
+  for (const direction of ["earlier", "later"]) {
+    for (const action of ["cancel", "timeout", "suspend", "close", "replace", "anchor"]) {
+      const f = contextFixture();
+      const pending = direction === "earlier" ? f.output.loadEarlier() : f.output.loadLater();
+      await flushContext();
+      const deadline = [...f.timers.values()][0].fn;
+      if (action === "cancel") f.output.cancelContext();
+      if (action === "timeout") deadline();
+      if (action === "suspend") f.output.suspend();
+      if (action === "close") f.output.close();
+      if (action === "replace") f.output.select("8");
+      if (action === "anchor") f.output.returnToCapture();
+      assert.equal(f.reads[0].signal.aborted, true);
+      f.reads[0].resolve(direction === "earlier" ? contextReply() : contextReply({ after: "12",
+        horizon: "13", horizonSequence: "16", next: null,
+        rows: [{ id: "13", seq: "16", content: "later output" }] }));
+      assert.equal(await pending, false);
+      assert.notEqual(f.output.snapshot().text, direction === "earlier" ? "before the failure" : "later output");
+      if (["cancel", "timeout", "suspend"].includes(action)) assert.equal(f.output.snapshot().text, "selected diagnostic");
+      if (action === "timeout") assert.match(f.output.snapshot().context.error, /timed out/);
+      if (action === "suspend") {
+        f.output.restore();
+        assert.equal(f.reads.length, 1, "restoring a page never resubmits a context read");
+      }
+      f.output.close();
+      assert.equal(f.timers.size, 0);
+    }
+  }
+});
+
+test("cancelling a later page cannot overwrite a new earlier read of the same capture", async () => {
+  const f = contextFixture();
+  const first = f.output.loadEarlier(); await flushContext();
+  f.reads[0].resolve(contextReply({ horizon: "20", horizonSequence: "20" }));
+  assert.equal(await first, true);
+  const stale = f.output.loadLater(); await flushContext();
+  f.output.cancelContext();
+  const earlier = f.output.loadEarlier(); await flushContext();
+  assert.equal(f.reads.length, 3);
+  assert.equal(f.reads[1].signal.aborted, true);
+  f.reads[1].resolve(contextReply({ after: "11", boundarySequence: "14", horizon: "20", horizonSequence: "20", next: "13",
+    rows: [{ id: "12", seq: "15", content: "selected diagnostic" }, { id: "13", seq: "16", content: "stale later page" }] }));
+  assert.equal(await stale, false);
+  assert.equal(f.output.snapshot().text, "before the failure");
+  const params = new URL(f.reads[2].path, "https://example.test").searchParams;
+  assert.equal(params.get("before_id"), "10");
+  assert.equal(params.get("horizon_id"), "20");
+  f.reads[2].resolve(contextReply({ before: "10", boundarySequence: "13", horizon: "20", horizonSequence: "20", next: null,
+    rows: [{ id: "9", seq: "12", content: "the earlier page" }] }));
+  assert.equal(await earlier, true);
+  assert.equal(f.output.snapshot().text, "the earlier page");
+  assert.equal(f.output.snapshot().context.horizonId, "20");
+  assert.equal(f.timers.size, 0);
+  f.output.close();
 });
 
 test("context gaps, truncation and empty pages stay explicit and preserve bounded text", async () => {
@@ -1638,25 +1864,47 @@ test("context gaps, truncation and empty pages stay explicit and preserve bounde
   assert.equal(state.context.retainedPrefixMissing, true);
   assert.equal(state.context.continuationBlocked, true);
   assert.equal(await f.output.loadEarlier(), false, "do not skip rows whose text the client discarded");
+  assert.equal(await f.output.loadLater(), false, "direction changes cannot skip discarded text either");
   f.output.close();
   const empty = contextFixture();
   const noRows = empty.output.loadEarlier(); await flushContext();
   empty.reads[0].resolve(contextReply({ rows: [], next: null, prefixMissing: true }));
   assert.equal(await noRows, true);
   assert.equal(empty.output.snapshot().text, "selected diagnostic");
-  assert.equal(empty.output.snapshot().context.hasMore, false);
+  assert.equal(empty.output.snapshot().context.hasEarlier, false);
   empty.output.close();
+});
+
+test("a later page reports capture gaps and blocks both directions when the view drops text", async () => {
+  const f = contextFixture({ maxChars: 3 });
+  const pending = f.output.loadLater(); await flushContext();
+  f.reads[0].resolve(contextReply({ after: "12", horizon: "15", horizonSequence: "20", next: "14",
+    rows: [{ id: "14", seq: "19", content: "prefix😀ab", truncated: true }] }));
+  assert.equal(await pending, true);
+  const state = f.output.snapshot();
+  assert.equal(state.text, "ab", "a clipped forward page also preserves Unicode boundaries");
+  assert.equal(state.context.hasGaps, true, "the exclusive after boundary exposes missing capture sequences");
+  assert.equal(state.context.truncated, true);
+  assert.equal(state.context.continuationBlocked, true);
+  assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(await f.output.loadLater(), false);
+  assert.equal(f.reads.length, 1);
+  f.output.close();
 });
 
 test("context requires a completed, identified historical capture and a bounded reader", async () => {
   const f = fixture({ readBody() { throw new Error("must not read"); } });
   assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(await f.output.loadLater(), false);
   f.output.select("7");
   assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(await f.output.loadLater(), false);
   f.output.selectCapture(captureHit());
   assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(await f.output.loadLater(), false);
   capturedDelta(f.latest(), captureHit(), "unidentified");
   assert.equal(await f.output.loadEarlier(), false);
+  assert.equal(await f.output.loadLater(), false);
   f.output.close();
   assert.throws(() => fixture({ readBody: {} }), /invalid context reader/);
 });
@@ -1673,7 +1921,7 @@ test("inspector context controls load literal earlier text and return to the exa
     next: null, hasGaps: true, prefixMissing: true }));
   await flushContext();
   assert.equal(f.nodes["pane-output-text"].value, "<b>earlier context</b>");
-  assert.match(f.nodes["pane-output-title"].textContent, /earlier captured output/);
+  assert.match(f.nodes["pane-output-title"].textContent, /captured context/);
   assert.match(f.nodes["pane-output-warnings"].textContent, /capture gaps/);
   assert.match(f.nodes["pane-output-warnings"].textContent, /incomplete/);
   assert.match(f.nodes["pane-output-warnings"].textContent, /original beginning of this capture is not verified/);
@@ -1686,6 +1934,37 @@ test("inspector context controls load literal earlier text and return to the exa
   f.panel.render();
   assert.equal(f.nodes["pane-output-history"].disabled, false);
   assert.equal(f.nodes["pane-output-text"].value, "original hit");
+  f.panel.close();
+});
+
+test("inspector later controls show bounded following text without opening a stream or changing the selected hit", async () => {
+  const f = contextFixture({ panel: true });
+  const later = f.nodes["pane-output-later"];
+  assert.equal(later.hidden, false);
+  assert.equal(later.disabled, false);
+  later.emit("click"); await flushContext();
+  assert.equal(later.disabled, true);
+  assert.equal(f.nodes["pane-output-earlier"].disabled, true);
+  assert.equal(f.nodes["pane-output-context-cancel"].hidden, false);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /Loading later output/);
+  f.reads[0].resolve(contextReply({ after: "12", horizon: "14", horizonSequence: "17", next: null,
+    rows: [{ id: "13", seq: "16", content: "<b>following output</b>" }, { id: "14", seq: "17", content: " end" }] }));
+  await flushContext();
+  assert.equal(f.nodes["pane-output-text"].value, "<b>following output</b> end");
+  assert.match(f.nodes["pane-output-status"].textContent, /Captured segments 13–14 · selected segment 12 · retained boundary 14/);
+  assert.match(f.nodes["pane-output-warnings"].textContent, /retained boundary/);
+  assert.equal(later.disabled, true);
+  assert.equal(f.nodes["pane-output-earlier"].disabled, false);
+  assert.equal(f.nodes["pane-output-history"].disabled, true);
+  assert.equal(f.nodes["pane-output-pin"].disabled, true);
+  assert.equal(f.nodes["pane-output-anchor"].hidden, false);
+  assert.equal(f.sources.length, 1);
+  f.nodes["pane-output-anchor"].emit("click");
+  assert.equal(f.latest().url.searchParams.get("cursor"), f.hit.captureCursor);
+  capturedDelta(f.latest(), f.hit, "the selected diagnostic", { paneUuid: OUTPUT_EPOCH, sequence: "15" });
+  f.panel.render();
+  assert.equal(later.disabled, false);
+  assert.equal(f.nodes["pane-output-history"].disabled, false);
   f.panel.close();
 });
 

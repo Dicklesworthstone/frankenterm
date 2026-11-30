@@ -1014,7 +1014,7 @@ function pinnedTile(f, index = 0) {
   return { panel, state, warnings, transcript,
     focus: controls.children[1], remove: controls.children[2],
     pause: actions.children[0], recent: actions.children[1], history: actions.children[2], follow: actions.children[3].children[0],
-    earlier: actions.children[4], contextCancel: actions.children[5], anchor: actions.children[6] };
+    earlier: actions.children[4], later: actions.children[5], contextCancel: actions.children[6], anchor: actions.children[7] };
 }
 
 function readyPinned(source, after = "0") {
@@ -1287,15 +1287,36 @@ test("pinned historical context uses the existing bounded reader and retires wit
   const body = { ok: true, data: {
     anchor: { segment_id: "3", pane_id: "7", pane_uuid: OUTPUT_EPOCH, seq: "2",
       captured_at: "1000", content_len: "6", capture_cursor: deltaCursor("2") },
-    before_id: "3", next_before_id: "2", has_gaps: false, retained_prefix_missing: false,
+    direction: "earlier", before_id: "3", after_id: null, boundary_seq: "2", horizon_id: "3", horizon_seq: "2",
+    next_before_id: "2", next_after_id: null, has_gaps: false, retained_prefix_missing: false,
     segments: [{ segment_id: "2", pane_id: "7", pane_uuid: OUTPUT_EPOCH, seq: "1", captured_at: "900",
       content_len: "18", content: "<earlier context>", truncated: false }],
   } };
   resolve(new Response(JSON.stringify(body))); await flush(); f.frame();
   assert.equal(tile.transcript.value, "<earlier context>");
   assert.equal(f.get("pane-output-text").value, "needle", "the inspector and pin retain independent pages");
-  assert.match(tile.state.textContent, /Earlier segments 2–2/);
+  assert.match(tile.state.textContent, /Captured segments 2–2/);
   assert.equal(tile.anchor.hidden, false);
+  assert.equal(tile.later.disabled, false);
+  tile.later.emit("click"); await flush();
+  const laterRequest = f.requests.at(-1);
+  assert.equal(laterRequest.url.searchParams.get("after_id"), "2");
+  assert.equal(laterRequest.url.searchParams.has("before_id"), false);
+  assert.equal(laterRequest.url.searchParams.get("horizon_id"), "3");
+  assert.equal(laterRequest.credentials, "same-origin");
+  assert.equal(laterRequest.cache, "no-store");
+  assert.equal(tile.contextCancel.hidden, false);
+  const laterBody = { ok: true, data: { ...body.data, direction: "later", before_id: null, after_id: "2",
+    boundary_seq: "1", next_before_id: null, next_after_id: null,
+    segments: [{ segment_id: "3", pane_id: "7", pane_uuid: OUTPUT_EPOCH, seq: "2", captured_at: "1000",
+      content_len: "6", content: "needle", truncated: false }],
+  } };
+  resolve(new Response(JSON.stringify(laterBody))); await flush(); f.frame();
+  assert.equal(tile.transcript.value, "needle");
+  assert.equal(tile.later.disabled, true);
+  assert.equal(tile.earlier.disabled, false);
+  assert.match(tile.state.textContent, /Captured segments 3–3 · selected segment 3 · retained boundary 3/);
+  assert.match(tile.warnings.textContent, /retained boundary/);
   const connectionCount = f.sources.length;
   tile.anchor.emit("click");
   assert.equal(f.sources.length, connectionCount + 1);
@@ -1303,8 +1324,10 @@ test("pinned historical context uses the existing bounded reader and retires wit
   assert.equal(anchorSource.url.searchParams.get("cursor"), deltaCursor("2"));
   assert.equal(anchorSource.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
   readyPinned(anchorSource, "2"); anchorSource.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
-  tile.earlier.emit("click"); await flush();
+  tile.later.emit("click"); await flush();
   const latestRead = f.requests.at(-1);
+  assert.equal(latestRead.url.searchParams.get("after_id"), "3");
+  assert.equal(latestRead.url.searchParams.has("horizon_id"), false, "returning to the selected segment starts a new context view");
   tile.remove.emit("click");
   assert.equal(latestRead.signal.aborted, true);
   resolve(new Response(JSON.stringify(body))); await flush();
