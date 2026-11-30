@@ -2,11 +2,11 @@ use crate::auth::*;
 use crate::config::ConfigMap;
 use crate::host::*;
 use crate::pty::*;
-use crate::runtime::channel::{bounded, Receiver, Sender};
+use crate::runtime::channel::{Receiver, Sender, bounded};
 use crate::sessioninner::*;
 use crate::sftp::{Sftp, SftpRequest};
 use anyhow::Context;
-use filedescriptor::{socketpair, FileDescriptor};
+use filedescriptor::{FileDescriptor, socketpair};
 use portable_pty::PtySize;
 use std::collections::HashMap;
 use std::io::Write;
@@ -145,6 +145,40 @@ impl Session {
         command_line: Option<&str>,
         env: Option<HashMap<String, String>>,
     ) -> anyhow::Result<(SshPty, SshChildProcess)> {
+        self.request_pty_impl(term, size, command_line, env, None)
+            .await
+    }
+
+    /// Request a PTY whose remote program can be cancelled during authentication
+    /// or channel setup. Use a fresh token for each request. If dispatch has
+    /// already won the cancellation gate, keep awaiting this call and kill the
+    /// returned child; cancellation cannot undo an exec already sent remotely.
+    pub async fn request_pty_with_cancellation(
+        &self,
+        term: &str,
+        size: PtySize,
+        command_line: Option<&str>,
+        env: Option<HashMap<String, String>>,
+        cancellation: SshPtyCancellation,
+    ) -> anyhow::Result<(SshPty, SshChildProcess)> {
+        self.request_pty_impl(term, size, command_line, env, Some(cancellation))
+            .await
+    }
+
+    async fn request_pty_impl(
+        &self,
+        term: &str,
+        size: PtySize,
+        command_line: Option<&str>,
+        env: Option<HashMap<String, String>>,
+        cancellation: Option<SshPtyCancellation>,
+    ) -> anyhow::Result<(SshPty, SshChildProcess)> {
+        if cancellation
+            .as_ref()
+            .is_some_and(SshPtyCancellation::is_cancelled)
+        {
+            anyhow::bail!("SSH PTY spawn was cancelled before it was queued");
+        }
         let (reply, rx) = bounded(1);
         self.tx
             .send(SessionRequest::NewPty(
@@ -153,6 +187,7 @@ impl Session {
                     size,
                     command_line: command_line.map(|s| s.to_string()),
                     env,
+                    cancellation,
                 },
                 reply,
             ))
@@ -231,6 +266,66 @@ mod tests {
             .read_exact(&mut wake)
             .expect("failed to read wake byte");
         assert_eq!(wake, [b'x']);
+    }
+
+    #[test]
+    fn cancelled_pty_is_rejected_before_queueing() {
+        let (sender, requests, _reader) = test_session_sender();
+        let session = Session { tx: sender };
+        let cancellation = SshPtyCancellation::default();
+        assert!(cancellation.cancel());
+
+        let error = crate::runtime::block_on(session.request_pty_with_cancellation(
+            "xterm",
+            PtySize::default(),
+            Some("must-not-run"),
+            None,
+            cancellation,
+        ))
+        .unwrap_err();
+
+        assert!(error.to_string().contains("cancelled"));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(crate::runtime::channel::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn queued_pty_retains_the_callers_cancellation_token() {
+        let (sender, requests, _reader) = test_session_sender();
+        let session = Session { tx: sender };
+        let cancellation = SshPtyCancellation::default();
+        let closing_pane = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            let request = crate::runtime::block_on(requests.recv()).unwrap();
+            match request {
+                SessionRequest::NewPty(pty, reply) => {
+                    assert_eq!(pty.command_line.as_deref(), Some("queued-command"));
+                    let queued = pty.cancellation.expect("spawn must retain cancellation");
+                    assert!(!queued.is_cancelled());
+                    assert!(closing_pane.cancel());
+                    assert!(queued.is_cancelled());
+                    reply
+                        .try_send(Err(anyhow::anyhow!("cancelled queued request")))
+                        .unwrap();
+                }
+                other => panic!("unexpected SSH request: {other:?}"),
+            }
+        });
+
+        let error = crate::runtime::block_on(session.request_pty_with_cancellation(
+            "xterm",
+            PtySize::default(),
+            Some("queued-command"),
+            None,
+            cancellation.clone(),
+        ))
+        .unwrap_err();
+
+        worker.join().unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(error.to_string().contains("cancelled queued request"));
     }
 
     #[test]

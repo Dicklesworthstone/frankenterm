@@ -1,19 +1,20 @@
+use crate::Mux;
 use crate::client::ClientId;
 use crate::connui::ConnectionUI;
-use crate::domain::{alloc_domain_id, Domain, DomainId, DomainState, WriterWrapper};
+use crate::domain::{Domain, DomainId, DomainState, WriterWrapper, alloc_domain_id};
 use crate::localpane::LocalPane;
-use crate::pane::{alloc_pane_id, Pane, PaneId};
-use crate::Mux;
-use anyhow::{anyhow, bail, Context};
+use crate::pane::{Pane, PaneId, alloc_pane_id};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use config::{configuration, Shell, SshBackend, SshDomain};
-use filedescriptor::{poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLIN};
+use config::{Shell, SshBackend, SshDomain, configuration};
+use filedescriptor::{AsRawSocketDescriptor, FileDescriptor, POLLIN, poll, pollfd, socketpair};
 use frankenterm_ssh::{
+    ConfigMap, HostVerificationFailed, Session, SessionEvent, SshChildProcess, SshPty,
+    SshPtyCancellation,
     runtime::{
         self as ssh_runtime,
-        channel::{bounded, Receiver as AsyncReceiver, TryRecvError as AsyncTryRecvError},
+        channel::{Receiver as AsyncReceiver, TryRecvError as AsyncTryRecvError, bounded},
     },
-    ConfigMap, HostVerificationFailed, Session, SessionEvent, SshChildProcess, SshPty,
 };
 use frankenterm_term::TerminalSize;
 use portable_pty::cmdbuilder::CommandBuilder;
@@ -21,10 +22,10 @@ use portable_pty::{ChildKiller, ExitStatus, MasterPty, PtySize};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Read, Write};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use termwiz::cell::{unicode_column_width, AttributeChange, Intensity};
+use termwiz::cell::{AttributeChange, Intensity, unicode_column_width};
 use termwiz::input::{InputEvent, InputParser};
 use termwiz::lineedit::*;
 use termwiz::render::terminfo::TerminfoRenderer;
@@ -416,6 +417,8 @@ impl RemoteSshDomain {
         let writer = Box::new(pty_writer);
 
         let (child_tx, child_rx) = channel();
+        let cancellation = SshPtyCancellation::default();
+        let killer = WrappedSshChildKiller::new(cancellation.clone(), events.clone());
 
         let child = Box::new(WrappedSshChild {
             status: None,
@@ -423,12 +426,7 @@ impl RemoteSshDomain {
             rx: child_rx,
             exited: None,
             mux_owner: Arc::downgrade(mux),
-            killer: WrappedSshChildKiller {
-                inner: Arc::new(Mutex::new(KillerInner {
-                    killer: None,
-                    pending_kill: false,
-                })),
-            },
+            killer: killer.clone(),
         });
 
         let (pty_tx, pty_rx) = channel();
@@ -464,6 +462,8 @@ impl RemoteSshDomain {
                         size,
                         command_line,
                         env,
+                        cancellation,
+                        killer,
                     ) {
                         let _ = write!(stdout_write, "{:#}", err);
                         log::error!("Failed to connect ssh: {:#}", err);
@@ -484,6 +484,75 @@ struct StartNewSessionResult {
     writer: BoxedWriter,
 }
 
+fn poll_ssh_authentication_input(
+    stdin: &mut FileDescriptor,
+    size: &Arc<Mutex<TerminalSize>>,
+    parser: &mut InputParser,
+    input_queue: &mut VecDeque<InputEvent>,
+    cancellation: &SshPtyCancellation,
+    wait: Option<Duration>,
+) -> termwiz::Result<Option<InputEvent>> {
+    if cancellation.is_cancelled() {
+        termwiz::bail!("Authentication was cancelled");
+    }
+    if let Some(event) = input_queue.pop_front() {
+        return Ok(Some(event));
+    }
+
+    let deadline = wait.and_then(|d| {
+        Instant::now().checked_add(d).or_else(|| {
+            log::warn!(
+                "SSH terminal input poll timeout is too large for Instant; waiting without a deadline"
+            );
+            None
+        })
+    });
+    let starting_size = *lock_or_recover(size);
+
+    stdin.set_non_blocking(true)?;
+
+    loop {
+        if cancellation.is_cancelled() {
+            termwiz::bail!("Authentication was cancelled");
+        }
+        if let Some(deadline) = deadline.as_ref() {
+            if Instant::now() >= *deadline {
+                return Ok(None);
+            }
+        }
+        let mut pfd = [pollfd {
+            fd: stdin.as_socket_descriptor(),
+            events: POLLIN,
+            revents: 0,
+        }];
+
+        // A large user-configured poll interval must not delay closing an
+        // authentication prompt. The SSH worker may be waiting on its answer.
+        if let Ok(1) = poll(
+            &mut pfd,
+            Some(Duration::from_millis(
+                configuration().ssh_terminal_poll_timeout_ms.min(100),
+            )),
+        ) {
+            let mut buf = [0u8; 64];
+            let n = stdin.read(&mut buf)?;
+            if n == 0 {
+                termwiz::bail!("Authentication input was closed");
+            }
+            parser.parse(&buf[0..n], |evt| input_queue.push_back(evt), n == buf.len());
+            return Ok(input_queue.pop_front());
+        } else {
+            let size = *lock_or_recover(size);
+            if starting_size != size {
+                return Ok(Some(InputEvent::Resized {
+                    cols: size.cols as usize,
+                    rows: size.rows as usize,
+                }));
+            }
+        }
+    }
+}
+
 /// Carry out the authentication process and create the initial pty.
 fn connect_ssh_session(
     session: Session,
@@ -497,6 +566,8 @@ fn connect_ssh_session(
     size: Arc<Mutex<TerminalSize>>,
     command_line: Option<String>,
     env: HashMap<String, String>,
+    cancellation: SshPtyCancellation,
+    killer: WrappedSshChildKiller,
 ) -> anyhow::Result<()> {
     struct StdoutShim<'a> {
         size: Arc<Mutex<TerminalSize>>,
@@ -527,11 +598,12 @@ fn connect_ssh_session(
         renderer: TerminfoRenderer,
         parser: InputParser,
         input_queue: VecDeque<InputEvent>,
+        cancellation: SshPtyCancellation,
     }
 
     impl<'a> termwiz::terminal::Terminal for TerminalShim<'a> {
         fn set_raw_mode(&mut self) -> termwiz::Result<()> {
-            use termwiz::escape::csi::{DecPrivateMode, DecPrivateModeCode, Mode, CSI};
+            use termwiz::escape::csi::{CSI, DecPrivateMode, DecPrivateModeCode, Mode};
 
             macro_rules! decset {
                 ($variant:ident) => {
@@ -588,56 +660,14 @@ fn connect_ssh_session(
         }
 
         fn poll_input(&mut self, wait: Option<Duration>) -> termwiz::Result<Option<InputEvent>> {
-            if let Some(event) = self.input_queue.pop_front() {
-                return Ok(Some(event));
-            }
-
-            let deadline = wait.and_then(|d| {
-                Instant::now().checked_add(d).or_else(|| {
-                    log::warn!(
-                        "SSH terminal input poll timeout is too large for Instant; waiting without a deadline"
-                    );
-                    None
-                })
-            });
-            let starting_size = *lock_or_recover(&self.size);
-
-            self.stdin.set_non_blocking(true)?;
-
-            loop {
-                if let Some(deadline) = deadline.as_ref() {
-                    if Instant::now() >= *deadline {
-                        return Ok(None);
-                    }
-                }
-                let mut pfd = [pollfd {
-                    fd: self.stdin.as_socket_descriptor(),
-                    events: POLLIN,
-                    revents: 0,
-                }];
-
-                if let Ok(1) = poll(
-                    &mut pfd,
-                    Some(Duration::from_millis(
-                        configuration().ssh_terminal_poll_timeout_ms,
-                    )),
-                ) {
-                    let mut buf = [0u8; 64];
-                    let n = self.stdin.read(&mut buf)?;
-                    let input_queue = &mut self.input_queue;
-                    self.parser
-                        .parse(&buf[0..n], |evt| input_queue.push_back(evt), n == buf.len());
-                    return Ok(self.input_queue.pop_front());
-                } else {
-                    let size = *lock_or_recover(&self.size);
-                    if starting_size != size {
-                        return Ok(Some(InputEvent::Resized {
-                            cols: size.cols as usize,
-                            rows: size.rows as usize,
-                        }));
-                    }
-                }
-            }
+            poll_ssh_authentication_input(
+                self.stdin,
+                &self.size,
+                &mut self.parser,
+                &mut self.input_queue,
+                &self.cancellation,
+                wait,
+            )
         }
 
         fn waker(&self) -> TerminalWaker {
@@ -656,6 +686,7 @@ fn connect_ssh_session(
         stdin: &mut stdin_read,
         parser: InputParser::new(),
         input_queue: VecDeque::new(),
+        cancellation: cancellation.clone(),
     };
 
     impl<'a> TerminalShim<'a> {
@@ -668,6 +699,9 @@ fn connect_ssh_session(
 
     // Process authentication related events
     while let Ok(event) = ssh_runtime::block_on(events.recv()) {
+        if cancellation.is_cancelled() {
+            anyhow::bail!("Authentication was cancelled");
+        }
         match event {
             SessionEvent::Banner(banner) => {
                 if let Some(banner) = banner {
@@ -726,11 +760,12 @@ fn connect_ssh_session(
             SessionEvent::Authenticated => {
                 // Our session has been authenticated: we can now
                 // set up the real pty for the pane
-                match ssh_runtime::block_on(session.request_pty(
+                match ssh_runtime::block_on(session.request_pty_with_cancellation(
                     &config::configuration().term,
                     crate::terminal_size_to_pty_size(*lock_or_recover(&size))?,
                     command_line.as_ref().map(|s| s.as_str()),
                     Some(env),
+                    cancellation.clone(),
                 )) {
                     Err(err) => {
                         shim.output_line(&format!("Failed to spawn command: {:#}", err))?;
@@ -738,6 +773,14 @@ fn connect_ssh_session(
                     }
                     Ok((pty, child)) => {
                         drop(shim);
+
+                        // Publish kill authority before handing anything to the
+                        // pane. It may already have closed, or may close while
+                        // the PTY resources are being transferred.
+                        let mut handoff = PendingSshChildHandoff::new(killer.clone());
+                        if killer.install_killer(child.clone_killer())? {
+                            anyhow::bail!("SSH pane was cancelled during remote spawn");
+                        }
 
                         // Obtain the real stdin/stdout for the pty
                         let reader = pty.try_clone_reader()?;
@@ -755,6 +798,7 @@ fn connect_ssh_session(
                         // the wrappers
                         pty_tx.send(pty)?;
                         child_tx.send(child)?;
+                        handoff.complete = true;
 
                         // Now when we return, our stdin_read and
                         // stdout_write will close and that will cause
@@ -771,6 +815,9 @@ fn connect_ssh_session(
         }
     }
 
+    if cancellation.is_cancelled() {
+        anyhow::bail!("Authentication was cancelled");
+    }
     Ok(())
 }
 
@@ -906,15 +953,88 @@ impl Domain for RemoteSshDomain {
 #[derive(Debug)]
 struct KillerInner {
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    bootstrap: Option<SshBootstrapCancellation>,
+    kill_delivered: bool,
     /// If we haven't populated `killer` by the time someone has called
     /// `kill`, then we use this to remember to kill as soon as we recv
     /// the child process.
     pending_kill: bool,
 }
 
+impl KillerInner {
+    fn deliver_pending_kill(&mut self) -> std::io::Result<()> {
+        if self.pending_kill && !self.kill_delivered {
+            if let Some(killer) = self.killer.as_mut() {
+                killer.kill()?;
+                self.kill_delivered = true;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WrappedSshChildKiller {
     inner: Arc<Mutex<KillerInner>>,
+}
+
+#[derive(Debug)]
+struct SshBootstrapCancellation {
+    cancellation: SshPtyCancellation,
+    events: AsyncReceiver<SessionEvent>,
+}
+
+impl WrappedSshChildKiller {
+    fn new(cancellation: SshPtyCancellation, events: AsyncReceiver<SessionEvent>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(KillerInner {
+                killer: None,
+                bootstrap: Some(SshBootstrapCancellation {
+                    cancellation,
+                    events,
+                }),
+                kill_delivered: false,
+                pending_kill: false,
+            })),
+        }
+    }
+
+    /// Installs authority before the child is delivered to the pane. A kill
+    /// that arrived during authentication must not depend on later pane polling.
+    fn install_killer(&self, killer: Box<dyn ChildKiller + Send + Sync>) -> std::io::Result<bool> {
+        let mut inner = lock_or_recover(&self.inner);
+        inner.bootstrap.take();
+        inner.killer.replace(killer);
+        inner.deliver_pending_kill()?;
+        Ok(inner.pending_kill)
+    }
+}
+
+/// A failed handoff must not leave a remotely spawned child running just because
+/// its receiving pane has disappeared. Successful delivery transfers this duty
+/// to WrappedSshChild and its cloned killers.
+struct PendingSshChildHandoff {
+    killer: WrappedSshChildKiller,
+    complete: bool,
+}
+
+impl PendingSshChildHandoff {
+    fn new(killer: WrappedSshChildKiller) -> Self {
+        Self {
+            killer,
+            complete: false,
+        }
+    }
+}
+
+impl Drop for PendingSshChildHandoff {
+    fn drop(&mut self) {
+        if !self.complete {
+            if let Err(err) = self.killer.kill() {
+                log::error!("Failed to kill SSH child after interrupted handoff: {err:#}");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -944,14 +1064,6 @@ impl WrappedSshChild {
     }
 
     fn got_child(&mut self, mut child: SshChildProcess) {
-        {
-            let mut killer = lock_or_recover(&self.killer.inner);
-            killer.killer.replace(child.clone_killer());
-            if killer.pending_kill {
-                let _ = child.kill().ok();
-            }
-        }
-
         let (tx, rx) = bounded(1);
         if promise::spawn::is_scheduler_configured() {
             match promise::spawn::try_reserve_background_task(8 * 1024) {
@@ -1005,6 +1117,18 @@ impl WrappedSshChild {
             }
         } else {
             self.child.replace(child);
+        }
+    }
+}
+
+impl Drop for WrappedSshChild {
+    fn drop(&mut self) {
+        // Closing a pane before its child is delivered must cancel authentication
+        // too, including callers that drop the pane without an explicit kill.
+        if self.status.is_none() && self.child.is_none() && self.exited.is_none() {
+            if let Err(err) = self.killer.kill() {
+                log::error!("Failed to cancel pending SSH pane: {err:#}");
+            }
         }
     }
 }
@@ -1105,13 +1229,7 @@ impl portable_pty::Child for WrappedSshChild {
 
 impl ChildKiller for WrappedSshChild {
     fn kill(&mut self) -> std::io::Result<()> {
-        let mut killer = lock_or_recover(&self.killer.inner);
-        if let Some(killer) = killer.killer.as_mut() {
-            killer.kill()
-        } else {
-            killer.pending_kill = true;
-            Ok(())
-        }
+        self.killer.kill()
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -1122,12 +1240,19 @@ impl ChildKiller for WrappedSshChild {
 impl ChildKiller for WrappedSshChildKiller {
     fn kill(&mut self) -> std::io::Result<()> {
         let mut killer = lock_or_recover(&self.inner);
-        if let Some(killer) = killer.killer.as_mut() {
-            killer.kill()
-        } else {
-            killer.pending_kill = true;
-            Ok(())
+        killer.pending_kill = true;
+        if let Some(bootstrap) = killer.bootstrap.take() {
+            bootstrap.cancellation.cancel();
+            // Wake a thread waiting for authentication events. Prompt input also
+            // observes the cancellation token, so dropping its answer releases
+            // the SSH worker if it is waiting on password or host verification.
+            bootstrap.events.close();
+            // The SSH worker retains a sender while waiting for an answer.
+            // Closing alone can retain buffered prompt senders in the queue,
+            // so explicitly drop them instead of leaving that worker blocked.
+            while bootstrap.events.try_recv().is_ok() {}
         }
+        killer.deliver_pending_kill()
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -1315,6 +1440,164 @@ mod tests {
     use config::Config;
     use std::sync::{Mutex as StdMutex, OnceLock};
 
+    #[derive(Clone, Debug)]
+    struct CountingChildKiller(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ChildKiller for CountingChildKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn pending_ssh_kill_cancels_authentication_and_closes_event_wait() {
+        let (events_tx, events) = bounded(1);
+        let cancellation = SshPtyCancellation::default();
+        let mut killer = WrappedSshChildKiller::new(cancellation.clone(), events.clone());
+        events_tx.try_send(SessionEvent::Authenticated).unwrap();
+        let already_received = events.try_recv().unwrap();
+
+        killer.kill().unwrap();
+
+        assert!(cancellation.is_cancelled());
+        // An event received just before cancellation must not authorize a PTY
+        // after the close. The token travels through to the execution gate.
+        assert!(matches!(already_received, SessionEvent::Authenticated));
+        assert!(ssh_runtime::block_on(events.recv()).is_err());
+        assert!(events_tx.try_send(SessionEvent::Authenticated).is_err());
+    }
+
+    #[test]
+    fn pending_ssh_kill_releases_queued_authentication_answers() {
+        let (events_tx, events) = bounded(1);
+        let (answer_tx, answers) = bounded(1);
+        events_tx
+            .try_send(SessionEvent::Authenticate(
+                frankenterm_ssh::AuthenticationEvent {
+                    username: "test".to_string(),
+                    instructions: String::new(),
+                    prompts: vec![],
+                    reply: answer_tx,
+                },
+            ))
+            .unwrap();
+        let cancellation = SshPtyCancellation::default();
+        let mut killer = WrappedSshChildKiller::new(cancellation.clone(), events.clone());
+
+        killer.kill().unwrap();
+        drop(events);
+
+        assert!(cancellation.is_cancelled());
+        // The SSH worker retains events_tx while waiting for an answer. The
+        // buffered prompt must be drained even while that sender remains alive.
+        assert!(matches!(answers.try_recv(), Err(AsyncTryRecvError::Closed)));
+    }
+
+    #[test]
+    fn late_ssh_child_installation_honors_kill_without_pane_polling() {
+        let (_events_tx, events) = bounded(1);
+        let cancellation = SshPtyCancellation::default();
+        let mut killer = WrappedSshChildKiller::new(cancellation, events);
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        killer.kill().unwrap();
+        let handoff = PendingSshChildHandoff::new(killer.clone());
+        assert!(
+            killer
+                .install_killer(Box::new(CountingChildKiller(kills.clone())))
+                .unwrap()
+        );
+        drop(handoff);
+        killer.kill().unwrap();
+
+        // Abandoned handoff and pane Drop can repeat the request. Do not send
+        // HUP twice: a remote process may handle it with a non-idempotent trap.
+        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_ssh_child_kill_is_retried_until_delivery_succeeds() {
+        #[derive(Clone, Debug)]
+        struct RetryKiller(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl ChildKiller for RetryKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Err(std::io::Error::other("signal queue is full"))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(self.clone())
+            }
+        }
+
+        let (_events_tx, events) = bounded(1);
+        let mut killer = WrappedSshChildKiller::new(SshPtyCancellation::default(), events);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        killer.kill().unwrap();
+        let handoff = PendingSshChildHandoff::new(killer.clone());
+        assert!(
+            killer
+                .install_killer(Box::new(RetryKiller(attempts.clone())))
+                .is_err()
+        );
+
+        drop(handoff);
+        killer.kill().unwrap();
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn interrupted_ssh_child_handoff_kills_but_completed_handoff_stays_live() {
+        let (_events_tx, events) = bounded(1);
+        let cancellation = SshPtyCancellation::default();
+        let killer = WrappedSshChildKiller::new(cancellation, events);
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(
+            !killer
+                .install_killer(Box::new(CountingChildKiller(kills.clone())))
+                .unwrap()
+        );
+
+        let mut delivered = PendingSshChildHandoff::new(killer.clone());
+        delivered.complete = true;
+        drop(delivered);
+        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(PendingSshChildHandoff::new(killer));
+        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_pending_ssh_child_cancels_its_authentication() {
+        let (_events_tx, events) = bounded(1);
+        let (_child_tx, child_rx) = channel();
+        let cancellation = SshPtyCancellation::default();
+        let killer = WrappedSshChildKiller::new(cancellation.clone(), events.clone());
+        let child = WrappedSshChild {
+            status: None,
+            child: None,
+            rx: child_rx,
+            exited: None,
+            mux_owner: Weak::new(),
+            killer,
+        };
+
+        drop(child);
+
+        assert!(cancellation.is_cancelled());
+        assert!(ssh_runtime::block_on(events.recv()).is_err());
+    }
+
     fn test_lock() -> &'static StdMutex<()> {
         static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| StdMutex::new(()))
@@ -1336,6 +1619,69 @@ mod tests {
         fn drop(&mut self) {
             config::use_test_configuration();
         }
+    }
+
+    fn start_authentication_input_poll(
+        mut stdin: FileDescriptor,
+        cancellation: SshPtyCancellation,
+    ) -> (std::thread::JoinHandle<()>, Receiver<Result<bool, String>>) {
+        let (started_tx, started) = channel();
+        let (result_tx, result) = channel();
+        let thread = std::thread::spawn(move || {
+            let size = Arc::new(Mutex::new(TerminalSize::default()));
+            let mut parser = InputParser::new();
+            let mut queue = VecDeque::new();
+            started_tx.send(()).unwrap();
+            let outcome = poll_ssh_authentication_input(
+                &mut stdin,
+                &size,
+                &mut parser,
+                &mut queue,
+                &cancellation,
+                None,
+            )
+            .map(|event| event.is_some())
+            .map_err(|err| err.to_string());
+            result_tx.send(outcome).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        (thread, result)
+    }
+
+    #[test]
+    fn ssh_authentication_input_eof_terminates_the_prompt() {
+        let _guard = TestConfigGuard::new();
+        let (stdin, writer) = socketpair().unwrap();
+        drop(writer);
+        let (thread, result) =
+            start_authentication_input_poll(stdin, SshPtyCancellation::default());
+
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("EOF must terminate authentication instead of spinning")
+            .unwrap_err();
+        thread.join().unwrap();
+        assert!(error.contains("input was closed"), "{error}");
+    }
+
+    #[test]
+    fn ssh_authentication_input_observes_cancel_with_the_writer_still_open() {
+        let _guard = TestConfigGuard::new();
+        let mut config = Config::default_config();
+        config.ssh_terminal_poll_timeout_ms = 60_000;
+        config::use_this_configuration(config);
+        let (stdin, _writer) = socketpair().unwrap();
+        let cancellation = SshPtyCancellation::default();
+        let (thread, result) = start_authentication_input_poll(stdin, cancellation.clone());
+
+        cancellation.cancel();
+
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a long configured poll must not hold a cancelled prompt open")
+            .unwrap_err();
+        thread.join().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
     }
 
     fn test_domain(remote_address: &str) -> SshDomain {

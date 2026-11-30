@@ -1,12 +1,13 @@
-use crate::runtime::channel::{bounded, Receiver, TryRecvError};
+use crate::runtime::channel::{Receiver, TryRecvError, bounded};
 use crate::session::{SessionRequest, SessionSender, SignalChannel};
 use crate::sessioninner::{ChannelId, ChannelInfo, DescriptorState};
 use crate::sessionwrap::SessionWrap;
-use filedescriptor::{socketpair, FileDescriptor};
+use filedescriptor::{FileDescriptor, socketpair};
 use portable_pty::{ExitStatus, PtySize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -18,12 +19,50 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Cancellation for one remote PTY spawn, shared with its authentication UI.
+///
+/// Cancellation and dispatch race at an atomic gate immediately before the
+/// exec or shell request. If dispatch wins, cancellation cannot undo remote
+/// execution: the caller must still receive and kill the returned child.
+#[derive(Clone, Debug, Default)]
+pub struct SshPtyCancellation {
+    state: Arc<AtomicU8>,
+}
+
+impl SshPtyCancellation {
+    const DISPATCHED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    /// Cancel this spawn. Returns true when remote execution was prevented.
+    pub fn cancel(&self) -> bool {
+        self.state.fetch_or(Self::CANCELLED, Ordering::AcqRel) & Self::DISPATCHED == 0
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) & Self::CANCELLED != 0
+    }
+
+    fn dispatch<T>(&self, spawn: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        match self
+            .state
+            .compare_exchange(0, Self::DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => spawn(),
+            Err(state) if state & Self::CANCELLED != 0 => {
+                anyhow::bail!("SSH PTY spawn was cancelled before remote execution")
+            }
+            Err(_) => anyhow::bail!("SSH PTY cancellation token was already used for a spawn"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NewPty {
     pub term: String,
     pub size: PtySize,
     pub command_line: Option<String>,
     pub env: Option<HashMap<String, String>>,
+    pub cancellation: Option<SshPtyCancellation>,
 }
 
 #[derive(Debug)]
@@ -225,6 +264,13 @@ impl crate::sessioninner::SessionInner {
         sess: &mut SessionWrap,
         newpty: NewPty,
     ) -> anyhow::Result<(SshPty, SshChildProcess)> {
+        if newpty
+            .cancellation
+            .as_ref()
+            .is_some_and(SshPtyCancellation::is_cancelled)
+        {
+            anyhow::bail!("SSH PTY spawn was cancelled before opening a channel");
+        }
         sess.set_blocking(true);
 
         let mut channel = sess.open_session()?;
@@ -269,10 +315,19 @@ impl crate::sessioninner::SessionInner {
             }
         }
 
-        if let Some(cmd) = &newpty.command_line {
-            channel.request_exec(cmd)?;
-        } else {
-            channel.request_shell()?;
+        // Keep this gate next to the operation that can start a remote
+        // program. Authentication and channel setup may have taken long
+        // enough for the pane to have been closed in the meantime.
+        let mut spawn = || {
+            if let Some(cmd) = &newpty.command_line {
+                channel.request_exec(cmd)
+            } else {
+                channel.request_shell()
+            }
+        };
+        match &newpty.cancellation {
+            Some(cancellation) => cancellation.dispatch(spawn)?,
+            None => spawn()?,
         }
 
         let channel_id = self.next_channel_id;
@@ -344,6 +399,77 @@ mod tests {
     use portable_pty::{Child, ChildKiller, MasterPty};
     use std::io::Read;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn cancellation_before_dispatch_never_runs_the_remote_program() {
+        let cancellation = SshPtyCancellation::default();
+        let queued_request = cancellation.clone();
+        assert!(cancellation.cancel());
+
+        let result = queued_request.dispatch(|| -> anyhow::Result<()> {
+            panic!("a cancelled request must not dispatch exec or shell");
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn cancellation_after_dispatch_reports_that_child_cleanup_is_required() {
+        let cancellation = SshPtyCancellation::default();
+        let closing_pane = cancellation.clone();
+        let mut executions = 0;
+
+        cancellation
+            .dispatch(|| {
+                // The gate has committed execution. A close arriving now must
+                // kill the resulting child instead of claiming it never ran.
+                assert!(!closing_pane.cancel());
+                executions += 1;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(cancellation.is_cancelled());
+        assert_eq!(executions, 1);
+        assert!(cancellation.dispatch(|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn one_cancellation_token_cannot_authorize_two_remote_programs() {
+        let cancellation = SshPtyCancellation::default();
+        cancellation.dispatch(|| Ok(())).unwrap();
+
+        let result = cancellation.dispatch(|| -> anyhow::Result<()> {
+            panic!("reusing a token must not dispatch another program");
+        });
+        assert!(result.unwrap_err().to_string().contains("already used"));
+    }
+
+    #[test]
+    fn concurrent_cancel_and_dispatch_have_one_execution_boundary() {
+        let cancellation = SshPtyCancellation::default();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let cancelling = {
+            let cancellation = cancellation.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                cancellation.cancel()
+            })
+        };
+        barrier.wait();
+        let mut executions = 0;
+        let dispatched = cancellation
+            .dispatch(|| {
+                executions += 1;
+                Ok(())
+            })
+            .is_ok();
+        let prevented = cancelling.join().unwrap();
+
+        assert_ne!(prevented, dispatched);
+        assert_eq!(executions, usize::from(dispatched));
+        assert!(cancellation.is_cancelled());
+    }
 
     fn test_session_sender() -> (SessionSender, Receiver<SessionRequest>, FileDescriptor) {
         let (tx, rx) = bounded(1);
