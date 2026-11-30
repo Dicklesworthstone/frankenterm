@@ -462,7 +462,7 @@ predicates = "3.1.4"
 proc-macro2 = "1.0.106"
 quote = "1.0.45"
 roaring = "0.12.0"
-rstest = "0.28.0"
+rstest = "0.29.0"
 serial2 = "0.2.37"
 shared_library = "0.1.9"
 shell-words = "1.1.1"
@@ -589,7 +589,7 @@ frankenterm-renderer-metal = { path = "crates/frankenterm-renderer-metal" }
 frankenterm-pty-guardian = { path = "crates/frankenterm-pty-guardian" }
 
 # Notify: upstream used 5.0; FrankenTerm now targets the latest stable API.
-notify = "8.2.0"
+notify = "9.0.0"
 
 # File locking
 fs2 = "0.4.3"
@@ -609,15 +609,15 @@ ftui = { version = "0.2.0", git = "https://github.com/Dicklesworthstone/frankent
 zip = { version = "9.0.4", default-features = false, features = ["deflate"] }
 
 # WASM runtime (optional, for scripting/extensions)
-wasmtime = { version = "50.0.0", default-features = false, features = ["anyhow", "cranelift", "async", "component-model", "runtime", "std"] }
-wasmtime-wasi = { version = "50.0.0", default-features = false, features = ["p1"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["anyhow", "cranelift", "async", "component-model", "runtime", "std"] }
+wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p1"] }
 
 # Benchmarking
 criterion = "0.8.2"
 
 # FastMCP (optional MCP server dependencies)
-asupersync = { version = "=0.6.2" }
-asupersync-macros = { version = "=0.6.0" }
+asupersync = { version = "=0.7.0" }
+asupersync-macros = { version = "=0.7.0" }
 log = "0.4.32"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 glob = "0.3.3"
@@ -649,7 +649,7 @@ frankensearch = { version = "=0.7.1", git = "https://github.com/Dicklesworthston
 # pin rustix 1.1.5 or older, and fastmcp pins rustix =1.1.6.
 frankensearch-index-acl = { package = "frankensearch-index", version = "=0.4.0", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "7d899e67f21efa59796ca06ff13a71f9fa932c92", default-features = false }
 # Agent detection (optional integration, enabled via frankenterm-core feature flag)
-franken-agent-detection = "0.3.0"
+franken-agent-detection = "0.4.1"
 
 # Internal crates
 frankenterm-core = { path = "crates/frankenterm-core", default-features = false }
