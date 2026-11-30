@@ -162,6 +162,7 @@ function fixture(t, options = {}) {
         captured_at: 1000, content_len: 6, snippet: "needle", capture_cursor: deltaCursor("2") }], total: 1,
     } }));
     if (options.pendingSnapshots) return new Promise(() => {});
+    if (request.url.pathname.endsWith("/events") && options.eventSnapshot) return new Response(options.eventSnapshot);
     if (request.url.pathname.endsWith("/panes") && options.paneSnapshot) return new Response(options.paneSnapshot);
     return new Response('{"ok":true,"data":[]}');
   };
@@ -899,6 +900,34 @@ test("attention triages admitted warnings and input requests without notificatio
   assert.equal(f.notifications.length, 0);
   f.app.dispose();
   assert.deepEqual(select.children, []);
+});
+
+test("opening the viewer recovers retained attention without duplicate alerts or numeric ID rounding", async (t) => {
+  const id = "9007199254740995", pane = "18446744073709551615", uuid = "a".repeat(32);
+  const row = (epoch, cursorId) => `{"id":${id},"pane_id":${pane},"pane_uuid":"${uuid}",
+    "event_cursor":"event-v1:${epoch}:all:${cursorId}","severity":"warning","event_type":"usage","detected_at":50}`;
+  const rows = [row(DETECTION_EPOCH, id), row("f".repeat(32), id), row(DETECTION_EPOCH, "2")];
+  const f = fixture(t, { notifications: true,
+    eventSnapshot: `{"ok":true,"data":{"events":[${rows.join(",")}],"observed_at":60000}}` });
+  await f.app.ready; await flush();
+  const feed = f.fleetSources()[0];
+  notificationReady(feed); await flush(); f.frame();
+  const list = f.get("attention-items");
+  assert.equal(list.children.length, 1);
+  assert.match(list.children[0].textContent, /Unread · older · warning · usage/);
+  assert.ok(list.children[0].textContent.endsWith(`pane ${pane} · #${id}`));
+  list.value = list.children[0].value; list.emit("change"); f.get("attention-review").emit("click");
+  f.get("fleet-refresh").emit("click"); await flush();
+  emitNotificationDetection(feed, id, uuid);
+  f.frame();
+  assert.equal(list.children.length, 1);
+  assert.match(list.children[0].textContent, /Reviewed/);
+  assert.equal(f.notifications.length, 0);
+  f.get("attention-capture").emit("click"); await flush();
+  const lookup = f.requests.find((r) => r.url.pathname.endsWith("/events/capture"));
+  assert.equal(lookup.url.searchParams.get("cursor"), `event-v1:${DETECTION_EPOCH}:all:${id}`);
+  assert.equal(lookup.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(lookup.url.searchParams.get("pane_id"), pane);
 });
 
 test("triggering output resolves the exact event even after its pane has closed", async (t) => {

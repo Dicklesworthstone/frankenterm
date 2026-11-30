@@ -34703,12 +34703,18 @@ fn query_events_backend(
     backend: &dyn StorageBackend,
     query: &EventQuery,
 ) -> Result<Vec<StoredEvent>> {
-    let mut sql = String::from(
-        "SELECT id, pane_id, rule_id, agent_type, event_type, severity, confidence,
-         extracted, matched_text, segment_id, detected_at, dedupe_key, handled_at,
-         handled_by_workflow_id, handled_status
-         FROM events WHERE 1=1",
-    );
+    let (suffix, params) = build_event_query_suffix(query)?;
+    let sql = format!("SELECT {EVENT_STREAM_COLUMNS} FROM events{suffix}");
+    let rows = backend
+        .query_map_cells(&sql, &params)
+        .map_err(|err| storage_backend_error("Query events", err))?;
+    rows.iter()
+        .map(|row| stored_event_from_backend_cells(row))
+        .collect()
+}
+
+fn build_event_query_suffix(query: &EventQuery) -> Result<(String, Vec<ToSqlValue<'_>>)> {
+    let mut sql = String::from(" WHERE 1=1");
     let mut params = Vec::new();
 
     if query.unhandled_only {
@@ -34754,14 +34760,7 @@ fn query_events_backend(
     sql.push_str(" ORDER BY detected_at DESC, id DESC LIMIT ?");
     let limit_i64 = usize_to_i64(query.limit.unwrap_or(20), "limit")?;
     params.push(ToSqlValue::Integer(limit_i64));
-
-    let rows = backend
-        .query_map_cells(&sql, &params)
-        .map_err(|err| storage_backend_error("Query events", err))?;
-
-    rows.iter()
-        .map(|row| stored_event_from_backend_cells(row))
-        .collect()
+    Ok((sql, params))
 }
 
 const EVENT_STREAM_DEFAULT_LIMIT: usize = 100;

@@ -86,7 +86,76 @@ pub(crate) struct DetectionCapture {
 }
 
 #[cfg(feature = "web")]
+pub(crate) struct CaptureDetectionRow {
+    pub event: super::StoredEvent,
+    pub event_cursor: Option<String>,
+    pub pane_uuid: Option<String>,
+}
+
+#[cfg(feature = "web")]
 impl StorageHandle {
+    /// Read the detection and its immutable capture identity in one statement.
+    /// A recycled numeric pane ID cannot relabel historical detections.
+    pub(crate) async fn capture_detections_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        query: super::EventQuery,
+    ) -> Result<Vec<CaptureDetectionRow>> {
+        Self::checkpoint_storage_operation(cx, "capture_detections")?;
+        let provider = Arc::clone(&self.backend_provider);
+        let db_path = Arc::clone(&self.db_path);
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            super::with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
+                let (suffix, params) = super::build_event_query_suffix(&query)?;
+                let columns = super::EVENT_STREAM_COLUMNS;
+                let sql = format!(
+                    "WITH page AS (SELECT {columns} FROM events{suffix})
+                     SELECT p.*, ev.cursor_epoch, b.capture_uuid, b.pane_id, b.native_identity_json
+                     FROM page p
+                     LEFT JOIN event_retention_state ev ON ev.singleton = 1 AND p.id <= ev.max_event_id
+                     LEFT JOIN output_segments s ON s.id = p.segment_id AND s.pane_id = p.pane_id
+                     LEFT JOIN output_segment_captures c ON c.segment_id = s.id
+                     LEFT JOIN pane_capture_bindings b ON b.capture_uuid = c.capture_uuid AND b.pane_id = p.pane_id
+                     ORDER BY p.detected_at DESC, p.id DESC"
+                );
+                let scope = query
+                    .pane_id
+                    .map_or_else(|| "all".to_owned(), |id| format!("pane:{id}"));
+                let rows = backend
+                    .query_map_cells(&sql, &params)
+                    .map_err(|err| storage_backend_error("Query detection captures", err))?;
+                rows.iter()
+                    .map(|row| {
+                        let event = super::stored_event_from_backend_cells(row)?;
+                        let epoch = CellRowReader::new(row)
+                            .optional_string(15)
+                            .map_err(|err| storage_backend_error("Read event epoch", err))?;
+                        let event_cursor = epoch
+                            .filter(|epoch| {
+                                event.id > 0
+                                    && super::validate_event_retention_cursor_epoch(
+                                        epoch,
+                                        "web event cursor",
+                                    )
+                                    .is_ok()
+                            })
+                            .map(|epoch| format!("event-v1:{epoch}:{scope}:{}", event.id));
+                        let pane_uuid = row
+                            .get(16..19)
+                            .and_then(|cells| super::capture_identity::from_row(cells).ok())
+                            .map(|binding| binding.capture_uuid);
+                        Ok(CaptureDetectionRow {
+                            event,
+                            event_cursor,
+                            pane_uuid,
+                        })
+                    })
+                    .collect()
+            })
+        })
+        .await
+    }
+
     pub(crate) async fn detection_capture_with_cx(
         &self,
         cx: &crate::cx::Cx,

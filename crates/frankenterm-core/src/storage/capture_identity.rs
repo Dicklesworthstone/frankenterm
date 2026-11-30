@@ -367,7 +367,7 @@ pub(super) fn query_capture_stream_page_backend(
     })
 }
 
-fn from_row(row: &[SqlCell]) -> Result<PaneCaptureIdentity> {
+pub(super) fn from_row(row: &[SqlCell]) -> Result<PaneCaptureIdentity> {
     let reader = CellRowReader::new(row);
     let pane_id = reader
         .i64(1)

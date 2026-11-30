@@ -1708,12 +1708,14 @@ mod tests {
     #[test]
     fn events_response_serialization() {
         let resp = EventsResponse {
+            observed_at: 1234,
             events: vec![],
             total: 0,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["total"], 0);
         assert!(json["events"].as_array().unwrap().is_empty());
+        assert_eq!(json["observed_at"], 1234);
     }
 
     #[test]

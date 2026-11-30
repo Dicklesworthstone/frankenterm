@@ -127,6 +127,7 @@ pub(super) fn handle_panes(
 
 #[derive(Serialize)]
 pub(super) struct EventsResponse {
+    pub(super) observed_at: i64,
     pub(super) events: Vec<EventView>,
     pub(super) total: usize,
 }
@@ -134,6 +135,9 @@ pub(super) struct EventsResponse {
 #[derive(Serialize)]
 pub(super) struct EventView {
     pub(super) id: i64,
+    /// Selection identity bound to this event's database epoch and feed scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) event_cursor: Option<String>,
     pub(super) pane_id: u64,
     /// The capture UUID the pane had when the event was detected, from the
     /// segment it was detected in, as stream frames carry it
@@ -192,6 +196,7 @@ impl EventView {
         });
         Self {
             id: e.id,
+            event_cursor: None,
             pane_id: e.pane_id,
             pane_uuid: None,
             rule_id: e.rule_id,
@@ -290,32 +295,10 @@ pub(super) fn handle_events(
         };
         // ft-xbnl0.2.3 tick 257: cx-first web events handler.
         let events_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
-        match storage.get_events_with_cx(&events_cx, query).await {
+        match storage.capture_detections_with_cx(&events_cx, query).await {
             Ok(events) => {
                 let total = events.len();
-                let segment_ids = events
-                    .iter()
-                    .filter_map(|event| event.segment_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                // An unreadable provenance leaves the events unattributed,
-                // which the browser treats as no capture identity.
-                let pane_uuids = match storage
-                    .get_segment_capture_identities_with_cx(&events_cx, segment_ids)
-                    .await
-                {
-                    Ok(identities) => super::sse::detection_pane_uuids(&events, &identities),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "wa.web",
-                            error = %err,
-                            "failed to load event capture identities"
-                        );
-                        std::collections::HashMap::new()
-                    }
-                };
-                let ids: Vec<_> = events.iter().map(|event| event.id).collect();
+                let ids: Vec<_> = events.iter().map(|row| row.event.id).collect();
                 let mut annotations_by_id = std::collections::HashMap::new();
                 for batch in ids.chunks(crate::storage::STORAGE_BULK_ID_INPUT_MAX) {
                     match storage
@@ -332,16 +315,17 @@ pub(super) fn handle_events(
                     }
                 }
                 let mut views: Vec<EventView> = Vec::with_capacity(total);
-                for event in events {
-                    let event_id = event.id;
+                for row in events {
                     let annotations = annotations_by_id
-                        .remove(&event_id)
-                        .map(|row| EventAnnotationsView::from_stored(row, &redactor));
-                    let mut view = EventView::from_stored(event, &redactor, annotations);
-                    view.pane_uuid = pane_uuids.get(&event_id).cloned();
+                        .remove(&row.event.id)
+                        .map(|annotations| EventAnnotationsView::from_stored(annotations, &redactor));
+                    let mut view = EventView::from_stored(row.event, &redactor, annotations);
+                    view.event_cursor = row.event_cursor;
+                    view.pane_uuid = row.pane_uuid;
                     views.push(view);
                 }
                 json_ok(EventsResponse {
+                    observed_at: crate::storage::now_ms(),
                     events: views,
                     total,
                 })
@@ -1332,6 +1316,21 @@ mod tests {
 
             let json = response_json(response);
             assert_eq!(json["data"]["total"], 2);
+            assert!(json["data"]["observed_at"].as_i64().is_some_and(|ms| ms > 0));
+            let epoch = storage
+                .get_event_retention_snapshot()
+                .await
+                .expect("event cursor authority")
+                .cursor_epoch;
+            for (row, id) in json["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([event_id, older_id])
+            {
+                assert_eq!(row["event_cursor"], format!("event-v1:{epoch}:pane:8:{id}"));
+                assert!(row.get("pane_uuid").is_none());
+            }
             assert_eq!(json["data"]["events"][1]["id"], older_id);
             assert_eq!(
                 json["data"]["events"][1]["annotations"]["note"],

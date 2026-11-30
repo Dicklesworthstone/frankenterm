@@ -40,6 +40,7 @@ function mountAttentionQueue(doc, inspect, now) {
   const captureButton = doc.getElementById("attention-capture");
   const status = doc.getElementById("attention-status");
   let items = [];
+  let feedEpoch = null;
   let dropped = 0;
   let dirty = true;
   let staleBoundary = Infinity;
@@ -93,24 +94,67 @@ function mountAttentionQueue(doc, inspect, now) {
     const row = selected();
     if (row && !captureButton.disabled) inspect(row.target, true);
   });
+  function insert(target, detectedAt, fromHistory) {
+    if (!needsAttention(target)) return;
+    const key = target.epoch + ":" + target.id;
+    if (items.some((row) => row.key === key)) return;
+    const id = BigInt(target.id);
+    let index = items.findIndex((row) => BigInt(row.target.id) < id);
+    if (index < 0) index = items.length;
+    if (index === limit) return;
+    items.splice(index, 0, { key, target, detectedAt, reviewed: false });
+    if (items.length > limit) {
+      items.pop();
+      if (!fromHistory) dropped += 1;
+    }
+    dirty = true;
+  }
   return {
+    checkpoint(epoch) {
+      if (items.some((row) => row.target.epoch !== epoch)) {
+        items = []; dropped = 0; dirty = true;
+        status.textContent = "";
+      }
+      feedEpoch = epoch;
+    },
+    snapshot(body) {
+      // Admit only references from the same durable event history as the live
+      // checkpoint. A ready frame triggers a refresh even on a quiet fleet.
+      if (!feedEpoch) return;
+      const { frame, exact } = decodeFrame(body);
+      const rows = frame?.data?.events;
+      if (frame?.ok !== true || !Array.isArray(rows) || rows.length > 200) return;
+      for (const [i, row] of rows.entries()) {
+        const cursor = eventCursor(row?.event_cursor);
+        if (!cursor || cursor.epoch !== feedEpoch || cursor.id === 0n
+            || typeof row.id !== "number" || cursor.decimal !== exact.data.events[i].id) continue;
+        const paneId = exact.data.events[i].pane_id;
+        if (typeof row.pane_id !== "number" || typeof paneId !== "string"
+            || !/^(0|[1-9][0-9]{0,19})$/.test(paneId) || BigInt(paneId) > 18_446_744_073_709_551_615n) continue;
+        const observedAt = frame.data.observed_at;
+        const localTime = Number.isSafeInteger(observedAt) && observedAt >= 0
+          && Number.isSafeInteger(row.detected_at) && row.detected_at >= 0
+          ? now() - Math.max(0, observedAt - row.detected_at) : null;
+        insert({ epoch: cursor.epoch, id: cursor.decimal, paneId,
+          paneUuid: typeof row.pane_uuid === "string" && /^[0-9a-f]{32}$/.test(row.pane_uuid) ? row.pane_uuid : null,
+          severity: ["info", "warning", "error", "critical"].includes(row.severity) ? row.severity : null,
+          eventType: typeof row.event_type === "string" && row.event_type.length <= 128 ? row.event_type : null,
+        }, localTime, true);
+      }
+    },
     // detectedAt and sentAt (the frame's ts_ms) are both server wall-clock
     // times. Their difference is the item's age when the server sent it, which
     // this tab's clock can count on from arrival, so a browser clock that runs
     // ahead or behind the server's no longer mislabels the item.
     detection(target, detectedAt, sentAt = null) {
-      if (!needsAttention(target)) return;
-      const key = target.epoch + ":" + target.id;
       const localDetectedAt = detectedAt === null || sentAt === null
         ? detectedAt : now() - Math.max(0, sentAt - detectedAt);
-      items.unshift({ key, target, detectedAt: localDetectedAt, reviewed: false });
-      if (items.length > limit) { items.pop(); dropped += 1; }
-      dirty = true;
+      insert(target, localDetectedAt, false);
     },
     contains(target) { return selected()?.target === target; },
     report(message) { status.textContent = message; },
     render,
-    clear() { items = []; dropped = 0; dirty = true; status.textContent = ""; render(); },
+    clear() { items = []; feedEpoch = null; dropped = 0; dirty = true; status.textContent = ""; render(); },
   };
 }
 
@@ -686,6 +730,7 @@ async function readSnapshot(path, apiRoot, fetchImpl, signal, bodyLimitBytes) {
 // snapshots leave the live model intact. Lag/gap counters are never replayed.
 export function createFleetRefresh(viewer, {
   apiRoot,
+  onEvents = () => {},
   fetchImpl = globalThis.fetch,
   setTimer = globalThis.setTimeout,
   clearTimer = globalThis.clearTimeout,
@@ -727,7 +772,10 @@ export function createFleetRefresh(viewer, {
           let replaced = false;
           try {
             if (surface === "panes") viewer.ingestPanes(result.value);
-            else viewer.ingestEvents(result.value);
+            else {
+              viewer.ingestEvents(result.value);
+              onEvents(result.value);
+            }
             replaced = true;
           } catch (_) {
             failures.push(`${surface}: snapshot rejected`);
@@ -1372,7 +1420,7 @@ export function mountFleetApp({
     viewer.setTime(now());
     viewer.init();
     if (active) present();
-    snapshots = createFleetRefresh(viewer, { apiRoot, fetchImpl, setTimer, clearTimer });
+    snapshots = createFleetRefresh(viewer, { apiRoot, fetchImpl, setTimer, clearTimer, onEvents: attention.snapshot });
     stream = createFleetStream({
       ingestStreamFrame(payload) {
         snapshots.ingestStreamFrame(payload);
@@ -1386,7 +1434,10 @@ export function mountFleetApp({
         attention.detection(target, detectedAt, sentAt);
         notifications.detection(target);
       },
-      onCheckpoint: notifications.checkpoint,
+      onCheckpoint(checkpoint) {
+        attention.checkpoint(checkpoint.epoch);
+        notifications.checkpoint(checkpoint);
+      },
       onHalt() {
         notificationsHalted = true;
         attention.clear();
