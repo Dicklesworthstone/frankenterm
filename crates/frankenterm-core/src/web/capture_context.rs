@@ -1,4 +1,4 @@
-//! Finite, authenticated captured-output lookback for the browser inspector.
+//! Finite, authenticated captured-output navigation for the browser inspector.
 //! Capture addresses are provenance, not live-pane control capabilities. The
 //! router's ordinary session middleware admits and rechecks every response.
 
@@ -6,7 +6,8 @@ use super::error::{json_err, json_ok};
 use super::extractors::{decode_search_parameter, request_runtime_limits, require_storage};
 use crate::policy::Redactor;
 use crate::storage::{
-    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextPage, CaptureContextQuery,
+    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextDirection, CaptureContextPage,
+    CaptureContextQuery,
 };
 use crate::web_framework::{QueryString, Request, Response, StatusCode};
 use serde::Serialize;
@@ -39,9 +40,15 @@ struct ContextSegment {
 #[derive(Serialize)]
 struct ContextResponse {
     anchor: ContextAnchor,
-    before_id: String,
+    direction: &'static str,
+    before_id: Option<String>,
+    after_id: Option<String>,
+    boundary_seq: String,
+    horizon_id: String,
+    horizon_seq: String,
     segments: Vec<ContextSegment>,
     next_before_id: Option<String>,
+    next_after_id: Option<String>,
     has_gaps: bool,
     retained_prefix_missing: bool,
 }
@@ -69,7 +76,7 @@ fn parse_context_query(query: &QueryString<'_>) -> Option<CaptureContextQuery> {
     {
         return None;
     }
-    let mut values: [Option<String>; 8] = std::array::from_fn(|_| None);
+    let mut values: [Option<String>; 10] = std::array::from_fn(|_| None);
     for (raw_key, raw_value) in query.pairs() {
         if raw_key.len() > 33 {
             continue;
@@ -84,6 +91,8 @@ fn parse_context_query(query: &QueryString<'_>) -> Option<CaptureContextQuery> {
             "captured_at" => (5, 19),
             "content_len" => (6, 19),
             "limit" => (7, 19),
+            "after_id" => (8, 19),
+            "horizon_id" => (9, 19),
             _ => continue,
         };
         if values[index].is_some() {
@@ -91,10 +100,29 @@ fn parse_context_query(query: &QueryString<'_>) -> Option<CaptureContextQuery> {
         }
         values[index] = Some(decode_search_parameter(raw_value, max_bytes).ok()?);
     }
-    let [cursor, pane_id, pane_uuid, anchor_id, before_id, captured_at, content_len, limit] = values;
+    let [
+        cursor,
+        pane_id,
+        pane_uuid,
+        anchor_id,
+        before_id,
+        captured_at,
+        content_len,
+        limit,
+        after_id,
+        horizon_id,
+    ] = values;
     let pane_id = u64::try_from(query_number(pane_id.as_deref()?)?).ok()?;
     let anchor_id = query_number(anchor_id.as_deref()?)?;
-    let before_id = query_number(before_id.as_deref()?)?;
+    let (direction, boundary_id) = match (before_id, after_id) {
+        (Some(before), None) => (CaptureContextDirection::Earlier, query_number(&before)?),
+        (None, Some(after)) => (CaptureContextDirection::Later, query_number(&after)?),
+        _ => return None,
+    };
+    let horizon_id = match horizon_id {
+        Some(value) => Some(query_number(&value)?),
+        None => None,
+    };
     let cursor_epoch = super::sse::capture_cursor_epoch(cursor.as_deref()?, pane_id, anchor_id)?;
     let pane_uuid = pane_uuid?;
     let limit = if let Some(limit) = limit {
@@ -103,8 +131,8 @@ fn parse_context_query(query: &QueryString<'_>) -> Option<CaptureContextQuery> {
         CAPTURE_CONTEXT_MAX_ROWS
     };
     if anchor_id <= 0
-        || before_id <= 0
-        || before_id > anchor_id
+        || boundary_id <= 0
+        || horizon_id.is_some_and(|id| id < anchor_id || id < boundary_id)
         || !(1..=CAPTURE_CONTEXT_MAX_ROWS).contains(&limit)
         || pane_uuid.len() != 32
         || !pane_uuid
@@ -118,7 +146,9 @@ fn parse_context_query(query: &QueryString<'_>) -> Option<CaptureContextQuery> {
         pane_id,
         pane_uuid,
         anchor_id,
-        before_id,
+        boundary_id,
+        direction,
+        horizon_id,
         captured_at: query_number(captured_at.as_deref()?)?,
         content_len: usize::try_from(query_number(content_len.as_deref()?)?).ok()?,
         limit,
@@ -134,11 +164,12 @@ fn context_response(
     let mut bytes = 0_usize;
     let mut has_more = page.has_more;
     let mut has_gaps = false;
-    let mut next_seq = page.before_seq;
+    let earlier = query.direction == CaptureContextDirection::Earlier;
+    let mut next_seq = page.boundary_seq;
     for row in page.rows {
         let segment = row.segment;
-        // Redact the complete, storage-bounded row before selecting a suffix.
-        // Truncating first could drop the identifying prefix of a secret.
+        // Redact the complete, storage-bounded row before clipping either end.
+        // Truncating first could hide the identifying part of a secret.
         let mut content = redactor.redact(&segment.content);
         if !segments.is_empty() && content.len() > CONTEXT_RESPONSE_BYTES - bytes {
             has_more = true;
@@ -146,14 +177,27 @@ fn context_response(
         }
         let truncated = content.len() > CONTEXT_RESPONSE_BYTES;
         if truncated {
-            let mut start = content.len() - CONTEXT_RESPONSE_BYTES;
-            while !content.is_char_boundary(start) {
-                start += 1;
+            if earlier {
+                let mut start = content.len() - CONTEXT_RESPONSE_BYTES;
+                while !content.is_char_boundary(start) {
+                    start += 1;
+                }
+                content = content[start..].to_owned();
+            } else {
+                let mut end = CONTEXT_RESPONSE_BYTES;
+                while !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                content.truncate(end);
             }
-            content = content[start..].to_owned();
         }
         bytes += content.len();
-        has_gaps |= row.gap_to_boundary || segment.seq.checked_add(1) != Some(next_seq);
+        let contiguous = if earlier {
+            segment.seq.checked_add(1) == Some(next_seq)
+        } else {
+            next_seq.checked_add(1) == Some(segment.seq)
+        };
+        has_gaps |= row.gap_to_boundary || !contiguous;
         next_seq = segment.seq;
         segments.push(ContextSegment {
             segment_id: segment.id.to_string(),
@@ -166,12 +210,19 @@ fn context_response(
             truncated,
         });
     }
-    let next_before_id = if has_more {
+    let next_boundary_id = if has_more {
         segments.last().map(|segment| segment.segment_id.clone())
     } else {
         None
     };
-    segments.reverse();
+    if earlier {
+        segments.reverse();
+    }
+    let (next_before_id, next_after_id) = if earlier {
+        (next_boundary_id, None)
+    } else {
+        (None, next_boundary_id)
+    };
     ContextResponse {
         anchor: ContextAnchor {
             segment_id: query.anchor_id.to_string(),
@@ -185,9 +236,15 @@ fn context_response(
                 query.cursor_epoch, query.pane_id, query.anchor_id - 1
             ),
         },
-        before_id: query.before_id.to_string(),
+        direction: if earlier { "earlier" } else { "later" },
+        before_id: earlier.then(|| query.boundary_id.to_string()),
+        after_id: (!earlier).then(|| query.boundary_id.to_string()),
+        boundary_seq: page.boundary_seq.to_string(),
+        horizon_id: page.horizon_id.to_string(),
+        horizon_seq: page.horizon_seq.to_string(),
         segments,
         next_before_id,
+        next_after_id,
         has_gaps,
         // Sequence numbers continue across capture incarnations. Reaching
         // the earliest retained row cannot prove the original prefix exists
@@ -215,7 +272,7 @@ pub(super) fn handle_capture_context(
             return json_err(
                 StatusCode::BAD_REQUEST,
                 "invalid_capture_context",
-                "Provide the exact capture cursor, anchor, pane identity and earlier-output boundary",
+                "Provide the exact capture cursor, anchor, pane identity and one before_id or after_id boundary",
             );
         };
         let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
@@ -224,7 +281,7 @@ pub(super) fn handle_capture_context(
             Ok(None) => json_err(
                 StatusCode::NOT_FOUND,
                 "capture_unavailable",
-                "The selected capture or earlier-output boundary is no longer available",
+                "The selected capture, context boundary or fixed window is no longer available",
             ),
             Err(crate::Error::Storage(crate::error::StorageError::Database(detail)))
                 if detail == CAPTURE_CONTEXT_TOO_LARGE =>
@@ -262,14 +319,20 @@ mod tests {
             anchor_id: 50,
             captured_at: 1000,
             content_len: 6,
-            before_id: 50,
+            boundary_id: 50,
+            direction: CaptureContextDirection::Earlier,
+            horizon_id: None,
             limit: CAPTURE_CONTEXT_MAX_ROWS,
         }
     }
 
     fn query_string(query: &CaptureContextQuery) -> String {
-        format!(
-            "cursor=delta-v2:{}:pane:{}:{}&pane_id={}&pane_uuid={}&anchor_id={}&captured_at={}&content_len={}&before_id={}&limit={}",
+        let boundary_key = match query.direction {
+            CaptureContextDirection::Earlier => "before_id",
+            CaptureContextDirection::Later => "after_id",
+        };
+        let mut result = format!(
+            "cursor=delta-v2:{}:pane:{}:{}&pane_id={}&pane_uuid={}&anchor_id={}&captured_at={}&content_len={}&{boundary_key}={}&limit={}",
             query.cursor_epoch,
             query.pane_id,
             query.anchor_id - 1,
@@ -278,9 +341,13 @@ mod tests {
             query.anchor_id,
             query.captured_at,
             query.content_len,
-            query.before_id,
+            query.boundary_id,
             query.limit,
-        )
+        );
+        if let Some(horizon) = query.horizon_id {
+            result.push_str(&format!("&horizon_id={horizon}"));
+        }
+        result
     }
 
     fn replace_parameter(query: &str, key: &str, value: Option<&str>) -> String {
@@ -317,7 +384,9 @@ mod tests {
     fn page(rows: Vec<CaptureContextRow>, has_more: bool) -> CaptureContextPage {
         CaptureContextPage {
             anchor_seq: 5,
-            before_seq: 5,
+            boundary_seq: 5,
+            horizon_id: 50,
+            horizon_seq: 5,
             rows,
             has_more,
         }
@@ -335,14 +404,17 @@ mod tests {
     fn context_query_accepts_encoded_cursor_and_exact_i64_maximum() {
         let mut expected = query();
         expected.anchor_id = i64::MAX;
-        expected.before_id = i64::MAX;
+        expected.boundary_id = i64::MAX;
+        expected.horizon_id = Some(i64::MAX);
         expected.pane_id = i64::MAX as u64;
         expected.captured_at = i64::MAX;
         let encoded = query_string(&expected).replace(':', "%3A");
         let parsed = parse_context_query(&QueryString::parse(&encoded)).unwrap();
         assert_eq!(parsed.cursor_epoch, EPOCH);
         assert_eq!(parsed.anchor_id, i64::MAX);
-        assert_eq!(parsed.before_id, i64::MAX);
+        assert_eq!(parsed.boundary_id, i64::MAX);
+        assert_eq!(parsed.horizon_id, Some(i64::MAX));
+        assert_eq!(parsed.direction, CaptureContextDirection::Earlier);
         assert_eq!(parsed.pane_id, i64::MAX as u64);
         assert_eq!(parsed.captured_at, i64::MAX);
         assert_eq!(parsed.pane_uuid, CAPTURE);
@@ -356,7 +428,7 @@ mod tests {
         );
         let first = query_string(&CaptureContextQuery {
             anchor_id: 1,
-            before_id: 1,
+            boundary_id: 1,
             pane_id: 0,
             captured_at: 0,
             content_len: 0,
@@ -408,7 +480,6 @@ mod tests {
         for (key, value) in [
             ("anchor_id", "0"),
             ("before_id", "0"),
-            ("before_id", "51"),
             ("pane_uuid", "0123456789abcdef0123456789abcde"),
             ("pane_uuid", "0123456789ABCDEF0123456789ABCDEF"),
             ("pane_uuid", "0123456789abcdef0123456789abcdeg"),
@@ -446,6 +517,79 @@ mod tests {
                 parse_context_query(&QueryString::parse(&invalid)).is_none(),
                 "{cursor}"
             );
+        }
+    }
+
+    #[test]
+    fn context_query_accepts_both_directions_around_a_fixed_horizon() {
+        for (direction, boundary_id) in [
+            (CaptureContextDirection::Earlier, 75),
+            (CaptureContextDirection::Later, 25),
+            (CaptureContextDirection::Later, 75),
+        ] {
+            let selected = CaptureContextQuery {
+                direction,
+                boundary_id,
+                horizon_id: Some(100),
+                ..query()
+            };
+            let encoded = query_string(&selected).replace(':', "%3A");
+            let parsed = parse_context_query(&QueryString::parse(&encoded)).unwrap();
+            assert_eq!(parsed.direction, direction);
+            assert_eq!(parsed.boundary_id, boundary_id);
+            assert_eq!(parsed.horizon_id, Some(100));
+            assert_eq!(parsed.anchor_id, 50);
+        }
+        let first_later = query_string(&CaptureContextQuery {
+            direction: CaptureContextDirection::Later,
+            ..query()
+        });
+        assert!(
+            parse_context_query(&QueryString::parse(&first_later))
+                .unwrap()
+                .horizon_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn context_query_rejects_ambiguous_directions_and_invalid_horizons() {
+        let earlier = query_string(&query());
+        for extra in ["&after_id=50", "&%61fter_id=50"] {
+            let ambiguous = format!("{earlier}{extra}");
+            assert!(parse_context_query(&QueryString::parse(&ambiguous)).is_none());
+        }
+        let later = query_string(&CaptureContextQuery {
+            direction: CaptureContextDirection::Later,
+            horizon_id: Some(100),
+            ..query()
+        });
+        for extra in [
+            "&after_id=50",
+            "&%61fter_id=50",
+            "&horizon_id=100",
+            "&%68orizon_id=100",
+        ] {
+            let ambiguous = format!("{later}{extra}");
+            assert!(parse_context_query(&QueryString::parse(&ambiguous)).is_none());
+        }
+        for key in ["after_id", "horizon_id"] {
+            for invalid in ["0", "-1", "01", "1e2", "", "9223372036854775808"] {
+                let bad = replace_parameter(&later, key, Some(invalid));
+                assert!(
+                    parse_context_query(&QueryString::parse(&bad)).is_none(),
+                    "{key}={invalid}"
+                );
+            }
+        }
+        for (boundary_id, horizon_id) in [(25, 49), (75, 74)] {
+            let bad = query_string(&CaptureContextQuery {
+                direction: CaptureContextDirection::Later,
+                boundary_id,
+                horizon_id: Some(horizon_id),
+                ..query()
+            });
+            assert!(parse_context_query(&QueryString::parse(&bad)).is_none());
         }
     }
 
@@ -512,12 +656,13 @@ mod tests {
         assert!(!response.segments[0].truncated);
 
         let mut next_query = query();
-        next_query.before_id = 40;
+        next_query.boundary_id = 40;
         let mut next_page = page(vec![row(30, 3, "o".repeat(40_000)), row(20, 2, "tiny")], false);
-        next_page.before_seq = 4;
+        next_page.boundary_seq = 4;
         let next = context_response(&next_query, next_page, &Redactor::new());
         assert_eq!(ids(&next), ["20", "30"]);
-        assert_eq!(next.before_id, "40");
+        assert_eq!(next.before_id.as_deref(), Some("40"));
+        assert!(next.after_id.is_none());
         assert!(next.next_before_id.is_none());
         assert!(!next.has_gaps);
     }
@@ -543,6 +688,103 @@ mod tests {
             CONTEXT_RESPONSE_BYTES
         );
         assert!(response.segments.iter().all(|segment| !segment.truncated));
+    }
+
+    #[test]
+    fn later_response_keeps_nearest_rows_and_exact_continuation_within_fixed_window() {
+        let selected = CaptureContextQuery {
+            direction: CaptureContextDirection::Later,
+            boundary_id: 20,
+            horizon_id: Some(50),
+            ..query()
+        };
+        let mut first_page = page(
+            vec![
+                row(30, 3, "a".repeat(40_000)),
+                row(40, 4, "b".repeat(40_000)),
+                row(50, 5, "anchor"),
+            ],
+            false,
+        );
+        first_page.boundary_seq = 2;
+        let first = context_response(&selected, first_page, &Redactor::new());
+        assert_eq!(ids(&first), ["30"]);
+        assert_eq!(first.direction, "later");
+        assert!(first.before_id.is_none());
+        assert_eq!(first.after_id.as_deref(), Some("20"));
+        assert_eq!(first.boundary_seq, "2");
+        assert_eq!(first.horizon_id, "50");
+        assert_eq!(first.horizon_seq, "5");
+        assert!(first.next_before_id.is_none());
+        assert_eq!(first.next_after_id.as_deref(), Some("30"));
+        assert!(!first.has_gaps);
+
+        let mut next_page = page(vec![row(40, 4, "b".repeat(40_000)), row(50, 5, "anchor")], false);
+        next_page.boundary_seq = 3;
+        let next = context_response(
+            &CaptureContextQuery {
+                boundary_id: 30,
+                ..selected
+            },
+            next_page,
+            &Redactor::new(),
+        );
+        assert_eq!(ids(&next), ["40", "50"]);
+        assert!(next.next_after_id.is_none());
+        assert!(!next.has_gaps);
+        assert_eq!(next.anchor.segment_id, "50");
+    }
+
+    #[test]
+    fn later_response_redacts_the_whole_row_before_selecting_a_utf8_prefix() {
+        let selected = CaptureContextQuery {
+            direction: CaptureContextDirection::Later,
+            ..query()
+        };
+        let mut oversized = page(vec![row(60, 6, format!("{}z", "€".repeat(21_846)))], false);
+        oversized.horizon_id = 70;
+        oversized.horizon_seq = 7;
+        let response = context_response(&selected, oversized, &Redactor::new());
+        assert_eq!(response.segments[0].content, "€".repeat(21_845));
+        assert!(response.segments[0].truncated);
+        assert!(!response.has_gaps);
+
+        let redactor = Redactor::with_custom_patterns_and_placeholder(
+            &[r"[a-z]+_PRIVATE".to_owned()],
+            Some("[PRIVATE]"),
+        )
+        .unwrap();
+        let secret = format!("{}_PRIVATE", "x".repeat(CONTEXT_RESPONSE_BYTES + 17));
+        let mut redacted = page(vec![row(60, 6, secret)], false);
+        redacted.horizon_id = 70;
+        redacted.horizon_seq = 7;
+        let response = context_response(&selected, redacted, &redactor);
+        assert_eq!(response.segments[0].content, "[PRIVATE]");
+        assert!(!response.segments[0].truncated);
+    }
+
+    #[test]
+    fn later_response_reports_recorded_loss_and_nonadjacent_sequences() {
+        let selected = CaptureContextQuery {
+            direction: CaptureContextDirection::Later,
+            ..query()
+        };
+        let mut recorded = row(60, 6, "following");
+        recorded.gap_to_boundary = true;
+        let mut explicit_page = page(vec![recorded], false);
+        explicit_page.horizon_id = 70;
+        explicit_page.horizon_seq = 7;
+        let explicit = context_response(&selected, explicit_page, &Redactor::new());
+        assert!(explicit.has_gaps);
+        let mut gap_page = page(vec![row(70, 7, "after loss")], false);
+        gap_page.horizon_id = 70;
+        gap_page.horizon_seq = 7;
+        let hole = context_response(&selected, gap_page, &Redactor::new());
+        assert!(hole.has_gaps);
+        let empty = context_response(&selected, page(Vec::new(), false), &Redactor::new());
+        assert!(empty.segments.is_empty());
+        assert!(empty.next_after_id.is_none());
+        assert!(!empty.retained_prefix_missing);
     }
 
     #[test]
@@ -610,7 +852,7 @@ mod tests {
     fn context_json_preserves_identifiers_above_javascript_integer_precision() {
         let mut query = query();
         query.anchor_id = 9_007_199_254_740_995;
-        query.before_id = query.anchor_id;
+        query.boundary_id = query.anchor_id;
         query.pane_id = 9_007_199_254_740_997;
         query.captured_at = i64::MAX;
         let mut previous = row(9_007_199_254_740_994, 9_007_199_254_740_992, "previous");
@@ -620,7 +862,9 @@ mod tests {
             &query,
             CaptureContextPage {
                 anchor_seq: 9_007_199_254_740_993,
-                before_seq: 9_007_199_254_740_993,
+                boundary_seq: 9_007_199_254_740_993,
+                horizon_id: query.anchor_id,
+                horizon_seq: 9_007_199_254_740_993,
                 rows: vec![previous],
                 has_more: true,
             },
@@ -701,11 +945,14 @@ mod tests {
                  VALUES ('0123456789abcdef0123456789abcdef', 7, 900);
                  INSERT INTO output_segments (id, pane_id, seq, content, content_len, captured_at)
                  VALUES (10, 7, 0, 'first', 5, 900), (20, 7, 1, 'second', 6, 950),
-                        (30, 7, 2, 'anchor', 6, 1000);
+                        (30, 7, 2, 'anchor', 6, 1000), (40, 7, 3, 'following', 9, 800),
+                        (50, 7, 4, 'window end', 10, 1100);
                  INSERT INTO output_segment_captures (segment_id, capture_uuid)
                  VALUES (10, '0123456789abcdef0123456789abcdef'),
                         (20, '0123456789abcdef0123456789abcdef'),
-                        (30, '0123456789abcdef0123456789abcdef');",
+                        (30, '0123456789abcdef0123456789abcdef'),
+                        (40, '0123456789abcdef0123456789abcdef'),
+                        (50, '0123456789abcdef0123456789abcdef');",
             )
             .unwrap();
             drop(conn);
@@ -716,7 +963,7 @@ mod tests {
             let mut selected = CaptureContextQuery {
                 cursor_epoch: snapshot.cursor_epoch,
                 anchor_id: 30,
-                before_id: 30,
+                boundary_id: 30,
                 ..query()
             };
             let req = request(&query_string(&selected), storage.clone(), 1);
@@ -727,15 +974,57 @@ mod tests {
             assert_eq!(first["data"]["segments"][0]["segment_id"], "20");
             assert_eq!(first["data"]["segments"][0]["content"], "second");
             assert_eq!(first["data"]["next_before_id"], "20");
+            assert_eq!(first["data"]["horizon_id"], "50");
+            assert_eq!(first["data"]["horizon_seq"], "4");
+            assert_eq!(first["data"]["boundary_seq"], "2");
 
-            selected.before_id = 20;
+            selected.boundary_id = 20;
+            selected.horizon_id = Some(50);
             let req = request(&query_string(&selected), storage.clone(), 1);
             let next = response_json(handle_capture_context(&req).await);
             assert_eq!(next["data"]["segments"][0]["segment_id"], "10");
             assert_eq!(next["data"]["next_before_id"], serde_json::Value::Null);
             assert_eq!(next["data"]["anchor"], first["data"]["anchor"]);
 
-            let invalid = replace_parameter(&query_string(&selected), "before_id", Some("31"));
+            selected.direction = CaptureContextDirection::Later;
+            let req = request(&query_string(&selected), storage.clone(), 1);
+            let next = response_json(handle_capture_context(&req).await);
+            assert_eq!(next["data"]["segments"][0]["segment_id"], "30");
+            assert_eq!(next["data"]["next_after_id"], "30");
+            assert_eq!(next["data"]["anchor"], first["data"]["anchor"]);
+
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO output_segments (id, pane_id, seq, content, content_len, captured_at)
+                 VALUES (60, 7, 5, 'appended', 8, 700);
+                 INSERT INTO output_segment_captures (segment_id, capture_uuid)
+                 VALUES (60, '0123456789abcdef0123456789abcdef');",
+            )
+            .unwrap();
+            drop(conn);
+            selected.boundary_id = 30;
+            let req = request(&query_string(&selected), storage.clone(), 32);
+            let later = response_json(handle_capture_context(&req).await);
+            assert_eq!(
+                later["data"]["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["segment_id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["40", "50"]
+            );
+            assert_eq!(later["data"]["horizon_id"], "50");
+            assert_eq!(later["data"]["next_after_id"], serde_json::Value::Null);
+
+            selected.direction = CaptureContextDirection::Earlier;
+            selected.boundary_id = 50;
+            let req = request(&query_string(&selected), storage.clone(), 1);
+            let backwards = response_json(handle_capture_context(&req).await);
+            assert_eq!(backwards["data"]["segments"][0]["segment_id"], "40");
+            assert_eq!(backwards["data"]["anchor"], first["data"]["anchor"]);
+
+            let invalid = replace_parameter(&query_string(&selected), "before_id", Some("51"));
             let response = handle_capture_context(&request(&invalid, storage.clone(), 32)).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let error = response_json(response);
@@ -749,6 +1038,17 @@ mod tests {
             let missing = response_json(response);
             assert_eq!(missing["error_code"], "capture_unavailable");
             assert!(missing.get("data").is_none());
+
+            selected.content_len -= 1;
+            selected.boundary_id = 30;
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DELETE FROM output_segments WHERE id = 50", [])
+                .unwrap();
+            drop(conn);
+            let req = request(&query_string(&selected), storage.clone(), 32);
+            let missing = handle_capture_context(&req).await;
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response_json(missing)["error_code"], "capture_unavailable");
             storage.shutdown().await.unwrap();
         });
     }

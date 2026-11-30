@@ -324,7 +324,8 @@ mod capture_search;
 pub(crate) use capture_context::CaptureContextRow;
 #[cfg(feature = "web")]
 pub(crate) use capture_context::{
-    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextPage, CaptureContextQuery,
+    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextDirection, CaptureContextPage,
+    CaptureContextQuery,
 };
 pub use capture_identity::PaneCaptureIdentity;
 pub use capture_search::{
