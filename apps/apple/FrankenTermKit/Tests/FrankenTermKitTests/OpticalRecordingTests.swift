@@ -18,12 +18,34 @@ final class OpticalRecordingTests: XCTestCase {
                                            keys: [key], using: crypto), using: crypto)
     }
 
-    private func sender(transfer: UInt8 = 3) throws -> OpticalSender {
+    private func envelope(transfer: UInt8 = 3) throws -> Data {
         let code = try TransferCode(secret: Data(repeating: 2, count: 16))
-        let envelope = try FTAG.sealArchiveBytes(Data(repeating: 7, count: 40_000), code: code,
+        return try FTAG.sealArchiveBytes(Data(repeating: 7, count: 40_000), code: code,
             transferID: Data(repeating: transfer, count: 16), salt: Data(repeating: 4, count: 16),
             nonce: Data(repeating: 5, count: 12), compress: false, using: crypto)
-        return try OpticalSender(envelope: envelope, using: crypto)
+    }
+
+    private func sender(transfer: UInt8 = 3) throws -> OpticalSender {
+        try OpticalSender(envelope: envelope(transfer: transfer), using: crypto)
+    }
+
+    private func replacing(_ text: String, field: Int, with value: String) -> String {
+        var fields = text.split(separator: "/", maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
+        fields[field] = value
+        return fields.joined(separator: "/")
+    }
+
+    private func pageMetadataConflicts(_ text: String) throws -> [String] {
+        let frame = try OpticalFrame(text: text)
+        guard case let .multipart(part) = frame.payload else { throw FTError.malformed("test.multipart") }
+        var digest = frame.pageDigest; digest[0] ^= 1
+        let other = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                           checksum: part.checksum ^ 1, payload: part.payload)
+        return [
+            replacing(text, field: 5, with: digest.ftHex),
+            replacing(text, field: 6,
+                with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(other.encoded()))
+        ]
     }
 
     func testRecordingAdmitsOnlyBoundedLocalFormatsAndDecodedDimensions() async throws {
@@ -181,6 +203,175 @@ final class OpticalRecordingTests: XCTestCase {
         XCTAssertTrue(workspaces.isEmpty)
         XCTAssertThrowsError(try network.beginConnection())
         XCTAssertEqual(network.accounting().connections, 0)
+    }
+
+    func testConflictingRecordingMetadataKeepsProgressAndLaterSymbolInImageCompletesExactEnvelope() async throws {
+        let (restore, store, vault, network) = environment()
+        let bytes = try envelope(), source = try OpticalSender(envelope: bytes, using: crypto)
+        var state = await restore.status()
+        // Retain one verified page and a nearly complete solver for the other.
+        for sequence in 1...(try source.sourcePartCount(page: 1)) {
+            state = try await restore.observeRecordingFrame([
+                source.frame(page: 1, sequence: UInt32(sequence), using: crypto)
+            ], generation: state.generation)
+        }
+        let count = try source.sourcePartCount(page: 0)
+        for sequence in 1..<count {
+            state = try await restore.observeRecordingFrame([
+                source.frame(page: 0, sequence: UInt32(sequence), using: crypto)
+            ], generation: state.generation)
+        }
+        let before = state
+        let checkpoint = try await restore.exportDecoderCheckpoint(generation: state.generation)
+        let final = try source.frame(page: 0, sequence: UInt32(count), using: crypto)
+        let conflicts = try pageMetadataConflicts(final)
+        XCTAssertEqual(before.verifiedPages, 1)
+        XCTAssertEqual(before.independentParts, count - 1)
+        for (index, conflict) in conflicts.enumerated() {
+            state = try await restore.observeRecordingFrame([conflict], generation: state.generation)
+            XCTAssertEqual(state.rejectedRecordingSymbols, index + 1)
+            XCTAssertEqual(state.generation, before.generation)
+            XCTAssertEqual(state.identity, before.identity)
+            XCTAssertEqual(state.receivedParts, before.receivedParts)
+            XCTAssertEqual(state.verifiedPages, before.verifiedPages)
+            XCTAssertEqual(state.verifiedBytes, before.verifiedBytes)
+            let retained = try await restore.exportDecoderCheckpoint(generation: state.generation)
+            XCTAssertEqual(retained, checkpoint, "Rejected metadata must not mutate accepted equations or verified pages.")
+        }
+        state = try await restore.observeRecordingFrame(conflicts + [final], generation: state.generation)
+        XCTAssertEqual(state.phase, .locked)
+        XCTAssertEqual(state.rejectedRecordingSymbols, conflicts.count * 2)
+        XCTAssertEqual(state.generation, before.generation)
+        XCTAssertEqual(state.identity, source.identity)
+        XCTAssertEqual(state.receivedParts, source.identity.sourcePartCount)
+        XCTAssertEqual(state.verifiedPages, source.identity.pageCount)
+        XCTAssertEqual(state.verifiedBytes, bytes.count)
+        XCTAssertNil(state.review); XCTAssertNil(state.receipt)
+        let saved = try await restore.scanCheckpoint(generation: state.generation)
+        let recovered = try OpticalReceiver(resuming: XCTUnwrap(saved), using: crypto)
+        XCTAssertEqual(try recovered.envelope(using: crypto), bytes)
+        XCTAssertEqual(vault.creates, 0)
+        let workspaces = try await store.load()
+        XCTAssertTrue(workspaces.isEmpty)
+        XCTAssertThrowsError(try network.beginConnection())
+        XCTAssertEqual(network.accounting().connections, 0)
+        state = try await restore.reset()
+        XCTAssertEqual(state.rejectedRecordingSymbols, 0)
+        XCTAssertNil(state.identity)
+    }
+
+    func testMatchingRecordingAdmitsFirstNewSymbolAfterPreviouslyOfferedCameraCandidate() async throws {
+        let (restore, store, vault, network) = environment(), exported = try export()
+        let source = try OpticalSender(envelope: exported.envelope, using: crypto)
+        let foreign = try sender(transfer: 9)
+        var state = await restore.status()
+        state = try await restore.observe(source.frame(page: 0, sequence: 1, using: crypto), generation: state.generation)
+        XCTAssertEqual(state.phase, .candidate)
+        XCTAssertEqual(state.receivedParts, 0)
+        let generation = state.generation
+        state = try await restore.observeRecordingFrame([
+            foreign.frame(page: 0, sequence: 1, using: crypto)
+        ], generation: generation)
+        XCTAssertEqual(state.phase, .candidate, "An unrelated recording cannot select the camera's candidate.")
+        XCTAssertEqual(state.receivedParts, 0)
+        state = try await restore.observeRecordingFrame([
+            source.frame(page: 0, sequence: 2, using: crypto)
+        ], generation: generation)
+        XCTAssertEqual(state.phase, .collecting)
+        XCTAssertEqual(state.receivedParts, 2, "Both the old camera candidate and first new recording symbol must be retained.")
+        XCTAssertEqual(state.rejectedRecordingSymbols, 0)
+        let count = try source.sourcePartCount(page: 0)
+        XCTAssertGreaterThan(count, 2)
+        for sequence in 3...count {
+            state = try await restore.observeRecordingFrame([
+                source.frame(page: 0, sequence: UInt32(sequence), using: crypto)
+            ], generation: generation)
+        }
+        XCTAssertEqual(state.phase, .locked)
+        XCTAssertEqual(state.generation, generation)
+        let saved = try await restore.scanCheckpoint(generation: generation)
+        let recovered = try OpticalReceiver(resuming: XCTUnwrap(saved), using: crypto)
+        XCTAssertEqual(try recovered.envelope(using: crypto), exported.envelope)
+        XCTAssertNil(state.review); XCTAssertNil(state.receipt)
+        XCTAssertEqual(vault.creates, 0)
+        let workspaces = try await store.load()
+        XCTAssertTrue(workspaces.isEmpty)
+        XCTAssertThrowsError(try network.beginConnection())
+    }
+
+    func testAdmittedRecordingContradictionStillStopsBeforeLaterUsefulSymbol() async throws {
+        let (restore, store, vault, network) = environment(), source = try sender()
+        var state = await restore.status()
+        for sequence in 1...(try source.sourcePartCount(page: 1)) {
+            state = try await restore.observeRecordingFrame([
+                source.frame(page: 1, sequence: UInt32(sequence), using: crypto)
+            ], generation: state.generation)
+        }
+        let first = try source.frame(page: 0, sequence: 1, using: crypto)
+        state = try await restore.observeRecordingFrame([first], generation: state.generation)
+        guard case let .multipart(part) = try OpticalFrame(text: first).payload else {
+            return XCTFail("expected multipart page")
+        }
+        var payload = part.payload; payload[0] ^= 1
+        let contradictory = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                                   checksum: part.checksum, payload: payload)
+        let poison = replacing(first, field: 6,
+            with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(contradictory.encoded()))
+        let next = try source.frame(page: 0, sequence: 2, using: crypto)
+        let conflict = try XCTUnwrap(pageMetadataConflicts(next).first)
+        let before = state
+        do {
+            _ = try await restore.observeRecordingFrame([conflict, poison, next], generation: state.generation)
+            XCTFail("An admitted equation contradiction was treated as an ignorable observation.")
+        } catch { XCTAssertEqual(error as? FTError, .checksum) }
+        state = await restore.status()
+        XCTAssertEqual(state.phase, .collecting)
+        XCTAssertEqual(state.generation, before.generation)
+        XCTAssertEqual(state.identity, before.identity)
+        XCTAssertEqual(state.rejectedRecordingSymbols, 1)
+        XCTAssertEqual(state.independentParts, 0, "The poisoned page must reset and the later symbol must remain unread.")
+        XCTAssertEqual(state.verifiedPages, 1)
+        XCTAssertEqual(state.verifiedBytes, before.verifiedBytes)
+        XCTAssertNil(state.review); XCTAssertNil(state.receipt)
+        XCTAssertEqual(vault.creates, 0)
+        let workspaces = try await store.load()
+        XCTAssertTrue(workspaces.isEmpty)
+        XCTAssertThrowsError(try network.beginConnection())
+    }
+
+    func testRecordingEnvelopeDigestFailureStillRetiresSourceAndStopsBeforeAnotherSource() async throws {
+        let (restore, store, vault, network) = environment(), exported = try export()
+        let source = try OpticalSender(envelope: exported.envelope, using: crypto)
+        var digest = source.identity.envelopeDigest; digest[0] ^= 1
+        var state = await restore.status()
+        let count = try source.sourcePartCount(page: 0)
+        XCTAssertEqual(source.identity.pageCount, 1)
+        XCTAssertGreaterThan(count, 1)
+        for sequence in 1..<count {
+            let text = try source.frame(page: 0, sequence: UInt32(sequence), using: crypto)
+            state = try await restore.observeRecordingFrame([
+                replacing(text, field: 4, with: digest.ftHex)
+            ], generation: state.generation)
+        }
+        let generation = state.generation
+        let final = try source.frame(page: 0, sequence: UInt32(count), using: crypto)
+        do {
+            _ = try await restore.observeRecordingFrame([
+                replacing(final, field: 4, with: digest.ftHex),
+                source.frame(page: 0, sequence: 1, using: crypto)
+            ], generation: generation)
+            XCTFail("A completed envelope with a mismatched digest was accepted or skipped.")
+        } catch { XCTAssertEqual(error as? FTError, .checksum) }
+        state = await restore.status()
+        XCTAssertEqual(state.phase, .idle); XCTAssertNil(state.identity)
+        XCTAssertNotEqual(state.generation, generation)
+        XCTAssertEqual(state.receivedParts, 0); XCTAssertEqual(state.verifiedBytes, 0)
+        XCTAssertEqual(state.rejectedRecordingSymbols, 0)
+        XCTAssertNil(state.review); XCTAssertNil(state.receipt)
+        XCTAssertEqual(vault.creates, 0)
+        let workspaces = try await store.load()
+        XCTAssertTrue(workspaces.isEmpty)
+        XCTAssertThrowsError(try network.beginConnection())
     }
 
     func testRecordingNeverConsumesCodeOrInstallsEvenAfterCiphertextCompletionAndUnlock() async throws {

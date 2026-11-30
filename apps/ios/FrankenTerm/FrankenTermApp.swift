@@ -3479,6 +3479,10 @@ struct OfflineRestoreSheet: View {
         if state.source == .optical, [.collecting, .locked, .review].contains(state.phase),
            !state.isSuspended, !state.requiresRecipientResume, let identity = state.identity {
             VStack(alignment: .leading, spacing: 10) {
+                if state.rejectedRecordingSymbols > 0 {
+                    Text("Skipped \(state.rejectedRecordingSymbols) conflicting QR codes from recordings. Recovered pieces are kept.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if state.receivedParts > 0 {
                     Button("Export QR Progress to Files…") { progressExportRequest = state.generation }
                         .disabled(progressExportRequest != nil || exportingProgress)

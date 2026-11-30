@@ -65,6 +65,10 @@ public struct OfflineRestoreStatus: Sendable {
     /// Parts in hand out of those the transfer needs: the progress to show
     /// while scanning (see OpticalReceiver.receivedParts).
     public let receivedParts: Int, requiredParts: Int
+    /// Conflicting page metadata skipped while reading recordings of this
+    /// selected transfer. Saturates at one recording's observation budget and
+    /// never contributes to recovery progress or survives a saved checkpoint.
+    public let rejectedRecordingSymbols: Int
     public let incompletePageIndices: [Int]
     public let review: OfflineRestoreReview?
     public let receipt: WorkspaceImportReceipt?
@@ -98,6 +102,11 @@ public actor OfflineRestore<C: AirGapCryptography> {
     private var receipt: WorkspaceImportReceipt?
     private var arrival: TransferArrival?
     private var pendingNamespace: (exporter: String, workspace: String)?
+    private var rejectedRecordingSymbols = 0
+    private static var maximumRejectedRecordingSymbols: Int {
+        max(OpticalRecordingLimits.maximumFrames, OpticalRecordingLimits.maximumImageFrames) *
+            OpticalRecordingLimits.maximumCodesPerFrame
+    }
 
     public init(using crypto: C, store: WorkspaceStore,
                 networkActivity: WorkspaceNetworkActivity = .shared) {
@@ -128,6 +137,7 @@ public actor OfflineRestore<C: AirGapCryptography> {
                      independentParts: receiver?.independentParts ?? 0,
                      receivedParts: receiver?.receivedParts ?? (envelope == nil ? 0 : identity?.sourcePartCount ?? 0),
                      requiredParts: identity?.sourcePartCount ?? 0,
+                     rejectedRecordingSymbols: rejectedRecordingSymbols,
                      incompletePageIndices: receiver?.incompletePageIndices ?? [],
                      review: suspended ? nil : review, receipt: suspended ? nil : receipt,
                      arrival: phase == .complete ? arrival : nil)
@@ -217,6 +227,9 @@ public actor OfflineRestore<C: AirGapCryptography> {
     /// Later foreign sources cannot replace the selected transfer. A recording
     /// grants collection authority only; codes, decryption and source approval
     /// remain separate user actions, even when all ciphertext is recovered.
+    /// Same-transfer page metadata conflicts are rejected before equation
+    /// admission and skipped, so later useful symbols can still be read. An
+    /// admitted contradiction, failed page hash or invalid envelope stays fatal.
     @discardableResult
     public func observeRecordingFrame(_ texts: [String], generation token: UUID) throws -> OfflineRestoreStatus {
         try check(token)
@@ -234,7 +247,25 @@ public actor OfflineRestore<C: AirGapCryptography> {
         }
         for (text, frame) in frames {
             if let identity, frame.identity != identity { continue }
-            _ = try observe(text, generation: token)
+            // A camera may already have offered this transfer before the user
+            // selected a recording. Admit that candidate first so observing the
+            // recording's first different symbol does not merely confirm the
+            // old offer and discard new recovery information.
+            if phase == .candidate {
+                _ = try selectCandidate(generation: token, digest: frame.identity.envelopeDigest)
+                if phase == .locked { break }
+            }
+            do { _ = try observe(text, generation: token) }
+            catch let error as FTError where phase == .collecting &&
+                (error == .malformed("qr.changed_page_digest") || error == .malformed("ur.changed_geometry")) {
+                // OpticalReceiver rejects these two conflicts before adding an
+                // equation or resetting a page. Do not stop the native reader
+                // or abandon later symbols in this image. All other errors
+                // retain their ordinary page/source retirement and propagation.
+                rejectedRecordingSymbols = min(Self.maximumRejectedRecordingSymbols,
+                                                rejectedRecordingSymbols + 1)
+                continue
+            }
             if phase == .candidate { _ = try selectCandidate(generation: token, digest: frame.identity.envelopeDigest) }
             if phase == .locked { break }
         }
@@ -555,6 +586,7 @@ public actor OfflineRestore<C: AirGapCryptography> {
         generation = UUID(); phase = .idle; suspended = false
         candidate = nil; receiver = nil; identity = nil; envelope = nil; archive = nil; review = nil; receipt = nil; pendingNamespace = nil
         source = nil; documentData = nil; documentDigest = nil; encryptionMode = nil; arrival = nil
+        rejectedRecordingSymbols = 0
         retireRecipientSession()
         return status()
     }
@@ -580,6 +612,7 @@ public actor OfflineRestore<C: AirGapCryptography> {
     private func discardRejectedOpticalSource() {
         candidate = nil; receiver = nil; identity = nil; source = nil
         envelope = nil; encryptionMode = nil; phase = .idle; generation = UUID()
+        rejectedRecordingSymbols = 0
     }
 
     private func checkRecipientDestination(_ header: FTAGHeader, envelopeLength: Int) throws {
