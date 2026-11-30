@@ -1726,27 +1726,19 @@ async fn handle_connection_with_cx(
             match decode_wire_event(&line) {
                 Ok(Some(event)) => {
                     let (event_kind, pane_id) = event_metadata(&event);
-                    if let Some(marker) = pending_loss.marker_before(&event) {
-                        if matches!(
-                            dispatch_event_with_cx(&cx, &event_tx, marker).await,
-                            EventDispatchOutcome::Sent
-                        ) {
-                            pending_loss.announced(pane_id);
-                        }
-                    }
-                    let at_risk = PendingNativeLoss::bytes_at_risk(&event);
-                    match dispatch_event_with_cx(&cx, &event_tx, event).await {
+                    match dispatch_event_with_pending_loss(event, &mut pending_loss, |event| {
+                        dispatch_event_with_cx(&cx, &event_tx, event)
+                    })
+                    .await
+                    {
                         EventDispatchOutcome::Sent => {
                             debug!(event_kind, pane_id, "native event dispatched (cx path)");
                         }
                         EventDispatchOutcome::Backpressure => {
-                            // ft-wtd5g: dropped pane output is remembered and
-                            // announced as an explicit gap marker ahead of the
-                            // pane's next frame (see PendingNativeLoss); the
-                            // sampled warning keeps sustained pressure visible.
-                            if let Some((lost_pane, bytes)) = at_risk {
-                                pending_loss.record(lost_pane, bytes);
-                            }
+                            // The dispatch helper remembers dropped output,
+                            // including a frame withheld because its preceding
+                            // gap could not be delivered. The sampled warning
+                            // keeps sustained pressure visible.
                             let connection_drop_count =
                                 record_native_connection_anomaly(&mut drops.backpressure_drops);
                             let listener_drop_count = record_native_listener_anomaly(
@@ -1849,6 +1841,46 @@ fn event_metadata(event: &NativeEvent) -> (&'static str, u64) {
     }
 }
 
+/// Dispatch a pane's pending loss before admitting any later output bytes.
+///
+/// Capacity may become available immediately after a marker times out. That
+/// does not authorize the following payload to overtake the missing marker:
+/// retain both losses and try again before this pane's next frame. A terminal
+/// dispatch outcome also stops the pair, preserving the caller's cancellation
+/// and closed-channel accounting. The dispatch boundary is injectable so these
+/// interleavings can be exercised without wall-clock races.
+#[cfg(any(unix, windows))]
+async fn dispatch_event_with_pending_loss<Dispatch, DispatchFuture>(
+    event: NativeEvent,
+    pending_loss: &mut PendingNativeLoss,
+    mut dispatch: Dispatch,
+) -> EventDispatchOutcome
+where
+    Dispatch: FnMut(NativeEvent) -> DispatchFuture,
+    DispatchFuture: std::future::Future<Output = EventDispatchOutcome>,
+{
+    let (_, pane_id) = event_metadata(&event);
+    let at_risk = PendingNativeLoss::bytes_at_risk(&event);
+    let outcome = if let Some(marker) = pending_loss.marker_before(&event) {
+        match dispatch(marker).await {
+            EventDispatchOutcome::Sent => {
+                pending_loss.announced(pane_id);
+                dispatch(event).await
+            }
+            outcome => outcome,
+        }
+    } else {
+        dispatch(event).await
+    };
+
+    if outcome == EventDispatchOutcome::Backpressure
+        && let Some((lost_pane, bytes)) = at_risk
+    {
+        pending_loss.record(lost_pane, bytes);
+    }
+    outcome
+}
+
 /// ft-xbnl0.2.3 Cx-first sibling of [`dispatch_event`].
 async fn dispatch_event_with_cx(
     cx: &crate::cx::Cx,
@@ -1885,6 +1917,24 @@ fn native_dispatch_context_ended(cx: &crate::cx::Cx) -> bool {
         || budget.cost.remaining == Some(0)
 }
 
+fn commit_native_event_with_cx(
+    cx: &crate::cx::Cx,
+    permit: mpsc::SendPermit<'_, NativeEvent>,
+    event: NativeEvent,
+) -> EventDispatchOutcome {
+    // Reserving capacity is an await boundary. A ready permit does not prove
+    // that the receiver or caller capability remained live until publication.
+    if native_dispatch_context_ended(cx) {
+        return EventDispatchOutcome::ContextEnded;
+    }
+    match permit.try_send(event) {
+        Ok(()) => EventDispatchOutcome::Sent,
+        Err(mpsc::SendError::Disconnected(_)) => EventDispatchOutcome::Closed,
+        Err(mpsc::SendError::Cancelled(_)) => EventDispatchOutcome::ContextEnded,
+        Err(mpsc::SendError::Full(_)) => EventDispatchOutcome::Backpressure,
+    }
+}
+
 /// ft-xbnl0.2.3 Cx-first sibling of [`dispatch_event_with_timeout`].
 ///
 /// Threads the caller's cx into the `event_tx.reserve(cx)` wait,
@@ -1901,16 +1951,7 @@ async fn dispatch_event_with_timeout_with_cx(
 ) -> EventDispatchOutcome {
     match crate::runtime_async::timeout_with_cx_typed(cx, send_timeout, event_tx.reserve(cx)).await
     {
-        Ok(Ok(permit)) => {
-            // Reserving capacity is an await boundary. Do not commit an event
-            // if cancellation/budget exhaustion won concurrently with the
-            // permit becoming ready.
-            if native_dispatch_context_ended(cx) {
-                return EventDispatchOutcome::ContextEnded;
-            }
-            permit.send(event);
-            EventDispatchOutcome::Sent
-        }
+        Ok(Ok(permit)) => commit_native_event_with_cx(cx, permit, event),
         Ok(Err(mpsc::SendError::Disconnected(()))) => EventDispatchOutcome::Closed,
         Ok(Err(mpsc::SendError::Cancelled(()))) => EventDispatchOutcome::ContextEnded,
         Ok(Err(mpsc::SendError::Full(()))) => EventDispatchOutcome::Backpressure,
@@ -2256,6 +2297,212 @@ mod native_accept_error_classifier_tests {
         assert_eq!(pending.by_pane.len(), MAX_PENDING_LOSS_PANES);
         pending.record(0, u64::MAX);
         assert_eq!(pending.by_pane[&0], u64::MAX, "accumulation saturates");
+    }
+
+    fn complete_ready_native_dispatch(
+        future: impl std::future::Future<Output = EventDispatchOutcome>,
+    ) -> EventDispatchOutcome {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(future.as_mut(), &mut context) {
+            std::task::Poll::Ready(outcome) => outcome,
+            std::task::Poll::Pending => panic!("scripted dispatch must complete without waiting"),
+        }
+    }
+
+    #[test]
+    fn pending_loss_dispatch_blocks_payload_when_capacity_returns_after_marker_timeout() {
+        let mut pending = PendingNativeLoss::default();
+        pending.record(7, 5);
+        let mut attempts = Vec::new();
+        let outcome = complete_ready_native_dispatch(dispatch_event_with_pending_loss(
+            NativeEvent::PaneOutput {
+                pane_id: 7,
+                data: b"new".to_vec(),
+                timestamp_ms: 1_000,
+                dropped_bytes: 2,
+            },
+            &mut pending,
+            |event| {
+                attempts.push(event);
+                // The marker times out, then capacity becomes available. The
+                // old receive loop would dispatch the payload successfully on
+                // its second attempt, ahead of the still-pending gap.
+                std::future::ready(if attempts.len() == 1 {
+                    EventDispatchOutcome::Backpressure
+                } else {
+                    EventDispatchOutcome::Sent
+                })
+            },
+        ));
+        assert_eq!(outcome, EventDispatchOutcome::Backpressure);
+        assert_eq!(attempts.len(), 1, "payload must not overtake its gap");
+        assert_eq!(pending.by_pane[&7], 10, "both losses must remain pending");
+
+        let mut delivered = Vec::new();
+        let outcome = complete_ready_native_dispatch(dispatch_event_with_pending_loss(
+            NativeEvent::PaneOutput {
+                pane_id: 7,
+                data: b"next".to_vec(),
+                timestamp_ms: 2_000,
+                dropped_bytes: 0,
+            },
+            &mut pending,
+            |event| {
+                delivered.push(event);
+                std::future::ready(EventDispatchOutcome::Sent)
+            },
+        ));
+        assert_eq!(outcome, EventDispatchOutcome::Sent);
+        assert!(matches!(
+            delivered.as_slice(),
+            [
+                NativeEvent::PaneOutput {
+                    pane_id: 7,
+                    data: marker,
+                    timestamp_ms: 2_000,
+                    dropped_bytes: 10,
+                },
+                NativeEvent::PaneOutput {
+                    pane_id: 7,
+                    data: payload,
+                    timestamp_ms: 2_000,
+                    dropped_bytes: 0,
+                }
+            ] if marker.is_empty() && payload.as_slice() == b"next"
+        ));
+        assert!(!pending.by_pane.contains_key(&7));
+    }
+
+    #[test]
+    fn pending_loss_dispatch_stops_on_terminal_marker_failure() {
+        for terminal in [
+            EventDispatchOutcome::ContextEnded,
+            EventDispatchOutcome::Closed,
+        ] {
+            let mut pending = PendingNativeLoss::default();
+            pending.record(7, 5);
+            let mut attempts = 0;
+            let outcome = complete_ready_native_dispatch(dispatch_event_with_pending_loss(
+                NativeEvent::PaneOutput {
+                    pane_id: 7,
+                    data: b"new".to_vec(),
+                    timestamp_ms: 1_000,
+                    dropped_bytes: 2,
+                },
+                &mut pending,
+                |_| {
+                    attempts += 1;
+                    std::future::ready(if attempts == 1 {
+                        terminal
+                    } else {
+                        EventDispatchOutcome::Sent
+                    })
+                },
+            ));
+            assert_eq!(outcome, terminal);
+            assert_eq!(attempts, 1, "terminal failure must stop further admission");
+            assert_eq!(pending.by_pane[&7], 5, "the marker was not delivered");
+        }
+    }
+
+    #[test]
+    fn pending_loss_dispatch_retains_gap_when_receiver_closes_after_reservation() {
+        let cx = crate::cx::for_testing();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let mut permit = Some(event_tx.try_reserve().expect("reserve an actual send slot"));
+        event_rx.close();
+        let mut pending = PendingNativeLoss::default();
+        pending.record(7, 5);
+
+        let outcome = complete_ready_native_dispatch(dispatch_event_with_pending_loss(
+            NativeEvent::PaneOutput {
+                pane_id: 7,
+                data: b"new".to_vec(),
+                timestamp_ms: 1_000,
+                dropped_bytes: 0,
+            },
+            &mut pending,
+            |event| {
+                std::future::ready(commit_native_event_with_cx(
+                    &cx,
+                    permit.take().expect("a failed marker must stop dispatch"),
+                    event,
+                ))
+            },
+        ));
+
+        assert_eq!(outcome, EventDispatchOutcome::Closed);
+        assert_eq!(
+            pending.by_pane[&7], 5,
+            "failed publication is not an announced gap"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the closed receiver saw no event"
+        );
+    }
+
+    #[test]
+    fn reserved_native_dispatch_rechecks_cancellation_before_publication() {
+        let cx = crate::cx::for_testing();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let permit = event_tx.try_reserve().expect("reserve an actual send slot");
+        cx.cancel_with(crate::outcome::CancelKind::User, None);
+
+        assert_eq!(
+            commit_native_event_with_cx(
+                &cx,
+                permit,
+                NativeEvent::PaneDestroyed {
+                    pane_id: 7,
+                    timestamp_ms: 1_000,
+                },
+            ),
+            EventDispatchOutcome::ContextEnded
+        );
+        assert!(event_rx.try_recv().is_err());
+        assert_eq!(
+            event_tx.capacity(), 1,
+            "cancelled publication releases its slot"
+        );
+    }
+
+    #[test]
+    fn pending_loss_dispatch_counts_only_new_loss_after_an_announced_gap() {
+        for previous_loss in [0, 5] {
+            let mut pending = PendingNativeLoss::default();
+            pending.record(7, previous_loss);
+            let mut announced_bytes = 0;
+            let outcome = complete_ready_native_dispatch(dispatch_event_with_pending_loss(
+                NativeEvent::PaneOutput {
+                    pane_id: 7,
+                    data: b"new".to_vec(),
+                    timestamp_ms: 1_000,
+                    dropped_bytes: 4,
+                },
+                &mut pending,
+                |event| {
+                    let NativeEvent::PaneOutput {
+                        data,
+                        dropped_bytes,
+                        ..
+                    } = event
+                    else {
+                        panic!("expected pane output");
+                    };
+                    std::future::ready(if data.is_empty() {
+                        announced_bytes += dropped_bytes;
+                        EventDispatchOutcome::Sent
+                    } else {
+                        EventDispatchOutcome::Backpressure
+                    })
+                },
+            ));
+            assert_eq!(outcome, EventDispatchOutcome::Backpressure);
+            assert_eq!(announced_bytes, previous_loss);
+            assert_eq!(pending.by_pane[&7], 7, "do not count an announced gap twice");
+        }
     }
 
     #[test]
