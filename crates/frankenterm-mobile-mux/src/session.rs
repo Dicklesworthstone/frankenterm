@@ -70,7 +70,9 @@ pub enum Event {
         bytes: Vec<u8>,
     },
     /// Ordered parser preparation. Consuming it alone does not establish a
-    /// visible/interactive frame; a final Output must follow.
+    /// visible/interactive frame; a final Output must follow. An oversized
+    /// geometry arrives with no bytes so the native owner can fit or refuse
+    /// the pane before fetching or parsing a screen it cannot display.
     PreparingOutput {
         pane_id: usize,
         rows: usize,
@@ -3514,6 +3516,15 @@ impl Session {
         let Some(mirror) = self.mirrors.get_mut(&pane_id) else {
             return;
         };
+        if let Some(output) = mirror.take_oversized_output() {
+            self.events.push_back(Event::PreparingOutput {
+                pane_id,
+                rows: output.rows,
+                cols: output.cols,
+                bytes: output.bytes,
+            });
+            return;
+        }
         if mirror.is_fetching() {
             return;
         }

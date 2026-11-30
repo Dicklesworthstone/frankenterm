@@ -156,6 +156,117 @@ fn screen(harness: &mut Harness) -> String {
 }
 
 #[test]
+fn desktop_resize_past_native_limits_reaches_recovery_without_row_reads_or_publication() {
+    for coherent_metadata in [false, true] {
+        let mut harness = Harness::new(4, 30);
+        harness.server.coherent_render = coherent_metadata;
+        harness.server.term.advance_bytes(b"ORIGINAL SCREEN");
+        harness.attach();
+        assert!(harness.session.is_ready(), "{:?}", harness.events);
+        assert!(harness.session.advance_time(100));
+        harness.events.clear();
+        let before = screen(&mut harness);
+        let pane = harness.server.pane_id;
+        harness.server.term.resize(support::size(129, 256));
+        let oversized = observation(&mut harness, std::iter::once(0..129).collect(), false);
+        deliver(&mut harness.session, 25, 0, &oversized);
+
+        let mut recovery = 0;
+        while let Some(event) = harness.session.next_event() {
+            match event {
+                frankenterm_mobile_mux::Event::PreparingOutput {
+                    pane_id,
+                    rows,
+                    cols,
+                    bytes,
+                } => {
+                    assert_eq!((pane_id, rows, cols), (pane, 129, 256));
+                    assert!(bytes.is_empty(), "native policy sees size before parser work");
+                    recovery += 1;
+                }
+                frankenterm_mobile_mux::Event::Output { .. }
+                | frankenterm_mobile_mux::Event::Palette { .. }
+                | frankenterm_mobile_mux::Event::Failed { .. } => panic!("unexpected event: {event:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(recovery, 1);
+        assert!(
+            harness.session.take_outgoing().is_empty(),
+            "no row or metadata read for the oversized grid"
+        );
+        assert!(
+            harness.server.resizes.is_empty(),
+            "only native policy may authorize fitting"
+        );
+        assert_eq!(
+            screen(&mut harness),
+            before,
+            "the retained screen is not replaced by blanks"
+        );
+
+        // The existing interactive native owner requests this bounded fit.
+        // An observer can instead keep the old display and offer its recovery.
+        harness.session.resize(pane, 4, 30);
+        harness.pump();
+        harness.output(b"\x1b[H\x1b[2KRECOVERED SCREEN");
+        assert!(harness.session.is_ready(), "{:?}", harness.events);
+        assert!(screen(&mut harness).contains("RECOVERED SCREEN"));
+        assert!(harness.events.iter().any(|event| matches!(
+            event,
+            frankenterm_mobile_mux::Event::Output {
+                rows: 4,
+                cols: 30,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn an_older_unanswered_row_read_cannot_hide_oversized_pane_recovery() {
+    let mut harness = connected(codec::CODEC_VERSION);
+    let pane = harness.server.pane_id;
+    let (serial, old) = pending_row(&mut harness);
+    harness.server.term.resize(support::size(129, 256));
+    let oversized = observation(&mut harness, std::iter::once(0..129).collect(), false);
+    deliver(&mut harness.session, 25, 0, &oversized);
+    let mut recovery = 0;
+    while let Some(event) = harness.session.next_event() {
+        match event {
+            frankenterm_mobile_mux::Event::PreparingOutput {
+                rows: 129,
+                cols: 256,
+                bytes,
+                ..
+            } => {
+                assert!(bytes.is_empty());
+                recovery += 1;
+            }
+            frankenterm_mobile_mux::Event::Output { .. }
+            | frankenterm_mobile_mux::Event::Failed { .. } => panic!("unexpected event: {event:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        recovery, 1,
+        "native recovery runs before the old read answers"
+    );
+    assert!(harness.session.take_outgoing().is_empty());
+    deliver(&mut harness.session, 103, serial, &old);
+    assert!(
+        harness.session.next_event().is_none(),
+        "old cells do not publish another screen"
+    );
+    assert!(harness.session.take_outgoing().is_empty());
+
+    harness.session.resize(pane, 4, 30);
+    harness.pump();
+    harness.output(b"\x1b[H\x1b[2KFRESH FIT");
+    assert!(screen(&mut harness).contains("FRESH FIT"));
+}
+
+#[test]
 fn negotiated_observations_and_row_fences_use_the_desktop_wire_contract() {
     for version in wire::CURRENT_VERSIONS {
         let mut harness = Harness::new(4, 30);

@@ -23,6 +23,9 @@ const PHONE_HISTORY_ROWS: usize = 256;
 /// The cells the phone's terminal holds: both screens and the history
 /// beside them (`native::MAX_RESIDENT_CELLS`).
 const PHONE_RESIDENT_CELLS: usize = 65_536;
+/// Both native screens share the resident-cell budget. The Swift model and
+/// renderer also cap either viewport dimension at 512 cells.
+const PHONE_VIEWPORT_DIMENSION: usize = 512;
 
 /// Remote history the phone's scrollback receives when a `rows` by `cols`
 /// pane is first drawn, and the most rows one catch-up after a burst of
@@ -50,6 +53,15 @@ impl Target {
 
     fn rows(&self) -> usize {
         self.dims.viewport_rows
+    }
+
+    fn fits_native_viewport(&self) -> bool {
+        self.rows() <= PHONE_VIEWPORT_DIMENSION
+            && self.dims.cols <= PHONE_VIEWPORT_DIMENSION
+            && self
+                .rows()
+                .checked_mul(self.dims.cols)
+                .is_some_and(|cells| cells <= PHONE_RESIDENT_CELLS / 2)
     }
 
     fn viewport(&self) -> Range<StableRowIndex> {
@@ -173,6 +185,9 @@ pub struct PaneMirror {
     metadata_request: Option<u64>,
     publication: u64,
     shown_palette: Option<Box<[termwiz::color::SrgbaTuple; 265]>>,
+    /// One geometry-only event lets the native owner fit an oversized pane
+    /// before rows are fetched or converted into an unusable ANSI screen.
+    reported_oversized: Option<(usize, usize)>,
 }
 
 impl PaneMirror {
@@ -214,6 +229,7 @@ impl PaneMirror {
     fn forget_rows(&mut self) {
         self.epoch += 1;
         self.publication += 1;
+        self.reported_oversized = None;
         self.metadata = None;
         self.metadata_verified = false;
         self.metadata_request = None;
@@ -251,10 +267,9 @@ impl PaneMirror {
             || self.awaiting_observation
             || self.fetching
             || self.metadata_verified
-            || self
-                .target
-                .as_ref()
-                .is_none_or(|target| self.waiting_for_size(target))
+            || self.target.as_ref().is_none_or(|target| {
+                !target.fits_native_viewport() || self.waiting_for_size(target)
+            })
         {
             return None;
         }
@@ -401,6 +416,26 @@ impl PaneMirror {
                         entries.lines.iter().any(|(row, _)| *row != target.cursor.y)
                     })
             });
+        if !target.fits_native_viewport() {
+            // A desktop resize can arrive before the next inventory poll.
+            // Native code decides whether to fit it or offer View Only's
+            // explicit recovery; neither decision needs these rows. Retire
+            // cached coordinates now, including an older outstanding read,
+            // and rebuild from a full screen if the pane returns to bounds.
+            self.epoch = self
+                .epoch
+                .checked_add(1)
+                .ok_or(crate::Error::Frame("pane layout epoch exhausted"))?;
+            self.lines.clear();
+            self.absent.clear();
+            self.dirty.clear();
+            self.shown = Shown::default();
+            self.drawn = None;
+            self.shown_palette = None;
+            self.target = Some(target);
+            return Ok(changed_hidden);
+        }
+        self.reported_oversized = None;
         if self.visible {
             let viewport = target.viewport();
             // Resizing an alternate-screen program can reflow the primary
@@ -565,6 +600,33 @@ impl PaneMirror {
         self.fetching
     }
 
+    /// The native owner must see an oversized geometry before this mirror
+    /// requests or paints its cells. No bytes, colors or completion witness
+    /// are published, so this cannot reset the last screen or enable input.
+    /// An older bounded row read retains its own slot until its reply arrives.
+    pub fn take_oversized_output(&mut self) -> Option<Output> {
+        let target = self.target.as_ref()?;
+        if !self.visible
+            || self.awaiting_observation
+            || target.fits_native_viewport()
+            || self.waiting_for_size(target)
+        {
+            return None;
+        }
+        let geometry = (target.rows(), target.dims.cols);
+        if self.reported_oversized == Some(geometry) {
+            return None;
+        }
+        self.reported_oversized = Some(geometry);
+        Some(Output {
+            rows: geometry.0,
+            cols: geometry.1,
+            bytes: Vec::new(),
+            complete: false,
+            palette: None,
+        })
+    }
+
     /// A successfully observed unchanged target needs no output bytes, but
     /// still settles a prior busy/waiting state once every row is available.
     pub fn is_drawable(&self) -> bool {
@@ -572,10 +634,9 @@ impl PaneMirror {
             && !self.fetching
             && !self.awaiting_observation
             && (!self.metadata_required || self.metadata_verified)
-            && self
-                .target
-                .as_ref()
-                .is_some_and(|target| !self.waiting_for_size(target))
+            && self.target.as_ref().is_some_and(|target| {
+                target.fits_native_viewport() && !self.waiting_for_size(target)
+            })
             && self.wanted().is_empty()
     }
 
@@ -698,6 +759,7 @@ impl PaneMirror {
     pub fn wanted(&self) -> Vec<Range<StableRowIndex>> {
         let Some(target) = self.target.as_ref().filter(|target| {
             self.visible
+                && target.fits_native_viewport()
                 && !self.fetching
                 && !self.awaiting_observation
                 && !self.waiting_for_size(target)
@@ -735,7 +797,7 @@ impl PaneMirror {
         let Some(target) = self.target.clone() else {
             return outputs;
         };
-        if self.waiting_for_size(&target) {
+        if !target.fits_native_viewport() || self.waiting_for_size(&target) {
             return outputs;
         }
         let plan = self.plan(&target);
@@ -990,6 +1052,137 @@ mod tests {
             })
             .collect();
         entries
+    }
+
+    fn sized_head(rows: usize, cols: usize) -> RenderHead {
+        let mut update = head(0);
+        update.dimensions.viewport_rows = rows;
+        update.dimensions.cols = cols;
+        update.dimensions.scrollback_rows = rows;
+        update.dirty_lines = std::iter::once(0..offset(0, rows)).collect();
+        update
+    }
+
+    #[test]
+    fn oversized_panes_report_geometry_without_reading_or_painting_cells() {
+        for (rows, cols) in [(4096, 4096), (513, 1), (1, 513), (129, 256)] {
+            let mut mirror = PaneMirror::new(true);
+            mirror.require_render_metadata();
+            mirror
+                .apply_changes(sized_head(rows, cols), Some(entries([0, 1])))
+                .unwrap();
+            assert!(mirror.lines.is_empty(), "oversized bonus rows are not retained");
+            assert!(mirror.dirty.is_empty());
+            assert!(mirror.wanted().is_empty(), "do not fetch an unusable screen");
+            assert!(mirror.metadata_check().is_none());
+            let output = mirror
+                .take_oversized_output()
+                .expect("native recovery needs geometry");
+            assert_eq!((output.rows, output.cols), (rows, cols));
+            assert!(output.bytes.is_empty() && output.palette.is_none());
+            assert!(!output.complete && !mirror.is_drawable());
+            assert!(
+                mirror.render().is_empty(),
+                "no synthetic truncated or blank screen"
+            );
+            assert!(
+                mirror.take_oversized_output().is_none(),
+                "one event per size and visit"
+            );
+            mirror.apply_changes(sized_head(rows, cols), None).unwrap();
+            assert!(
+                mirror.take_oversized_output().is_none(),
+                "output floods do not repeat recovery"
+            );
+        }
+    }
+
+    #[test]
+    fn largest_supported_native_viewports_still_request_the_complete_screen() {
+        for (rows, cols) in [(512, 64), (64, 512), (128, 256)] {
+            let mut mirror = PaneMirror::new(true);
+            mirror.apply_changes(sized_head(rows, cols), None).unwrap();
+            assert!(mirror.take_oversized_output().is_none());
+            assert_eq!(mirror.wanted(), vec![0..offset(0, rows)]);
+            let wanted = mirror.wanted();
+            mirror.set_fetching(&wanted);
+            mirror.apply_lines(entries(0..offset(0, rows)), &wanted);
+            let output = mirror.render();
+            assert!(output.last().is_some_and(|output| output.complete));
+            assert!(mirror.is_drawable());
+        }
+    }
+
+    #[test]
+    fn oversized_recovery_does_not_wait_for_old_rows_or_reuse_them_after_fitting() {
+        let mut mirror = PaneMirror::new(true);
+        mirror.apply_changes(head(0), Some(entries(0..2))).unwrap();
+        assert!(!mirror.render().is_empty());
+        mirror.apply_changes(head(0), None).unwrap();
+        let old = mirror.wanted();
+        mirror.set_fetching(&old);
+
+        mirror.apply_changes(sized_head(4096, 4096), None).unwrap();
+        assert!(
+            mirror.is_fetching(),
+            "the old read keeps its slot until settlement"
+        );
+        assert!(
+            mirror.take_oversized_output().is_some(),
+            "recovery does not wait for it"
+        );
+        mirror.apply_changes(head(0), None).unwrap();
+        mirror.apply_lines(entries(0..2), &old);
+        assert!(
+            mirror.lines.is_empty(),
+            "the old layout cannot populate the new frame"
+        );
+        assert_eq!(mirror.wanted(), vec![0..2]);
+        let fresh = mirror.wanted();
+        mirror.set_fetching(&fresh);
+        mirror.apply_lines(entries(0..2), &fresh);
+        let output = mirror.render();
+        assert_eq!(output.len(), 2);
+        assert!(
+            output[0].bytes.starts_with(b"\x1bc"),
+            "rebuild after a missed reflow"
+        );
+        assert!(output[1].complete);
+
+        mirror.apply_changes(sized_head(4096, 4096), None).unwrap();
+        assert!(
+            mirror.take_oversized_output().is_some(),
+            "a later resize starts a new recovery"
+        );
+    }
+
+    #[test]
+    fn oversized_geometry_respects_visibility_observation_and_resize_gates() {
+        let mut mirror = PaneMirror::new(false);
+        mirror.apply_changes(sized_head(129, 256), None).unwrap();
+        assert!(mirror.take_oversized_output().is_none());
+        mirror.show();
+        mirror.expect_observation(42);
+        assert!(mirror.take_oversized_output().is_none());
+        let layout = LineReadLayout {
+            seqno: 7,
+            dimensions: sized_head(129, 256).dimensions,
+        };
+        mirror.observe(layout, true);
+        mirror.expect_size(2, 32);
+        assert!(
+            mirror.take_oversized_output().is_none(),
+            "do not race an admitted fit"
+        );
+        mirror.size_settled();
+        assert!(mirror.take_oversized_output().is_some());
+        mirror.hide();
+        assert!(mirror.take_oversized_output().is_none());
+        mirror.show();
+        assert!(
+            mirror.take_oversized_output().is_some(),
+            "a new visit may choose a different mode"
+        );
     }
 
     #[test]
