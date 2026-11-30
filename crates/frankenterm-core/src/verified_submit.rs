@@ -313,7 +313,7 @@ impl VerifiedSubmitBaseline {
         true
     }
 
-    fn matches_input(&self, input: VerifiedSubmitInput<'_>) -> bool {
+    pub(crate) fn matches_input(&self, input: VerifiedSubmitInput<'_>) -> bool {
         self.is_bounded()
             && self.0.pane_id == input.pane_id
             && self.0.agent_type == input.agent_type

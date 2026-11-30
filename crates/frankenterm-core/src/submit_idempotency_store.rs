@@ -417,6 +417,17 @@ pub enum ObservationClaimOutcome {
     Expired,
 }
 
+/// The durable result of relinquishing observation authority. A cooperative
+/// release can still fence the known-applied effect when its original deadline
+/// elapsed or the clock moved backwards; callers must not promise recovery in
+/// that case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ObservationFinishOutcome {
+    Released,
+    InDoubt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredObservationEnvelope {
@@ -3128,7 +3139,9 @@ where
 
 /// Release an observer lease without refunding its absolute deadline. This
 /// gives a same-request replay an immediate opportunity to finish observation
-/// after cooperative cancellation, while never permitting another injection.
+/// after cooperative cancellation or a temporary read failure, while never
+/// permitting another injection. An expired deadline or clock rollback
+/// instead returns `InDoubt` after durably fencing the applied effect.
 ///
 /// # Errors
 /// Returns a finite error for stale authority, corrupt state, or storage.
@@ -3136,7 +3149,7 @@ pub fn release_observation(
     ft_dir: &Path,
     binding: &SubmitIdempotencyBinding,
     token: ClaimToken,
-) -> Result<(), SubmitIdempotencyError> {
+) -> Result<ObservationFinishOutcome, SubmitIdempotencyError> {
     finish_observation_ownership(ft_dir, binding, token, false, now_unix_ms)
 }
 
@@ -3150,7 +3163,7 @@ pub fn mark_observation_in_doubt(
     ft_dir: &Path,
     binding: &SubmitIdempotencyBinding,
     token: ClaimToken,
-) -> Result<(), SubmitIdempotencyError> {
+) -> Result<ObservationFinishOutcome, SubmitIdempotencyError> {
     finish_observation_ownership(ft_dir, binding, token, true, now_unix_ms)
 }
 
@@ -3160,7 +3173,7 @@ fn finish_observation_ownership<F>(
     token: ClaimToken,
     in_doubt: bool,
     mut clock: F,
-) -> Result<(), SubmitIdempotencyError>
+) -> Result<ObservationFinishOutcome, SubmitIdempotencyError>
 where
     F: FnMut() -> i64,
 {
@@ -3180,18 +3193,20 @@ where
     }
     let stored =
         load_observation(&tx, binding)?.ok_or(SubmitIdempotencyError::InvalidTransition)?;
-    if in_doubt && header.state == STATE_IN_DOUBT {
-        return map_sqlite(tx.commit(), SubmitIdempotencyError::TransitionFailed);
+    if header.state == STATE_IN_DOUBT {
+        map_sqlite(tx.commit(), SubmitIdempotencyError::TransitionFailed)?;
+        return Ok(ObservationFinishOutcome::InDoubt);
     }
     if header.state != STATE_EFFECT_APPLIED_RECEIPT_PENDING {
         return Err(SubmitIdempotencyError::InvalidTransition);
     }
-    if in_doubt
+    let outcome = if in_doubt
         || now < header.updated_unix_ms
         || now < stored.continuation.started_unix_ms
         || now >= stored.continuation.deadline_unix_ms
     {
         fence_observation_locked(&tx, binding, header, now)?;
+        ObservationFinishOutcome::InDoubt
     } else {
         map_sqlite(
             tx.execute(
@@ -3207,8 +3222,10 @@ where
             ),
             SubmitIdempotencyError::TransitionFailed,
         )?;
-    }
-    map_sqlite(tx.commit(), SubmitIdempotencyError::TransitionFailed)
+        ObservationFinishOutcome::Released
+    };
+    map_sqlite(tx.commit(), SubmitIdempotencyError::TransitionFailed)?;
+    Ok(outcome)
 }
 
 /// Record an injector/backend error whose pane-write outcome is ambiguous.
@@ -3930,8 +3947,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let binding = binding(43, "cooperative-cancel");
         let (token, continuation) = pending_observation_at(dir.path(), &binding, 1_000);
-        finish_observation_ownership(dir.path(), &binding, token, false, || 2_000)
-            .expect("release after cancellation");
+        assert_eq!(
+            finish_observation_ownership(dir.path(), &binding, token, false, || 2_000),
+            Ok(ObservationFinishOutcome::Released)
+        );
         let ObservationClaimOutcome::Claimed {
             token: next,
             continuation: resumed,
@@ -3946,8 +3965,11 @@ mod tests {
             Err(SubmitIdempotencyError::InvalidTransition),
             "stale cancellation cannot release a successor"
         );
-        finish_observation_ownership(dir.path(), &binding, next, false, || 60_999)
-            .expect("late release preserves final millisecond");
+        assert_eq!(
+            finish_observation_ownership(dir.path(), &binding, next, false, || 60_999),
+            Ok(ObservationFinishOutcome::Released),
+            "late release preserves the final millisecond"
+        );
         let ObservationClaimOutcome::Claimed { remaining_ms, .. } =
             recover_observation_at(dir.path(), &binding, 60_999).expect("last bounded observer")
         else {
@@ -3958,6 +3980,82 @@ mod tests {
             recover_observation_at(dir.path(), &binding, 61_000),
             Ok(ObservationClaimOutcome::Expired)
         );
+    }
+
+    #[test]
+    fn releasing_expired_observer_lease_preserves_recovery_but_never_send_authority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binding = binding(43, "observer-timeout");
+        let (token, continuation) = pending_observation_at(dir.path(), &binding, 1_000);
+        assert_eq!(
+            finish_observation_ownership(dir.path(), &binding, token, false, || 16_001),
+            Ok(ObservationFinishOutcome::Released),
+            "a per-observer timeout does not exhaust the absolute recovery window"
+        );
+        assert_eq!(
+            claim_with_nonce_limits_and_time(
+                dir.path(),
+                &binding,
+                [8; OWNER_NONCE_BYTES],
+                PRODUCTION_LIMITS,
+                16_001,
+            ),
+            Ok(ClaimOutcome::EffectAppliedReceiptPending),
+            "releasing observation never authorizes another send"
+        );
+        let ObservationClaimOutcome::Claimed {
+            token: next,
+            continuation: recovered,
+            remaining_ms,
+        } = recover_observation_at(dir.path(), &binding, 16_001).expect("recovery after timeout")
+        else {
+            panic!("the original recovery window is still open");
+        };
+        assert_ne!(next, token);
+        assert_eq!(recovered, continuation);
+        assert_eq!(remaining_ms, 15_000);
+        assert_eq!(
+            finish_observation_ownership(dir.path(), &binding, token, false, || 16_002),
+            Err(SubmitIdempotencyError::InvalidTransition),
+            "the interrupted observer cannot release its successor"
+        );
+    }
+
+    #[test]
+    fn observation_release_reports_deadline_and_clock_fences_durably() {
+        for now in [999, 61_000, 61_001] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binding = binding(43, "release-fenced-observation");
+            let (token, _) = pending_observation_at(dir.path(), &binding, 1_000);
+            assert_eq!(
+                finish_observation_ownership(dir.path(), &binding, token, false, || now),
+                Ok(ObservationFinishOutcome::InDoubt),
+                "release must report the durable fence at time {now}"
+            );
+            assert_eq!(
+                finish_observation_ownership(dir.path(), &binding, token, false, || now),
+                Ok(ObservationFinishOutcome::InDoubt),
+                "an ambiguous release response remains idempotent after fencing"
+            );
+            assert_eq!(
+                lookup_at(dir.path(), &binding, now.max(1_000)),
+                Ok(Some(StoredSubmitState::InDoubt))
+            );
+            assert_eq!(
+                recover_observation_at(dir.path(), &binding, now.max(1_000)),
+                Ok(ObservationClaimOutcome::InDoubt)
+            );
+            assert_eq!(
+                reconcile_with_clock(
+                    dir.path(),
+                    &binding,
+                    SubmitReconciliation::Abandon,
+                    || now.max(1_000),
+                ),
+                Err(SubmitIdempotencyError::InvalidTransition),
+                "known-applied input cannot be abandoned for a resend"
+            );
+        }
     }
 
     #[test]
@@ -4199,7 +4297,10 @@ mod tests {
         let binding = Arc::new(binding(48, "concurrent-observers"));
         let now = now_unix_ms();
         let (original, _) = pending_observation_at(&path, &binding, now);
-        release_observation(&path, &binding, original).expect("release initial observer");
+        assert_eq!(
+            release_observation(&path, &binding, original),
+            Ok(ObservationFinishOutcome::Released)
+        );
         let barrier = Arc::new(Barrier::new(8));
         let workers: Vec<_> = (0..8)
             .map(|_| {

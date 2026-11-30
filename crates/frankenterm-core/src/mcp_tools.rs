@@ -9710,7 +9710,10 @@ async fn mcp_submit_idempotency_end_observation(
     binding: &crate::verified_submit::SubmitIdempotencyBinding,
     token: crate::submit_idempotency_store::ClaimToken,
     release: bool,
-) -> Result<(), crate::submit_idempotency_store::SubmitIdempotencyError> {
+) -> Result<
+    crate::submit_idempotency_store::ObservationFinishOutcome,
+    crate::submit_idempotency_store::SubmitIdempotencyError,
+> {
     let ft_dir = ft_dir.to_path_buf();
     let binding = binding.clone();
     mcp_submit_idempotency_spawn_blocking(
@@ -9730,6 +9733,14 @@ async fn mcp_submit_idempotency_end_observation(
     .await
 }
 
+enum McpSubmitObservationOutcome {
+    Verified(crate::verified_submit::VerifiedSubmitReport),
+    /// Only observation may be retried, within the original absolute deadline.
+    Deferred,
+    /// The original native pane or exact classifier baseline no longer matches.
+    Invalidated,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn mcp_observe_bound_submit(
     wezterm: &crate::wezterm::WeztermHandle,
@@ -9738,17 +9749,39 @@ async fn mcp_observe_bound_submit(
     continuation: &crate::submit_idempotency_store::SubmitObservationContinuation,
     agent_type: AgentType,
     profile: Option<&crate::patterns::SubmitProfile>,
-) -> Option<crate::verified_submit::VerifiedSubmitReport> {
-    if cx.checkpoint().is_err() {
-        return None;
+) -> McpSubmitObservationOutcome {
+    // Profile drift is permanent for this continuation. Distinguish it from
+    // temporarily unavailable captures before interpreting the classifier's
+    // conservative VerificationUnavailable result as an observation deferral.
+    if !continuation
+        .baseline
+        .matches_input(crate::verified_submit::VerifiedSubmitInput {
+            pane_id: binding.pane_id(),
+            command_text: binding.outbound_text(),
+            agent_type,
+            profile,
+            before_text: None,
+            before_semantic_snapshot: None,
+            after_text: None,
+            after_semantic_snapshot: None,
+            attempts: 1,
+            polls: 0,
+        })
+    {
+        return McpSubmitObservationOutcome::Invalidated;
     }
-    let identity_before = wezterm
+    if cx.checkpoint().is_err() {
+        return McpSubmitObservationOutcome::Deferred;
+    }
+    match wezterm
         .pane_native_identity_with_cx(cx, binding.pane_id())
         .await
-        .ok()
-        .flatten();
-    if identity_before != Some(continuation.pane_identity) {
-        return None;
+    {
+        Ok(Some(identity)) if identity == continuation.pane_identity => {}
+        Ok(_) | Err(crate::Error::Wezterm(WeztermError::PaneNotFound(_))) => {
+            return McpSubmitObservationOutcome::Invalidated;
+        }
+        Err(_) => return McpSubmitObservationOutcome::Deferred,
     }
     let report = crate::verified_submit::classify_verified_submit_polled_from_baseline(
         cx,
@@ -9762,12 +9795,21 @@ async fn mcp_observe_bound_submit(
         1,
     )
     .await;
-    let identity_after = wezterm
+    match wezterm
         .pane_native_identity_with_cx(cx, binding.pane_id())
         .await
-        .ok()
-        .flatten();
-    (identity_after == identity_before && cx.checkpoint().is_ok()).then_some(report)
+    {
+        Ok(Some(identity)) if identity == continuation.pane_identity => {}
+        Ok(_) | Err(crate::Error::Wezterm(WeztermError::PaneNotFound(_))) => {
+            return McpSubmitObservationOutcome::Invalidated;
+        }
+        Err(_) => return McpSubmitObservationOutcome::Deferred,
+    }
+    if cx.checkpoint().is_err() || report.state == SubmitReceiptState::VerificationUnavailable {
+        McpSubmitObservationOutcome::Deferred
+    } else {
+        McpSubmitObservationOutcome::Verified(report)
+    }
 }
 
 async fn record_mcp_submit_observation_audit(
@@ -9819,7 +9861,7 @@ async fn mcp_recover_pending_submit(
     agent_type: AgentType,
     profile: Option<&crate::patterns::SubmitProfile>,
 ) -> crate::Result<McpSendData> {
-    use crate::submit_idempotency_store::ObservationClaimOutcome;
+    use crate::submit_idempotency_store::{ObservationClaimOutcome, ObservationFinishOutcome};
 
     if cx.checkpoint().is_err() {
         return Ok(mcp_effect_pending_submit_replay(binding.pane_id()));
@@ -9857,21 +9899,33 @@ async fn mcp_recover_pending_submit(
     )
     .await;
 
-    // A cancelled observer relinquishes its lease, not its original budget.
-    // Unqueryable/expired evidence retains the known-applied effect in doubt;
-    // even operator abandonment must never reopen such a key for a resend.
-    if cx.checkpoint().is_err() {
-        mcp_submit_idempotency_end_observation(ft_dir, binding, token, true)
+    // A temporary read failure, cancellation, or observer-lease timeout can
+    // relinquish observation authority without refunding the original budget.
+    // The store decides whether that absolute deadline still permits recovery.
+    let observation = if cx.checkpoint().is_err() {
+        McpSubmitObservationOutcome::Deferred
+    } else {
+        observation.unwrap_or(McpSubmitObservationOutcome::Deferred)
+    };
+    let report = match observation {
+        McpSubmitObservationOutcome::Verified(report) => report,
+        interrupted => {
+            let outcome = mcp_submit_idempotency_end_observation(
+                ft_dir,
+                binding,
+                token,
+                matches!(interrupted, McpSubmitObservationOutcome::Deferred),
+            )
             .await
             .map_err(mcp_submit_idempotency_storage_error)?;
-        return Ok(mcp_effect_pending_submit_replay(binding.pane_id()));
-    }
-    let report = match observation {
-        Ok(Some(report)) if report.state != SubmitReceiptState::VerificationUnavailable => report,
-        _ => {
-            mcp_submit_idempotency_end_observation(ft_dir, binding, token, false)
-                .await
-                .map_err(mcp_submit_idempotency_storage_error)?;
+            if outcome == ObservationFinishOutcome::Released {
+                record_mcp_submit_observation_audit(storage, cx, binding, "deferred").await;
+                tracing::debug!(
+                    phase = "observation_recovery_deferred",
+                    "wa.send request progress"
+                );
+                return Ok(mcp_effect_pending_submit_replay(binding.pane_id()));
+            }
             record_mcp_submit_observation_audit(storage, cx, binding, "in_doubt").await;
             tracing::debug!(
                 phase = "observation_recovery_in_doubt",
@@ -10888,6 +10942,8 @@ impl ToolHandler for WaSendTool {
 
             let has_immediate_receipt = immediate_submit_receipt.is_some();
             let receipt_future = async {
+                use crate::submit_idempotency_store::ObservationFinishOutcome;
+
                 let mut submit = None;
                 let mut verification_error = None;
                 if let Some(guarantee_level) = submit_guarantee_level {
@@ -10927,28 +10983,41 @@ impl ToolHandler for WaSendTool {
                                         ),
                                     )
                                     .await;
-                                    if let Ok(Some(report)) = observation {
-                                        Some(report)
+                                    let observation = if wezterm_cx.checkpoint().is_err() {
+                                        McpSubmitObservationOutcome::Deferred
                                     } else {
-                                        let cancelled = wezterm_cx.checkpoint().is_err();
-                                        if let Err(error) = mcp_submit_idempotency_end_observation(
-                                            ft_dir, binding, token, cancelled,
-                                        )
-                                        .await
-                                        {
-                                            tracing::warn!(
-                                                error_class = error.error_class(),
-                                                "wa.send could not settle interrupted observation"
-                                            );
+                                        observation.unwrap_or(McpSubmitObservationOutcome::Deferred)
+                                    };
+                                    match observation {
+                                        McpSubmitObservationOutcome::Verified(report) => Some(report),
+                                        interrupted => {
+                                            let outcome = mcp_submit_idempotency_end_observation(
+                                                ft_dir,
+                                                binding,
+                                                token,
+                                                matches!(
+                                                    interrupted,
+                                                    McpSubmitObservationOutcome::Deferred
+                                                ),
+                                            )
+                                            .await;
+                                            let message = match outcome {
+                                                Ok(ObservationFinishOutcome::Released) => {
+                                                    "Receipt observation was interrupted; retry the same request to resume without resending"
+                                                }
+                                                Ok(ObservationFinishOutcome::InDoubt) => {
+                                                    "Receipt observation is no longer recoverable; the applied send remains in doubt and cannot be resent"
+                                                }
+                                                Err(error) => {
+                                                    tracing::warn!(
+                                                        error_class = error.error_class(),
+                                                        "wa.send could not settle interrupted observation"
+                                                    );
+                                                    "Receipt observation could not confirm durable recovery state; retry the same request to read or recover the authoritative receipt without resending"
+                                                }
+                                            };
+                                            return (None, Some(message.to_string()));
                                         }
-                                        return (
-                                            None,
-                                            Some(if cancelled {
-                                                "Receipt observation was cancelled; retry the same request to resume without resending".to_string()
-                                            } else {
-                                                "Receipt observation lost the original pane or exceeded its deadline; the applied send remains in doubt and cannot be resent".to_string()
-                                            }),
-                                        );
                                     }
                                 } else {
                                     Some(
@@ -15975,15 +16044,21 @@ mod tests {
     }
 
     type SubmitReadHook = Box<dyn Fn(&crate::cx::Cx, &mut crate::Result<String>) + Send + Sync>;
+    type SubmitIdentityHook = Box<
+        dyn Fn(&crate::cx::Cx, &mut crate::Result<Option<crate::wezterm::MuxPaneIdentity>>)
+            + Send
+            + Sync,
+    >;
 
-    /// Backend decorator that cancels the request at dispatch, or runs a read
-    /// hook that can supply observations and inspect durable authority. Hooks
+    /// Backend decorator that cancels the request at dispatch, or runs read
+    /// hooks that can supply observations and inspect durable authority. Hooks
     /// also see pre-send reads; the mock's command echo distinguishes them.
     struct CancelDuringSubmitWezterm {
         inner: Arc<crate::wezterm::MockWezterm>,
         cx_cancellation_observed: Arc<std::sync::atomic::AtomicBool>,
         fail_dispatch_after_cancel: bool,
         read_hook: Option<SubmitReadHook>,
+        identity_hook: Option<SubmitIdentityHook>,
     }
 
     impl crate::wezterm::MuxInterface for CancelDuringSubmitWezterm {
@@ -16003,11 +16078,18 @@ mod tests {
             cx: &'a crate::cx::Cx,
             pane_id: u64,
         ) -> crate::wezterm::WeztermFuture<'a, Option<crate::wezterm::MuxPaneIdentity>> {
-            crate::wezterm::MuxInterface::pane_native_identity_with_cx(
-                self.inner.as_ref(),
-                cx,
-                pane_id,
-            )
+            Box::pin(async move {
+                let mut result = crate::wezterm::MuxInterface::pane_native_identity_with_cx(
+                    self.inner.as_ref(),
+                    cx,
+                    pane_id,
+                )
+                .await;
+                if let Some(hook) = self.identity_hook.as_ref() {
+                    hook(cx, &mut result);
+                }
+                result
+            })
         }
 
         fn get_text(
@@ -23573,7 +23655,10 @@ mod tests {
             // Every store operation reopens SQLite. Releasing the observation
             // models a cancelled request; lease-expiry takeover and crash
             // boundaries are exercised independently by the store tests.
-            store::release_observation(ft_dir, &binding, token).unwrap();
+            assert_eq!(
+                store::release_observation(ft_dir, &binding, token),
+                Ok(store::ObservationFinishOutcome::Released)
+            );
 
             let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
             let request = serde_json::json!({
@@ -23630,6 +23715,280 @@ mod tests {
             assert_eq!(audit[0].result, "completed");
             assert_eq!(audit[0].correlation_id.as_deref(), Some(caller_key));
             assert!(!audit[0].input_summary.as_deref().unwrap().contains(text));
+        });
+    }
+
+    #[test]
+    fn wa_send_resumes_temporary_observation_failures_without_resending() {
+        use crate::submit_idempotency_store::{self as store, StoredSubmitState};
+        use crate::wezterm::MuxPaneIdentity;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            // Fail both the original observer and its first replacement.
+            // Identity failures cover reads before and after classification;
+            // the capture case exhausts polling without usable evidence.
+            for (index, identity_failures) in [
+                Some([3usize, 6usize]),
+                Some([4usize, 8usize]),
+                None,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (_dir, db) = temp_db_path();
+                let ft_dir = db.parent().unwrap();
+                let pane_id = 4_610 + u64::try_from(index).unwrap();
+                let text = "inspect the transient observation fixture";
+                let caller_key = "resume-observation-without-input";
+                let mut cfg = Config::default();
+                cfg.safety.require_prompt_active = false;
+                cfg.safety.rate_limit_per_pane = 100;
+                cfg.safety.rate_limit_global = 100;
+                let cfg = Arc::new(cfg);
+                let profile = mcp_load_submit_profile(&cfg, AgentType::Codex).unwrap();
+                let working_anchor = profile.anchors.working_state.first().unwrap().clone();
+                let binding = crate::verified_submit::idempotency_binding(
+                    crate::verified_submit::SubmitIdempotencyRequest {
+                        pane_id,
+                        text,
+                        caller_key,
+                        guarantee_level: SubmitGuaranteeLevel::Submitted,
+                        wait_for: None,
+                        wait_for_regex: false,
+                        timeout_secs: 30,
+                    },
+                );
+                let inner = Arc::new(crate::wezterm::MockWezterm::new());
+                inner.add_default_pane(pane_id).await;
+                inner
+                    .set_pane_native_identity_with_cx(
+                        &crate::cx::for_testing(),
+                        pane_id,
+                        Some(MuxPaneIdentity {
+                            session_incarnation: [0x11; 16],
+                            durable_pane_id: [0x22; 16],
+                            pane_registration: [0x33; 16],
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                inner
+                    .inject(
+                        pane_id,
+                        crate::wezterm::MockEvent::SetTitle("Codex".to_string()),
+                    )
+                    .await
+                    .unwrap();
+                let captures_unavailable = Arc::new(AtomicBool::new(identity_failures.is_none()));
+                let unavailable_in_hook = Arc::clone(&captures_unavailable);
+                let identity_reads = AtomicUsize::new(0);
+                let injected_failures = Arc::new(AtomicUsize::new(0));
+                let failures_in_hook = Arc::clone(&injected_failures);
+                let backend = Arc::new(CancelDuringSubmitWezterm {
+                    inner: Arc::clone(&inner),
+                    cx_cancellation_observed: Arc::new(AtomicBool::new(false)),
+                    fail_dispatch_after_cancel: false,
+                    identity_hook: Some(Box::new(move |_cx, result| {
+                        let read = identity_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                        if identity_failures.is_some_and(|failures| failures.contains(&read)) {
+                            failures_in_hook.fetch_add(1, Ordering::SeqCst);
+                            *result = Err(crate::Error::Wezterm(WeztermError::Timeout(1)));
+                        }
+                    })),
+                    read_hook: Some(Box::new(move |_cx, result| {
+                        if !result.as_ref().is_ok_and(|output| output.contains(text)) {
+                            return;
+                        }
+                        if unavailable_in_hook.load(Ordering::SeqCst) {
+                            *result = Err(crate::Error::Wezterm(WeztermError::Timeout(1)));
+                        } else {
+                            *result = Ok(format!("{text}\n{working_anchor}"));
+                        }
+                    })),
+                });
+                let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+                let tool = WaSendTool::with_wezterm_handle(
+                    cfg,
+                    Arc::clone(&db),
+                    backend as crate::wezterm::WeztermHandle,
+                );
+                let request = serde_json::json!({
+                    "pane_id": pane_id, "text": text, "verify_submit": true,
+                    "idempotency_key": caller_key,
+                });
+                let original =
+                    parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
+                assert_eq!(original["ok"], true, "{original:?}");
+                assert_eq!(original["data"]["submit"], serde_json::Value::Null);
+                assert!(
+                    original["data"]["verification_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("resume without resending")
+                );
+                assert_eq!(
+                    store::lookup(ft_dir, &binding).unwrap(),
+                    Some(StoredSubmitState::EffectAppliedReceiptPending)
+                );
+                let deferred =
+                    parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
+                assert_eq!(deferred["ok"], true, "{deferred:?}");
+                assert_eq!(deferred["data"]["submit"], serde_json::Value::Null);
+                assert_eq!(
+                    deferred["data"]["injection"]["decision"]["rule_id"],
+                    "submit_idempotency.effect_applied_receipt_pending_noop"
+                );
+                assert_eq!(
+                    store::lookup(ft_dir, &binding).unwrap(),
+                    Some(StoredSubmitState::EffectAppliedReceiptPending)
+                );
+                assert_eq!(
+                    store::reconcile(ft_dir, &binding, store::SubmitReconciliation::Abandon),
+                    Err(store::SubmitIdempotencyError::InvalidTransition)
+                );
+                captures_unavailable.store(false, Ordering::SeqCst);
+                let recovered =
+                    parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
+                assert_eq!(recovered["ok"], true, "{recovered:?}");
+                assert_eq!(recovered["data"]["submit"]["state"], "submitted");
+                assert_eq!(recovered["data"]["submit"]["guarantee_met"], true);
+                assert_eq!(
+                    recovered["data"]["injection"]["decision"]["rule_id"],
+                    "submit_idempotency.observation_recovered"
+                );
+                let replayed =
+                    parse_json_content(tool.call(&test_mcp_context(), request).unwrap());
+                assert_eq!(replayed["data"]["submit"], recovered["data"]["submit"]);
+                assert_eq!(
+                    inner
+                        .pane_state(pane_id)
+                        .await
+                        .unwrap()
+                        .content
+                        .matches(text)
+                        .count(),
+                    1,
+                    "temporary read failures must never cause another input dispatch"
+                );
+                assert_eq!(
+                    injected_failures.load(Ordering::SeqCst),
+                    if identity_failures.is_some() { 2 } else { 0 }
+                );
+                let storage = StorageHandle::new(&db.to_string_lossy()).await.unwrap();
+                let audit = storage
+                    .get_audit_actions(crate::storage::AuditQuery {
+                        action_kind: Some("submit_observation".to_string()),
+                        ..crate::storage::AuditQuery::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(audit.len(), 2);
+                assert_eq!(audit.iter().filter(|row| row.result == "deferred").count(), 1);
+                assert_eq!(audit.iter().filter(|row| row.result == "completed").count(), 1);
+                assert!(audit.iter().all(|row| {
+                    row.input_summary
+                        .as_deref()
+                        .is_some_and(|summary| !summary.contains(text))
+                }));
+            }
+        });
+    }
+
+    #[test]
+    fn wa_send_observation_profile_drift_stays_fenced_during_mux_outage() {
+        use crate::submit_idempotency_store::{self as store, ClaimOutcome};
+        use crate::wezterm::MuxPaneIdentity;
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let ft_dir = db.parent().unwrap();
+            let pane_id = 4_613;
+            let text = "inspect the profile drift fixture";
+            let binding = crate::verified_submit::idempotency_binding(
+                crate::verified_submit::SubmitIdempotencyRequest {
+                    pane_id,
+                    text,
+                    caller_key: "profile-drift-is-not-transient",
+                    guarantee_level: SubmitGuaranteeLevel::Submitted,
+                    wait_for: None,
+                    wait_for_regex: false,
+                    timeout_secs: 30,
+                },
+            );
+            let mut profile = mcp_load_submit_profile(&Config::default(), AgentType::Codex).unwrap();
+            let baseline = crate::verified_submit::prepare_verified_submit_baseline(
+                pane_id,
+                text,
+                AgentType::Codex,
+                Some(&profile),
+                Some(""),
+                None,
+            )
+            .unwrap();
+            // Even an unversioned anchor edit invalidates the frozen baseline.
+            profile
+                .anchors
+                .working_state
+                .push("new working marker".to_string());
+            let token = match store::claim(ft_dir, &binding).unwrap() {
+                ClaimOutcome::Claimed(token) => token,
+                other => panic!("fresh claim required: {other:?}"),
+            };
+            let started_unix_ms = mcp_now_ms_i64();
+            store::mark_effect_applied_with_observation(
+                ft_dir,
+                &binding,
+                token,
+                &store::SubmitObservationContinuation {
+                    baseline,
+                    pane_identity: MuxPaneIdentity {
+                        session_incarnation: [0x11; 16],
+                        durable_pane_id: [0x22; 16],
+                        pane_registration: [0x33; 16],
+                    },
+                    audit_action_id: None,
+                    started_unix_ms,
+                    deadline_unix_ms: started_unix_ms + MCP_SUBMIT_OBSERVATION_RECOVERY_WINDOW_MS,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                store::release_observation(ft_dir, &binding, token),
+                Ok(store::ObservationFinishOutcome::Released)
+            );
+            let backend: crate::wezterm::WeztermHandle = Arc::new(CancelDuringSubmitWezterm {
+                inner: Arc::new(crate::wezterm::MockWezterm::new()),
+                cx_cancellation_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_dispatch_after_cancel: false,
+                read_hook: None,
+                identity_hook: Some(Box::new(|_cx, _result| {
+                    panic!("baseline drift must fence before any mux observation");
+                })),
+            });
+            let storage = StorageHandle::new(&db.to_string_lossy()).await.unwrap();
+            let outcome = mcp_recover_pending_submit(
+                ft_dir,
+                &binding,
+                &backend,
+                &crate::cx::for_testing(),
+                &storage,
+                AgentType::Codex,
+                Some(&profile),
+            )
+            .await
+            .unwrap();
+            assert!(outcome.submit.is_none());
+            assert_eq!(
+                store::lookup(ft_dir, &binding).unwrap(),
+                Some(store::StoredSubmitState::InDoubt)
+            );
+            assert_eq!(
+                store::reconcile(ft_dir, &binding, store::SubmitReconciliation::Abandon),
+                Err(store::SubmitIdempotencyError::InvalidTransition)
+            );
         });
     }
 
@@ -23696,7 +24055,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-                store::release_observation(ft_dir, &binding, token).unwrap();
+                assert_eq!(
+                    store::release_observation(ft_dir, &binding, token),
+                    Ok(store::ObservationFinishOutcome::Released)
+                );
                 let mock = Arc::new(crate::wezterm::MockWezterm::new());
                 mock.add_default_pane(pane_id).await;
                 mock.inject(
@@ -23824,6 +24186,7 @@ mod tests {
                 inner: Arc::clone(&inner),
                 cx_cancellation_observed: Arc::new(AtomicBool::new(false)),
                 fail_dispatch_after_cancel: false,
+                identity_hook: None,
                 read_hook: Some(Box::new(move |_cx, result| {
                     if !result.as_ref().is_ok_and(|output| output.contains(text)) {
                         return;
@@ -23989,6 +24352,7 @@ mod tests {
                 inner: Arc::clone(&inner),
                 cx_cancellation_observed: Arc::clone(&cancellation_observed),
                 fail_dispatch_after_cancel: true,
+                identity_hook: None,
                 read_hook: None,
             });
             let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
@@ -24066,6 +24430,7 @@ mod tests {
                 inner: Arc::clone(&inner),
                 cx_cancellation_observed: Arc::clone(&cancellation_observed),
                 fail_dispatch_after_cancel: false,
+                identity_hook: None,
                 read_hook: None,
             });
             let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
@@ -24160,6 +24525,7 @@ mod tests {
                 inner: Arc::clone(&inner),
                 cx_cancellation_observed: Arc::clone(&cancellation_observed),
                 fail_dispatch_after_cancel: false,
+                identity_hook: None,
                 read_hook: Some(Box::new(move |cx, _result| {
                     observed_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let stored = crate::submit_idempotency_store::lookup(&ft_dir, &binding)
@@ -24295,6 +24661,7 @@ mod tests {
                 inner: Arc::clone(&inner),
                 cx_cancellation_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_dispatch_after_cancel: false,
+                identity_hook: None,
                 read_hook: Some(Box::new(move |_cx, result| {
                     // Profile preparation captures the empty pane before the
                     // send. Script only reads after the mock echoes our effect.
@@ -24395,6 +24762,7 @@ mod tests {
                 inner,
                 cx_cancellation_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_dispatch_after_cancel: false,
+                identity_hook: None,
                 read_hook: Some(Box::new(move |_cx, result| {
                     if !result.as_ref().is_ok_and(|output| output.contains(text)) {
                         return;
