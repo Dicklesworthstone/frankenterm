@@ -102,6 +102,12 @@ fn parse_delta_cursor(
     })
 }
 
+/// Resolve the same pane-scoped cursor used by exact historical reads.
+pub(in crate::web) fn capture_cursor_epoch(value: &str, pane: u64, anchor: i64) -> Option<String> {
+    let cursor = parse_delta_cursor(value, Some(pane)).ok()?;
+    (cursor.after_id.checked_add(1) == Some(anchor)).then_some(cursor.epoch)
+}
+
 /// A browser's reconnect header supersedes the original URL's bootstrap id.
 /// An empty header means no retained cursor; malformed nonempty headers must
 /// fail instead of silently downgrading the connection to fresh/live-only.

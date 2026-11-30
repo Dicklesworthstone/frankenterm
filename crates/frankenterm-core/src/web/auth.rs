@@ -1156,6 +1156,7 @@ mod tests {
         for path in [
             "/panes",
             "/search",
+            "/captures/context",
             "/openapi.json",
             "/stream/events",
             "/stream/deltas",
@@ -1532,6 +1533,7 @@ mod tests {
             "/panes",
             "/search",
             "/events",
+            "/captures/context",
             "/stream/events",
             "/stream/deltas",
             "/openapi.json",
@@ -1881,6 +1883,47 @@ mod tests {
         assert!(!body(&response).to_string().contains("private-query-result"));
         assert_eq!(
             header(&response, "cache-control"),
+            Some(b"no-store".as_slice())
+        );
+    }
+
+    #[test]
+    fn capture_context_checks_read_epoch_and_fences_revoked_finite_responses() {
+        let auth = authority();
+        let guard = middleware(auth.clone());
+        let (token, grant) = issue(&auth);
+        let mut req = request(Method::Get, "/captures/context");
+        set_cookie(&mut req, &token);
+        req.headers_mut()
+            .insert("x-ft-session-epoch", b"stale-viewer-epoch".to_vec());
+        assert_eq!(
+            guard.check_request(&req).unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        req.headers_mut().insert(
+            "x-ft-session-epoch",
+            grant.0.session_epoch.as_bytes().to_vec(),
+        );
+        guard.admit(&mut req).unwrap();
+        let admitted = guard.finish(&req, json_ok("retained-capture-context"));
+        assert_eq!(admitted.status(), StatusCode::OK);
+        assert_eq!(
+            header(&admitted, "cache-control"),
+            Some(b"no-store".as_slice())
+        );
+        assert_eq!(
+            header(&admitted, "referrer-policy"),
+            Some(b"no-referrer".as_slice())
+        );
+
+        // A history read can finish after logout; its captured bytes must not
+        // escape under a grant revoked while the finite request was pending.
+        auth.revoke(Some(session_digest(&token))).unwrap();
+        let revoked = guard.finish(&req, json_ok("retained-capture-context"));
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        assert!(!body(&revoked).to_string().contains("retained-capture-context"));
+        assert_eq!(
+            header(&revoked, "cache-control"),
             Some(b"no-store".as_slice())
         );
     }

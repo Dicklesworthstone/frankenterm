@@ -51,6 +51,7 @@ mod tests {
             "/panes",
             "/events",
             "/events/capture",
+            "/captures/context",
             "/search",
             "/bookmarks",
             "/ruleset-profile",

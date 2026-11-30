@@ -24,6 +24,7 @@ use std::sync::Arc;
 use crate::web_framework::{App, FrameworkWebRuntime, QueryString, Request, Response, StatusCode};
 
 mod auth;
+mod capture_context;
 mod error;
 mod extractors;
 mod handlers;

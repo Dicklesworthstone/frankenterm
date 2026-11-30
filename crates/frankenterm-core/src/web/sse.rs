@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "sse_delta.rs"]
 mod delta;
-pub(super) use delta::handle_stream_deltas;
+pub(super) use delta::{capture_cursor_epoch, handle_stream_deltas};
 
 // ============================================================================
 // br-ft-95fd3: SSE drop observability counters

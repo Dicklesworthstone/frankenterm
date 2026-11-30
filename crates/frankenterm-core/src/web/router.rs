@@ -4,6 +4,7 @@
 //! behavior identical while moving route wiring into `web/` modules.
 
 use super::auth::{SessionAuthMiddleware, handle_login, handle_logout, handle_status};
+use super::capture_context::handle_capture_context;
 use super::handlers::{
     handle_bookmarks, handle_event_capture, handle_events, handle_panes, handle_ruleset_profile,
     handle_saved_searches, handle_search, health_response,
@@ -104,6 +105,11 @@ pub(super) fn build_app(
             "/events/capture",
             Method::Get,
             |_ctx: &RequestContext, req: &mut Request| handle_event_capture(req),
+        )
+        .route(
+            "/captures/context",
+            Method::Get,
+            |_ctx: &RequestContext, req: &mut Request| handle_capture_context(req),
         )
         .route(
             "/search",

@@ -185,7 +185,7 @@ fn invalid_search_parameter(code: &'static str, message: &'static str) -> Respon
 
 /// Decode one bounded form value without the framework's lossy UTF-8 fallback.
 /// A malformed escape or byte sequence must not change a search or its scope.
-fn decode_search_parameter(raw: &str, max_bytes: usize) -> Result<String, Response> {
+pub(super) fn decode_search_parameter(raw: &str, max_bytes: usize) -> Result<String, Response> {
     let invalid = || {
         invalid_search_parameter(
             "invalid_search_parameters",

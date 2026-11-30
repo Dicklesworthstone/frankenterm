@@ -316,8 +316,16 @@ pub use health::{
 pub mod schema_ddl;
 pub use schema_ddl::{SCHEMA_SQL, SCHEMA_VERSION};
 
+#[cfg(feature = "web")]
+mod capture_context;
 mod capture_identity;
 mod capture_search;
+#[cfg(all(test, feature = "web"))]
+pub(crate) use capture_context::CaptureContextRow;
+#[cfg(feature = "web")]
+pub(crate) use capture_context::{
+    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextPage, CaptureContextQuery,
+};
 pub use capture_identity::PaneCaptureIdentity;
 pub use capture_search::{
     CAPTURE_SEARCH_CURSOR_EXPIRED, CAPTURE_SEARCH_CURSOR_INVALID, CaptureSearchCursor,
