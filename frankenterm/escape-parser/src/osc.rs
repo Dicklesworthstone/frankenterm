@@ -814,6 +814,9 @@ pub enum FinalTermSemanticPrompt {
         aid: Option<String>,
     },
 
+    /// A command boundary without a usable exit status (for example, an aborted input).
+    CommandFinishedWithoutStatus { aid: Option<String> },
+
     /// Indicates the result of the command
     CommandStatus {
         status: i32,
@@ -885,6 +888,9 @@ impl FinalTermSemanticPrompt {
                 Some(Osc133BlockMarker::CommandStart)
             }
             Self::MarkEndOfInputAndStartOfOutput { .. } => Some(Osc133BlockMarker::OutputStart),
+            Self::CommandFinishedWithoutStatus { .. } => {
+                Some(Osc133BlockMarker::CommandEnd { exit_code: None })
+            }
             Self::CommandStatus { status, .. } => Some(Osc133BlockMarker::CommandEnd {
                 exit_code: Some(*status),
             }),
@@ -941,17 +947,13 @@ impl FinalTermSemanticPrompt {
         }
 
         if param == "D" {
-            let status = match osc.get(2).map(|&p| p) {
-                Some(s) => match str::from_utf8(s) {
-                    Ok(s) => s.parse().unwrap_or(0),
-                    _ => 0,
-                },
-                _ => 0,
-            };
-
-            return Ok(Self::CommandStatus {
-                status,
-                aid: params.get("aid").map(|&s| s.to_owned()),
+            let status = osc
+                .get(2)
+                .and_then(|raw| str::from_utf8(raw).ok()?.parse::<i32>().ok());
+            let aid = params.get("aid").map(|&s| s.to_owned());
+            return Ok(match status {
+                Some(status) => Self::CommandStatus { status, aid },
+                None => Self::CommandFinishedWithoutStatus { aid },
             });
         }
 
@@ -1012,6 +1014,12 @@ impl Display for FinalTermSemanticPrompt {
                 write!(f, "C")?;
                 if let Some(aid) = aid {
                     write!(f, ";aid={}", aid)?;
+                }
+            }
+            Self::CommandFinishedWithoutStatus { aid } => {
+                write!(f, "D")?;
+                if let Some(aid) = aid {
+                    write!(f, ";;aid={}", aid)?;
                 }
             }
             Self::CommandStatus {
@@ -1632,6 +1640,26 @@ mod test {
                 "from_code_fast must decline {code:?}"
             );
         }
+    }
+
+    #[test]
+    fn completion_does_not_invent_an_exit_status() {
+        for fields in [
+            vec![&b"133"[..], b"D".as_slice()],
+            vec![b"133", b"D", b""],
+            vec![b"133", b"D", b"not-a-status"],
+            vec![b"133", b"D", b"2147483648"],
+            vec![b"133", b"D", b"\xff"],
+        ] {
+            let marker = FinalTermSemanticPrompt::parse(&fields).unwrap();
+            assert_eq!(
+                marker.as_block_mode_marker(),
+                Some(Osc133BlockMarker::CommandEnd { exit_code: None })
+            );
+            assert_eq!(marker.to_string(), "133;D");
+        }
+        let marker = FinalTermSemanticPrompt::parse(&[b"133", b"D", b"", b"aid=abc"]).unwrap();
+        assert_eq!(marker.to_string(), "133;D;;aid=abc");
     }
 
     #[test]

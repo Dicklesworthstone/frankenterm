@@ -3100,6 +3100,11 @@ impl<'a> Performer<'a> {
             }
 
             OperatingSystemCommand::FinalTermSemanticPrompt(
+                FinalTermSemanticPrompt::CommandFinishedWithoutStatus { .. },
+            ) => {
+                self.last_semantic_command_status = None;
+            }
+            OperatingSystemCommand::FinalTermSemanticPrompt(
                 FinalTermSemanticPrompt::CommandStatus { status, .. },
             ) => {
                 self.last_semantic_command_status = Some(status);
