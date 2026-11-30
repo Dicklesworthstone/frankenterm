@@ -14,11 +14,11 @@
 //! ([`decode_connector_state`] / [`encode_connector_state`]) so its
 //! fail-closed semantics are unit-tested next to the handler.
 //!
-//! Scope split (see the contract doc): non-dry-run `uninstall` / `rollback`
-//! are approval-blocked in this slice (typed
-//! `robot.connector.require_approval`), matching the shipped
-//! `ft robot checkpoint rollback` precedent; redemption wiring is
-//! `ft-pohny.cont.approval`.
+//! Destructive `uninstall` / `rollback` use
+//! [`execute_destructive_connector_action`]: a reviewed, plan-bound allow-once
+//! token is redeemed under the workspace effect fence, followed by one atomic
+//! state-and-audit commit. The storage-free handler remains approval-blocked;
+//! it cannot manufacture authority or bypass the persisted revision check.
 //!
 //! [`ConnectorLifecycleManager::restore_connectors`]: crate::connector_lifecycle::ConnectorLifecycleManager::restore_connectors
 
@@ -62,10 +62,9 @@ pub enum ConnectorAction {
     },
     /// Restart an installed connector (restart-limit windows apply).
     Restart { connector_id: String, dry_run: bool },
-    /// Uninstall (destructive — approval-blocked in this slice).
+    /// Uninstall (requires persisted, plan-bound approval).
     Uninstall { connector_id: String, dry_run: bool },
-    /// Roll back to the previous manifest (destructive — approval-blocked
-    /// in this slice).
+    /// Roll back to the previous manifest (requires persisted, plan-bound approval).
     Rollback { connector_id: String, dry_run: bool },
 }
 
@@ -219,11 +218,17 @@ pub enum RobotConnectorError {
     LifecycleFailed { detail: String },
     /// Manifest failed structural validation.
     ManifestInvalid { detail: String },
-    /// Non-dry-run destructive intent in the approval-blocked slice.
+    /// Destructive intent reached the storage-free handler without approval.
     RequireApproval {
         operation: String,
         connector_id: String,
     },
+    /// Presented approval is absent, expired, spent, or bound to another plan.
+    ApprovalInvalid,
+    /// Approval issuance or redemption could not be confirmed.
+    ApprovalUnavailable { detail: String },
+    /// The workspace effect fence or request context could not admit the action.
+    AdmissionUnavailable { detail: String },
     /// Persisted state blob present but unparseable — fail closed.
     StateLoadFailed { detail: String },
     /// Post-mutation state persistence failed.
@@ -241,6 +246,9 @@ impl RobotConnectorError {
             Self::LifecycleFailed { .. } => "robot.connector.lifecycle_failed",
             Self::ManifestInvalid { .. } => "robot.connector.manifest_invalid",
             Self::RequireApproval { .. } => "robot.connector.require_approval",
+            Self::ApprovalInvalid => "robot.connector.approval_invalid",
+            Self::ApprovalUnavailable { .. } => "robot.connector.approval_unavailable",
+            Self::AdmissionUnavailable { .. } => "robot.connector.admission_unavailable",
             Self::StateLoadFailed { .. } => "robot.connector.state_load_failed",
             Self::StateSaveFailed { .. } => "robot.connector.state_save_failed",
         }
@@ -264,9 +272,17 @@ impl RobotConnectorError {
                 operation,
                 connector_id,
             } => format!(
-                "destructive intent '{operation}' on '{connector_id}' requires approval; \
-                 this slice ships it approval-blocked (dry-run available)"
+                "destructive intent '{operation}' on '{connector_id}' requires a reviewed allow-once approval"
             ),
+            Self::ApprovalInvalid => {
+                "approval code is invalid, expired, already used, or bound to a different connector revision or action".to_string()
+            }
+            Self::ApprovalUnavailable { detail } => {
+                format!("connector approval could not be confirmed: {detail}")
+            }
+            Self::AdmissionUnavailable { detail } => {
+                format!("connector action could not acquire authority: {detail}")
+            }
             Self::StateLoadFailed { detail } => format!(
                 "persisted connector lifecycle state is unparseable (fail closed): {detail}"
             ),
@@ -286,16 +302,15 @@ impl RobotConnectorError {
             Self::NotFound { .. } => {
                 Some("Run 'ft robot connector status' to list managed connectors.")
             }
-            Self::RequireApproval { .. } => Some(
-                "Preview with --dry-run. Approval-token redemption for destructive \
-                 connector intents is tracked under ft-pohny.cont.approval.",
+            Self::RequireApproval { .. } | Self::ApprovalInvalid => Some(
+                "Run the exact uninstall or rollback command without --approval-code to review a fresh plan, then retry it with the issued --approval-code.",
             ),
             Self::StateLoadFailed { .. } => Some(
                 "Inspect the 'connector_lifecycle_state_v1' row in the workspace DB's \
                  config table; restore it from backup rather than deleting it.",
             ),
             Self::StateSaveFailed { .. } => {
-                Some("Treat the operation as NOT applied and re-run it.")
+                Some("Inspect connector status before retrying. A redeemed approval remains spent; request a fresh reviewed plan if the intended change is still needed.")
             }
             _ => None,
         }
@@ -363,6 +378,18 @@ pub fn handle_connector_action(
     action: ConnectorAction,
     now_ms: u64,
 ) -> Result<ConnectorActionOutcome, RobotConnectorError> {
+    handle_connector_action_inner(engine, action, now_ms, None)
+}
+
+// Only the persisted execution boundary can supply an approved plan. Keeping
+// this entry point private prevents callers from replacing redemption with a
+// boolean or a constructed receipt.
+fn handle_connector_action_inner(
+    engine: &mut PolicyEngine,
+    action: ConnectorAction,
+    now_ms: u64,
+    approved: Option<&ConnectorApprovalPlan>,
+) -> Result<ConnectorActionOutcome, RobotConnectorError> {
     let kill_switch_emergency = engine.quarantine_registry().kill_switch().is_emergency();
 
     // ── status: read-only ────────────────────────────────────────────────
@@ -410,12 +437,25 @@ pub fn handle_connector_action(
         }));
     }
 
-    // ── approval gate: destructive intents are approval-blocked ─────────
+    // ── approval gate: exact reviewed revision only ─────────────────────
     if action.is_destructive() {
-        return Err(RobotConnectorError::RequireApproval {
-            operation,
-            connector_id,
-        });
+        let Some(approved) = approved else {
+            return Err(RobotConnectorError::RequireApproval {
+                operation,
+                connector_id,
+            });
+        };
+        let current = engine.lifecycle_manager().get(&connector_id).ok_or_else(|| {
+            RobotConnectorError::NotFound {
+                connector_id: connector_id.clone(),
+            }
+        })?;
+        if approved.operation != operation
+            || approved.connector_id != connector_id
+            || approved.revision_hash != connector_revision_hash(current)?
+        {
+            return Err(RobotConnectorError::ApprovalInvalid);
+        }
     }
 
     // ── kill switch: typed fail-closed front ─────────────────────────────
@@ -487,12 +527,15 @@ pub fn handle_connector_action(
             }
             LifecycleIntent::Restart { connector_id }
         }
-        ConnectorAction::Status { .. }
-        | ConnectorAction::Uninstall { .. }
-        | ConnectorAction::Rollback { .. } => {
-            // Unreachable by construction (status returns early above;
-            // destructive intents hit the approval gate), but kept
-            // panic-free per the workspace no-panic discipline.
+        ConnectorAction::Uninstall { connector_id, .. } => {
+            LifecycleIntent::Uninstall { connector_id }
+        }
+        ConnectorAction::Rollback { connector_id, .. } => {
+            LifecycleIntent::Rollback { connector_id }
+        }
+        ConnectorAction::Status { .. } => {
+            // Status returns early above; retain a typed failure instead of
+            // panicking if that dispatch contract changes.
             return Err(RobotConnectorError::LifecycleFailed {
                 detail: "internal: action variant handled earlier in dispatch".to_string(),
             });
@@ -515,6 +558,342 @@ pub fn handle_connector_action(
         at_ms: result.at_ms,
         persisted: false,
     }))
+}
+
+// =============================================================================
+// Persisted, plan-bound destructive administration
+// =============================================================================
+
+/// The exact installed revision an operator is being asked to change.
+///
+/// The revision digest covers the complete persisted connector record,
+/// including its grants and rollback manifest. It does not claim to be a
+/// binary checksum: the lifecycle inventory does not retain the current binary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectorApprovalPlan {
+    pub schema_version: u32,
+    pub connector_id: String,
+    pub operation: String,
+    pub current_version: String,
+    pub target_version: Option<String>,
+    pub current_capabilities: Vec<crate::connector_host_runtime::ConnectorCapability>,
+    pub target_capabilities: Vec<crate::connector_host_runtime::ConnectorCapability>,
+    pub revision_hash: String,
+    pub plan_hash: String,
+}
+
+/// A request either produces a reviewable approval or commits one mutation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ConnectorApprovalOutcome {
+    ApprovalRequired {
+        plan: ConnectorApprovalPlan,
+        approval: crate::policy::ApprovalRequest,
+    },
+    Applied {
+        mutation: ConnectorMutationData,
+    },
+}
+
+fn connector_canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let sorted: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
+            serde_json::Value::Object(
+                sorted
+                    .into_iter()
+                    .map(|(key, value)| (key, connector_canonical_json(value)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(values) => serde_json::Value::Array(
+            values.into_iter().map(connector_canonical_json).collect(),
+        ),
+        value => value,
+    }
+}
+
+fn connector_digest(value: serde_json::Value) -> Result<String, RobotConnectorError> {
+    use sha2::{Digest, Sha256};
+
+    let bytes = serde_json::to_vec(&connector_canonical_json(value)).map_err(|_| {
+        RobotConnectorError::StateLoadFailed {
+            detail: "connector approval revision could not be encoded".to_string(),
+        }
+    })?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+}
+
+fn connector_revision_hash(connector: &ManagedConnector) -> Result<String, RobotConnectorError> {
+    let value = serde_json::to_value(connector).map_err(|_| RobotConnectorError::StateLoadFailed {
+        detail: "connector approval revision could not be encoded".to_string(),
+    })?;
+    connector_digest(serde_json::json!(["ft.connector.revision.v1", value]))
+}
+
+fn connector_approval_plan(
+    engine: &PolicyEngine,
+    action: &ConnectorAction,
+    workspace_id: &str,
+) -> Result<ConnectorApprovalPlan, RobotConnectorError> {
+    if !action.is_destructive() || action.dry_run() {
+        return Err(RobotConnectorError::LifecycleFailed {
+            detail: "approval execution requires a non-dry uninstall or rollback".to_string(),
+        });
+    }
+    let connector_id = action.target_connector_id().unwrap_or_default();
+    let current = engine.lifecycle_manager().get(connector_id).ok_or_else(|| {
+        RobotConnectorError::NotFound {
+            connector_id: connector_id.to_string(),
+        }
+    })?;
+    let (target_version, target_capabilities) = if matches!(action, ConnectorAction::Rollback { .. }) {
+        let manifest = current.rollback_manifest.as_ref().ok_or_else(|| {
+            RobotConnectorError::LifecycleFailed {
+                detail: "no retained rollback manifest is available".to_string(),
+            }
+        })?;
+        if manifest.package_id != connector_id
+            || current.previous_version.as_deref() != Some(manifest.version.as_str())
+            || manifest.version == current.version
+        {
+            return Err(RobotConnectorError::StateLoadFailed {
+                detail: "rollback manifest does not match the retained previous version".to_string(),
+            });
+        }
+        manifest.validate().map_err(|error| RobotConnectorError::ManifestInvalid {
+            detail: error.to_string(),
+        })?;
+        (Some(manifest.version.clone()), manifest.required_capabilities.clone())
+    } else {
+        (None, Vec::new())
+    };
+    let revision_hash = connector_revision_hash(current)?;
+    let plan_hash = connector_digest(serde_json::json!([
+        "ft.connector.destructive-approval.v1",
+        workspace_id,
+        action.op_name(),
+        connector_id,
+        revision_hash,
+    ]))?;
+    Ok(ConnectorApprovalPlan {
+        schema_version: 1,
+        connector_id: connector_id.to_string(),
+        operation: action.op_name().to_string(),
+        current_version: current.version.clone(),
+        target_version,
+        current_capabilities: current.granted_capabilities.clone(),
+        target_capabilities,
+        revision_hash,
+        plan_hash,
+    })
+}
+
+fn connector_approval_input(plan: &ConnectorApprovalPlan) -> crate::policy::PolicyInput {
+    use crate::policy::{ActionKind, ActorKind, PolicyInput, PolicySurface};
+
+    // This is an approval identity, never a provider invocation or shell
+    // command. The separate plan hash pins the exact revision, so changing
+    // state invalidates an issued token even when the action identity matches.
+    PolicyInput::new(ActionKind::ConnectorInvoke, ActorKind::Robot)
+        .with_surface(PolicySurface::Connector)
+        .with_text_summary(&format!(
+            "{} connector {}",
+            plan.operation, plan.connector_id
+        ))
+        .with_command_text(
+            serde_json::json!(["ft.connector.lifecycle.v1", plan.operation, plan.connector_id])
+                .to_string(),
+        )
+}
+
+fn persist_approved_connector_mutation(
+    backend: &crate::storage_backend_trait::RusqliteBackend,
+    expected_state: &str,
+    next_state: &str,
+    plan: &ConnectorApprovalPlan,
+    now_ms: i64,
+) -> Result<(), RobotConnectorError> {
+    use crate::storage_backend_trait::{BackendError, StorageBackend, ToSqlValue};
+
+    let context = serde_json::to_string(plan).map_err(|_| RobotConnectorError::StateSaveFailed {
+        detail: "connector approval audit could not be encoded".to_string(),
+    })?;
+    backend
+        .with_transaction(|tx| {
+            let current = tx.query_row_typed(
+                "SELECT value FROM config WHERE key = ?1",
+                &[ToSqlValue::Text(CONNECTOR_LIFECYCLE_STATE_KEY)],
+            )?;
+            if current
+                .as_ref()
+                .is_none_or(|row| row.len() != 1 || row[0] != expected_state)
+            {
+                return Err(BackendError::Other(
+                    "connector lifecycle changed after approval admission".to_string(),
+                ));
+            }
+            tx.query_row_typed(
+                "UPDATE config SET value = ?2, updated_at = ?3 WHERE key = ?1",
+                &[
+                    ToSqlValue::Text(CONNECTOR_LIFECYCLE_STATE_KEY),
+                    ToSqlValue::Text(next_state),
+                    ToSqlValue::Integer(now_ms),
+                ],
+            )?;
+            tx.query_row_typed(
+                "INSERT INTO audit_actions (ts, actor_kind, correlation_id, action_kind, policy_decision, decision_reason, rule_id, input_summary, decision_context, result)
+                 VALUES (?1, 'robot', ?2, 'connector_lifecycle', 'allow', 'reviewed one-shot approval', 'approval.connector_lifecycle.once', 'Approved connector lifecycle mutation', ?3, 'success')",
+                &[
+                    ToSqlValue::Integer(now_ms),
+                    ToSqlValue::Text(&plan.plan_hash),
+                    ToSqlValue::Text(&context),
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(|error| RobotConnectorError::StateSaveFailed {
+            detail: error.to_string(),
+        })
+}
+
+/// Issue or redeem a reviewed destructive connector action.
+///
+/// This is the only production entry point that can approve uninstall or
+/// rollback. It holds the workspace effect fence across fresh inventory and
+/// kill-switch reads, plan-bound one-shot redemption, lifecycle execution, and
+/// the atomic state-and-audit commit. Missing approval returns a concrete plan
+/// without changing the inventory. Failed persistence spends the token but
+/// cannot publish a partial state/audit pair; callers must inspect status and
+/// request a fresh approval instead of replaying a consumed code.
+pub async fn execute_destructive_connector_action(
+    cx: &crate::cx::Cx,
+    storage: &crate::storage::StorageHandle,
+    workspace_id: &str,
+    safety: &crate::config::SafetyConfig,
+    action: ConnectorAction,
+    approval_code: Option<&str>,
+) -> Result<ConnectorApprovalOutcome, RobotConnectorError> {
+    use crate::approval::{ApprovalAuditContext, ApprovalStore};
+    use crate::storage_backend_helpers::get_config_kv;
+    use crate::storage_backend_trait::{OpenConfig, RusqliteBackend};
+
+    cx.checkpoint().map_err(|_| RobotConnectorError::AdmissionUnavailable {
+        detail: "request cancelled".to_string(),
+    })?;
+    let path = std::path::Path::new(storage.db_path());
+    let _fence = crate::policy_kill_switch_state::acquire_kill_switch_fence_within_with_cx(
+        cx,
+        path,
+        crate::policy_kill_switch_state::KILL_SWITCH_FENCE_WAIT,
+    )
+    .await
+    .map_err(|error| RobotConnectorError::AdmissionUnavailable {
+        detail: error.detail().to_string(),
+    })?;
+    let backend = RusqliteBackend::open_path(
+        path,
+        &OpenConfig {
+            wal_mode: false,
+            ..OpenConfig::default()
+        },
+    )
+    .map_err(|error| RobotConnectorError::StateLoadFailed {
+        detail: error.to_string(),
+    })?;
+    let original = get_config_kv(&backend, CONNECTOR_LIFECYCLE_STATE_KEY)
+        .map_err(|error| RobotConnectorError::StateLoadFailed {
+            detail: error.to_string(),
+        })?
+        .unwrap_or_else(|| "[]".to_string());
+    let connectors = decode_connector_state(&original)?;
+    let mut engine = PolicyEngine::from_safety_config(safety);
+    engine.lifecycle_manager_mut().restore_connectors(connectors);
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| RobotConnectorError::AdmissionUnavailable {
+            detail: "workspace approval time is unavailable".to_string(),
+        })?;
+    let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| {
+        RobotConnectorError::AdmissionUnavailable {
+            detail: "workspace approval time is out of range".to_string(),
+        }
+    })?;
+    let audit_now_ms =
+        i64::try_from(now_ms).map_err(|_| RobotConnectorError::AdmissionUnavailable {
+            detail: "workspace approval time is out of database range".to_string(),
+        })?;
+    let _ = crate::policy_kill_switch_state::restore_kill_switch_from_backend(
+        &mut engine,
+        &backend,
+        now_ms,
+    );
+    engine
+        .authorize_connector_lifecycle_kill_switch(
+            action.op_name(),
+            action.target_connector_id().unwrap_or_default(),
+            now_ms,
+        )
+        .map_err(|_| RobotConnectorError::KillSwitchActive)?;
+    let plan = connector_approval_plan(&engine, &action, workspace_id)?;
+    let input = connector_approval_input(&plan);
+    let approvals = ApprovalStore::new(storage, safety.approval.clone(), workspace_id);
+
+    let Some(code) = approval_code else {
+        let mut approval = approvals
+            .issue_for_plan_with_cx(
+                cx,
+                &input,
+                &plan.plan_hash,
+                Some(1),
+                Some(format!(
+                    "{} connector {} at version {}; target version: {}",
+                    plan.operation,
+                    plan.connector_id,
+                    plan.current_version,
+                    plan.target_version.as_deref().unwrap_or("removed"),
+                )),
+            )
+            .await
+            .map_err(|error| RobotConnectorError::ApprovalUnavailable {
+                detail: error.to_string(),
+            })?;
+        approval.command = format!(
+            "Retry the exact ft robot connector {} command with --approval-code {}",
+            plan.operation, approval.allow_once_code,
+        );
+        return Ok(ConnectorApprovalOutcome::ApprovalRequired { plan, approval });
+    };
+
+    let context = ApprovalAuditContext::default().with_correlation_id(plan.plan_hash.clone());
+    let token = approvals
+        .consume_for_plan_with_context_with_cx(cx, code, &input, &plan.plan_hash, Some(context))
+        .await
+        .map_err(|error| RobotConnectorError::ApprovalUnavailable {
+            detail: error.to_string(),
+        })?;
+    if token.is_none() {
+        return Err(RobotConnectorError::ApprovalInvalid);
+    }
+    cx.checkpoint().map_err(|_| RobotConnectorError::AdmissionUnavailable {
+        detail: "request cancelled after approval redemption".to_string(),
+    })?;
+    let outcome = handle_connector_action_inner(&mut engine, action, now_ms, Some(&plan))?;
+    let ConnectorActionOutcome::Mutated(mut mutation) = outcome else {
+        return Err(RobotConnectorError::LifecycleFailed {
+            detail: "approved destructive action did not produce a mutation".to_string(),
+        });
+    };
+    let snapshot = encode_connector_state(&engine.lifecycle_manager().managed_connectors())?;
+    persist_approved_connector_mutation(
+        &backend,
+        &original,
+        &snapshot,
+        &plan,
+        audit_now_ms,
+    )?;
+    mutation.persisted = true;
+    Ok(ConnectorApprovalOutcome::Applied { mutation })
 }
 
 // =============================================================================
@@ -560,6 +939,558 @@ mod tests {
             matches!(outcome, ConnectorActionOutcome::Mutated(ref m) if m.success),
             "install outcome: {outcome:?}"
         );
+    }
+
+    fn run_approval_test(future: impl std::future::Future<Output = ()>) {
+        use crate::runtime_async::CompatRuntime as _;
+
+        crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .expect("approval test runtime")
+            .block_on(future);
+    }
+
+    fn approval_backend(
+        storage: &crate::storage::StorageHandle,
+    ) -> crate::storage_backend_trait::RusqliteBackend {
+        crate::storage_backend_trait::RusqliteBackend::open_path(
+            std::path::Path::new(storage.db_path()),
+            &crate::storage_backend_trait::OpenConfig {
+                wal_mode: false,
+                ..Default::default()
+            },
+        )
+        .expect("approval fixture backend")
+    }
+
+    fn approval_state(storage: &crate::storage::StorageHandle) -> String {
+        crate::storage_backend_helpers::get_config_kv(
+            &approval_backend(storage),
+            CONNECTOR_LIFECYCLE_STATE_KEY,
+        )
+        .expect("read fixture state")
+        .expect("installed fixture state")
+    }
+
+    fn save_approval_state(storage: &crate::storage::StorageHandle, connectors: &[ManagedConnector]) {
+        crate::storage_backend_helpers::set_config_kv(
+            &approval_backend(storage),
+            CONNECTOR_LIFECYCLE_STATE_KEY,
+            &encode_connector_state(connectors).expect("encode fixture state"),
+            2_000,
+        )
+        .expect("persist fixture state");
+    }
+
+    async fn approval_fixture() -> (
+        tempfile::TempDir,
+        crate::storage::StorageHandle,
+        crate::config::SafetyConfig,
+    ) {
+        let directory = tempfile::tempdir().expect("approval fixture directory");
+        let path = directory.path().join("approval.db");
+        let storage = crate::storage::StorageHandle::new(&path.to_string_lossy())
+            .await
+            .expect("approval fixture storage");
+        let mut engine = PolicyEngine::permissive();
+        install(&mut engine, "slack");
+        install(&mut engine, "github");
+        let mut manifest = test_manifest("slack");
+        manifest.version = "2.0.0".to_string();
+        handle_connector_action(
+            &mut engine,
+            ConnectorAction::Update {
+                connector_id: "slack".to_string(),
+                manifest: Box::new(manifest),
+                dry_run: false,
+            },
+            2_000,
+        )
+        .expect("fixture with rollback target");
+        save_approval_state(&storage, &engine.lifecycle_manager().managed_connectors());
+        (directory, storage, crate::config::Config::default().safety)
+    }
+
+    fn destructive_action(rollback: bool, connector_id: &str) -> ConnectorAction {
+        if rollback {
+            ConnectorAction::Rollback {
+                connector_id: connector_id.to_string(),
+                dry_run: false,
+            }
+        } else {
+            ConnectorAction::Uninstall {
+                connector_id: connector_id.to_string(),
+                dry_run: false,
+            }
+        }
+    }
+
+    async fn issue_connector_review(
+        storage: &crate::storage::StorageHandle,
+        safety: &crate::config::SafetyConfig,
+        action: ConnectorAction,
+    ) -> (ConnectorApprovalPlan, crate::policy::ApprovalRequest) {
+        let before = approval_state(storage);
+        let result = execute_destructive_connector_action(
+            &crate::cx::for_testing(),
+            storage,
+            "workspace-a",
+            safety,
+            action,
+            None,
+        )
+        .await
+        .expect("issue connector review");
+        let ConnectorApprovalOutcome::ApprovalRequired { plan, approval } = result else {
+            panic!("missing approval must return a review, never apply a mutation");
+        };
+        assert_eq!(approval_state(storage), before);
+        assert!(approval.command.contains("--approval-code"));
+        (plan, approval)
+    }
+
+    #[test]
+    fn persisted_connector_uninstall_and_rollback_require_review_then_apply_once() {
+        run_approval_test(async {
+            for rollback in [false, true] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(rollback, "slack");
+                let (plan, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                assert_eq!(plan.current_version, "2.0.0");
+                assert_eq!(plan.target_version.as_deref(), rollback.then_some("1.0.0"));
+                let result = execute_destructive_connector_action(
+                    &crate::cx::for_testing(),
+                    &storage,
+                    "workspace-a",
+                    &safety,
+                    action.clone(),
+                    Some(&approval.allow_once_code),
+                )
+                .await
+                .expect("approved connector mutation");
+                assert!(matches!(
+                    result,
+                    ConnectorApprovalOutcome::Applied { mutation }
+                        if mutation.success && mutation.persisted
+                ));
+                let saved = decode_connector_state(&approval_state(&storage)).unwrap();
+                let target = saved.iter().find(|connector| connector.connector_id == "slack");
+                if rollback {
+                    let target = target.expect("rollback preserves installation");
+                    assert_eq!(target.version, "1.0.0");
+                    assert!(target.rollback_manifest.is_none());
+                } else {
+                    assert!(target.is_none());
+                }
+                assert!(saved.iter().any(|connector| connector.connector_id == "github"));
+                let after = approval_state(&storage);
+                assert!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action,
+                        Some(&approval.allow_once_code),
+                    )
+                    .await
+                    .is_err(),
+                    "a consumed approval cannot execute twice"
+                );
+                assert_eq!(approval_state(&storage), after);
+                let audits = storage
+                    .get_audit_actions(crate::storage::AuditQuery {
+                        action_kind: Some("connector_lifecycle".to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(audits.len(), 1);
+                assert_eq!(audits[0].result, "success");
+                assert_eq!(audits[0].correlation_id.as_deref(), Some(plan.plan_hash.as_str()));
+                let all_audits = storage.get_audit_actions(Default::default()).await.unwrap();
+                assert!(
+                    !serde_json::to_string(&all_audits)
+                        .unwrap()
+                        .contains(&approval.allow_once_code),
+                    "audit records must never contain the approval secret"
+                );
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn connector_approval_rejects_cross_workspace_action_and_target_without_mutation() {
+        run_approval_test(async {
+            let (_directory, storage, safety) = approval_fixture().await;
+            let action = destructive_action(false, "slack");
+            let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+            let before = approval_state(&storage);
+            for (workspace, action) in [
+                ("workspace-b", action.clone()),
+                ("workspace-a", destructive_action(true, "slack")),
+                ("workspace-a", destructive_action(false, "github")),
+            ] {
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        workspace,
+                        &safety,
+                        action,
+                        Some(&approval.allow_once_code),
+                    )
+                    .await,
+                    Err(RobotConnectorError::ApprovalInvalid)
+                ));
+                assert_eq!(approval_state(&storage), before);
+            }
+            assert!(matches!(
+                execute_destructive_connector_action(
+                    &crate::cx::for_testing(),
+                    &storage,
+                    "workspace-a",
+                    &safety,
+                    action,
+                    Some(&approval.allow_once_code),
+                )
+                .await,
+                Ok(ConnectorApprovalOutcome::Applied { .. })
+            ));
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn connector_approval_rejects_same_version_grant_or_rollback_manifest_drift() {
+        run_approval_test(async {
+            for rollback in [false, true] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(rollback, "slack");
+                let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                let mut records = decode_connector_state(&approval_state(&storage)).unwrap();
+                let target = records.iter_mut().find(|record| record.connector_id == "slack").unwrap();
+                if rollback {
+                    target.rollback_manifest.as_mut().unwrap().description.push_str(" changed");
+                } else {
+                    target.granted_capabilities.clear();
+                }
+                // Neither version nor transition timestamp changes. The full
+                // persisted revision, not just a version label, binds authority.
+                save_approval_state(&storage, &records);
+                let changed = approval_state(&storage);
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action,
+                        Some(&approval.allow_once_code),
+                    )
+                    .await,
+                    Err(RobotConnectorError::ApprovalInvalid)
+                ));
+                assert_eq!(approval_state(&storage), changed);
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn connector_approval_rejects_invalid_expired_and_unbound_tokens() {
+        use crate::storage_backend_trait::StorageBackend;
+
+        run_approval_test(async {
+            for case in ["invalid", "expired", "unbound"] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(false, "slack");
+                let code = match case {
+                    "expired" => {
+                        let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                        approval_backend(&storage)
+                            .execute("UPDATE approval_tokens SET expires_at = 0")
+                            .unwrap();
+                        approval.allow_once_code
+                    }
+                    "unbound" => {
+                        let mut engine = PolicyEngine::from_safety_config(&safety);
+                        engine.lifecycle_manager_mut().restore_connectors(
+                            decode_connector_state(&approval_state(&storage)).unwrap(),
+                        );
+                        let plan = connector_approval_plan(&engine, &action, "workspace-a").unwrap();
+                        crate::approval::ApprovalStore::new(
+                            &storage,
+                            safety.approval.clone(),
+                            "workspace-a",
+                        )
+                        .issue_with_cx(
+                            &crate::cx::for_testing(),
+                            &connector_approval_input(&plan),
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .allow_once_code
+                    }
+                    _ => "not-a-valid-code".to_string(),
+                };
+                let before = approval_state(&storage);
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action,
+                        Some(&code),
+                    )
+                    .await,
+                    Err(RobotConnectorError::ApprovalInvalid)
+                ));
+                assert_eq!(approval_state(&storage), before);
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn connector_state_and_audit_commit_roll_back_together_and_spend_approval() {
+        use crate::storage_backend_trait::StorageBackend;
+
+        run_approval_test(async {
+            for target in ["state", "audit"] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(false, "slack");
+                let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                let backend = approval_backend(&storage);
+                let trigger = if target == "state" {
+                    "CREATE TRIGGER reject_connector_commit BEFORE UPDATE ON config
+                     WHEN NEW.key = 'connector_lifecycle_state_v1'
+                     BEGIN SELECT RAISE(ABORT, 'injected connector state failure'); END"
+                } else {
+                    "CREATE TRIGGER reject_connector_commit BEFORE INSERT ON audit_actions
+                     WHEN NEW.action_kind = 'connector_lifecycle'
+                     BEGIN SELECT RAISE(ABORT, 'injected connector audit failure'); END"
+                };
+                backend.execute_batch(trigger).unwrap();
+                let before = approval_state(&storage);
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action.clone(),
+                        Some(&approval.allow_once_code),
+                    )
+                    .await,
+                    Err(RobotConnectorError::StateSaveFailed { .. })
+                ));
+                assert_eq!(approval_state(&storage), before);
+                assert_eq!(
+                    backend
+                        .query_scalar(
+                            "SELECT COUNT(*) FROM audit_actions WHERE action_kind = 'connector_lifecycle'",
+                        )
+                        .unwrap()
+                        .as_deref(),
+                    Some("0")
+                );
+                assert_eq!(
+                    backend
+                        .query_scalar("SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL")
+                        .unwrap()
+                        .as_deref(),
+                    Some("1")
+                );
+                backend.execute_batch("DROP TRIGGER reject_connector_commit").unwrap();
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action,
+                        Some(&approval.allow_once_code),
+                    )
+                    .await,
+                    Err(RobotConnectorError::ApprovalInvalid)
+                ));
+                assert_eq!(approval_state(&storage), before);
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn competing_connector_redemptions_commit_only_one_destructive_action() {
+        use crate::storage_backend_trait::StorageBackend;
+
+        run_approval_test(async {
+            let (_directory, storage, safety) = approval_fixture().await;
+            let action = destructive_action(false, "slack");
+            let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+            let first_cx = crate::cx::for_testing();
+            let second_cx = crate::cx::for_testing();
+            let (first, second) = futures::join!(
+                execute_destructive_connector_action(
+                    &first_cx,
+                    &storage,
+                    "workspace-a",
+                    &safety,
+                    action.clone(),
+                    Some(&approval.allow_once_code),
+                ),
+                execute_destructive_connector_action(
+                    &second_cx,
+                    &storage,
+                    "workspace-a",
+                    &safety,
+                    action,
+                    Some(&approval.allow_once_code),
+                ),
+            );
+            assert_eq!(
+                [&first, &second]
+                    .into_iter()
+                    .filter(|result| matches!(result, Ok(ConnectorApprovalOutcome::Applied { .. })))
+                    .count(),
+                1
+            );
+            assert!(first.is_err() || second.is_err());
+            assert_eq!(
+                approval_backend(&storage).query_scalar(
+                    "SELECT COUNT(*) FROM audit_actions WHERE action_kind = 'connector_lifecycle'",
+                ).unwrap().as_deref(),
+                Some("1")
+            );
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn connector_approval_storage_failures_never_apply_the_action() {
+        use crate::storage_backend_trait::StorageBackend;
+
+        run_approval_test(async {
+            for phase in ["issue", "consume", "grant_audit"] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(false, "slack");
+                let code = if phase == "issue" {
+                    None
+                } else {
+                    let (_, approval) =
+                        issue_connector_review(&storage, &safety, action.clone()).await;
+                    Some(approval.allow_once_code)
+                };
+                let backend = approval_backend(&storage);
+                let trigger = match phase {
+                    "issue" => {
+                        "CREATE TRIGGER reject_connector_approval BEFORE INSERT ON approval_tokens
+                         BEGIN SELECT RAISE(ABORT, 'injected approval issue failure'); END"
+                    }
+                    "consume" => {
+                        "CREATE TRIGGER reject_connector_approval BEFORE UPDATE ON approval_tokens
+                         BEGIN SELECT RAISE(ABORT, 'injected approval consume failure'); END"
+                    }
+                    _ => {
+                        "CREATE TRIGGER reject_connector_approval BEFORE INSERT ON audit_actions
+                         BEGIN SELECT RAISE(ABORT, 'injected approval audit failure'); END"
+                    }
+                };
+                backend.execute_batch(trigger).unwrap();
+                let before = approval_state(&storage);
+                assert!(matches!(
+                    execute_destructive_connector_action(
+                        &crate::cx::for_testing(),
+                        &storage,
+                        "workspace-a",
+                        &safety,
+                        action,
+                        code.as_deref(),
+                    )
+                    .await,
+                    Err(RobotConnectorError::ApprovalUnavailable { .. })
+                ));
+                assert_eq!(approval_state(&storage), before);
+                assert_eq!(
+                    backend
+                        .query_scalar(
+                            "SELECT COUNT(*) FROM audit_actions WHERE action_kind = 'connector_lifecycle'",
+                        )
+                        .unwrap()
+                        .as_deref(),
+                    Some("0")
+                );
+                backend
+                    .execute_batch("DROP TRIGGER reject_connector_approval")
+                    .unwrap();
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn persisted_kill_switch_prevents_issuance_and_redemption_without_spending_token() {
+        use crate::storage_backend_trait::StorageBackend;
+
+        run_approval_test(async {
+            for corrupt in [false, true] {
+                let (_directory, storage, safety) = approval_fixture().await;
+                let action = destructive_action(false, "slack");
+                let (_, approval) =
+                    issue_connector_review(&storage, &safety, action.clone()).await;
+                let switch = if corrupt {
+                    "invalid kill switch state".to_string()
+                } else {
+                    let mut switch = crate::policy_quarantine::KillSwitch::disarmed();
+                    switch.trip(KillSwitchLevel::EmergencyHalt, "operator", "test", 3_000);
+                    crate::policy_kill_switch_state::encode_kill_switch_state(&switch).unwrap()
+                };
+                let backend = approval_backend(&storage);
+                crate::storage_backend_helpers::set_config_kv(
+                    &backend,
+                    crate::policy_kill_switch_state::KILL_SWITCH_STATE_KEY,
+                    &switch,
+                    3_000,
+                )
+                .unwrap();
+                let before = approval_state(&storage);
+                for code in [None, Some(approval.allow_once_code.as_str())] {
+                    assert!(matches!(
+                        execute_destructive_connector_action(
+                            &crate::cx::for_testing(),
+                            &storage,
+                            "workspace-a",
+                            &safety,
+                            action.clone(),
+                            code,
+                        )
+                        .await,
+                        Err(RobotConnectorError::KillSwitchActive)
+                    ));
+                    assert_eq!(approval_state(&storage), before);
+                }
+                assert_eq!(
+                    backend
+                        .query_scalar("SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL")
+                        .unwrap()
+                        .as_deref(),
+                    Some("0")
+                );
+                assert_eq!(
+                    backend
+                        .query_scalar("SELECT COUNT(*) FROM approval_tokens")
+                        .unwrap()
+                        .as_deref(),
+                    Some("1"),
+                    "a closed kill switch must not issue another approval"
+                );
+                storage.shutdown().await.unwrap();
+            }
+        });
     }
 
     #[test]

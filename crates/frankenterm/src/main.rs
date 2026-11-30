@@ -6345,7 +6345,7 @@ enum RobotConnectorCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Uninstall a connector (destructive — approval-blocked; use --dry-run)
+    /// Review connector removal, then redeem the issued allow-once approval
     Uninstall {
         /// Connector id
         connector_id: String,
@@ -6353,9 +6353,12 @@ enum RobotConnectorCommands {
         /// Preview only
         #[arg(long)]
         dry_run: bool,
+
+        /// Allow-once code issued for this exact connector revision and action
+        #[arg(long, conflicts_with = "dry_run")]
+        approval_code: Option<String>,
     },
-    /// Roll back a connector to its previous manifest (destructive —
-    /// approval-blocked; use --dry-run)
+    /// Review rollback to the retained manifest, then redeem its approval
     Rollback {
         /// Connector id
         connector_id: String,
@@ -6363,6 +6366,10 @@ enum RobotConnectorCommands {
         /// Preview only
         #[arg(long)]
         dry_run: bool,
+
+        /// Allow-once code issued for this exact connector revision and action
+        #[arg(long, conflicts_with = "dry_run")]
+        approval_code: Option<String>,
     },
 }
 
@@ -61529,9 +61536,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             // non-dry-run mutation.
                             use frankenterm_core::robot_connector_handler::{
                                 CONNECTOR_LIFECYCLE_STATE_KEY, ConnectorAction,
-                                ConnectorActionOutcome, RobotConnectorError,
+                                ConnectorActionOutcome, ConnectorApprovalOutcome, RobotConnectorError,
                                 decode_connector_state, encode_connector_state,
-                                handle_connector_action,
+                                execute_destructive_connector_action, handle_connector_action,
                             };
                             use frankenterm_core::storage_backend_helpers::{
                                 get_config_kv, set_config_kv,
@@ -61624,6 +61631,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 RobotConnectorCommands::Uninstall {
                                     connector_id,
                                     dry_run,
+                                    ..
                                 } => Ok(ConnectorAction::Uninstall {
                                     connector_id: connector_id.clone(),
                                     dry_run: *dry_run,
@@ -61631,6 +61639,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 RobotConnectorCommands::Rollback {
                                     connector_id,
                                     dry_run,
+                                    ..
                                 } => Ok(ConnectorAction::Rollback {
                                     connector_id: connector_id.clone(),
                                     dry_run: *dry_run,
@@ -61682,6 +61691,80 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     None,
                                     elapsed_ms(start),
                                 );
+                                print_robot_response(&response, format, stats)?;
+                                return Ok(());
+                            }
+                            if matches!(
+                                &action,
+                                ConnectorAction::Uninstall { dry_run: false, .. }
+                                    | ConnectorAction::Rollback { dry_run: false, .. }
+                            ) {
+                                // The core boundary owns its effect fence, fresh
+                                // state, one-shot redemption and atomic state/audit
+                                // commit. Do not acquire the legacy fence first.
+                                let approval_code = match &command {
+                                    RobotConnectorCommands::Uninstall { approval_code, .. }
+                                    | RobotConnectorCommands::Rollback { approval_code, .. } => {
+                                        approval_code.as_deref()
+                                    }
+                                    _ => None,
+                                };
+                                let storage = match frankenterm_core::storage::StorageHandle::new_with_cx(
+                                    &connector_io_cx,
+                                    &layout.db_path.to_string_lossy(),
+                                )
+                                .await
+                                {
+                                    Ok(storage) => storage,
+                                    Err(error) => {
+                                        let response = RobotResponse::<serde_json::Value>::error_with_code(
+                                            ROBOT_ERR_STORAGE,
+                                            format!("Failed to open connector approval storage: {error}"),
+                                            None,
+                                            elapsed_ms(start),
+                                        );
+                                        print_robot_response(&response, format, stats)?;
+                                        return Ok(());
+                                    }
+                                };
+                                let workspace_id = layout.root.to_string_lossy().to_string();
+                                let outcome = execute_destructive_connector_action(
+                                    &connector_io_cx,
+                                    &storage,
+                                    &workspace_id,
+                                    &config.safety,
+                                    action,
+                                    approval_code,
+                                )
+                                .await;
+                                let response = match outcome {
+                                    Ok(ConnectorApprovalOutcome::ApprovalRequired { plan, approval }) => {
+                                        let mut response = RobotResponse::<serde_json::Value>::error_with_code(
+                                            "robot.connector.require_approval",
+                                            "Review the exact connector revision and requested change before redeeming its allow-once approval.",
+                                            Some(approval.command.clone()),
+                                            elapsed_ms(start),
+                                        );
+                                        response.data = Some(serde_json::json!({
+                                            "plan": plan,
+                                            "approval": approval,
+                                        }));
+                                        response
+                                    }
+                                    Ok(ConnectorApprovalOutcome::Applied { mutation }) => {
+                                        RobotResponse::<serde_json::Value>::success(
+                                            serde_json::to_value(mutation)
+                                                .unwrap_or(serde_json::Value::Null),
+                                            elapsed_ms(start),
+                                        )
+                                    }
+                                    Err(error) => RobotResponse::<serde_json::Value>::error_with_code(
+                                        error.code(),
+                                        error.message(),
+                                        error.hint().map(str::to_string),
+                                        elapsed_ms(start),
+                                    ),
+                                };
                                 print_robot_response(&response, format, stats)?;
                                 return Ok(());
                             }
@@ -149707,6 +149790,60 @@ A  docs/new-proof.md\n";
                 _ => panic!("expected RobotCommands::Send"),
             },
             _ => panic!("expected Robot command"),
+        }
+    }
+
+    #[test]
+    fn cli_robot_connector_destructive_actions_accept_explicit_approval() {
+        for operation in ["uninstall", "rollback"] {
+            let cli = Cli::try_parse_from([
+                "ft",
+                "robot",
+                "connector",
+                operation,
+                "slack",
+                "--approval-code",
+                "AB12CD34",
+            ])
+            .expect("connector destructive action should accept --approval-code");
+            let Some(Commands::Robot {
+                command: Some(RobotCommands::Connector { command }),
+                ..
+            }) = cli.command.map(|command| *command)
+            else {
+                panic!("expected connector command");
+            };
+            let (connector_id, approval_code, dry_run) = match command {
+                RobotConnectorCommands::Uninstall {
+                    connector_id,
+                    approval_code,
+                    dry_run,
+                } if operation == "uninstall" => (connector_id, approval_code, dry_run),
+                RobotConnectorCommands::Rollback {
+                    connector_id,
+                    approval_code,
+                    dry_run,
+                } if operation == "rollback" => (connector_id, approval_code, dry_run),
+                _ => panic!("expected requested destructive action"),
+            };
+            assert_eq!(connector_id, "slack");
+            assert_eq!(approval_code.as_deref(), Some("AB12CD34"));
+            assert!(!dry_run);
+
+            assert!(
+                Cli::try_parse_from([
+                    "ft",
+                    "robot",
+                    "connector",
+                    operation,
+                    "slack",
+                    "--approval-code",
+                    "AB12CD34",
+                    "--dry-run",
+                ])
+                .is_err(),
+                "dry-run must never consume an approval"
+            );
         }
     }
 

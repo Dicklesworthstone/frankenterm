@@ -1,15 +1,14 @@
 # Robot Family Contract: `connector`
 
 **Bead:** `ft-pohny` (split from `ft-7h5da.5.11` W4 dead-wire closure).
-**Status:** Substrate + wired read/dry-run/mutation slice. `status`, dry-run
-plan receipts for every intent, and non-dry-run `install` / `update` /
-`enable` / `disable` / `restart` are live through
-`PolicyEngine::run_connector_lifecycle_intent` (the single gated production
-boundary — HardStop and EmergencyHalt fail closed, `op_counter` telemetry
-advances). Non-dry-run `uninstall` / `rollback` are **approval-blocked**: they
-return `robot.connector.require_approval` until the robot approval-token
-redemption gate lands (same shipped-family precedent as `ft robot checkpoint
-rollback`; continuation tracked under `ft-pohny.cont.approval`).
+**Status:** `status`, dry-run receipts for every intent, and all lifecycle
+mutations are wired through `PolicyEngine::run_connector_lifecycle_intent`
+(HardStop and EmergencyHalt fail closed; `op_counter` telemetry advances).
+Non-dry-run `uninstall` / `rollback` require a reviewed, plan-bound allow-once
+approval. The first call returns `robot.connector.require_approval` with the
+concrete plan and approval request; an explicit retry with `--approval-code`
+redeems it and commits the requested change. This implements the
+`ft-pohny.cont.approval` continuation.
 
 The mesh/dispatch half (`route_connector_operation_through_mesh`) is already
 production-wired from the runtime outbound path. Lifecycle administration also
@@ -31,9 +30,11 @@ table (baseline schema; present in every DB) under key
   rehydration only; does not re-run trust gating (state was admitted when
   first installed) and does not advance `op_counter`.
 - **Save:** after every successful non-dry-run mutation, the full snapshot is
-  written back (`robot.connector.state_save_failed` if the write fails; the
-  envelope then reports `persisted: false` and the operation is considered
-  NOT durable — retry semantics below).
+  written back. Approved uninstall/rollback compare the loaded snapshot
+  inside a transaction and commit the replacement together with a
+  `connector_lifecycle` success audit row. A failed write returns
+  `robot.connector.state_save_failed`; only confirmed success reports
+  `persisted: true`. See the retry semantics below.
 - **Concurrency:** mutations hold the workspace effect fence across
   load–execute–save. Provider attempts hold the same fence from fresh policy
   and lifecycle reads through authenticated receipt lookup. A successful
@@ -74,8 +75,8 @@ disabling controls future provider requests, not deletion of captured history.
 | `enable` | Idempotent-on-target-state via manager transition rules | MustNotPartiallyMutate | `config` KV state blob |
 | `disable` | Idempotent-on-target-state via manager transition rules | MustNotPartiallyMutate | `config` KV state blob |
 | `restart` | Not idempotent (restart-limit windows apply) | MustNotPartiallyMutate | `config` KV state blob |
-| `uninstall` | **approval-blocked** (dry-run only in this slice) | MustNotPartiallyMutate | none in this slice |
-| `rollback` | **approval-blocked** (dry-run only in this slice) | MustNotPartiallyMutate | none in this slice |
+| `uninstall` | One execution per reviewed approval | MustNotPartiallyMutate | Approval redemption; atomic inventory removal + audit |
+| `rollback` | One execution per reviewed approval | MustNotPartiallyMutate | Approval redemption; atomic retained-version restore + audit |
 
 Every mutating action with `dry_run: true` is side-effect-free: no manager
 mutation, no `op_counter` advance, no state-blob write. The dry-run receipt
@@ -149,6 +150,66 @@ Dry-run receipt `data`:
 `ConnectorManifest` schema — validated by `ConnectorManifest::validate` plus
 the manager's trust-policy gate on execution).
 
+## Reviewed uninstall and rollback
+
+Request a review of the current connector revision:
+
+```bash
+ft robot connector uninstall github-events-connector
+ft robot connector rollback github-events-connector
+```
+
+Each command returns an error envelope with code
+`robot.connector.require_approval` and `data: { "plan": ..., "approval": ... }`.
+The plan includes `schema_version`, `connector_id`, `operation`,
+`current_version`, `target_version` (null for uninstall),
+`current_capabilities`, `target_capabilities`, `revision_hash`, and
+`plan_hash`. Rollback requires a valid retained manifest that matches the
+connector's previous version. Missing or inconsistent rollback metadata is
+refused before issuing approval.
+
+Review that change, then retry the same command with the returned
+`approval.allow_once_code`:
+
+```bash
+ft robot connector uninstall github-events-connector --approval-code CODE
+ft robot connector rollback github-events-connector --approval-code CODE
+```
+
+`--dry-run` remains side-effect-free and cannot be combined with
+`--approval-code`. A review request creates an expiring approval token but
+does not modify connector inventory. Providing a code authorizes only the
+reviewed action; an invalid code never causes a replacement approval to be
+issued automatically.
+
+The existing `ApprovalStore` binds the token to the workspace, operation,
+connector identity, and exact plan hash. The plan hash also binds the complete
+persisted connector revision, including grants and the rollback manifest.
+Changes to that revision invalidate the approval even when the version string
+is unchanged. The revision is an inventory digest, not a claim to hash or
+replace an installed executable: the current inventory does not retain the
+current binary or a complete current manifest.
+
+Redemption holds the workspace effect fence across fresh lifecycle and
+kill-switch reads, one-shot token consumption, lifecycle execution, and the
+state/audit transaction. Concurrent callers can commit at most once with a
+given code. Wrong workspace/action/connector, expired, spent, unbound, or
+stale-plan tokens are refused. A plan mismatch spends the token under the
+existing approval-store contract; request a fresh review after a revision
+change. Approval storage or grant-audit failures refuse the lifecycle change.
+
+Success returns the same mutation receipt as other actions, with
+`operation: "uninstall"` or `"rollback"` and `persisted: true`. Uninstall
+removes the connector from the authoritative inventory, pausing subsequent
+provider attempts. Rollback restores the retained version and capabilities
+and clears its one-step rollback slot. The atomic audit row records the
+reviewed plan and its hash; raw approval codes are never logged.
+
+Core callers use `execute_destructive_connector_action` for this flow.
+Calling the storage-free `handle_connector_action` with either destructive
+intent still returns `robot.connector.require_approval`; it cannot bypass
+redemption by constructing an approval receipt.
+
 ## Error codes
 
 | Code | Meaning |
@@ -158,16 +219,25 @@ the manager's trust-policy gate on execution).
 | `robot.connector.already_installed` | `install` on an existing id |
 | `robot.connector.lifecycle_failed` | Manager rejected the transition (invalid transition, restart limit, trust gate, precondition) — `detail` carries the manager error |
 | `robot.connector.manifest_invalid` | Manifest file unreadable/unparseable/failed validation |
-| `robot.connector.require_approval` | Non-dry-run `uninstall`/`rollback` in this slice |
-| `robot.connector.state_load_failed` | Persisted state blob unparseable — fail closed |
-| `robot.connector.state_save_failed` | Post-mutation persistence write failed (`persisted: false`) |
+| `robot.connector.require_approval` | Destructive action needs review; CLI data contains its plan and allow-once request |
+| `robot.connector.approval_invalid` | Missing match, expired, spent, unbound, or wrong-scope/revision token |
+| `robot.connector.approval_unavailable` | Approval issuance, redemption, or grant audit could not be confirmed; no lifecycle mutation |
+| `robot.connector.admission_unavailable` | Request cancelled, time unavailable, or workspace effect fence unavailable |
+| `robot.connector.state_load_failed` | Persisted state or retained rollback identity invalid — fail closed |
+| `robot.connector.state_save_failed` | State/audit persistence could not be confirmed; inspect status before a fresh review |
 
 ## Retry semantics on `state_save_failed`
 
-The manager mutation succeeded in-process but was not persisted. The CLI is
-one-shot, so the in-process result is lost on exit; the operator must treat
-the operation as NOT applied and re-run it. `install` re-run will succeed
-(nothing persisted); `enable`/`disable` re-runs are transition-rule-safe.
+Inspect `ft robot connector status` before retrying any failed save.
+For approved uninstall/rollback, state and the successful-mutation audit row
+commit together, while approval consumption happens earlier and remains
+spent if the mutation cannot commit. A failed state or audit statement rolls
+back both writes. Request a fresh reviewed plan if the change is still needed;
+never treat the consumed code as permission to retry blindly.
+
+Other mutations retain their existing one-shot snapshot-save path. An
+in-process transition alone is not a durable result; use current status to
+decide which action remains necessary.
 
 ## Invariants (enforced by unit tests in `robot_connector_handler.rs`)
 
@@ -179,12 +249,21 @@ the operation as NOT applied and re-run it. `install` re-run will succeed
    non-dry-run intent returns `robot.connector.kill_switch_active` and the
    manager is not perturbed (boundary property inherited from
    `run_connector_lifecycle_intent`; re-asserted at the handler level).
-4. `destructive_requires_approval` — non-dry-run `uninstall`/`rollback`
-   return `robot.connector.require_approval` without touching the manager.
+4. `destructive_requires_approval` — the storage-free handler refuses
+   non-dry-run `uninstall`/`rollback` without touching the manager. The
+   persisted API issues a concrete review, then requires explicit redemption.
 5. `state_round_trip` — snapshot → persist → rehydrate reproduces managed
    state (`restore_connectors` + `managed_connectors`).
 6. `corrupt_state_fails_closed` — an unparseable blob refuses intents with
    `state_load_failed` rather than starting empty.
+
+Real SQLite approval regressions cover successful uninstall and rollback,
+unchanged inventory on missing approval, cross-workspace/action/target tokens,
+same-version grant or rollback-manifest drift, expired/unbound tokens,
+approval issuance/redemption/grant-audit failures, state or audit transaction
+rollback with the token spent, concurrent replay, and persisted or corrupt
+kill-switch refusal before issuance or consumption. CLI parsing tests cover
+both approval flags and their dry-run conflict.
 
 Transport regressions in `connector_host_runtime.rs` additionally cover live
 disable/enable, restart with disabled state, missing identity, capability
@@ -203,11 +282,9 @@ lookup.
 - `RobotCommands::Connector` CLI dispatch in `crates/frankenterm/src/main.rs`.
 
 **Wired-pass follow-ups:**
-- Approval-token redemption for `uninstall`/`rollback`
-  (`ft-pohny.cont.approval`).
 - Schema-DSL `connector_family_contract()` + conformance harness +
   state-space model per the full ft-hac7w pattern.
-- Storage-transactional state writes (concurrent-CLI serialization).
+- Extend atomic state-and-audit transactions to the other lifecycle actions.
 - MCP mirror (`wa.connector_*`).
 
 ## Cross-references
