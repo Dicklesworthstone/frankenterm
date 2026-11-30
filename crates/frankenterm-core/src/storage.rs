@@ -9691,12 +9691,12 @@ impl StorageHandle {
         until: i64,
         limit: usize,
     ) -> Result<TraumaHistory> {
-        Self::checkpoint_storage_operation(cx, "get_trauma_history")?;
-        let history = pooled_backend(self.db_path.as_str(), |backend| {
-            query_trauma_history_backend(backend, pane_id, since, until, limit)
-        })?;
-        Self::checkpoint_storage_operation(cx, "get_trauma_history")?;
-        Ok(history)
+        with_policy_admission_read_backend(
+            cx,
+            self.db_path.as_str(),
+            "get_trauma_history",
+            |backend| query_trauma_history_backend(backend, pane_id, since, until, limit),
+        )
     }
 
     /// Stream audit actions using a cursor and stable ordering.
@@ -10912,6 +10912,21 @@ impl StorageHandle {
         pooled_backend(self.db_path.as_str(), |backend| {
             get_active_reservation_backend(backend, pane_id)
         })
+    }
+
+    /// Read reservation authority during detached policy admission without
+    /// holding the shared injector mutex through an opaque SQLite busy sleep.
+    pub(crate) fn get_active_reservation_blocking_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+    ) -> Result<Option<PaneReservation>> {
+        with_policy_admission_read_backend(
+            cx,
+            self.db_path.as_str(),
+            "get_active_reservation",
+            |backend| get_active_reservation_backend(backend, pane_id),
+        )
     }
 
     /// List all active (unexpired) pane reservations (read-only).
@@ -24725,6 +24740,410 @@ where
     let provider =
         storage_backend_provider_for_path(db_path).unwrap_or_else(default_storage_backend_provider);
     with_provider_read_backend(provider.as_ref(), db_path, f)
+}
+
+// Detached policy evaluation runs while holding the shared injector mutex and
+// workspace effect fence. Match the short kill-switch admission budget rather
+// than allowing the ordinary five-second reader timeout to stall every send.
+const POLICY_ADMISSION_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+const POLICY_ADMISSION_READ_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn policy_admission_read_checkpoint(cx: &crate::cx::Cx, operation: &'static str) -> Result<()> {
+    StorageHandle::checkpoint_storage_operation(cx, operation)?;
+    if cx
+        .budget()
+        .deadline
+        .is_some_and(|deadline| crate::runtime_async::timer_now_with_cx(cx) >= deadline)
+    {
+        return Err(crate::Error::RuntimeOperation {
+            operation,
+            source: crate::error::RuntimeOperationSource::DeadlineExceeded,
+        });
+    }
+    Ok(())
+}
+
+fn policy_admission_read_wait_remaining(
+    cx: &crate::cx::Cx,
+    operation: &'static str,
+    started: std::time::Instant,
+    max_wait: std::time::Duration,
+) -> Result<std::time::Duration> {
+    policy_admission_read_checkpoint(cx, operation)?;
+    let mut remaining = max_wait.saturating_sub(started.elapsed());
+    if let Some(deadline) = cx.budget().deadline {
+        let now = crate::runtime_async::timer_now_with_cx(cx);
+        if now >= deadline {
+            return Err(crate::Error::RuntimeOperation {
+                operation,
+                source: crate::error::RuntimeOperationSource::DeadlineExceeded,
+            });
+        }
+        remaining = remaining.min(std::time::Duration::from_nanos(deadline.duration_since(now)));
+    }
+    if remaining.is_zero() {
+        return Err(crate::Error::RuntimeOperation {
+            operation,
+            source: crate::error::RuntimeOperationSource::LockTimedOut,
+        });
+    }
+    Ok(remaining)
+}
+
+fn pin_policy_admission_read(
+    cx: &crate::cx::Cx,
+    backend: &dyn StorageBackend,
+    operation: &'static str,
+    max_wait: std::time::Duration,
+    observe_busy: &mut impl FnMut(),
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        policy_admission_read_wait_remaining(cx, operation, started, max_wait)?;
+        let result = backend.query_scalar("SELECT 1 FROM main.sqlite_schema LIMIT 1");
+        // A caller stop wins over success as well as a generic database error.
+        policy_admission_read_wait_remaining(cx, operation, started, max_wait)?;
+        match result {
+            Ok(_) => return Ok(()),
+            Err(BackendError::SqliteBusy) => {
+                observe_busy();
+                let remaining =
+                    policy_admission_read_wait_remaining(cx, operation, started, max_wait)?;
+                std::thread::sleep(remaining.min(POLICY_ADMISSION_READ_POLL));
+            }
+            Err(error) => {
+                return Err(storage_backend_error("Pin policy admission read", error).into());
+            }
+        }
+    }
+}
+
+fn policy_admission_read_on_backend<F, R>(
+    cx: &crate::cx::Cx,
+    backend: &dyn StorageBackend,
+    operation: &'static str,
+    read: F,
+    mut observe_busy: impl FnMut(),
+) -> Result<R>
+where
+    F: FnOnce(&dyn StorageBackend) -> Result<R>,
+{
+    policy_admission_read_checkpoint(cx, operation)?;
+    if !matches!(
+        backend.transaction_state(),
+        Ok(BackendTransactionState::Autocommit)
+    ) {
+        return Err(StorageError::BackendEpochPoisoned.into());
+    }
+    let previous_timeout = backend
+        .query_scalar("PRAGMA busy_timeout")
+        .map_err(|error| storage_backend_error("Read policy admission busy timeout", error))?
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| StorageError::Database("Invalid policy admission busy timeout".into()))?;
+    backend
+        .set_busy_timeout(std::time::Duration::ZERO)
+        .map_err(|error| storage_backend_error("Set policy admission busy timeout", error))?;
+    let result = match backend.execute("BEGIN DEFERRED") {
+        Ok(_) => {
+            let result = (|| {
+                // Only the initial generation acquisition may retry. Once it
+                // succeeds, keep the evidence on that read snapshot until the
+                // query completes, so a new writer cannot reintroduce a wait.
+                pin_policy_admission_read(
+                    cx,
+                    backend,
+                    operation,
+                    POLICY_ADMISSION_READ_WAIT,
+                    &mut observe_busy,
+                )?;
+                let result = read(backend);
+                policy_admission_read_checkpoint(cx, operation)?;
+                result
+            })();
+            if backend.execute("ROLLBACK").is_err() {
+                Err(StorageError::BackendEpochPoisoned.into())
+            } else {
+                result
+            }
+        }
+        Err(error) => Err(storage_backend_error("Begin policy admission read", error).into()),
+    };
+    // The loan may return to the shared pool only with its original timeout
+    // and no open snapshot. Failure or unwind discards the connection instead.
+    if backend
+        .set_busy_timeout(std::time::Duration::from_millis(previous_timeout))
+        .is_err()
+        || !matches!(
+            backend.transaction_state(),
+            Ok(BackendTransactionState::Autocommit)
+        )
+    {
+        return Err(StorageError::BackendEpochPoisoned.into());
+    }
+    result
+}
+
+fn with_policy_admission_read_backend<F, R>(
+    cx: &crate::cx::Cx,
+    db_path: &str,
+    operation: &'static str,
+    read: F,
+) -> Result<R>
+where
+    F: FnOnce(&dyn StorageBackend) -> Result<R>,
+{
+    policy_admission_read_checkpoint(cx, operation)?;
+    pooled_backend(db_path, |backend| {
+        policy_admission_read_on_backend(cx, backend, operation, read, || {})
+    })
+}
+
+#[cfg(test)]
+mod policy_admission_read_tests {
+    use super::*;
+    use crate::error::RuntimeOperationSource;
+    use crate::outcome::CancelKind;
+    use std::time::Duration;
+
+    fn contended_reader() -> (tempfile::NamedTempFile, rusqlite::Connection, RusqliteBackend) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = rusqlite::Connection::open(file.path()).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE admission_evidence (value INTEGER NOT NULL);
+                 INSERT INTO admission_evidence VALUES (1);
+                 PRAGMA journal_mode=DELETE;",
+            )
+            .unwrap();
+        let reader = RusqliteBackend::open_path(
+            file.path(),
+            &crate::storage_backend_trait::OpenConfig {
+                read_only: true,
+                wal_mode: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        reader.set_busy_timeout(Duration::from_millis(2345)).unwrap();
+        // WAL writers normally do not block readers. This exercises an actual
+        // SQLite read-lock wait rather than a simulated query error.
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        (file, writer, reader)
+    }
+
+    fn read_evidence(backend: &dyn StorageBackend) -> Result<Option<String>> {
+        backend
+            .query_scalar("SELECT value FROM admission_evidence")
+            .map_err(|error| storage_backend_error("Read admission evidence", error).into())
+    }
+
+    fn assert_reader_restored(reader: &RusqliteBackend) {
+        assert_eq!(
+            reader.transaction_state().unwrap(),
+            BackendTransactionState::Autocommit
+        );
+        assert_eq!(
+            reader.query_scalar("PRAGMA busy_timeout").unwrap().as_deref(),
+            Some("2345"),
+            "a shared pool loan must retain its exact prior timeout"
+        );
+    }
+
+    #[test]
+    fn policy_admission_cold_pool_miss_obeys_lock_budget_and_recovers() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db_path = file.path().to_str().unwrap();
+        let writer = rusqlite::Connection::open(file.path()).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE admission_evidence (value INTEGER NOT NULL);
+                 INSERT INTO admission_evidence VALUES (1);
+                 BEGIN EXCLUSIVE;
+                 UPDATE admission_evidence SET value = 2;",
+            )
+            .unwrap();
+        // No reader exists yet: exercise the provider, pool miss, connection
+        // setup and timeout inspection while the real exclusive lock is held.
+        let before = thread_pool_telemetry_snapshot();
+        let cx = crate::cx::Cx::for_testing();
+        let mut read_count = 0;
+        let started = Instant::now();
+        let result = with_policy_admission_read_backend(
+            &cx,
+            db_path,
+            "get_active_reservation",
+            |backend| {
+                read_count += 1;
+                read_evidence(backend)
+            },
+        );
+        let elapsed = started.elapsed();
+        let after = thread_pool_telemetry_snapshot();
+        assert!(matches!(
+            result,
+            Err(crate::Error::RuntimeOperation {
+                source: RuntimeOperationSource::LockTimedOut,
+                ..
+            })
+        ));
+        assert_eq!(after.misses, before.misses + 1, "must open a cold reader");
+        assert_eq!(after.hits, before.hits);
+        assert_eq!(read_count, 0, "lock timeout must not admit stale evidence");
+        assert!(elapsed < Duration::from_secs(1));
+
+        writer.execute_batch("COMMIT;").unwrap();
+        let recovered = with_policy_admission_read_backend(
+            &cx,
+            db_path,
+            "get_active_reservation",
+            read_evidence,
+        )
+        .unwrap();
+        assert_eq!(recovered.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn policy_admission_lock_wait_cancels_before_reading_evidence() {
+        let (_file, writer, reader) = contended_reader();
+        let cx = crate::cx::Cx::for_testing();
+        let mut busy_count = 0;
+        let mut read_count = 0;
+        let started = Instant::now();
+        let result = policy_admission_read_on_backend(
+            &cx,
+            &reader,
+            "get_active_reservation",
+            |backend| {
+                read_count += 1;
+                read_evidence(backend)
+            },
+            || {
+                busy_count += 1;
+                cx.cancel_with(CancelKind::User, Some("cancel contended policy admission"));
+            },
+        );
+        assert!(matches!(result, Err(crate::Error::Cancelled(_))));
+        assert_eq!(busy_count, 1);
+        assert_eq!(read_count, 0, "cancelled admission has no usable evidence");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_reader_restored(&reader);
+        writer.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(read_evidence(&reader).unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn policy_admission_lock_wait_observes_the_callers_virtual_deadline() {
+        let (_file, writer, reader) = contended_reader();
+        let clock = Arc::new(asupersync::time::VirtualClock::starting_at(
+            asupersync::Time::from_millis(100),
+        ));
+        let driver = asupersync::time::TimerDriverHandle::with_virtual_clock(clock.clone());
+        let identity = crate::cx::Cx::for_testing();
+        let cx = crate::cx::Cx::new_with_drivers(
+            identity.region_id(),
+            identity.task_id(),
+            asupersync::Budget::new().with_deadline(asupersync::Time::from_millis(101)),
+            None,
+            None,
+            None,
+            Some(driver),
+            None,
+        );
+        let mut busy_count = 0;
+        let mut read_count = 0;
+        let result = policy_admission_read_on_backend(
+            &cx,
+            &reader,
+            "get_trauma_history",
+            |backend| {
+                read_count += 1;
+                read_evidence(backend)
+            },
+            || {
+                busy_count += 1;
+                clock.advance(1_000_000);
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(crate::Error::RuntimeOperation {
+                source: RuntimeOperationSource::DeadlineExceeded,
+                ..
+            })
+        ));
+        assert_eq!(busy_count, 1, "the earlier deadline must stop retries");
+        assert_eq!(read_count, 0);
+        assert_reader_restored(&reader);
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn policy_admission_lock_release_pins_evidence_and_releases_the_snapshot() {
+        let (_file, writer, reader) = contended_reader();
+        writer
+            .execute("UPDATE admission_evidence SET value = 2", [])
+            .unwrap();
+        let cx = crate::cx::Cx::for_testing();
+        let mut busy_count = 0;
+        let result = policy_admission_read_on_backend(
+            &cx,
+            &reader,
+            "get_active_reservation",
+            |backend| {
+                // A later writer can reserve the database, but this admission
+                // keeps the generation it acquired after the first commit.
+                writer
+                    .execute_batch("BEGIN IMMEDIATE; UPDATE admission_evidence SET value = 3;")
+                    .unwrap();
+                read_evidence(backend)
+            },
+            || {
+                busy_count += 1;
+                writer.execute_batch("COMMIT;").unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(busy_count, 1);
+        assert_eq!(result.as_deref(), Some("2"));
+        assert_reader_restored(&reader);
+        // Completion must release the read lock, including on the successful
+        // path, so the next writer does not inherit a hidden pinned snapshot.
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        writer.execute_batch("COMMIT;").unwrap();
+        assert_eq!(read_evidence(&reader).unwrap().as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn policy_admission_lock_retries_share_one_bounded_wait() {
+        let (_file, writer, reader) = contended_reader();
+        reader.set_busy_timeout(Duration::ZERO).unwrap();
+        reader.execute("BEGIN DEFERRED").unwrap();
+        let cx = crate::cx::Cx::for_testing();
+        let max_wait = Duration::from_millis(25);
+        let mut busy_count = 0;
+        let started = Instant::now();
+        let result = pin_policy_admission_read(
+            &cx,
+            &reader,
+            "get_trauma_history",
+            max_wait,
+            &mut || busy_count += 1,
+        );
+        let elapsed = started.elapsed();
+        reader.execute("ROLLBACK").unwrap();
+        writer.execute_batch("ROLLBACK;").unwrap();
+        assert!(matches!(
+            result,
+            Err(crate::Error::RuntimeOperation {
+                source: RuntimeOperationSource::LockTimedOut,
+                ..
+            })
+        ));
+        assert!(busy_count > 0 && busy_count < 50, "retries must not spin");
+        assert!(elapsed >= max_wait);
+        assert!(elapsed < Duration::from_secs(1));
+    }
 }
 
 // ─── Read-connection pool (ft-bhyxz) ──────────────────────────────────────

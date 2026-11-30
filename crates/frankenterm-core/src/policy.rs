@@ -8807,7 +8807,7 @@ where
             // Detached admission is synchronous, like its kill-switch refresh.
             // A cancelled request cannot reuse a previously verified owner.
             if cx.checkpoint().is_ok() {
-                match storage.get_active_reservation_blocking(pane_id) {
+                match storage.get_active_reservation_blocking_with_cx(cx, pane_id) {
                     Ok(Some(reservation)) => {
                         capabilities.is_reserved = Some(true);
                         capabilities.reserved_by = Some(reservation.owner_id);

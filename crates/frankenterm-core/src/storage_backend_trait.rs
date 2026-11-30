@@ -752,8 +752,10 @@ pub enum BackendError {
     Query(String),
     /// Native SQLite `SQLITE_BUSY`, without SQL or captured content.
     ///
-    /// This is not retry authority: a caller must separately prove that no
-    /// mutation occurred and the connection remains in autocommit before retrying.
+    /// This is not retry authority: a mutating caller must separately prove
+    /// that no mutation occurred and the connection remains in autocommit.
+    /// A read-only transaction may retry its initial snapshot acquisition,
+    /// before any evidence has been read, without restarting a later query.
     /// It is distinct from [`Self::TransactionBusy`], which signals callback ownership.
     SqliteBusy,
     /// Backend-specific unrecoverable transaction poison.
@@ -2046,6 +2048,14 @@ impl Drop for SlowCellQuery {
     }
 }
 
+fn rusqlite_query_error(error: rusqlite::Error) -> BackendError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+        BackendError::SqliteBusy
+    } else {
+        BackendError::Query(error.to_string())
+    }
+}
+
 impl StorageBackend for RusqliteBackend {
     fn execute(&self, sql: &str) -> Result<usize, BackendError> {
         let conn = self.conn_guard()?;
@@ -2074,14 +2084,9 @@ impl StorageBackend for RusqliteBackend {
         let conn = self.conn_guard()?;
         let mut stmt = conn
             .prepare_cached(sql)
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        match rows
-            .next()
-            .map_err(|e| BackendError::Query(e.to_string()))?
-        {
+            .map_err(rusqlite_query_error)?;
+        let mut rows = stmt.query([]).map_err(rusqlite_query_error)?;
+        match rows.next().map_err(rusqlite_query_error)? {
             Some(row) => {
                 let v: rusqlite::types::Value =
                     row.get(0).map_err(|e| BackendError::Query(e.to_string()))?;
