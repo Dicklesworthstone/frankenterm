@@ -789,6 +789,137 @@ pub fn list_backup_entries(base_dir: &Path) -> Result<Vec<BackupEntry>> {
     Ok(entries)
 }
 
+/// Replicate the restorable payload of a finished, redacted backup. Stage and
+/// verify an immutable copy before publishing it. An identical verified
+/// destination is a successful retry. Optional SQL dumps are not required
+/// to restore the database and do not enter the replica.
+#[cfg(feature = "sync")]
+pub(crate) fn replicate_backup(
+    source: &Path,
+    destination: &Path,
+    compressed: bool,
+) -> Result<bool> {
+    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+    let invalid =
+        |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, reason.to_owned());
+    let parent = destination
+        .parent()
+        .ok_or_else(|| invalid("missing replica parent"))?;
+    let source_parent = source
+        .parent()
+        .ok_or_else(|| invalid("missing backup parent"))?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| invalid("missing archive name"))?;
+    let source_dir =
+        cap_std::fs::Dir::open_ambient_dir(source_parent, cap_std::ambient_authority())?
+            .open_dir_nofollow(Path::new(name))?;
+    let open_member = |name: &str| -> std::io::Result<_> {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let file = source_dir.open_with(name, &options)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("backup member is not a regular file"));
+        }
+        Ok(file.into_std())
+    };
+    let mut manifest_bytes = Vec::new();
+    open_member("manifest.json")?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() > 1024 * 1024 {
+        return Err(invalid("backup manifest exceeds 1 MiB").into());
+    }
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| invalid(&format!("invalid backup manifest: {e}")))?;
+    if !manifest.redaction_applied {
+        return Err(invalid("snapshot sync requires an export with redaction applied").into());
+    }
+    if compressed != manifest.compressed {
+        return Err(invalid("snapshot compression changed during sync; retry").into());
+    }
+    let member = if manifest.compressed {
+        "database.db.zst"
+    } else {
+        "database.db"
+    };
+    fs::create_dir_all(parent)?;
+    if !fs::symlink_metadata(parent)?.is_dir() {
+        return Err(invalid("snapshot destination must be a plain directory").into());
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            let existing = rotation_manifest(destination)?
+                .ok_or_else(|| invalid("snapshot name conflicts with an existing entry"))?;
+            if sha256_file(&destination.join("manifest.json"))? != sha256_bytes(&manifest_bytes) {
+                return Err(invalid("snapshot name conflicts with a different manifest").into());
+            }
+            verify_backup(destination, &existing)?;
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix(".ft-sync-")
+        .tempdir_in(parent)?;
+    let archive = scratch.path().join("archive");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&archive)?;
+    let db_path = archive.join(member);
+    let mut db = fs::File::create_new(&db_path)?;
+    let original = open_member(member)?;
+    let expected_len = original.metadata()?.len();
+    if !compressed && expected_len != manifest.db_size_bytes {
+        return Err(invalid("snapshot size differs from its manifest").into());
+    }
+    if std::io::copy(&mut original.take(expected_len), &mut db)? != expected_len {
+        return Err(invalid("snapshot changed while copying; retry").into());
+    }
+    db.sync_all()?;
+    drop(db);
+    verify_backup(&archive, &manifest)?;
+    let checksums = format!(
+        "{}  {member}\n{}  manifest.json\n",
+        sha256_file(&db_path)?,
+        sha256_bytes(&manifest_bytes)
+    );
+    for (name, bytes) in [
+        ("manifest.json", manifest_bytes.as_slice()),
+        ("checksums.sha256", checksums.as_bytes()),
+    ] {
+        let mut file = fs::File::create_new(archive.join(name))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    fs::File::open(&archive)?.sync_all()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &archive,
+        rustix::fs::CWD,
+        destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from)?;
+    // Windows cannot replace a directory using MoveFileEx.
+    #[cfg(windows)]
+    fs::rename(&archive, destination)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    return Err(
+        std::io::Error::other("atomic no-replace directory publication is unavailable").into(),
+    );
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(true)
+}
+
 // Recheck eligibility immediately before removal. Remove only archive files:
 // a file added after the inspection prevents rmdir and is left intact.
 fn remove_rotation_archive(path: &Path) -> Result<bool> {
@@ -2722,6 +2853,93 @@ mod tests {
         assert!(export_backup(&db, tmp.path(), &options).is_err());
         assert!(!dest.exists());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn snapshot_transfer_publishes_verified_immutable_backups_and_retries() {
+        use crate::config::{Config, SyncDirection, SyncTargetConfig, WorkspaceLayout};
+        use crate::sync::{SyncCategory, SyncPlanOptions, apply_snapshot_sync, build_sync_plan};
+
+        let tmp = TempDir::new().unwrap();
+        let local = tmp.path().join("custom-backups");
+        let remote = tmp.path().join("mounted");
+        let db = tmp.path().join("source.db");
+        drop(create_test_db(&db));
+        let mut config = Config::default();
+        config.backup.scheduled.destination = Some(local.display().to_string());
+        config.sync.enabled = true;
+        config.sync.targets.push(SyncTargetConfig {
+            name: "mounted".into(),
+            endpoint: "localhost".into(),
+            transport: "local".into(),
+            root: remote.display().to_string(),
+            ..Default::default()
+        });
+        let layout = WorkspaceLayout::new(
+            tmp.path().to_owned(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let plan = |config: &Config, direction| {
+            build_sync_plan(
+                config,
+                &layout,
+                SyncPlanOptions {
+                    target: None,
+                    direction,
+                    dry_run: false,
+                    apply: true,
+                    yes: true,
+                    allow_overwrite: false,
+                    include: vec![SyncCategory::Snapshots],
+                    config_path: None,
+                },
+            )
+            .unwrap()
+        };
+        let export = |name: &str| {
+            export_backup(
+                &db,
+                tmp.path(),
+                &ExportOptions {
+                    output: Some(local.join(name)),
+                    include_sql_dump: true,
+                    verify: true,
+                },
+            )
+            .unwrap()
+        };
+        export("plain");
+        compress_backup_dir(&export("compressed")).unwrap();
+        fs::write(local.join("live.db"), "not a backup").unwrap();
+        let push = plan(&config, SyncDirection::Push);
+        assert_eq!(apply_snapshot_sync(&config, &push).unwrap().copied, 2);
+        assert_eq!(
+            apply_snapshot_sync(&config, &push).unwrap().already_present,
+            2
+        );
+        let copies = remote.join("snapshots");
+        assert!(!copies.join("live.db").exists());
+        assert!(!copies.join("plain/database.sql").exists());
+        assert!(copies.join("compressed/database.db.zst").is_file());
+
+        config.backup.scheduled.destination =
+            Some(tmp.path().join("restored").display().to_string());
+        config.sync.deny_paths.push("compressed/**".to_string());
+        let pull = plan(&config, SyncDirection::Pull);
+        let receipt = apply_snapshot_sync(&config, &pull).unwrap();
+        assert_eq!((receipt.copied, receipt.excluded), (1, 1));
+        let restored = tmp.path().join("restored/plain");
+        verify_backup(&restored, &load_backup_manifest(&restored).unwrap()).unwrap();
+        fs::write(restored.join("database.db"), "conflicting content").unwrap();
+        assert!(apply_snapshot_sync(&config, &pull).is_err());
+        assert_eq!(
+            fs::read(restored.join("database.db")).unwrap(),
+            b"conflicting content"
+        );
+        config.sync.targets[0].transport = "ssh".into();
+        assert!(apply_snapshot_sync(&config, &plan(&config, SyncDirection::Pull)).is_err());
     }
 
     #[test]

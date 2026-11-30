@@ -83,6 +83,83 @@ pub struct SyncPayload {
     pub note: Option<String>,
 }
 
+/// Completed, immutable backup archives copied by a local snapshot sync.
+#[derive(Debug, Default, Serialize)]
+pub struct SnapshotTransfer {
+    pub copied: usize,
+    pub already_present: usize,
+    pub excluded: usize,
+}
+
+/// Apply the snapshot-only subset of sync. Validate the entire plan before
+/// writing anything. Each archive publishes independently and can be retried.
+pub fn apply_snapshot_sync(config: &Config, plan: &SyncPlan) -> SyncResult<SnapshotTransfer> {
+    let [payload] = plan.payloads.as_slice() else {
+        return Err(SyncError::UnsupportedApply);
+    };
+    if !plan.apply
+        || plan.dry_run
+        || payload.category != SyncCategory::Snapshots
+        || plan.target.transport != "local"
+        || !matches!(
+            plan.target.endpoint.as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+        || !Path::new(&plan.target.root).is_absolute()
+    {
+        return Err(SyncError::UnsupportedApply);
+    }
+    let source = Path::new(&payload.source);
+    let destination = Path::new(&payload.destination);
+    if !source.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("snapshot source must be a plain directory").into());
+    }
+    let mut archives = crate::backup::list_backup_entries(source).map_err(std::io::Error::other)?;
+    archives.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut receipt = SnapshotTransfer::default();
+    for archive in archives {
+        let name = archive
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::other("invalid snapshot directory name"))?;
+        // Archives are indivisible. A filter on an individual required member
+        // must exclude the archive instead of publishing an unusable subset.
+        let compressed = archive.path.join("database.db.zst").try_exists()?;
+        let database = if compressed {
+            "database.db.zst"
+        } else {
+            "database.db"
+        };
+        let included = [database, "manifest.json", "checksums.sha256"]
+            .iter()
+            .all(|file| {
+                let relative = format!("{name}/{file}");
+                let matches = |pattern: &String| {
+                    crate::config::PaneFilterRule::match_glob(pattern, &relative)
+                        || crate::config::PaneFilterRule::match_glob(pattern, file)
+                        || crate::config::PaneFilterRule::match_glob(pattern, name)
+                };
+                !is_path_denied(&relative, &[])
+                    && !config.sync.deny_paths.iter().any(matches)
+                    && (config.sync.allow_paths.is_empty()
+                        || config.sync.allow_paths.iter().any(matches))
+            });
+        if !included {
+            receipt.excluded += 1;
+            continue;
+        }
+        if crate::backup::replicate_backup(&archive.path, &destination.join(name), compressed)
+            .map_err(|error| std::io::Error::other(format!("snapshot {name}: {error}")))?
+        {
+            receipt.copied += 1;
+        } else {
+            receipt.already_present += 1;
+        }
+    }
+    Ok(receipt)
+}
+
 /// Paths that must never be synced (secret/sensitive patterns).
 const DENIED_PATH_PATTERNS: &[&str] = &[
     ".env",
@@ -147,6 +224,8 @@ pub struct SyncFilePlan {
 /// Sync plan/build errors.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
+    #[error("sync --apply supports exported snapshots only; use --include snapshots and a local target (transport = \"local\", endpoint = \"localhost\", absolute root)")]
+    UnsupportedApply,
     #[error("sync is disabled; set [sync].enabled = true in ft.toml")]
     Disabled,
     #[error("no sync targets configured")]
@@ -353,7 +432,10 @@ fn build_payload(
         category,
         source: path_to_string(source),
         destination: path_to_string(destination),
-        note: Some("plan-only scaffolding (no file transfers)".to_string()),
+        note: Some(match category {
+            SyncCategory::Snapshots => "local snapshot transfer copies verified restore data; optional SQL dumps are omitted",
+            _ => "plan only; applying this payload is unsupported",
+        }.to_string()),
     }
 }
 

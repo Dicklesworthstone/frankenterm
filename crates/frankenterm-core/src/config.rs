@@ -1527,7 +1527,7 @@ impl PaneFilterRule {
     }
 
     /// Match using glob-style patterns (* for any, ? for single char)
-    fn match_glob(pattern: &str, value: &str) -> bool {
+    pub(crate) fn match_glob(pattern: &str, value: &str) -> bool {
         // Simple glob matching: * matches any sequence, ? matches any single char
         if !pattern.contains('*') && !pattern.contains('?') {
             // Exact match or prefix match for paths

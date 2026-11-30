@@ -1851,7 +1851,7 @@ SEE ALSO:
     #[command(after_help = r#"EXAMPLES:
     ft sync status                    Show sync targets and defaults
     ft sync push --dry-run            Preview a push plan
-    ft sync pull --apply --yes        Apply a pull plan (confirmation required)
+    ft sync pull --include snapshots --apply --yes    Restore backup archives from a local target
 
 SEE ALSO:
     ft config     Configuration management
@@ -9366,7 +9366,7 @@ enum SyncCommands {
         target: Option<String>,
 
         /// Show what would change without modifying files
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
 
         /// Apply changes (requires confirmation)
@@ -9396,7 +9396,7 @@ enum SyncCommands {
         target: Option<String>,
 
         /// Show what would change without modifying files
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
 
         /// Apply changes (requires confirmation)
@@ -71920,7 +71920,12 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 Ok(())
             };
 
-            let render_plan = |plan: frankenterm_core::sync::SyncPlan, format: &str| {
+            let run_plan = |plan: frankenterm_core::sync::SyncPlan, format: &str| -> SyncResult<()> {
+                let transfer = if plan.apply {
+                    Some(frankenterm_core::sync::apply_snapshot_sync(&config, &plan)?)
+                } else {
+                    None
+                };
                 let output_format = match format.to_lowercase().as_str() {
                     "json" => OutputFormat::Json,
                     "plain" => OutputFormat::Plain,
@@ -71928,11 +71933,14 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 };
 
                 if output_format.is_json() {
-                    let result = serde_json::json!({
+                    let mut result = serde_json::json!({
                         "ok": true,
                         "version": frankenterm_core::VERSION,
                         "data": plan,
                     });
+                    if let Some(receipt) = transfer {
+                        result["data"]["transfer"] = serde_json::json!(receipt);
+                    }
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
@@ -71942,7 +71950,12 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         frankenterm_core::config::SyncDirection::Push => "push",
                         frankenterm_core::config::SyncDirection::Pull => "pull",
                     };
-                    println!("ft sync {direction} - plan\n");
+                    if let Some(receipt) = transfer {
+                        println!("ft sync {direction}: {} copied, {} already present, {} excluded\n",
+                            receipt.copied, receipt.already_present, receipt.excluded);
+                    } else {
+                        println!("ft sync {direction} - plan\n");
+                    }
                     println!(
                         "Target: {} ({}) {}",
                         plan.target.name, plan.target.transport, plan.target.endpoint
@@ -71972,6 +71985,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         }
                     }
                 }
+                Ok(())
             };
 
             match command {
@@ -72011,7 +72025,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         },
                     );
                     match plan {
-                        Ok(plan) => render_plan(plan, &format),
+                        Ok(plan) => run_plan(plan, &format)?,
                         Err(err) => {
                             eprintln!("Error: {err}");
                             std::process::exit(1);
@@ -72048,7 +72062,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         },
                     );
                     match plan {
-                        Ok(plan) => render_plan(plan, &format),
+                        Ok(plan) => run_plan(plan, &format)?,
                         Err(err) => {
                             eprintln!("Error: {err}");
                             std::process::exit(1);
