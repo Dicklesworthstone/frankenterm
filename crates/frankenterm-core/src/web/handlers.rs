@@ -315,27 +315,28 @@ pub(super) fn handle_events(
                         std::collections::HashMap::new()
                     }
                 };
-                let mut views: Vec<EventView> = Vec::with_capacity(total);
-                for event in events {
-                    let annotations = match storage
-                        .get_event_annotations_with_cx(&events_cx, event.id)
+                let ids: Vec<_> = events.iter().map(|event| event.id).collect();
+                let mut annotations_by_id = std::collections::HashMap::new();
+                for batch in ids.chunks(crate::storage::STORAGE_BULK_ID_INPUT_MAX) {
+                    match storage
+                        .get_event_annotations_bulk_with_cx(&events_cx, batch)
                         .await
                     {
-                        Ok(Some(annotations)) => {
-                            Some(EventAnnotationsView::from_stored(annotations, &redactor))
-                        }
-                        Ok(None) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "wa.web",
-                                error = %err,
-                                event_id = event.id,
-                                "failed to load event annotations"
-                            );
-                            None
-                        }
-                    };
+                        Ok(annotations) => annotations_by_id.extend(annotations),
+                        Err(err) => tracing::warn!(
+                            target: "wa.web",
+                            error = %err,
+                            count = batch.len(),
+                            "failed to load event annotations"
+                        ),
+                    }
+                }
+                let mut views: Vec<EventView> = Vec::with_capacity(total);
+                for event in events {
                     let event_id = event.id;
+                    let annotations = annotations_by_id
+                        .remove(&event_id)
+                        .map(|row| EventAnnotationsView::from_stored(row, &redactor));
                     let mut view = EventView::from_stored(event, &redactor, annotations);
                     view.pane_uuid = pane_uuids.get(&event_id).cloned();
                     views.push(view);
@@ -1309,6 +1310,18 @@ mod tests {
                 .await
                 .expect("event label");
 
+            let mut older = sample_event(8);
+            older.dedupe_key = Some("second-detection".to_string());
+            older.detected_at -= 1;
+            let older_id = storage
+                .record_event(older)
+                .await
+                .expect("record older event");
+            storage
+                .set_event_note(older_id, Some("earlier note".into()), None)
+                .await
+                .expect("annotate older event");
+
             let req = make_request(
                 "/events",
                 Some("pane_id=8&since=oops&until=nah&unhandled=yes"),
@@ -1318,7 +1331,16 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
 
             let json = response_json(response);
-            assert_eq!(json["data"]["total"], 1);
+            assert_eq!(json["data"]["total"], 2);
+            assert_eq!(json["data"]["events"][1]["id"], older_id);
+            assert_eq!(
+                json["data"]["events"][1]["annotations"]["note"],
+                "earlier note"
+            );
+            assert_eq!(
+                json["data"]["events"][1]["annotations"]["labels"],
+                serde_json::json!([])
+            );
             assert_eq!(json["data"]["events"][0]["pane_id"], 8);
             assert_eq!(
                 json["data"]["events"][0]["annotations"]["triage_state"],
