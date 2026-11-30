@@ -46,8 +46,8 @@ public struct OpticalRecordingRecovery: Sendable {
     private var recording: Recording?
     private var rejectedSymbols = 0
     private static let maximumRejectedSymbols =
-        max(OpticalRecordingLimits.maximumFrames, OpticalRecordingLimits.maximumImageFrames)
-        * OpticalRecordingLimits.maximumCodesPerFrame
+        max(OpticalRecordingLimits.maximumFrames, OpticalRecordingLimits.maximumImageFrames) *
+        OpticalRecordingLimits.maximumCodesPerFrame
 
     public init() {}
 

@@ -664,6 +664,63 @@ final class NativeTerminalRenderTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model).captureFrame(viewportTop: nil).isEmpty)
     }
 
+    func testHardwareDragUsesCanonicalEncodingAndReleasesOnSceneLossAfterResize() async throws {
+        let coordinator = try TerminalInputCoordinator(), transport = try InertTransport()
+        let source = try await coordinator.attach(transport)
+        let model = try NativeTerminalModel(source: source, geometry: .init(columns: 40, rows: 12), scrollbackRows: 16)
+        self.model = model
+        let delivery = RenderFrameDelivery()
+        let runtime = TerminalModelRuntime(model: model, coordinator: coordinator, delivery: delivery)
+        let stream = try await coordinator.makeStream(sceneID: UUID())
+        let focus = try await coordinator.changeFocus(stream, to: source)
+        let keyboard = try TerminalKeyboardSession(focus: focus, coordinator: coordinator, encoder: runtime)
+        var configuration = NativeTerminalRenderConfiguration(); configuration.cursorBlink = false
+        let terminal = try await NativeTerminalView(session: keyboard, bundle: .main,
+            configuration: configuration, readOnly: false, drawables: WithheldTerminalDrawables())
+        self.view = terminal.renderer
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = try XCTUnwrap(scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first)
+        terminal.frame = CGRect(x: 0, y: 0, width: min(window.bounds.width, 402), height: 260)
+        window.addSubview(terminal); terminal.setSceneActive(true); terminal.layoutIfNeeded()
+        defer { terminal.retire(); terminal.removeFromSuperview() }
+        terminal.onRemotePointer = { event, cancelled, captured in
+            if cancelled { captured.cancelPointer(gesture: event.gestureID); return true }
+            do { try captured.pointer(event); return true } catch { return false }
+        }
+        try await runtime.receive(.init(output: Data("\u{1b}[?1002h\u{1b}[?1006hReady".utf8)), source: source)
+        try terminal.submit(try await delivery.latestFrame(), source: source)
+        try await waitFor("hardware admission needs an actual completed Metal projection") {
+            terminal.renderer.pointerProjection != nil && terminal.input.isEditable
+        }
+        let projection = try XCTUnwrap(terminal.renderer.pointerProjection)
+        let start = CGPoint(x: projection.cellSize.width * 2.5, y: projection.cellSize.height * 1.5)
+        let moved = CGPoint(x: projection.cellSize.width * 4.5, y: projection.cellSize.height * 2.5)
+        let recognizer = try XCTUnwrap(terminal.gestureRecognizers?.compactMap { $0 as? NativeTerminalPointerRecognizer }.first)
+        XCTAssertEqual(recognizer.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)])
+        XCTAssertEqual(NativeTerminalPointerRecognizer.button(.primary), .left)
+        XCTAssertEqual(NativeTerminalPointerRecognizer.button(.secondary), .right)
+        XCTAssertNil(NativeTerminalPointerRecognizer.button([.primary, .secondary]))
+        XCTAssertTrue(terminal.handleHardwarePointer(.down, button: .left, point: start))
+        XCTAssertTrue(terminal.handleHardwarePointer(.move, button: .left, point: moved))
+        XCTAssertTrue(terminal.handleHardwarePointer(.up, button: .left, point: moved))
+        await keyboard.waitUntilSettled(); try await drainInput(coordinator, source: source)
+        let first = await transport.written()
+        XCTAssertEqual(first, Data("\u{1b}[<0;3;2M\u{1b}[<32;5;3M\u{1b}[<0;5;3m".utf8))
+
+        XCTAssertTrue(terminal.handleHardwarePointer(.down, button: .right, point: start))
+        await keyboard.waitUntilSettled()
+        // The model's old geometry can no longer encode anything; closure must
+        // still use the canonical release frozen alongside this exact press.
+        try model.resize(.init(columns: 41, rows: 12))
+        terminal.setSceneActive(false)
+        await keyboard.waitUntilSuspended(); try await drainInput(coordinator, source: source)
+        let closed = await transport.written()
+        XCTAssertEqual(closed, first + Data("\u{1b}[<2;3;2M\u{1b}[<2;3;2m".utf8))
+        XCTAssertFalse(terminal.handleHardwarePointer(.move, button: .right, point: moved))
+        XCTAssertFalse(terminal.handleHardwarePointer(.down, button: .left, point: start))
+        try await runtime.close()
+    }
+
     func testPointerProjectionRequiresCompletedCurrentGeometryAndActiveScene() async throws {
         _ = try await render("\u{1b}[?1000h\u{1b}[?1006hmouse target\r\n$ ", name: "pointer-terminal-geometry")
         let view = try XCTUnwrap(view), model = try XCTUnwrap(model)

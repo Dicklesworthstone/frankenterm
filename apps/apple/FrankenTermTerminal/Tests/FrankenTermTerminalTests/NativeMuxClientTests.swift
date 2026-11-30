@@ -304,6 +304,15 @@ final class NativeMuxClientTests: XCTestCase {
             XCTAssertFalse(try client.unansweredInput(pane: 7), "a refusal is not uncertain delivery")
             XCTAssertNil(try client.pollInputTimer())
         }
+        // Held pointer admission has an explicit no-effect status so the
+        // Swift route can forget a refused press without inventing its release.
+        XCTAssertThrowsError(try client.pointer(pane: 7, gesture: 1, phase: .down, button: .left,
+                                                column: 0, row: 0, modifiers: [])) {
+            XCTAssertEqual($0 as? TerminalModelError, .unsupported)
+        }
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+        XCTAssertFalse(try client.unansweredInput(pane: 7))
+        XCTAssertNil(try client.pollInputTimer())
         for _ in 0..<256 { try client.click(pane: 7, column: 0, row: 0) }
         XCTAssertEqual(try events(client).count, 1, "undrained refusal notices stay bounded")
         XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)

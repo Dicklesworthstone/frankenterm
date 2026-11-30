@@ -85,6 +85,52 @@ final class TerminalInputTests: XCTestCase, @unchecked Sendable {
         catch { XCTFail("unexpected error type", file: file, line: line) }
     }
 
+    func testPointerReleaseCapacityIsPrepaidAndKeepsItsCapturedWriterAcrossFocus() async throws {
+        var limits = TerminalInputLimits()
+        limits.bytesPerConnection = 4; limits.totalBytes = 8
+        limits.recordsPerConnection = 1; limits.totalRecords = 2
+        limits.cleanupBytesPerConnection = 128; limits.totalCleanupBytes = 256
+        limits.maximumCleanupBytes = 128; limits.cleanupRecordsPerConnection = 1; limits.totalCleanupRecords = 2
+        let (coordinator, first, source, focus) = try await setup(limits: limits)
+        let second = try RecordingTerminalTransport(machine: "other")
+        let other = try await coordinator.attach(second)
+        let (_, release) = try await coordinator.beginPointer(focus, encodedBytes: Data("down".utf8), releaseBytes: Data("up".utf8))
+        let reserved = await coordinator.accounting()
+        XCTAssertEqual(reserved.cleanupReservationBytes, 128); XCTAssertEqual(reserved.cleanupRecords, 1)
+        await expect(.capacity) { _ = try await coordinator.cleanup(focus, encodedBytes: Data("x".utf8)) }
+        let next = try await coordinator.changeFocus(focus, to: other)
+        _ = try await coordinator.submit(next, encodedBytes: Data("new".utf8))
+        _ = try await coordinator.finishPointer(release)
+        await expect(.stale) { _ = try await coordinator.finishPointer(release) }
+        try await drain(coordinator, source, bytes: 1); try await drain(coordinator, other)
+        let original = await first.bytes(), successor = await second.bytes()
+        XCTAssertEqual(original, Data("downup".utf8)); XCTAssertEqual(successor, Data("new".utf8))
+    }
+
+    func testRejectedPointerMoveCannotReplacePrepaidReleaseAndDisconnectSettlesItsEvidence() async throws {
+        var limits = TerminalInputLimits()
+        limits.bytesPerConnection = 4; limits.totalBytes = 8
+        let (coordinator, transport, source, focus) = try await setup(limits: limits)
+        let (_, release) = try await coordinator.beginPointer(focus, encodedBytes: Data("down".utf8), releaseBytes: Data("old-up".utf8))
+        await expect(.capacity) {
+            _ = try await coordinator.movePointer(release, focus: focus,
+                encodedBytes: Data("move".utf8), releaseBytes: Data("new-up".utf8))
+        }
+        _ = try await coordinator.finishPointer(release)
+        try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("downold-up".utf8))
+        _ = try await coordinator.takeOutcomes(source)
+        _ = try await coordinator.beginPointer(focus, encodedBytes: Data("next".utf8), releaseBytes: Data("last-up".utf8))
+        try await coordinator.disconnect(source)
+        let outcomes = try await coordinator.takeOutcomes(source)
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertEqual(outcomes.filter { $0.kind == .cleanup }.count, 1)
+        XCTAssertTrue(outcomes.allSatisfy { $0.disposition == .definitelyNotWritten })
+        let accounting = await coordinator.accounting()
+        XCTAssertEqual(accounting.cleanupReservationBytes, 0); XCTAssertEqual(accounting.cleanupRecords, 0)
+    }
+
     func testStalledSourceCannotBlockFocusOrRedirectAdmittedInput() async throws {
         let (coordinator, first, sourceA, focusA) = try await setup(machine: "build")
         let second = try RecordingTerminalTransport(machine: "gpu")

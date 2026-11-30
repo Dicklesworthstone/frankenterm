@@ -1298,14 +1298,14 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
     /// encoding it. Superseded/hidden gestures never move to the shown pane.
     private func dispatchMuxPointer(driver: NativeSSHDriver) async throws {
         guard let state = mux, state.control.inputRouting.hasPendingPointers else { return }
-        guard state.control.accessMode.permitsInput, state.showing, state.control.current.visible else {
+        guard state.control.accessMode.permitsInput else {
             state.control.inputRouting.discardPointers(); return
         }
+        if !state.showing || !state.control.current.visible { state.control.inputRouting.discardPointers() }
         guard try await flushMux(driver: driver) else { return }
         try await validateForeground()
-        guard mux === state, state.showing, state.control.current.visible else {
-            state.control.inputRouting.discardPointers(); return
-        }
+        guard mux === state else { return }
+        if !state.showing || !state.control.current.visible { state.control.inputRouting.discardPointers() }
         // Authorization awaited another actor. A resize/write may have queued
         // bytes meanwhile; recheck without suspending before appending an RPC.
         guard !state.flushing, state.outgoing.isEmpty else { return }
@@ -1314,8 +1314,15 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         guard state.outgoing.isEmpty else { inputSignal.notify(); return }
         guard let event = state.control.inputRouting.takePointer() else { return }
         defer { if state.control.inputRouting.hasPendingPointers { inputSignal.notify() } }
-        guard event.destination.paneID == state.shown else { return }
-        try state.control.inputRouting.validateAdmission(event.destination)
+        if event.isRelease {
+            try state.control.inputRouting.validateDelivery(event.destination)
+        } else {
+            guard event.destination.paneID == state.shown else {
+                state.control.inputRouting.rejectedPointer(event); return
+            }
+            do { try state.control.inputRouting.validateAdmission(event.destination) }
+            catch TerminalInputError.stale { state.control.inputRouting.rejectedPointer(event); return }
+        }
         let size = state.output.queuedGeometry
         switch event.action {
         case .click(let column, let row):
@@ -1325,6 +1332,29 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         case .wheel(let steps, let column, let row):
             guard column < Int(size.columns), row < Int(size.rows) else { return }
             try state.client.wheel(pane: event.destination.paneID, steps: steps, column: column, row: row)
+        case .button(let phase, let button, _, let column, let row, let modifiers):
+            if phase != .up {
+                guard state.grabs[event.destination.paneID] == true,
+                      column < Int(size.columns), row < Int(size.rows) else {
+                    state.control.inputRouting.rejectedPointer(event); return
+                }
+            }
+            do {
+                try state.client.pointer(pane: event.destination.paneID, gesture: event.gestureToken,
+                    phase: phase, button: button, column: column, row: row, modifiers: modifiers)
+            } catch let error as TerminalModelError
+                where error == .unsupported || error == .capacity || error == .busy || error == .stale || error == .exhausted {
+                // These typed native admission errors guarantee no new effect.
+                // A refused press must not manufacture an Up; refused motion
+                // still closes the original captured press through its reserve.
+                state.control.inputRouting.rejectedPointer(event)
+                state.control.recordNotice(error == .unsupported
+                    ? "Hardware mouse dragging requires a mux server with protocol 74 or later. This gesture was not sent."
+                    : "The pointer gesture was not accepted. It will not be replayed.")
+                if phase == .up, error != .stale { throw error }
+                // Stale authority may also have queued the native terminal
+                // failure event. The ordinary service drain must still see it.
+            }
         }
         // A failure may follow encoding; close owns the uncertain operation.
         // It is never returned to the queue or replayed after reconnect.
@@ -1576,6 +1606,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         if let shutdown { await shutdown.value; return }
         // Fence input before the first await. Concurrent closes share the same
         // actual restore/teardown job, not a prematurely completed closed flag.
+        let pointerCleanup = muxControl?.inputRouting.takePointerForClose()
         muxControl?.inputRouting.retire()
         muxControl?.setWaker(nil)
         mux?.queries.retire()
@@ -1584,7 +1615,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         closed = true; inputSignal.finish()
         let session = self.session, lease = networkLease
         let task = Task<Void, Never> {
-            if let state = self.mux, let driver = self.driver { await self.settleBeforeClose(state, driver: driver) }
+            if let state = self.mux, let driver = self.driver {
+                await self.settleBeforeClose(state, driver: driver, pointerCleanup: pointerCleanup)
+            }
             await session.close()
             withExtendedLifetime(lease) {}
         }
@@ -1604,15 +1637,27 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
     /// we admit. Bounded: a dead server must not hold teardown. An unanswered
     /// restore keeps its record for the next connection to give back, and
     /// unanswered input is told now and marked for the next connection to tell.
-    private func settleBeforeClose(_ state: MuxAttachment, driver: NativeSSHDriver) async {
+    private func settleBeforeClose(_ state: MuxAttachment, driver: NativeSSHDriver,
+                                   pointerCleanup: TerminalMuxInputRouting.PointerInput?) async {
+        // The route was captured and fenced before close's first suspension.
+        // Cleanup enters the original pane's ordered ledger before hide/restore.
+        if let cleanup = pointerCleanup,
+           case .button(.up, let button, _, let column, let row, let modifiers) = cleanup.action {
+            try? state.client.pointer(pane: cleanup.destination.paneID, gesture: cleanup.gestureToken,
+                phase: .up, button: button, column: column, row: row, modifiers: modifiers)
+        }
         if let pane = state.shown {
             if state.showing { try? state.client.hide(pane: pane) }
             if state.controllingSize { try? state.client.restoreSize(pane: pane) }
         }
-        let typedTo = state.shownPane.record?.paneId
+        // Up may already have entered an earlier pane's native ledger before
+        // the user switched again. Snapshot pending owners from this connection's
+        // bounded inventory; checking only the currently shown pane loses them.
+        let possibleOwners = Set(state.panes.map(\.paneId))
+            .union([state.shownPane.record?.paneId, pointerCleanup?.destination.paneID].compactMap { $0 })
+        let typedTo = possibleOwners.filter { (try? state.client.unansweredInput(pane: $0)) != false }
         func inputAnswered() -> Bool {
-            guard let typedTo else { return true }
-            return (try? state.client.unansweredInput(pane: typedTo)) == false
+            typedTo.allSatisfy { (try? state.client.unansweredInput(pane: $0)) == false }
         }
         var failed = false
         // Nothing is on screen now; only sizes and the session's end matter.

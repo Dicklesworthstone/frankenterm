@@ -335,6 +335,17 @@ public final class NativeMuxClient: TerminalMuxClient, @unchecked Sendable {
         try timedCall { ft_mux_v1_click($0, pane, UInt32(column), UInt32(row)) }
     }
 
+    public func pointer(pane: Int, gesture: UInt64, phase: TerminalPointerPhase, button: TerminalPointerButton,
+                        column: Int, row: Int, modifiers: TerminalKeyModifiers) throws {
+        let pane = try Self.paneID(pane)
+        guard gesture > 0, (0..<512).contains(column), (0..<512).contains(row),
+              modifiers.rawValue & ~UInt8(31) == 0 else { throw TerminalModelError.invalid }
+        try timedCall {
+            ft_mux_v1_pointer($0, pane, gesture, phase.rawValue, button.rawValue,
+                              UInt32(column), UInt32(row), UInt32(modifiers.rawValue))
+        }
+    }
+
     public func adoptPhoneSize(pane: Int, desktop: TerminalMuxSize, rows: Int, columns: Int) throws -> Bool {
         let pane = try Self.paneID(pane)
         guard (1...4096).contains(desktop.rows), (1...4096).contains(desktop.cols),

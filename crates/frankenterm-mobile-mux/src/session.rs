@@ -308,6 +308,61 @@ const MAX_INPUT_CALL_BYTES: usize = 64 * 1024;
 const MAX_QUEUED_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUEUED_INPUT_OPERATIONS: usize = 256;
 
+/// Phases of one hardware-pointer gesture. The caller retains its original
+/// displayed visit and uses the same nonzero gesture token through cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerPhase {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl PointerButton {
+    fn mouse_button(self) -> MouseButton {
+        match self {
+            Self::Left => MouseButton::Left,
+            Self::Middle => MouseButton::Middle,
+            Self::Right => MouseButton::Right,
+        }
+    }
+}
+
+/// A refused gesture phase has not admitted a new effect. Losing an already
+/// held pane's authority also fails the session and retains its uncertainty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PointerInputError {
+    #[error("the mux connection is not ready")]
+    NotReady,
+    #[error("held mouse input requires exact-pane protocol 74 or later")]
+    Unsupported,
+    #[error("invalid pointer token, coordinates or modifiers")]
+    Invalid,
+    #[error("another pointer gesture or unfinished paste owns input")]
+    Busy,
+    #[error("the original pointer gesture or pane authority is no longer current")]
+    Stale,
+    #[error("pointer input capacity is exhausted")]
+    Capacity,
+    #[error("pointer input sequence space is exhausted")]
+    SequenceExhausted,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeldPointer {
+    gesture: u64,
+    pane_id: usize,
+    registration: [u8; 16],
+    incarnation: [u8; 16],
+    button: PointerButton,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PaneAuthority {
     Pending(u64),
@@ -507,6 +562,15 @@ pub struct Session {
     monotonic_ns: Option<u64>,
     ordered_input: VecDeque<OrderedInput>,
     ordered_input_bytes: usize,
+    /// One live pointer owner reserves its final queue operation, byte charge
+    /// and serial headroom. Its cleanup never resolves a new numeric target.
+    held_pointer: Option<HeldPointer>,
+    last_pointer_gesture: u64,
+    last_released_pointer: Option<HeldPointer>,
+    /// Up has been admitted but its original RPC may still be waiting behind
+    /// earlier input. The latest cleanup keeps the request-serial reservation
+    /// active until ordered settlement also covers every earlier cleanup.
+    pointer_cleanup_serial: Option<u64>,
     /// Payloads are released on failure, but their uncertain disposition is
     /// retained for the existing Swift journal/close path.
     interrupted_input: HashSet<usize>,
@@ -1263,6 +1327,10 @@ impl Session {
         if !self.is_ready() {
             return;
         }
+        if self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id) {
+            self.reject_input(pane_id, "A mouse drag owns this pane; release its button before clicking.");
+            return;
+        }
         if !self.admit_pointer(pane_id, column, row) {
             return;
         }
@@ -1293,6 +1361,164 @@ impl Session {
             );
         }
         self.drive_input();
+    }
+
+    /// Admit one phase of a hardware mouse gesture. Down captures this
+    /// connection's exact pane registration and prepays room for Up. A delayed
+    /// phase from a previous gesture cannot release a later gesture on the
+    /// same pane. Coordinates and displayed-visit ownership are validated by
+    /// the native view; the server applies only to the captured registration.
+    /// Queue, input-serial and RPC-serial reservations hold while the session
+    /// is live. A fatal ordinary admission failure or transport loss retains
+    /// unanswered cleanup; reservations never promise delivery after failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer(
+        &mut self,
+        pane_id: usize,
+        gesture: u64,
+        phase: PointerPhase,
+        button: PointerButton,
+        column: usize,
+        row: usize,
+        modifier_bits: u32,
+    ) -> Result<(), PointerInputError> {
+        if !self.is_ready() {
+            return Err(PointerInputError::NotReady);
+        }
+        if gesture == 0 || column > 4096 || row > 4096 || modifier_bits & !31 != 0 {
+            return Err(PointerInputError::Invalid);
+        }
+        if self.dialect != Dialect::Current
+            || self.codec_version < wire::CONDITIONAL_PANE_INPUT_MIN_VERSION
+        {
+            return Err(PointerInputError::Unsupported);
+        }
+        let owner = if phase == PointerPhase::Down {
+            if self.held_pointer.is_some() || self.input.in_paste(pane_id) {
+                return Err(PointerInputError::Busy);
+            }
+            if gesture <= self.last_pointer_gesture {
+                return Err(PointerInputError::Stale);
+            }
+            let Some(PaneAuthority::Available(registration)) =
+                self.authorities.get(&pane_id).copied()
+            else {
+                return Err(PointerInputError::Stale);
+            };
+            let Some(incarnation) = self.incarnation.filter(|identity| *identity != [0; 16])
+            else {
+                return Err(PointerInputError::Unsupported);
+            };
+            HeldPointer {
+                gesture,
+                pane_id,
+                registration,
+                incarnation,
+                button,
+            }
+        } else {
+            let Some(owner) = self.held_pointer else {
+                // Exact repeated cleanup is harmless while the connection is
+                // live. It cannot emit another release or release a later Down.
+                if phase == PointerPhase::Up
+                    && self.last_released_pointer.is_some_and(|released| {
+                        released.gesture == gesture
+                            && released.pane_id == pane_id
+                            && released.button == button
+                    })
+                {
+                    return Ok(());
+                }
+                return Err(PointerInputError::Stale);
+            };
+            if owner.gesture != gesture || owner.pane_id != pane_id || owner.button != button {
+                return Err(PointerInputError::Stale);
+            }
+            if self.incarnation != Some(owner.incarnation)
+                || !matches!(self.authorities.get(&pane_id),
+                    Some(PaneAuthority::Available(registration)) if *registration == owner.registration)
+            {
+                self.fail("a held mouse button lost its original pane authority; cleanup was not redirected".to_owned());
+                return Err(PointerInputError::Stale);
+            }
+            if phase == PointerPhase::Move && self.input.in_paste(pane_id) {
+                return Err(PointerInputError::Busy);
+            }
+            owner
+        };
+        let mut modifiers = Modifiers::NONE;
+        if modifier_bits & 1 != 0 {
+            modifiers |= Modifiers::SHIFT;
+        }
+        if modifier_bits & 2 != 0 {
+            modifiers |= Modifiers::CTRL;
+        }
+        if modifier_bits & 4 != 0 {
+            modifiers |= Modifiers::ALT;
+        }
+        if modifier_bits & 8 != 0 {
+            modifiers |= Modifiers::SUPER;
+        }
+        let event = MouseEvent {
+            kind: match phase {
+                PointerPhase::Down => MouseEventKind::Press,
+                PointerPhase::Move => MouseEventKind::Move,
+                PointerPhase::Up => MouseEventKind::Release,
+            },
+            button: button.mouse_button(),
+            x: column,
+            y: row as i64,
+            x_pixel_offset: 0,
+            y_pixel_offset: 0,
+            modifiers,
+        };
+        if phase == PointerPhase::Move {
+            if let Some(tail) = self.ordered_input.back_mut() {
+                if !tail.in_flight
+                    && tail.pane_id == owner.pane_id
+                    && tail.registration == owner.registration
+                    && tail.incarnation == Some(owner.incarnation)
+                    && matches!(&tail.effect, OrderedEffect::Mouse(previous)
+                        if previous.kind == MouseEventKind::Move && previous.button == event.button)
+                {
+                    // Only the unsent adjacent movement changes. Keep its
+                    // original serial and deadline; never cross a transition,
+                    // typed input, or a request already on the wire.
+                    tail.effect = OrderedEffect::Mouse(event);
+                    return Ok(());
+                }
+            }
+        }
+        let reserved = usize::from(phase != PointerPhase::Up);
+        let charge = OrderedEffect::Mouse(event).charge();
+        if self.ordered_input.len() + 1 + reserved > MAX_QUEUED_INPUT_OPERATIONS
+            || charge * (1 + reserved)
+                > MAX_QUEUED_INPUT_BYTES.saturating_sub(self.ordered_input_bytes)
+        {
+            return Err(PointerInputError::Capacity);
+        }
+        if self.next_input_serial.checked_add(1 + reserved as u64).is_none()
+            || !self.input_rpc_serials_available(1, reserved as u64)
+            || self.monotonic_ns.is_some_and(|now| now.checked_add(INPUT_DEADLINE_NS).is_none())
+        {
+            return Err(PointerInputError::SequenceExhausted);
+        }
+        self.held_pointer = if phase == PointerPhase::Up { None } else { Some(owner) };
+        if !self.enqueue_input(pane_id, OrderedEffect::Mouse(event)) {
+            // Any unexpected authority/deadline failure is terminal and must
+            // retain the held effect, including an Up whose admission failed.
+            self.interrupted_input.insert(pane_id);
+            return Err(PointerInputError::Stale);
+        }
+        if phase == PointerPhase::Down {
+            self.last_pointer_gesture = gesture;
+            self.last_released_pointer = None;
+        } else if phase == PointerPhase::Up {
+            self.last_released_pointer = Some(owner);
+            self.pointer_cleanup_serial = Some(self.next_input_serial);
+        }
+        self.drive_input();
+        Ok(())
     }
 
     /// Searches the pane's scrollback on the server, walking back from its
@@ -1576,7 +1802,8 @@ impl Session {
     /// failed, true means input did not settle with a validated receipt. A
     /// malformed or unrelated reply never turns uncertainty into confirmation.
     pub fn unanswered_input(&self, pane_id: usize) -> bool {
-        self.interrupted_input.contains(&pane_id)
+        self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id)
+            || self.interrupted_input.contains(&pane_id)
             || self
                 .ordered_input
                 .iter()
@@ -1588,11 +1815,42 @@ impl Session {
                 .any(|request| matches!(request, Request::Input { pane_id: id } if *id == pane_id))
     }
 
+    /// RPC serials still needed if every unsent byte suffix advances by only
+    /// one byte. An in-flight request already spent its RPC serial; retries
+    /// must pass admission again and can still end a session on exhaustion.
+    fn unsent_input_rpc_serials(&self) -> Option<u64> {
+        self.ordered_input.iter().try_fold(0u64, |total, input| {
+            let requests = match &input.effect {
+                OrderedEffect::Bytes { data, offset } => data.len().checked_sub(*offset)?,
+                _ => 1,
+            };
+            let unsent = u64::try_from(requests)
+                .ok()?
+                .saturating_sub(u64::from(input.in_flight));
+            total.checked_add(unsent)
+        })
+    }
+
+    fn has_pointer_rpc_reservation(&self) -> bool {
+        self.held_pointer.is_some() || self.pointer_cleanup_serial.is_some()
+    }
+
+    fn input_rpc_serials_available(&self, additional: u64, cleanup: u64) -> bool {
+        self.unsent_input_rpc_serials()
+            .and_then(|pending| pending.checked_add(additional))
+            .and_then(|pending| pending.checked_add(cleanup))
+            .and_then(|pending| self.next_serial.checked_add(pending))
+            .is_some()
+    }
+
     fn reserve_input_serials(&mut self, count: usize) -> Option<u64> {
         let Some(last) = u64::try_from(count)
             .ok()
             .filter(|count| *count != 0)
             .and_then(|count| self.next_input_serial.checked_add(count))
+            .filter(|last| {
+                self.held_pointer.is_none() || last.checked_add(1).is_some()
+            })
         else {
             self.fail("mux input serial space exhausted".to_owned());
             return None;
@@ -1654,14 +1912,26 @@ impl Session {
             return false;
         };
         let charge = effect.charge();
-        if self.ordered_input.len() >= MAX_QUEUED_INPUT_OPERATIONS
-            || charge > MAX_QUEUED_INPUT_BYTES.saturating_sub(self.ordered_input_bytes)
+        let reserved = usize::from(self.held_pointer.is_some());
+        if self.ordered_input.len() >= MAX_QUEUED_INPUT_OPERATIONS - reserved
+            || charge > MAX_QUEUED_INPUT_BYTES
+                .saturating_sub(self.ordered_input_bytes)
+                .saturating_sub(reserved * 128)
         {
             self.interrupted_input.insert(pane_id);
             self.fail("mux input queue capacity exceeded".to_owned());
             return false;
         }
         let count = effect.serials();
+        if self.has_pointer_rpc_reservation()
+            && u64::try_from(count).ok().is_none_or(|count| {
+                !self.input_rpc_serials_available(count, u64::from(self.held_pointer.is_some()))
+            })
+        {
+            self.interrupted_input.insert(pane_id);
+            self.fail("mux request serial space cannot preserve pending pointer cleanup".to_owned());
+            return false;
+        }
         // A successful transport keepalive does not settle input. Paste and
         // mouse RPCs need the same admission deadline as reliable writes even
         // though their ambiguous outcomes never permit an automatic retry.
@@ -1802,6 +2072,9 @@ impl Session {
     fn finish_input(&mut self) {
         if let Some(input) = self.ordered_input.pop_front() {
             self.ordered_input_bytes -= input.effect.charge();
+            if self.pointer_cleanup_serial == Some(input.input_serial) {
+                self.pointer_cleanup_serial = None;
+            }
         }
         self.drive_input();
     }
@@ -2111,6 +2384,17 @@ impl Session {
             self.fail("mux request serial space exhausted".to_owned());
             return;
         };
+        if self.has_pointer_rpc_reservation()
+            && !self.input_rpc_serials_available(1, u64::from(self.held_pointer.is_some()))
+        {
+            // drive_input marks its front request in-flight before this call,
+            // so its own reserved slot is not counted twice. Other RPCs may
+            // use only headroom beyond queued input and the future release.
+            // Exhaustion keeps the existing terminal failure contract; it
+            // never claims cleanup can survive a failed connection.
+            self.fail("mux request serial space cannot preserve pending pointer cleanup".to_owned());
+            return;
+        }
         if request.required_reply().is_some() {
             let deadline = match self.monotonic_ns {
                 Some(now) => {
@@ -2139,6 +2423,11 @@ impl Session {
             self.interrupted_input
                 .extend(self.ordered_input.iter().map(|input| input.pane_id));
             self.interrupted_input.extend(self.input.pending_panes());
+            if let Some(owner) = self.held_pointer.take() {
+                self.interrupted_input.insert(owner.pane_id);
+            }
+            self.last_released_pointer = None;
+            self.pointer_cleanup_serial = None;
             self.ordered_input.clear();
             self.ordered_input_bytes = 0;
             self.resize_successors.clear();
@@ -3451,6 +3740,9 @@ impl Session {
     }
 
     fn pane_gone(&mut self, pane_id: usize) {
+        if self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id) {
+            self.fail("a pane closed with a held mouse button; cleanup was not redirected".to_owned());
+        }
         self.authorities.remove(&pane_id);
         self.identities.remove(&pane_id);
         self.resize_successors.remove(&pane_id);
@@ -3830,6 +4122,332 @@ mod shell_creation_tests {
         assert!(matches!(session.next_event(), Some(Event::Failed { .. })));
         assert!(session.next_event().is_none());
         assert!(session.take_outgoing().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod owned_pointer_tests {
+    use super::*;
+    use frankenterm_term::input::{
+        MouseButton as NativeButton, MouseEventKind as NativePhase,
+    };
+
+    fn ready() -> Session {
+        Session {
+            ready: true,
+            dialect: Dialect::Current,
+            codec_version: *wire::CURRENT_VERSIONS.end(),
+            incarnation: Some([0x1c; 16]),
+            monotonic_ns: Some(0),
+            authorities: [(10, PaneAuthority::Available([7; 16])),
+                          (20, PaneAuthority::Available([8; 16]))].into_iter().collect(),
+            ..Session::default()
+        }
+    }
+
+    /// Inspect the production wire bytes using the desktop's independent
+    /// codec, then send the exact acknowledged effect receipt back.
+    fn accept_mouse(session: &mut Session) -> codec::SendPaneInputConditionalV1 {
+        let outgoing = session.take_outgoing();
+        assert!(!outgoing.is_empty());
+        let mut reader = FrameReader::default();
+        reader.push(&outgoing);
+        let frame = reader.next_frame().unwrap().unwrap();
+        assert_eq!(frame.ident, ident::SEND_PANE_INPUT_CONDITIONAL);
+        assert!(reader.next_frame().unwrap().is_none());
+        let body: codec::SendPaneInputConditionalV1 = wire::decode(&frame.body).unwrap();
+        assert!(matches!(&body.effect, codec::PaneInputEffectV1::Mouse(_)));
+        session.receive(&frame::encode(
+            ident::SEND_PANE_INPUT_CONDITIONAL_RESPONSE,
+            frame.serial,
+            &wire::encode(&codec::SendPaneInputConditionalV1Response {
+                pane_id: body.pane_id,
+                session_incarnation: body.session_incarnation,
+                pane_registration: body.pane_registration,
+                input_serial: body.input_serial,
+                outcome: codec::PaneInputConditionalOutcomeV1::Accepted,
+            }),
+        ));
+        assert!(session.is_ready());
+        body
+    }
+
+    fn event(body: &codec::SendPaneInputConditionalV1) -> &frankenterm_term::input::MouseEvent {
+        let codec::PaneInputEffectV1::Mouse(event) = &body.effect else {
+            panic!("a pointer phase must remain a mouse effect");
+        };
+        event
+    }
+
+    #[test]
+    fn pointer_wire_keeps_capture_coalesces_only_unsent_motion_and_fences_old_cleanup() {
+        let mut session = ready();
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 3).unwrap();
+        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
+        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 5, 2, 0).unwrap();
+        assert_eq!(session.ordered_input.len(), 2, "adjacent unsent moves coalesce");
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0).unwrap();
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0).unwrap();
+        assert_eq!(session.ordered_input.len(), 3, "repeated cleanup emits no duplicate");
+        assert_eq!(
+            session.pointer(20, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0),
+            Err(PointerInputError::Stale)
+        );
+        assert!(session.unanswered_input(10));
+        let down = accept_mouse(&mut session);
+        let movement = accept_mouse(&mut session);
+        let up = accept_mouse(&mut session);
+        assert_eq!([down.input_serial, movement.input_serial, up.input_serial], [1, 2, 3]);
+        assert_eq!([event(&down).kind, event(&movement).kind, event(&up).kind],
+                   [NativePhase::Press, NativePhase::Move, NativePhase::Release]);
+        assert_eq!([event(&down).x, event(&movement).x, event(&up).x], [1, 5, 5]);
+        assert!(event(&down).modifiers.contains(Modifiers::SHIFT | Modifiers::CTRL));
+        for body in [&down, &movement, &up] {
+            assert_eq!(body.pane_id, 10);
+            assert_eq!(body.pane_registration, [7; 16]);
+            assert_eq!(body.session_incarnation, [0x1c; 16]);
+            assert_eq!(event(body).button, NativeButton::Left);
+        }
+        assert!(!session.unanswered_input(10));
+        session.pointer(10, 2, PointerPhase::Down, PointerButton::Right, 1, 1, 0).unwrap();
+        for (pane, token, button) in [
+            (10, 1, PointerButton::Left),
+            (10, 2, PointerButton::Left),
+            (20, 2, PointerButton::Right),
+        ] {
+            assert_eq!(
+                session.pointer(pane, token, PointerPhase::Up, button, 1, 1, 0),
+                Err(PointerInputError::Stale)
+            );
+        }
+        let next = accept_mouse(&mut session);
+        assert_eq!(event(&next).button, NativeButton::Right);
+        assert!(session.unanswered_input(10), "an acknowledged Down still owns cleanup");
+        session.pointer(10, 2, PointerPhase::Up, PointerButton::Right, 1, 1, 0).unwrap();
+        accept_mouse(&mut session);
+        assert!(!session.unanswered_input(10));
+    }
+
+    #[test]
+    fn full_ordinary_operation_budget_still_admits_the_reserved_pointer_release() {
+        let mut session = ready();
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        accept_mouse(&mut session);
+        // Accepted real public wheel calls fill every ordinary slot. Wheel
+        // reports do not acquire or release the held primary button.
+        for steps in [64, 64, 64, 63] {
+            session.wheel(20, steps, 0, 0);
+        }
+        assert!(session.is_ready());
+        assert_eq!(session.ordered_input.len(), MAX_QUEUED_INPUT_OPERATIONS - 1);
+        let next_serial = session.next_input_serial;
+        assert_eq!(
+            session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0),
+            Err(PointerInputError::Capacity)
+        );
+        assert!(session.is_ready());
+        assert_eq!(session.next_input_serial, next_serial);
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        assert_eq!(session.ordered_input.len(), MAX_QUEUED_INPUT_OPERATIONS);
+        let mut previous = 1;
+        for _ in 0..MAX_QUEUED_INPUT_OPERATIONS - 1 {
+            let body = accept_mouse(&mut session);
+            assert!(body.input_serial > previous);
+            previous = body.input_serial;
+            assert_eq!(body.pane_id, 20);
+            assert!(matches!(event(&body).button, NativeButton::WheelDown(1)));
+        }
+        let up = accept_mouse(&mut session);
+        assert!(up.input_serial > previous);
+        assert_eq!(up.pane_id, 10);
+        assert_eq!(up.pane_registration, [7; 16]);
+        assert_eq!(event(&up).kind, NativePhase::Release);
+        assert!(!session.unanswered_input(10));
+    }
+
+    #[test]
+    fn pointer_serial_reservation_is_headroom_not_an_out_of_order_release_number() {
+        let mut session = ready();
+        session.next_input_serial = u64::MAX - 3;
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        let down = accept_mouse(&mut session);
+        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
+        assert_eq!(
+            session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 3, 1, 0),
+            Err(PointerInputError::SequenceExhausted),
+            "an in-flight move cannot consume the last release serial"
+        );
+        assert!(session.is_ready());
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        let movement = accept_mouse(&mut session);
+        let up = accept_mouse(&mut session);
+        assert_eq!([down.input_serial, movement.input_serial, up.input_serial],
+                   [u64::MAX - 2, u64::MAX - 1, u64::MAX]);
+        assert!(!session.unanswered_input(10));
+    }
+
+    #[test]
+    fn pointer_rpc_headroom_refuses_down_and_move_before_emitting_a_phase() {
+        let mut refused = ready();
+        refused.next_serial = u64::MAX - 1;
+        assert_eq!(
+            refused.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0),
+            Err(PointerInputError::SequenceExhausted)
+        );
+        assert!(refused.is_ready());
+        assert!(refused.held_pointer.is_none());
+        assert_eq!(refused.next_input_serial, 0);
+        assert!(refused.take_outgoing().is_empty());
+
+        let mut session = ready();
+        session.next_serial = u64::MAX - 2;
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        assert_eq!(session.next_serial, u64::MAX - 1);
+        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Press);
+        let input_serial = session.next_input_serial;
+        assert_eq!(
+            session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0),
+            Err(PointerInputError::SequenceExhausted)
+        );
+        assert!(session.is_ready());
+        assert_eq!(session.next_input_serial, input_serial);
+        assert!(session.take_outgoing().is_empty());
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        assert_eq!(session.next_serial, u64::MAX);
+        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Release);
+        assert!(!session.unanswered_input(10));
+        assert!(session.pointer_cleanup_serial.is_none());
+    }
+
+    #[test]
+    fn queued_byte_suffixes_keep_rpc_space_before_the_reserved_pointer_release() {
+        let mut refused = ready();
+        refused.next_serial = u64::MAX - 4;
+        refused.write(20, b"abc");
+        assert_eq!(refused.next_serial, u64::MAX - 3);
+        let original_wire = refused.outgoing.clone();
+        let original_serial = refused.next_input_serial;
+        assert_eq!(
+            refused.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0),
+            Err(PointerInputError::SequenceExhausted),
+            "two possible byte suffixes still precede Down and Up"
+        );
+        assert!(refused.is_ready());
+        assert_eq!(refused.outgoing, original_wire);
+        assert_eq!(refused.next_input_serial, original_serial);
+        assert!(refused.held_pointer.is_none());
+
+        let mut session = ready();
+        session.next_serial = u64::MAX - 5;
+        session.write(20, b"abc");
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0).unwrap();
+        assert!(session.held_pointer.is_none());
+        assert!(session.pointer_cleanup_serial.is_some());
+        for expected_suffix in [&b"abc"[..], &b"bc"[..], &b"c"[..]] {
+            let outgoing = session.take_outgoing();
+            let mut reader = FrameReader::default();
+            reader.push(&outgoing);
+            let request = reader.next_frame().unwrap().unwrap();
+            assert_eq!(request.ident, ident::RELIABLE_PANE_WRITE);
+            assert!(reader.next_frame().unwrap().is_none());
+            let body: codec::ReliablePaneWriteV1 = wire::decode(&request.body).unwrap();
+            assert_eq!(body.data.as_slice(), expected_suffix);
+            session.receive(&frame::encode(
+                ident::RELIABLE_PANE_WRITE_RESPONSE,
+                request.serial,
+                &wire::encode(&codec::ReliablePaneWriteV1Response {
+                    pane_id: body.pane_id,
+                    input_serial: body.input_serial,
+                    outcome: codec::ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 1 },
+                }),
+            ));
+            assert!(session.is_ready(), "a required predecessor keeps its reserved RPC slot");
+        }
+        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Press);
+        assert_eq!(session.next_serial, u64::MAX);
+        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Release);
+        assert!(!session.unanswered_input(10));
+        assert!(session.pointer_cleanup_serial.is_none());
+    }
+
+    #[test]
+    fn ordinary_rpc_exhaustion_preserves_held_cleanup_uncertainty_without_spending_its_serial() {
+        let mut session = ready();
+        session.next_serial = u64::MAX - 2;
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        accept_mouse(&mut session);
+        session.refresh_panes();
+        assert!(!session.is_ready(), "ordinary RPC exhaustion remains terminal");
+        assert_eq!(session.next_serial, u64::MAX - 1);
+        assert!(session.take_outgoing().is_empty());
+        assert!(session.unanswered_input(10));
+        assert!(session.held_pointer.is_none());
+        assert_eq!(
+            session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0),
+            Err(PointerInputError::NotReady),
+            "a failed session never promises cleanup delivery or retargets it"
+        );
+    }
+
+    #[test]
+    fn held_pointer_failure_never_becomes_settled_or_retargets_a_replacement() {
+        for failure in 0..4 {
+            let mut session = ready();
+            session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+            accept_mouse(&mut session);
+            assert!(session.ordered_input.is_empty());
+            assert!(session.unanswered_input(10));
+            match failure {
+                0 => session.closed(),
+                1 => session.pane_gone(10),
+                2 => {
+                    session.authorities.insert(10, PaneAuthority::Available([9; 16]));
+                    assert_eq!(
+                        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0),
+                        Err(PointerInputError::Stale)
+                    );
+                }
+                _ => {
+                    session.write(20, &vec![b'x'; MAX_INPUT_CALL_BYTES + 1]);
+                }
+            }
+            assert!(!session.is_ready());
+            assert!(session.held_pointer.is_none());
+            assert!(session.unanswered_input(10));
+            assert_eq!(
+                session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0),
+                Err(PointerInputError::NotReady)
+            );
+            assert!(session.take_outgoing().is_empty());
+        }
+    }
+
+    #[test]
+    fn finite_click_cannot_release_an_owned_drag_and_legacy_never_gets_a_numeric_fallback() {
+        let mut session = ready();
+        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        accept_mouse(&mut session);
+        session.click(10, 1, 1);
+        assert!(session.take_outgoing().is_empty());
+        assert!(session.unanswered_input(10));
+        assert!(matches!(session.next_event(), Some(Event::InputRejected { pane_id: 10, .. })));
+        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
+        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Move);
+        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        accept_mouse(&mut session);
+        for (dialect, version) in [(Dialect::Legacy, 47), (Dialect::Current, 73)] {
+            let mut session = ready();
+            session.dialect = dialect;
+            session.codec_version = version;
+            assert_eq!(
+                session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0),
+                Err(PointerInputError::Unsupported)
+            );
+            assert!(session.held_pointer.is_none());
+            assert_eq!(session.next_input_serial, 0);
+            assert!(session.take_outgoing().is_empty());
+        }
     }
 }
 

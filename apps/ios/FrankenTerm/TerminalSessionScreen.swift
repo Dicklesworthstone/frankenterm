@@ -2056,6 +2056,24 @@ final class TerminalSessionController {
                 // it must never be replaced with the newly selected pane.
                 view.remoteMouseGrabbed = control.current.mouseGrabbed && control.accessMode.permitsInput
                 if control.accessMode.permitsInput {
+                    view.onRemotePointer = { [weak self, weak control, weak view] event, cancelled, _ in
+                        guard let control, case .button(let phase, let button, let gesture) = event.action else { return false }
+                        if phase == .up {
+                            if cancelled { control.cancelPointer(gesture: gesture, destination: expectedMux); return true }
+                            return (try? control.pointer(phase: .up, button: button, gesture: gesture,
+                                column: Int(event.column), row: Int(event.row), modifiers: event.modifiers,
+                                destination: expectedMux)) != nil
+                        }
+                        guard let self, let view, self.canSubmitHardwarePointer(view),
+                              self.connection?.muxControl === control, self.displayedMuxDestination == expectedMux,
+                              self.paneHandoff == nil else { return false }
+                        do {
+                            try control.pointer(phase: phase, button: button, gesture: gesture,
+                                column: Int(event.column), row: Int(event.row), modifiers: event.modifiers,
+                                destination: expectedMux)
+                            return true
+                        } catch { return false }
+                    }
                     view.onRemoteScroll = { [weak self, weak control, weak view] steps, column, row in
                         guard let self, let control, let view else { return }
                         self.submitPointer(.wheel(steps: steps, column: column, row: row),
@@ -2068,6 +2086,17 @@ final class TerminalSessionController {
                     }
                 }
             } else {
+                view.onRemotePointer = { [weak self, weak view] event, cancelled, capturedKeyboard in
+                    guard case .button(let phase, _, let gesture) = event.action else { return false }
+                    if phase == .up {
+                        if cancelled { capturedKeyboard.cancelPointer(gesture: gesture); return true }
+                        return (try? capturedKeyboard.pointer(event)) != nil
+                    }
+                    guard let self, let view, self.canSubmitHardwarePointer(view),
+                          self.connection?.muxControl == nil, view.input.session === capturedKeyboard else { return false }
+                    do { try capturedKeyboard.pointer(event); return true }
+                    catch { return false }
+                }
                 view.onRemoteScroll = { [weak self, weak view] steps, column, row in
                     guard let self, let view else { return }
                     self.submitDirectPointer(.wheel(steps: steps), column: column, row: row, view: view)
@@ -2108,6 +2137,12 @@ final class TerminalSessionController {
         }
     }
 
+    private func canSubmitHardwarePointer(_ view: NativeTerminalView) -> Bool {
+        !stopped && !overviewBlocking && phase == .live && presentationVisible && !clipboardIsPresenting
+            && !localInputNeedsDecision && terminal === view && view.isSceneActive
+            && focus?.shows(controllerID: id, machineID: target.machineID) == true
+    }
+
     private func submitPointer(_ action: TerminalMuxInputRouting.PointerAction,
                                destination: TerminalMuxInputRouting.Destination,
                                control: TerminalMuxControl, view: NativeTerminalView) {
@@ -2121,6 +2156,9 @@ final class TerminalSessionController {
                 try control.click(column: column, row: row, destination: destination)
             case .wheel(let steps, let column, let row):
                 try control.scroll(steps: steps, column: column, row: row, destination: destination)
+            case .button(let phase, let button, let gesture, let column, let row, let modifiers):
+                try control.pointer(phase: phase, button: button, gesture: gesture, column: column, row: row,
+                                    modifiers: modifiers, destination: destination)
             }
         } catch TerminalInputError.stale {
             // A retired or not-yet-presentable visit is not a broken session.

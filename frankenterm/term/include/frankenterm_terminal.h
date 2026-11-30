@@ -130,10 +130,16 @@ uint32_t ft_terminal_v1_encode_key(uint64_t session, uint32_t usage, uint32_t mo
                                   uint32_t capacity, uint32_t *written);
 uint32_t ft_terminal_v1_encode_text(uint64_t session, const uint8_t *text, uint32_t length,
                                    uint8_t *output, uint32_t capacity, uint32_t *written);
-/* Pure complete mouse gestures, admitted through the same egress as keys.
+/* Pure mouse encodings, admitted through the same egress as keys.
  * action=0 is a primary-button click (steps must be 0), including press and
  * release together; action=1 is a vertical wheel with 1..32 notches in either
- * direction (negative is up). column/row are zero-based live cells, strictly
+ * direction (negative is up). action=2/3/4 is button down/move/up; steps then
+ * names the held button (0 left, 1 middle, 2 right). The owner MUST preencode
+ * and reserve a cleanup release before admitting down, retain it across
+ * geometry/mode/focus changes, and never retarget it to another terminal.
+ * Individual phases mutate no model button state. Motion is empty under
+ * clicks-only tracking; disabled mouse reporting produces no phase bytes.
+ * column/row are zero-based live cells, strictly
  * inside the current grid. geometry_revision must equal the captured FTSF
  * geometry; resize, alternate-screen replacement or retained synchronized
  * output refuses the gesture as STALE. Modifiers have the key encoder layout.
@@ -364,7 +370,8 @@ uint32_t ft_mux_v1_restore_size(uint64_t session, uint64_t pane_id);
  * the way. 0 once answered, or when the session has ended. */
 uint32_t ft_mux_v1_restoring(uint64_t session, uint32_t *restoring);
 /* *unanswered is 1 while input sent to the pane (write, paste, click,
- * wheel) is unanswered, so the server may not have written it to the pane:
+ * wheel, pointer phases) is unanswered, or a pointer button remains owned
+ * without an admitted release. The server may not have written the input:
  * closing the channel now can lose it on the way. After the session has
  * ended, 1 means some of it may never have arrived. */
 uint32_t ft_mux_v1_unanswered_input(uint64_t session, uint64_t pane_id, uint32_t *unanswered);
@@ -390,6 +397,21 @@ uint32_t ft_mux_v1_wheel(uint64_t session, uint64_t pane_id, int32_t steps, uint
  * asked for the mouse. Current peers before protocol 74 report INPUT_REJECTED
  * before admitting or sending either button event. */
 uint32_t ft_mux_v1_click(uint64_t session, uint64_t pane_id, uint32_t column, uint32_t row);
+/* Held hardware pointer: phase 2 down, 3 move, 4 up; button 0 left,
+ * 1 middle, 2 right. gesture is nonzero and strictly increases for each
+ * admitted down on this session. All later phases carry that same token.
+ * Down captures the exact pane registration/incarnation and reserves one
+ * final operation/byte charge/serial for up. Adjacent unsent moves may
+ * coalesce; transitions and in-flight requests never do. Up may clean up the
+ * original pane after a view switch; it cannot target a replacement.
+ * Coordinates are zero-based (at most 4096), with the key modifier layout.
+ * The Swift owner validates its displayed visit/geometry before down/move.
+ * Current protocol 74+ is required; no legacy/numeric-only fallback is sent.
+ * Refusal returns an error without admitting that phase. Transport/authority
+ * loss retains unanswered input and never replays cleanup onto a new pane. */
+uint32_t ft_mux_v1_pointer(uint64_t session, uint64_t pane_id, uint64_t gesture,
+                          uint32_t phase, uint32_t button, uint32_t column,
+                          uint32_t row, uint32_t modifiers);
 /* Searches the pane's scrollback on the server, newest rows first, for
  * UTF-8 text (at most 4096 bytes) with FT_MUX_SEARCH_* flags; a
  * SEARCH_RESULTS event with this id answers (with an error for a pane that

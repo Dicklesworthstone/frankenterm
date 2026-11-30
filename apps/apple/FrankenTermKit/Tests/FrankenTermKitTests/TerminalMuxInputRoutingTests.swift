@@ -3,6 +3,143 @@ import XCTest
 @testable import FrankenTermKit
 
 final class TerminalMuxInputRoutingTests: XCTestCase {
+    func testHardwareDragCoalescesOnlyMovementAndCarriesOneNativeGestureToken() throws {
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([4])
+        let destination = try routing.select(pane: 4); routing.didApplyOutput(destination)
+        let gesture = UUID()
+        try routing.enqueuePointer(.button(.down, .left, gesture: gesture, column: 1, row: 2, modifiers: [.shift]),
+                                   destination: destination)
+        for column in 0..<1000 {
+            try routing.enqueuePointer(.button(.move, .left, gesture: gesture, column: column % 512, row: 2, modifiers: [.shift]),
+                                       destination: destination)
+        }
+        XCTAssertEqual(routing.pendingPointerCount, 2)
+        XCTAssertThrowsError(try routing.enqueuePointer(.click(column: 1, row: 2), destination: destination))
+        try routing.enqueuePointer(.button(.up, .left, gesture: gesture, column: 487, row: 2, modifiers: [.shift]),
+                                   destination: destination)
+        let press = try XCTUnwrap(routing.takePointer()), move = try XCTUnwrap(routing.takePointer())
+        let release = try XCTUnwrap(routing.takePointer())
+        XCTAssertGreaterThan(press.gestureToken, 0)
+        XCTAssertEqual(move.gestureToken, press.gestureToken); XCTAssertEqual(release.gestureToken, press.gestureToken)
+        XCTAssertEqual(move.action, .button(.move, .left, gesture: gesture, column: 487, row: 2, modifiers: [.shift]))
+        XCTAssertTrue(release.isRelease); XCTAssertFalse(routing.hasPendingPointers)
+        let replacement = UUID()
+        try routing.enqueuePointer(.button(.down, .left, gesture: replacement, column: 0, row: 0, modifiers: []),
+                                   destination: destination)
+        XCTAssertGreaterThan(try XCTUnwrap(routing.takePointer()).gestureToken, press.gestureToken)
+        XCTAssertThrowsError(try routing.enqueuePointer(.button(.up, .left, gesture: gesture, column: 0, row: 0, modifiers: []),
+                                                        destination: destination))
+        let cleanup = try XCTUnwrap(routing.takePointerForClose())
+        XCTAssertTrue(cleanup.isRelease)
+        XCTAssertThrowsError(try routing.enqueuePointer(.button(.down, .left, gesture: UUID(), column: 0, row: 0, modifiers: []),
+                                                        destination: destination))
+    }
+
+    func testHardwareCleanupSurvivesVisitChangeWithoutRetargetingOrReplayingUnsentMotion() throws {
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([4, 5])
+        let original = try routing.select(pane: 4); routing.didApplyOutput(original)
+        let gesture = UUID()
+        try routing.enqueuePointer(.button(.down, .right, gesture: gesture, column: 1, row: 2, modifiers: [.control]),
+                                   destination: original)
+        let press = try XCTUnwrap(routing.takePointer())
+        XCTAssertNil(routing.takePointer(), "an idle queue must retain the admitted button owner")
+        try routing.enqueuePointer(.button(.move, .right, gesture: gesture, column: 8, row: 9, modifiers: []),
+                                   destination: original)
+        let next = try routing.select(pane: 5)
+        let cleanup = try XCTUnwrap(routing.takePointer())
+        XCTAssertEqual(cleanup.destination, original)
+        XCTAssertEqual(cleanup.gestureToken, press.gestureToken)
+        XCTAssertEqual(cleanup.action, .button(.up, .right, gesture: gesture, column: 1, row: 2, modifiers: [.control]))
+        XCTAssertFalse(routing.current.ready)
+        routing.didApplyOutput(next)
+        XCTAssertThrowsError(try routing.enqueuePointer(.button(.move, .right, gesture: gesture, column: 3, row: 4, modifiers: []),
+                                                        destination: original))
+        XCTAssertFalse(routing.hasPendingPointers)
+    }
+
+    func testHardwareCancellationDropsUnsentPressAndNeverReleasesReusedPaneNumber() throws {
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([4])
+        let original = try routing.select(pane: 4); routing.didApplyOutput(original)
+        let gesture = UUID()
+        try routing.enqueuePointer(.button(.down, .middle, gesture: gesture, column: 1, row: 1, modifiers: []),
+                                   destination: original)
+        routing.discardPointers()
+        XCTAssertNil(routing.takePointer(), "an unsent press needs no synthetic release")
+        try routing.enqueuePointer(.button(.down, .middle, gesture: UUID(), column: 1, row: 1, modifiers: []),
+                                   destination: original)
+        XCTAssertNotNil(routing.takePointer())
+        routing.remove(pane: 4)
+        try routing.replaceInventory([4])
+        let reused = try routing.select(pane: 4); routing.didApplyOutput(reused)
+        XCTAssertNil(routing.takePointerForClose(), "cleanup cannot target a reused numeric pane ID")
+    }
+
+    func testCancellingAnIdleDispatchedDragWakesCleanupOutsideTheRoutingLock() throws {
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([1])
+        let destination = try routing.select(pane: 1); routing.didApplyOutput(destination)
+        try routing.enqueuePointer(.button(.down, .left, gesture: UUID(), column: 1, row: 1, modifiers: []),
+                                   destination: destination)
+        let down = try XCTUnwrap(routing.takePointer())
+        XCTAssertNil(routing.takePointer())
+        let wake = expectation(description: "cleanup wakes idle transport without holding routing lock")
+        routing.setPointerWaker {
+            XCTAssertTrue(routing.hasPendingPointers)
+            wake.fulfill()
+        }
+        routing.discardPointers()
+        wait(for: [wake], timeout: 1)
+        let cleanup = try XCTUnwrap(routing.takePointer())
+        XCTAssertEqual(cleanup.gestureToken, down.gestureToken); XCTAssertTrue(cleanup.isRelease)
+        routing.setPointerWaker(nil)
+    }
+
+    func testNativePressRefusalDropsOnlyItsCaptureAndMotionRefusalKeepsItsOriginalRelease() throws {
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([1])
+        let destination = try routing.select(pane: 1); routing.didApplyOutput(destination)
+        let refused = UUID()
+        try routing.enqueuePointer(.button(.down, .left, gesture: refused, column: 1, row: 1, modifiers: []),
+                                   destination: destination)
+        let first = try XCTUnwrap(routing.takePointer())
+        try routing.enqueuePointer(.button(.move, .left, gesture: refused, column: 2, row: 2, modifiers: []),
+                                   destination: destination)
+        try routing.enqueuePointer(.button(.up, .left, gesture: refused, column: 2, row: 2, modifiers: []),
+                                   destination: destination)
+        routing.rejectedPointer(first)
+        XCTAssertFalse(routing.hasPendingPointers, "a known no-effect press needs no synthetic Up")
+
+        let accepted = UUID()
+        try routing.enqueuePointer(.button(.down, .right, gesture: accepted, column: 3, row: 3, modifiers: []),
+                                   destination: destination)
+        let second = try XCTUnwrap(routing.takePointer())
+        try routing.enqueuePointer(.button(.move, .right, gesture: accepted, column: 4, row: 4, modifiers: []),
+                                   destination: destination)
+        let move = try XCTUnwrap(routing.takePointer())
+        routing.rejectedPointer(first)
+        XCTAssertFalse(routing.hasPendingPointers, "a late old refusal cannot cancel a newer owner")
+        routing.rejectedPointer(move)
+        let cleanup = try XCTUnwrap(routing.takePointer())
+        XCTAssertTrue(cleanup.isRelease); XCTAssertEqual(cleanup.gestureToken, second.gestureToken)
+        XCTAssertEqual(cleanup.destination, destination)
+        XCTAssertEqual(cleanup.action, .button(.up, .right, gesture: accepted, column: 3, row: 3, modifiers: []))
+    }
+
+    func testViewOnlyRoutingRejectsEveryHardwarePhase() throws {
+        let routing = TerminalMuxInputRouting(permitsInput: false)
+        try routing.replaceInventory([1])
+        let destination = try routing.select(pane: 1); routing.didApplyOutput(destination)
+        let gesture = UUID()
+        for phase in [TerminalPointerPhase.down, .move, .up] {
+            XCTAssertThrowsError(try routing.enqueuePointer(.button(phase, .left, gesture: gesture,
+                column: 0, row: 0, modifiers: []), destination: destination))
+        }
+        XCTAssertFalse(routing.hasPendingPointers)
+    }
+
     func testNewVisitWaitsForAppliedOutputAndRoundTripCannotReviveOldAdmission() throws {
         let routing = TerminalMuxInputRouting()
         try routing.replaceInventory([0, 1])

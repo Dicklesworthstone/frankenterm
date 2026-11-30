@@ -18,11 +18,22 @@ private actor KeyboardTestTransport: TerminalByteTransport {
 
 /// Deliberately synthetic key encoder. Production must use the canonical Rust
 /// mode/keyboard implementation; these tokens expose duplication and ordering.
-private actor KeyboardTestEncoder: TerminalKeyboardEncoding, TerminalPointerEncoding {
+private actor KeyboardTestEncoder: TerminalKeyboardTransactions, TerminalPointerEncoding {
+    var transactionsClosed = false
+    func closeTransactions() { transactionsClosed = true }
+    func withInputTransaction<Value: Sendable>(source: TerminalSource,
+        operation: @Sendable () async throws -> Value) async throws -> Value {
+        guard !transactionsClosed else { throw TerminalModelError.closed }
+        return try await operation()
+    }
     var shouldBlock = false, failNext = false, entered = false
     var continuation: CheckedContinuation<Void, Never>?
     var calls = 0
     var pointerGeometry: UInt64 = 1
+    var pointerMotionEnabled = true, pointerReportingEnabled = true
+    func setPointerModes(motion: Bool, reporting: Bool = true) {
+        pointerMotionEnabled = motion; pointerReportingEnabled = reporting
+    }
     func resizePointerGeometry(_ value: UInt64) { pointerGeometry = value }
     func block() { shouldBlock = true }
     func fail() { failNext = true }
@@ -52,7 +63,14 @@ private actor KeyboardTestEncoder: TerminalKeyboardEncoding, TerminalPointerEnco
         try Task.checkCancellation()
         guard event.source == source else { throw TerminalInputError.stale }
         guard event.geometryRevision == pointerGeometry else { throw TerminalModelError.stale }
-        let bytes = Data("<down><up>".utf8)
+        let bytes: Data
+        switch event.action {
+        case .button(let phase, let button, _):
+            bytes = !pointerReportingEnabled || (phase == .move && !pointerMotionEnabled)
+                ? Data() : Data("<\(phase.rawValue):\(button.rawValue):\(event.column),\(event.row)>".utf8)
+        case .click, .wheel:
+            bytes = Data("<down><up>".utf8)
+        }
         guard bytes.count <= maximumBytes else { throw TerminalKeyboardError.capacity }
         return bytes
     }
@@ -119,13 +137,14 @@ final class TerminalMarkedTextTests: XCTestCase {
 
 @MainActor
 final class TerminalKeyboardSessionTests: XCTestCase {
-    private func pointer(_ source: TerminalSource, geometry: UInt64 = 1) throws -> TerminalPointerEvent {
+    private func pointer(_ source: TerminalSource, geometry: UInt64 = 1,
+                         action: TerminalPointerAction = .click, column: Int = 2) throws -> TerminalPointerEvent {
         let frame = TerminalRenderFrame(source: source, sequence: 1, geometryRevision: geometry,
             paletteRevision: 1, fontRevision: 1, revision: 1, rows: 2, columns: 4, viewportFirst: 0, flags: 1 | 64,
             cursor: .init(stableRow: 0, column: 0, shape: 1, width: 1, visible: false),
             lines: (0..<2).map { .init(stableIndex: Int64($0), sequence: 1, cells: []) },
             palette: Array(repeating: .init(0, 0, 0), count: 265), links: [], history: .init(first: 0, live: 0))
-        return try .init(action: .click, column: 2, row: 1, frame: frame)
+        return try .init(action: action, column: column, row: 1, frame: frame)
     }
 
     private func setup(limits: TerminalInputLimits = TerminalInputLimits(), maximumEvents: Int = 128,
@@ -152,6 +171,133 @@ final class TerminalKeyboardSessionTests: XCTestCase {
             if await encoder.isEntered() { return }; await Task.yield()
         }
         XCTFail("controlled encoder did not enter")
+    }
+
+    func testHardwareDragCoalescesMovementAndReservesItsFinalLocalSlot() async throws {
+        let (coordinator, transport, source, _, session) = try await setup(maximumEvents: 3, maximumBytes: 96)
+        let gesture = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+        for column in 0..<1000 {
+            try session.pointer(pointer(source, action: .button(.move, .left, gesture: gesture), column: column % 4))
+        }
+        XCTAssertEqual(session.accounting.pendingEvents, 2)
+        XCTAssertThrowsError(try session.insertText("full"))
+        try session.pointer(pointer(source, action: .button(.up, .left, gesture: gesture), column: 3))
+        XCTAssertEqual(session.accounting.pendingEvents, 3)
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:0:2,1><3:0:3,1><4:0:3,1>".utf8))
+        XCTAssertEqual(session.phase, .active)
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testQuickHardwareClickIsNotDiscardedAndWrongButtonCannotReplaceCleanup() async throws {
+        let (coordinator, transport, source, _, session) = try await setup()
+        let gesture = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+        XCTAssertThrowsError(try session.pointer(pointer(source)))
+        XCTAssertThrowsError(try session.pointer(pointer(source, action: .button(.move, .right, gesture: gesture))))
+        XCTAssertThrowsError(try session.pointer(pointer(source, action: .button(.up, .right, gesture: gesture))))
+        try session.pointer(pointer(source, action: .button(.up, .left, gesture: gesture)))
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:0:2,1><4:0:2,1>".utf8))
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testClickOnlyReportingUpdatesReleaseEndpointAndDisabledReportingKeepsFrozenCleanup() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        await encoder.setPointerModes(motion: false)
+        let first = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: first)))
+        try session.pointer(pointer(source, action: .button(.move, .left, gesture: first), column: 3))
+        await session.waitUntilSettled()
+        session.cancelPointer(gesture: first)
+        await session.waitUntilSettled()
+        let second = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: second)))
+        await session.waitUntilSettled()
+        // Physical Up owns its final point even if UIKit omitted a last Move.
+        try session.pointer(pointer(source, action: .button(.up, .left, gesture: second), column: 1))
+        await session.waitUntilSettled()
+        let third = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: third)))
+        await session.waitUntilSettled()
+        await encoder.setPointerModes(motion: false, reporting: false)
+        try session.pointer(pointer(source, action: .button(.move, .left, gesture: third), column: 0))
+        try session.pointer(pointer(source, action: .button(.up, .left, gesture: third), column: 0))
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:0:2,1><4:0:3,1><2:0:2,1><4:0:1,1><2:0:2,1><4:0:2,1>".utf8))
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testCancelledPressEncodingCannotAdmitAfterProjectionLoss() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        let gesture = UUID()
+        await encoder.block()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+        await entered(encoder)
+        session.cancelPointer(gesture: gesture)
+        await encoder.release()
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertTrue(bytes.isEmpty)
+        let accounting = await coordinator.accounting()
+        XCTAssertEqual(accounting.cleanupReservationBytes, 0)
+        XCTAssertEqual(session.phase, .active)
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testStaleMotionReleasesOriginalButtonAndLaterTypingContinues() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        let gesture = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .middle, gesture: gesture)))
+        await session.waitUntilSettled()
+        await encoder.resizePointerGeometry(2)
+        try session.pointer(pointer(source, action: .button(.move, .middle, gesture: gesture), column: 3))
+        try session.insertText("after")
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:1:2,1><4:1:2,1>after".utf8))
+        XCTAssertEqual(session.phase, .active)
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testHardwareGestureCannotRebindToNewGeometryOrReleaseANewerGesture() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        let old = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: old)))
+        await session.waitUntilSettled()
+        await encoder.resizePointerGeometry(2)
+        XCTAssertThrowsError(try session.pointer(pointer(source, geometry: 2,
+            action: .button(.move, .left, gesture: old), column: 3)))
+        await session.waitUntilSettled()
+        let next = UUID()
+        try session.pointer(pointer(source, geometry: 2, action: .button(.down, .left, gesture: next)))
+        await session.waitUntilSettled()
+        XCTAssertThrowsError(try session.pointer(pointer(source, geometry: 2, action: .button(.up, .left, gesture: old))))
+        session.cancelPointer(gesture: old)
+        try session.pointer(pointer(source, geometry: 2, action: .button(.up, .left, gesture: next)))
+        await session.waitUntilSettled(); try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:0:2,1><4:0:2,1><2:0:2,1><4:0:2,1>".utf8))
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testSuspensionReleasesFrozenButtonEvenWhenModelTransactionsAreClosed() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        let gesture = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .right, gesture: gesture)))
+        await session.waitUntilSettled()
+        await encoder.closeTransactions()
+        session.suspend(); await session.waitUntilSuspended()
+        try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:2:2,1><4:2:2,1>".utf8))
+        XCTAssertEqual(session.phase, .retired)
+        let accounting = await coordinator.accounting()
+        XCTAssertEqual(accounting.cleanupReservationBytes, 0)
     }
 
     func testPointerUsesKeyboardFIFOAndRejectsForeignSourceAndComposition() async throws {

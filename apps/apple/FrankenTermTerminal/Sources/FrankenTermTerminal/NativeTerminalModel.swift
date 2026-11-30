@@ -200,6 +200,8 @@ public final class NativeTerminalModel: TerminalSessionModel, @unchecked Sendabl
         case .wheel(let count):
             guard count != 0, (-32...32).contains(count) else { throw TerminalModelError.invalid }
             action = 1; steps = Int32(count)
+        case .button(let phase, let button, _):
+            action = phase.rawValue; steps = Int32(button.rawValue)
         }
         return try withHandle { session in
             try Self.output(capacity: maximumBytes) { bytes, count, written in

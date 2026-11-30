@@ -93,12 +93,15 @@ public enum TerminalKeyboardIntent: Sendable, CustomDebugStringConvertible {
     case releaseAll([TerminalHardwareKey])
 }
 
-/// Finite pointer effects with no held-button lifetime. A click is one complete
-/// press/release pair; a wheel action is at most 32 notches, negative toward
-/// older output. Canonical terminal modes determine the resulting bytes.
+public enum TerminalPointerButton: UInt32, Sendable { case left = 0, middle = 1, right = 2 }
+public enum TerminalPointerPhase: UInt32, Sendable { case down = 2, move = 3, up = 4 }
+
+/// Canonical terminal modes determine all bytes. A hardware gesture retains its
+/// UUID from press through release; finger taps and wheel batches remain finite.
 public enum TerminalPointerAction: Equatable, Sendable {
     case click
     case wheel(steps: Int)
+    case button(TerminalPointerPhase, TerminalPointerButton, gesture: UUID)
 }
 
 public struct TerminalPointerEvent: Equatable, Sendable, CustomDebugStringConvertible {
@@ -108,6 +111,20 @@ public struct TerminalPointerEvent: Equatable, Sendable, CustomDebugStringConver
     public let column: UInt32, row: UInt32
     public let modifiers: TerminalKeyModifiers
     public var debugDescription: String { "TerminalPointerEvent([redacted])" }
+    public var gestureID: UUID? {
+        if case .button(_, _, let gesture) = action { return gesture }
+        return nil
+    }
+    func releasingButton() -> Self {
+        guard case .button(_, let button, let gesture) = action else { return self }
+        return Self(action: .button(.up, button, gesture: gesture), source: source,
+                    geometryRevision: geometryRevision, column: column, row: row, modifiers: modifiers)
+    }
+    private init(action: TerminalPointerAction, source: TerminalSource, geometryRevision: UInt64,
+                 column: UInt32, row: UInt32, modifiers: TerminalKeyModifiers) {
+        self.action = action; self.source = source; self.geometryRevision = geometryRevision
+        self.column = column; self.row = row; self.modifiers = modifiers
+    }
 
     /// The actual displayed live frame supplies the source and geometry.
     /// Retained/history rows cannot be clicked as if they were the live TUI.
@@ -218,13 +235,14 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
         case beginComposition, commitComposition(String), text(String), key(TerminalHardwareKey, TerminalKeyPhase)
         case paste(TerminalPasteReview)
         case pointer(TerminalPointerEvent)
+        case releasePointer(UUID, TerminalPointerEvent?)
         var charge: Int {
             switch self {
             case .beginComposition: 0
             case .commitComposition(let text), .text(let text): text.utf8.count
             case .key(let key, _): key.characters.utf8.count + 16
             case .paste(let review): review.utf8Bytes
-            case .pointer: 32
+            case .pointer, .releasePointer: 32
             }
         }
     }
@@ -239,6 +257,11 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
     // An error from transaction teardown must not make an admitted event retryable.
     private var flightCompleted = false
     private var held: [UInt16: TerminalHardwareKey] = [:]
+    private var pointerGesture: UUID?
+    private var pointerButton: TerminalPointerButton?
+    private var pointerGeometryRevision: UInt64?
+    private var pointerEnding = false, pointerCancelled = false
+    private var heldPointer: (gesture: UUID, reservation: TerminalPointerReservation)?
     private var worker: Task<Void, Never>?
     private var transition: Task<TerminalFocus, Error>?
     private var shutdown: Task<Void, Never>?
@@ -278,7 +301,9 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
     }
     private func append(_ event: Event) throws {
         let usage = accounting
-        guard usage.pendingEvents < maximumEvents, event.charge <= maximumBytes - usage.pendingUTF8Bytes else {
+        let reserve = pointerGesture == nil || pointerEnding ? 0 : 1
+        guard usage.pendingEvents < maximumEvents - reserve,
+              event.charge <= maximumBytes - usage.pendingUTF8Bytes - reserve * 32 else {
             throw TerminalKeyboardError.capacity
         }
         queue.append(event); schedule()
@@ -287,7 +312,7 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
         try requireActive()
         var candidate = document
         try candidate.mark(text ?? "", selectedRange: selectedRange)
-        if !document.isMarked { try append(.beginComposition) }
+        if !document.isMarked { cancelPointer(); try append(.beginComposition) }
         document = candidate
     }
     public func select(_ range: NSRange) throws { try requireActive(); try document.select(range) }
@@ -339,7 +364,60 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
         guard !document.isMarked else { throw TerminalInputError.compositionPending }
         guard acceptsPointer else { throw TerminalKeyboardError.unavailable }
         guard event.source == originalFocus.source else { throw TerminalInputError.stale }
-        try append(.pointer(event))
+        if case .button(let phase, let button, let gesture) = event.action {
+            if phase != .down, pointerGesture == gesture, event.geometryRevision != pointerGeometryRevision {
+                cancelPointer(gesture: gesture)
+                throw TerminalInputError.stale
+            }
+            switch phase {
+            case .down:
+                guard pointerGesture == nil else { throw TerminalKeyboardError.unavailable }
+                // Reserve the local release slot as well as the coordinator's
+                // later prepaid release. Motion may replace only adjacent motion.
+                let usage = accounting
+                guard usage.pendingEvents + 2 <= maximumEvents,
+                      usage.pendingUTF8Bytes + 64 <= maximumBytes else { throw TerminalKeyboardError.capacity }
+                try append(.pointer(event)); pointerGesture = gesture; pointerButton = button
+                pointerGeometryRevision = event.geometryRevision
+                pointerEnding = false; pointerCancelled = false
+            case .move:
+                guard pointerGesture == gesture, pointerButton == button, !pointerEnding else { throw TerminalInputError.stale }
+                if case .pointer(let previous)? = queue.last,
+                   case .button(.move, _, let previousID) = previous.action, previousID == gesture {
+                    queue[queue.count - 1] = .pointer(event)
+                } else { try append(.pointer(event)) }
+            case .up:
+                guard pointerGesture == gesture, pointerButton == button, !pointerEnding else { throw TerminalInputError.stale }
+                pointerEnding = true
+                queue.append(.releasePointer(gesture, event)); schedule()
+            }
+        } else {
+            if case .click = event.action, pointerGesture != nil { throw TerminalKeyboardError.unavailable }
+            try append(.pointer(event))
+        }
+    }
+
+    /// Cancels unsent motion and consumes the press's reserved release slot.
+    /// UIKit can call this after projection/focus loss without a new live frame.
+    public func cancelPointer(gesture: UUID? = nil) {
+        guard let captured = pointerGesture, gesture == nil || gesture == captured, !pointerCancelled else { return }
+        queue.removeAll {
+            if case .pointer(let event) = $0 { return event.gestureID == captured }
+            if case .releasePointer(let gesture, _) = $0 { return gesture == captured }
+            return false
+        }
+        pointerEnding = true; pointerCancelled = true
+        queue.append(.releasePointer(captured, nil))
+        if phase == .active || phase == .handingOff { schedule() }
+    }
+
+    private func finishPointer() async throws -> TerminalInputReceipt? {
+        let receipt: TerminalInputReceipt?
+        if let heldPointer { receipt = try await coordinator.finishPointer(heldPointer.reservation) }
+        else { receipt = nil }
+        heldPointer = nil; pointerGesture = nil; pointerButton = nil; pointerGeometryRevision = nil
+        pointerEnding = false; pointerCancelled = false
+        return receipt
     }
 
     private func schedule() {
@@ -366,13 +444,17 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
         return try await operation()
     }
     private func process(_ event: Event) async throws {
-        try await withEncodingTransaction { try await self.processEvent(event) }
+        // Frozen cleanup must work even after the canonical model closes or
+        // changes geometry. No new encoding transaction is needed to release.
+        if case .releasePointer = event { try await processEvent(event) }
+        else { try await withEncodingTransaction { try await self.processEvent(event) } }
     }
     private func processEvent(_ event: Event) async throws {
         try checkLivePump()
         var receipt: TerminalInputReceipt?
         switch event {
         case .beginComposition:
+            if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
             let keys = held.values.sorted { $0.usage < $1.usage }
             if !keys.isEmpty {
                 let bytes = try await encode(.releaseAll(keys), maximum: 1024)
@@ -421,24 +503,65 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             try checkLivePump()
             guard prepared.text.utf8.count <= maximumEncodedBytes else { throw TerminalKeyboardError.capacity }
             receipt = try await coordinator.paste(originalFocus, text: prepared.text, bracketed: prepared.bracketed)
+        case .releasePointer(let gesture, let endpoint):
+            if heldPointer?.gesture == gesture || pointerGesture == gesture {
+                // A physical Up can carry a final coordinate even when no Move
+                // callback fit. Refresh only against its original geometry;
+                // cancellation/model closure always retains the frozen release.
+                if let endpoint, let heldPointer, let source = originalFocus.source,
+                   let pointer = encoder as? any TerminalPointerEncoding {
+                    try? await withEncodingTransaction {
+                        let release = try await pointer.encodePointer(endpoint, source: source, maximumBytes: 128)
+                        try self.checkLivePump()
+                        if !release.isEmpty {
+                            _ = try await self.coordinator.movePointer(heldPointer.reservation, focus: self.originalFocus,
+                                encodedBytes: Data(), releaseBytes: release)
+                        }
+                    }
+                }
+                receipt = try await finishPointer()
+            }
         case .pointer(let event):
             guard let source = originalFocus.source, let pointer = encoder as? any TerminalPointerEncoding else {
                 throw TerminalKeyboardError.unavailable
             }
+            if case .button(let phase, _, let gesture) = event.action {
+                if phase == .move && heldPointer?.gesture != gesture { flightCompleted = true; return }
+            }
             let limit = min(maximumEncodedBytes, 4096)
-            let bytes: Data
-            do { bytes = try await pointer.encodePointer(event, source: source, maximumBytes: limit) }
-            catch TerminalModelError.stale {
-                // A resize/history transition invalidates this local gesture,
-                // not the following keystrokes. Never reinterpret its cell on
-                // a newer grid or retain it as a replayable local decision.
+            let bytes: Data, release: Data
+            do {
+                bytes = try await pointer.encodePointer(event, source: source, maximumBytes: limit)
+                if event.gestureID != nil {
+                    release = try await pointer.encodePointer(event.releasingButton(), source: source, maximumBytes: 128)
+                } else { release = Data() }
+            } catch TerminalModelError.stale {
+                // An obsolete motion closes its own captured button, without
+                // reinterpreting coordinates on the replacement grid.
+                if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
                 flightCompleted = true
                 if discarded < UInt64.max { discarded += 1 }
                 return
             }
             try checkLivePump()
-            guard bytes.count <= limit else { throw TerminalKeyboardError.capacity }
-            if !bytes.isEmpty { receipt = try await coordinator.submit(originalFocus, encodedBytes: bytes) }
+            if event.gestureID != nil, pointerCancelled { flightCompleted = true; return }
+            guard bytes.count <= limit, release.count <= 128 else { throw TerminalKeyboardError.capacity }
+            switch event.action {
+            case .button(.down, _, let gesture):
+                if !bytes.isEmpty {
+                    let admitted = try await coordinator.beginPointer(originalFocus, encodedBytes: bytes, releaseBytes: release)
+                    receipt = admitted.0; heldPointer = (gesture, admitted.1)
+                }
+            case .button(.move, _, let gesture):
+                if let heldPointer, heldPointer.gesture == gesture, !release.isEmpty {
+                    receipt = try await coordinator.movePointer(heldPointer.reservation, focus: originalFocus,
+                                                                 encodedBytes: bytes, releaseBytes: release)
+                }
+            case .button(.up, _, _):
+                receipt = try await finishPointer()
+            case .click, .wheel:
+                if !bytes.isEmpty { receipt = try await coordinator.submit(originalFocus, encodedBytes: bytes) }
+            }
         }
         flightCompleted = true
         if admitted < UInt64.max { admitted += 1 }
@@ -449,6 +572,10 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             let event = queue.removeFirst(); flight = event; flightCompleted = false
             do { try await process(event); flight = nil }
             catch {
+                if let cleanup = try? await finishPointer() { onAdmission?(cleanup) }
+                // A pointer gesture has ended locally; its old press must never
+                // become a retryable UI decision after the physical button is up.
+                if case .pointer(let pointer) = event, pointer.gestureID != nil { flightCompleted = true }
                 if flightCompleted { flight = nil }
                 if phase != .suspending && phase != .retired {
                     phase = .blocked
@@ -505,6 +632,7 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             if let worker { await worker.value }
             guard phase == .handingOff else { throw TerminalKeyboardError.blocked }
             try Task.checkCancellation()
+            if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
             let next = try await withEncodingTransaction { [self] in
                 let keys = held.values.sorted { $0.usage < $1.usage }
                 let cleanup = keys.isEmpty ? Data() : try await encode(.releaseAll(keys), maximum: 1024)
@@ -562,6 +690,8 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             if let oldTransition { _ = try? await oldTransition.value }
             // A blocked head was never admitted; release it at explicit discard.
             if flight != nil { if discarded < UInt64.max { discarded += 1 }; flight = nil }
+            do { if let cleanup = try await finishPointer() { onAdmission?(cleanup) } }
+            catch { lastFailure = .blocked }
             do {
                 try await withEncodingTransaction { [self] in
                     var cleanup = Data()

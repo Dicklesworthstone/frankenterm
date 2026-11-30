@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import GameController
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import SwiftUI
 
 @MainActor
@@ -1062,9 +1063,15 @@ public final class NativeTerminalView: UIView {
     private var remoteMouseGrabOverride: Bool?
     public var remoteMouseGrabbed: Bool {
         get { remoteMouseGrabOverride ?? renderer.admittedFrame?.mouseGrabbed ?? false }
-        set { remoteMouseGrabOverride = newValue }
+        set {
+            remoteMouseGrabOverride = newValue
+            if !newValue { cancelHardwarePointer() }
+        }
     }
     public var onRemoteClick: (@MainActor (_ column: Int, _ row: Int) -> Void)?
+    /// Hardware buttons only. The callback captures the source/visit at binding;
+    /// cancellation ends that original gesture even after the view loses focus.
+    public var onRemotePointer: (@MainActor (TerminalPointerEvent, _ cancelled: Bool, TerminalKeyboardSession) -> Bool)?
     /// Rows of drag per wheel notch: a notch scrolls a program about three rows.
     private static let rowsPerNotch = 3
 
@@ -1076,6 +1083,14 @@ public final class NativeTerminalView: UIView {
     private var remoteScroll: (column: Int, row: Int, sent: Int, source: TerminalSource,
                                geometry: UInt64, font: UInt64, cellSize: CGSize,
                                viewport: TerminalLocalViewport, keyboardID: UUID)?
+    private struct HardwarePointer {
+        let gesture: UUID, button: TerminalPointerButton
+        let frame: TerminalRenderFrame, viewport: TerminalLocalViewport, cellSize: CGSize
+        let keyboard: TerminalKeyboardSession
+        let send: @MainActor (TerminalPointerEvent, Bool, TerminalKeyboardSession) -> Bool
+        var column: Int, row: Int, modifiers: TerminalKeyModifiers
+    }
+    private var hardwarePointer: HardwarePointer?
     private var lastHistoryRequest: Int64??
     private var lastCaret: NativeTerminalCaret?
     private var lastAppearance: (font: UIFont, foreground: UIColor)?
@@ -1173,6 +1188,16 @@ public final class NativeTerminalView: UIView {
         pan.maximumNumberOfTouches = 1; pan.delegate = panDelegate
         pan.allowedScrollTypesMask = .all
         addGestureRecognizer(pan)
+        // Indirect-pointer button motion has a separate press lifetime. Direct
+        // fingers keep history scrolling, long-press selection and finite taps.
+        let pointer = NativeTerminalPointerRecognizer(target: nil, action: nil)
+        pointer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        pointer.delegate = touchFilter
+        pointer.onPointer = { [weak self] phase, button, point, modifiers in
+            self?.handleHardwarePointer(phase, button: button, point: point, modifiers: modifiers) ?? false
+        }
+        pointer.onCancel = { [weak self] in self?.cancelHardwarePointer() }
+        addGestureRecognizer(pointer)
         // Press and hold selects a word; keep dragging to select more. A
         // selection handle's touches are its own drag's.
         let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
@@ -1212,11 +1237,13 @@ public final class NativeTerminalView: UIView {
             // that capture before it can move a differently projected grid.
             if !self.applyingLocalPan { self.localPan = nil }
             self.remoteScroll = nil
+            self.cancelHardwarePointer()
             self.clearSelection()
         }
         renderer.onLocalViewportChange = { [weak self] enabled in
             guard let self, !self.retired else { return }
             self.localPan = nil; self.panAnchor = nil; self.remoteScroll = nil
+            self.cancelHardwarePointer()
             self.stopMomentum(); self.clearSelection()
             self.onLocalViewportChange?(enabled)
         }
@@ -1285,6 +1312,7 @@ public final class NativeTerminalView: UIView {
         if let theme { input.applyTheme(theme) }
         input.onRetired = { [weak self] in
             guard let self, !self.retired else { return }
+            self.cancelHardwarePointer()
             self.wantsKeyboard = false
             self.onInputRetired?()
         }
@@ -1470,6 +1498,70 @@ public final class NativeTerminalView: UIView {
         let clamped = min(max(momentumTop, Double(history.first)), Double(history.live))
         requestHistory(top: Int64(clamped.rounded()), within: history)
         if abs(momentumVelocity) < 2 || clamped != momentumTop { stopMomentum() }
+    }
+
+    /// Production gesture state machine, also exercised by hosted UIKit tests.
+    /// A new projection never reinterprets coordinates from an old capture.
+    @discardableResult
+    func handleHardwarePointer(_ phase: TerminalPointerPhase, button: TerminalPointerButton,
+                               point: CGPoint, modifiers: TerminalKeyModifiers = []) -> Bool {
+        if phase == .down {
+            guard hardwarePointer == nil, isSceneActive, !input.isReadOnly,
+                  input.session.acceptsPointer, remoteMouseGrabbed,
+                  let projection = renderer.pointerProjection, projection.frame.isLive,
+                  let send = onRemotePointer,
+                  let hit = projection.viewport.cell(atX: Double(point.x), y: Double(point.y)),
+                  let event = try? TerminalPointerEvent(action: .button(.down, button, gesture: UUID()),
+                      column: hit.column, row: hit.row, frame: projection.frame, modifiers: modifiers),
+                  let gesture = event.gestureID, send(event, false, input.session) else { return false }
+            stopMomentum(); clearSelection()
+            hardwarePointer = HardwarePointer(gesture: gesture, button: button, frame: projection.frame,
+                viewport: projection.viewport, cellSize: projection.cellSize, keyboard: input.session,
+                send: send, column: hit.column, row: hit.row, modifiers: modifiers)
+            return true
+        }
+        guard var capture = hardwarePointer, capture.button == button else { return false }
+        guard isSceneActive, !input.isReadOnly, input.session === capture.keyboard,
+              input.session.acceptsPointer, remoteMouseGrabbed,
+              let projection = renderer.pointerProjection, projection.frame.isLive,
+              projection.frame.source == capture.frame.source,
+              projection.frame.geometryRevision == capture.frame.geometryRevision,
+              projection.frame.fontRevision == capture.frame.fontRevision,
+              projection.frame.alternateScreen == capture.frame.alternateScreen,
+              projection.viewport == capture.viewport, projection.cellSize == capture.cellSize else {
+            cancelHardwarePointer(); return false
+        }
+        let hit = projection.viewport.cell(atX: Double(point.x), y: Double(point.y))
+        if let hit { capture.column = hit.column; capture.row = hit.row }
+        capture.modifiers = modifiers
+        if phase == .move, (hit == nil || (capture.column == hardwarePointer?.column
+            && capture.row == hardwarePointer?.row && capture.modifiers == hardwarePointer?.modifiers)) { return true }
+        guard let event = try? TerminalPointerEvent(action: .button(phase, button, gesture: capture.gesture),
+            column: capture.column, row: capture.row, frame: capture.frame, modifiers: modifiers) else {
+            cancelHardwarePointer(); return false
+        }
+        if phase == .up, let previous = hardwarePointer,
+           capture.column != previous.column || capture.row != previous.row || capture.modifiers != previous.modifiers {
+            if let motion = try? TerminalPointerEvent(action: .button(.move, button, gesture: capture.gesture),
+                column: capture.column, row: capture.row, frame: capture.frame, modifiers: modifiers) {
+                _ = capture.send(motion, false, capture.keyboard)
+            }
+        }
+        if !capture.send(event, false, capture.keyboard) {
+            cancelHardwarePointer()
+            return false
+        }
+        hardwarePointer = phase == .up ? nil : capture
+        return true
+    }
+
+    func cancelHardwarePointer() {
+        guard let capture = hardwarePointer else { return }
+        hardwarePointer = nil
+        if let release = try? TerminalPointerEvent(action: .button(.up, capture.button, gesture: capture.gesture),
+            column: capture.column, row: capture.row, frame: capture.frame, modifiers: capture.modifiers) {
+            _ = capture.send(release, true, capture.keyboard)
+        }
     }
 
     // MARK: Taps, text size
@@ -1806,6 +1898,10 @@ public final class NativeTerminalView: UIView {
     /// Each admitted frame recolors the chrome when the palette changed, and
     /// moves a selection with its rows as output or scrolling shifts them.
     private func frameAdmitted(_ frame: TerminalRenderFrame) {
+        if let capture = hardwarePointer,
+           !frame.isLive || !remoteMouseGrabbed || frame.source != capture.frame.source
+            || frame.geometryRevision != capture.frame.geometryRevision || frame.fontRevision != capture.frame.fontRevision
+            || frame.alternateScreen != capture.frame.alternateScreen { cancelHardwarePointer() }
         if !frame.isLive { input.cancelDeferredPaste() }
         if let localPan, localPan.geometry != frame.geometryRevision || localPan.font != frame.fontRevision
             || localPan.alternate != frame.alternateScreen { self.localPan = nil }
@@ -1871,6 +1967,7 @@ public final class NativeTerminalView: UIView {
     public func setSceneActive(_ active: Bool) {
         guard !retired else { return }
         if sceneActive != active { sceneActivityGeneration = UUID() }
+        if !active { cancelHardwarePointer() }
         sceneActive = active
         renderer.setSceneActive(active)
         if active { hasActivated = true }
@@ -1896,6 +1993,7 @@ public final class NativeTerminalView: UIView {
         guard !retired, session.acceptsInput else { throw TerminalKeyboardError.unavailable }
         guard session.originalFocus.source == source else { throw TerminalInputError.stale }
         guard input.session.phase == .retired else { throw TerminalKeyboardError.transitionInProgress }
+        cancelHardwarePointer()
         let replacement = try NativeTerminalInputView(session: session, readOnly: input.isReadOnly)
         if let appearance = lastAppearance {
             replacement.updateAppearance(font: appearance.font, foreground: appearance.foreground)
@@ -1919,7 +2017,9 @@ public final class NativeTerminalView: UIView {
     /// owner separately closes its channel and settles admitted input receipts.
     public func retire() {
         guard !retired else { return }
+        cancelHardwarePointer()
         clearSelection(); stopMomentum()
+        onRemotePointer = nil
         onKeyboardRequest = nil; onFontSizeChange = nil; onFontRevision = nil; onRemoteScroll = nil; onRemoteClick = nil
         onKeyboardDismissed = nil; remoteScroll = nil; panAnchor = nil
         onLocalViewportChange = nil; localPan = nil
@@ -1934,6 +2034,61 @@ public final class NativeTerminalView: UIView {
         renderer.onCaretUnavailable = nil; renderer.onViewportChange = nil; onViewportChange = nil
         renderer.onProjectionInvalidated = nil; renderer.onLocalViewportChange = nil; renderer.onCursorRevealRequest = nil
         input.retire(); renderer.retire()
+    }
+}
+
+/// Immediate hardware button recognition: a quick click still emits Down then
+/// Up, while trackpad motion emits Move. No timer, task or parallel egress queue.
+@MainActor
+final class NativeTerminalPointerRecognizer: UIGestureRecognizer {
+    var onPointer: (@MainActor (TerminalPointerPhase, TerminalPointerButton, CGPoint, TerminalKeyModifiers) -> Bool)?
+    var onCancel: (@MainActor () -> Void)?
+    private var tracked: UITouch?
+    private var capturedButton: TerminalPointerButton?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if tracked != nil {
+            onCancel?(); tracked = nil; capturedButton = nil; state = .cancelled; return
+        }
+        guard state == .possible, touches.count == 1, let touch = touches.first,
+              touch.type == .indirectPointer, let button = Self.button(event.buttonMask),
+              onPointer?(.down, button, touch.location(in: view), Self.modifiers(event.modifierFlags)) == true else {
+            state = .failed; return
+        }
+        tracked = touch; capturedButton = button; state = .began
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let tracked, touches.contains(tracked), let button = capturedButton else { return }
+        if onPointer?(.move, button, tracked.location(in: view), Self.modifiers(event.modifierFlags)) == true {
+            state = .changed
+        } else { onCancel?(); self.tracked = nil; capturedButton = nil; state = .cancelled }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let tracked, touches.contains(tracked), let button = capturedButton else { return }
+        _ = onPointer?(.up, button, tracked.location(in: view), Self.modifiers(event.modifierFlags))
+        self.tracked = nil; capturedButton = nil; state = .ended
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        onCancel?(); tracked = nil; capturedButton = nil; state = .cancelled
+    }
+    override func reset() {
+        if tracked != nil { onCancel?() }
+        tracked = nil; capturedButton = nil
+        super.reset()
+    }
+    static func button(_ mask: UIEvent.ButtonMask) -> TerminalPointerButton? {
+        if mask == .primary { return .left }
+        if mask == .secondary { return .right }
+        if mask.rawValue == 4 { return .middle }
+        return nil // Chorded buttons never steal an existing gesture.
+    }
+    private static func modifiers(_ flags: UIKeyModifierFlags) -> TerminalKeyModifiers {
+        var result: TerminalKeyModifiers = []
+        if flags.contains(.shift) { result.insert(.shift) }
+        if flags.contains(.control) { result.insert(.control) }
+        if flags.contains(.alternate) { result.insert(.alt) }
+        if flags.contains(.command) { result.insert(.command) }
+        if flags.contains(.alphaShift) { result.insert(.capsLock) }
+        return result
     }
 }
 

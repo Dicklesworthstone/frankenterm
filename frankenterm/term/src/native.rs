@@ -224,13 +224,17 @@ pub enum NativeKeyPhase {
     Press,
 }
 
-/// Complete, finite pointer effects. A click includes both transitions, so
-/// local admission cannot accept a press while refusing its release. Drags
-/// and held buttons require a separate ownership contract and are not exposed.
+/// Pure pointer encodings. Complete clicks include both transitions. A
+/// caller using individual button phases must own the gesture and reserve
+/// its encoded release before admitting the press to its ordered egress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeMouseAction {
     Click,
     Wheel(i32),
+    Button {
+        button: MouseButton,
+        phase: MouseEventKind,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,12 +536,13 @@ impl NativeTerminal {
         {
             return Err(NativeTerminalError::Invalid);
         }
-        let (button, repetitions) = match action {
-            NativeMouseAction::Click => (MouseButton::Left, 1),
+        let (phase, button, repetitions) = match action {
+            NativeMouseAction::Click => (MouseEventKind::Press, MouseButton::Left, 1),
             NativeMouseAction::Wheel(steps)
                 if steps != 0 && (-MAX_MOUSE_STEPS..=MAX_MOUSE_STEPS).contains(&steps) =>
             {
                 (
+                    MouseEventKind::Press,
                     if steps < 0 {
                         MouseButton::WheelUp(1)
                     } else {
@@ -546,7 +551,14 @@ impl NativeTerminal {
                     steps.unsigned_abs() as usize,
                 )
             }
-            NativeMouseAction::Wheel(_) => return Err(NativeTerminalError::Invalid),
+            NativeMouseAction::Button { button, phase }
+                if matches!(button, MouseButton::Left | MouseButton::Middle | MouseButton::Right) =>
+            {
+                (phase, button, 1)
+            }
+            NativeMouseAction::Wheel(_) | NativeMouseAction::Button { .. } => {
+                return Err(NativeTerminalError::Invalid);
+            }
         };
         if self.terminal.is_mouse_grabbed()
             && self.terminal.mouse_uses_pixel_coordinates()
@@ -555,7 +567,7 @@ impl NativeTerminal {
             return Err(NativeTerminalError::Unsupported);
         }
         let event = MouseEvent {
-            kind: MouseEventKind::Press,
+            kind: phase,
             button,
             x: column as usize,
             y: i64::from(row),
@@ -566,6 +578,7 @@ impl NativeTerminal {
         let bytes = match action {
             NativeMouseAction::Click => self.terminal.encode_mouse_click(event),
             NativeMouseAction::Wheel(_) => self.terminal.encode_mouse_wheel(event),
+            NativeMouseAction::Button { .. } => self.terminal.encode_mouse_button_phase(event),
         }
         .map_err(|_| NativeTerminalError::Unsupported)?;
         let count = bytes
@@ -913,6 +926,95 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn owned_mouse_phases_use_canonical_reports_without_mutating_parser_or_buttons() {
+        let mut terminal = terminal();
+        terminal.feed(b"\x1b[?1002h\x1b[?1006h\x1b[6n").unwrap();
+        let before = terminal.terminal.bounded_output_status().unwrap();
+        let sequence = terminal.terminal.current_seqno();
+        let mut bytes = [0xa5; 128];
+        for (button, phase, modifiers, expected) in [
+            (MouseButton::Left, MouseEventKind::Press, 3, &b"\x1b[<20;3;2M"[..]),
+            (MouseButton::Left, MouseEventKind::Move, 3, &b"\x1b[<52;3;2M"[..]),
+            (MouseButton::Left, MouseEventKind::Release, 3, &b"\x1b[<20;3;2m"[..]),
+            (MouseButton::Middle, MouseEventKind::Press, 0, &b"\x1b[<1;3;2M"[..]),
+            (MouseButton::Middle, MouseEventKind::Move, 0, &b"\x1b[<33;3;2M"[..]),
+            (MouseButton::Middle, MouseEventKind::Release, 0, &b"\x1b[<1;3;2m"[..]),
+            (MouseButton::Right, MouseEventKind::Press, 4, &b"\x1b[<10;3;2M"[..]),
+            (MouseButton::Right, MouseEventKind::Move, 4, &b"\x1b[<42;3;2M"[..]),
+            (MouseButton::Right, MouseEventKind::Release, 4, &b"\x1b[<10;3;2m"[..]),
+        ] {
+            let action = NativeMouseAction::Button { button, phase };
+            bytes.fill(0xa5);
+            assert_eq!(
+                terminal.encode_mouse(action, 2, 1, modifiers, 1, &mut bytes[..expected.len() - 1]),
+                Err(NativeTerminalError::Capacity)
+            );
+            assert_eq!(bytes, [0xa5; 128], "refused phases copy no prefix");
+            for _ in 0..2 {
+                let count = terminal.encode_mouse(action, 2, 1, modifiers, 1, &mut bytes).unwrap();
+                assert_eq!(&bytes[..count], expected);
+            }
+        }
+        assert_eq!(terminal.terminal.current_seqno(), sequence);
+        assert_eq!(terminal.terminal.bounded_output_status().unwrap(), before);
+        let reply = terminal.copy_reply(&mut bytes).unwrap().unwrap();
+        assert_eq!(&bytes[..reply.bytes], b"\x1b[1;1R");
+        terminal.settle_reply(reply.sequence, BoundedReplyDisposition::Accepted).unwrap();
+        // Pure phases never acquire the model's desktop button owner.
+        assert!(terminal.encode_mouse(NativeMouseAction::Click, 2, 1, 0, 1, &mut bytes).unwrap() > 0);
+    }
+
+    #[test]
+    fn owned_mouse_motion_respects_click_only_tracking_and_legacy_release() {
+        let mut terminal = terminal();
+        terminal.feed(b"\x1b[?1000h").unwrap();
+        let mut bytes = [0; 128];
+        let phase = |phase| NativeMouseAction::Button { button: MouseButton::Left, phase };
+        assert_eq!(
+            terminal.encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes).unwrap(),
+            0
+        );
+        let count = terminal.encode_mouse(phase(MouseEventKind::Press), 2, 1, 3, 1, &mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"\x1b[M4#\"");
+        let count = terminal.encode_mouse(phase(MouseEventKind::Release), 2, 1, 3, 1, &mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"\x1b[M##\"");
+        terminal.feed(b"\x1b[?1000l\x1b[?1002h").unwrap();
+        let count = terminal.encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"\x1b[M@#\"");
+        terminal.feed(b"\x1b[?1002l").unwrap();
+        for kind in [MouseEventKind::Press, MouseEventKind::Move, MouseEventKind::Release] {
+            assert_eq!(terminal.encode_mouse(phase(kind), 2, 1, 0, 1, &mut bytes).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn owned_mouse_phases_reject_stale_geometry_and_non_buttons_before_copy() {
+        let mut terminal = terminal();
+        terminal.feed(b"\x1b[?1002h\x1b[?1016h").unwrap();
+        let mut size = terminal.config().size;
+        size.pixel_width = 120;
+        size.pixel_height = 60;
+        terminal.resize(size).unwrap();
+        let mut bytes = [0xa5; 128];
+        let action = NativeMouseAction::Button { button: MouseButton::Right, phase: MouseEventKind::Move };
+        assert_eq!(terminal.encode_mouse(action, 2, 1, 0, 1, &mut bytes), Err(NativeTerminalError::Stale));
+        assert_eq!(bytes, [0xa5; 128]);
+        let count = terminal.encode_mouse(action, 2, 1, 0, 2, &mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"\x1b[<34;26;31M");
+        for button in [MouseButton::None, MouseButton::WheelUp(1)] {
+            bytes.fill(0xa5);
+            assert_eq!(
+                terminal.encode_mouse(
+                    NativeMouseAction::Button { button, phase: MouseEventKind::Press },
+                    2, 1, 0, 2, &mut bytes
+                ),
+                Err(NativeTerminalError::Invalid)
+            );
+            assert_eq!(bytes, [0xa5; 128]);
+        }
     }
 
     #[test]

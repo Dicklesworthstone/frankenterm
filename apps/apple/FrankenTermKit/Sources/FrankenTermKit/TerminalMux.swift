@@ -458,6 +458,10 @@ public protocol TerminalMuxClient: AnyObject, Sendable {
     /// Clicks the left button on the pane's screen cell, for a program that
     /// asked for the mouse.
     func click(pane: Int, column: Int, row: Int) throws
+    /// One captured hardware gesture; implementations must reject unsupported
+    /// conditional ownership instead of accepting a press they cannot release.
+    func pointer(pane: Int, gesture: UInt64, phase: TerminalPointerPhase, button: TerminalPointerButton,
+                 column: Int, row: Int, modifiers: TerminalKeyModifiers) throws
 }
 
 extension TerminalMuxClient {
@@ -468,6 +472,10 @@ extension TerminalMuxClient {
     public func pollInputTimer() throws -> Duration? { nil }
     /// A client without a mouse ignores clicks.
     public func click(pane: Int, column: Int, row: Int) throws {}
+    public func pointer(pane: Int, gesture: UInt64, phase: TerminalPointerPhase, button: TerminalPointerButton,
+                        column: Int, row: Int, modifiers: TerminalKeyModifiers) throws {
+        throw TerminalInputError.unavailable
+    }
     /// A client without a wheel ignores it.
     public func wheel(pane: Int, steps: Int, column: Int, row: Int) throws {}
     /// A client that keeps no sizes takes over none.
@@ -823,7 +831,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
             guard !queriesEnded, state.visible,
                   state.panes.contains(where: { $0.paneId == plan.paneID }) else { throw TerminalInputError.stale }
             try inputRouting.validateNavigation(plan)
-            inputRouting.discardPointers()
+            _ = inputRouting.discardPointersWithoutWaking()
             requested = plan; state.rejectedNavigation = nil; state.revision = UUID()
             return (waker, observer, state)
         }
@@ -852,14 +860,35 @@ public final class TerminalMuxControl: @unchecked Sendable {
         admission.wake?()
     }
 
+    public func pointer(phase: TerminalPointerPhase, button: TerminalPointerButton, gesture: UUID,
+                        column: Int, row: Int, modifiers: TerminalKeyModifiers,
+                        destination: TerminalMuxInputRouting.Destination) throws {
+        let admission = try lock.withLock {
+            guard !queriesEnded else { throw TerminalInputError.stale }
+            if phase != .up {
+                guard state.visible, state.mouseGrabbed, requested == nil,
+                      state.shown == destination.paneID else { throw TerminalInputError.stale }
+            }
+            return try inputRouting.admitPointer(.button(phase, button, gesture: gesture,
+                column: column, row: row, modifiers: modifiers), destination: destination)
+        }
+        admission.wake?()
+    }
+
+    public func cancelPointer(gesture: UUID, destination: TerminalMuxInputRouting.Destination) {
+        let wake = inputRouting.cancelPointer(gesture: gesture, destination: destination)
+        wake?()
+    }
+
     /// Whether the shown pane's program has the mouse (transport side).
     public func setMouseGrabbed(_ grabbed: Bool) {
-        update { state in
-            guard state.mouseGrabbed != grabbed else { return false }
-            inputRouting.discardPointers()
-            state.mouseGrabbed = grabbed
-            return true
+        let (wake, notify, snapshot) = lock.withLock { () -> ((@Sendable () -> Void)?, (@Sendable (State) -> Void)?, State) in
+            guard state.mouseGrabbed != grabbed else { return (nil, nil, state) }
+            let wake = inputRouting.discardPointersWithoutWaking()
+            state.mouseGrabbed = grabbed; state.revision = UUID()
+            return (wake, observer, state)
         }
+        notify?(snapshot); wake?()
     }
 
     /// Whether the pane's server keeps refusing, as busy, to send its screen
@@ -879,7 +908,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
             guard state.visible != visible else { return (nil, nil, state, nil) }
             if !visible {
                 cancelUnsentShellCreation()
-                inputRouting.discardPointers()
+                _ = inputRouting.discardPointersWithoutWaking()
                 if let requested { state.rejectedNavigation = requested; self.requested = nil }
             }
             let read = moveScreen(shown: state.shown, visible: visible)
@@ -1219,7 +1248,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
     }
 
     public func endQueries() {
-        let (notify, snapshot) = lock.withLock {
+        let (notify, snapshot, wake) = lock.withLock {
             queriesEnded = true
             shellCreationReview = nil; pendingShellCreation = nil; state.shellCreationIncarnation = nil
             if let creation = state.shellCreation, creation.pending {
@@ -1227,7 +1256,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 state.shellCreation?.outcome = .failed(reason: "The connection closed before confirmation.", uncertain: uncertain)
             }
             if let requested { state.rejectedNavigation = requested; self.requested = nil }
-            inputRouting.discardPointers()
+            let wake = inputRouting.discardPointersWithoutWaking()
             pendingSearch = nil; pendingContext = nil
             if state.search?.pending.isEmpty == false {
                 state.search?.pending.removeAll(); state.search?.issue = "The connection closed before this search finished."
@@ -1236,9 +1265,9 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 state.context?.lines = []; state.context?.error = "The connection closed before these rows arrived."
             }
             state.revision = UUID()
-            return (observer, state)
+            return (observer, state, wake)
         }
-        notify?(snapshot)
+        notify?(snapshot); wake?()
     }
 
     public func setWaker(_ waker: (@Sendable () -> Void)?) {

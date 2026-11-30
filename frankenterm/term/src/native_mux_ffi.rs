@@ -15,7 +15,9 @@
 
 use crate::native::NativeTerminalError as Error;
 use crate::native_ffi::{input_bytes, output_bytes, output_scalar, utf8};
-use frankenterm_mobile_mux::session::ShellCreationError;
+use frankenterm_mobile_mux::session::{
+    PointerButton, PointerInputError, PointerPhase, ShellCreationError,
+};
 use frankenterm_mobile_mux::{Event, SearchQuery, Session};
 use frankenterm_sigpipe::{catch_recoverable, RecoverablePanicSite};
 use std::convert::{TryFrom, TryInto};
@@ -769,6 +771,58 @@ pub extern "C" fn ft_mux_v1_click(session: u64, pane_id: u64, column: u32, row: 
 
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
+pub extern "C" fn ft_mux_v1_pointer(
+    session: u64,
+    pane_id: u64,
+    gesture: u64,
+    phase: u32,
+    button: u32,
+    column: u32,
+    row: u32,
+    modifiers: u32,
+) -> u32 {
+    boundary(Some(session), |registry| {
+        let pane_id = pane(pane_id)?;
+        if gesture == 0 || column > 4096 || row > 4096 || modifiers & !31 != 0 {
+            return Err(Error::Invalid);
+        }
+        let phase = match phase {
+            2 => PointerPhase::Down,
+            3 => PointerPhase::Move,
+            4 => PointerPhase::Up,
+            _ => return Err(Error::Invalid),
+        };
+        let button = match button {
+            0 => PointerButton::Left,
+            1 => PointerButton::Middle,
+            2 => PointerButton::Right,
+            _ => return Err(Error::Invalid),
+        };
+        registry
+            .session(session)?
+            .pointer(
+                pane_id,
+                gesture,
+                phase,
+                button,
+                column as usize,
+                row as usize,
+                modifiers,
+            )
+            .map_err(|error| match error {
+                PointerInputError::NotReady => Error::Closed,
+                PointerInputError::Unsupported => Error::Unsupported,
+                PointerInputError::Invalid => Error::Invalid,
+                PointerInputError::Busy => Error::Busy,
+                PointerInputError::Stale => Error::Stale,
+                PointerInputError::Capacity => Error::Capacity,
+                PointerInputError::SequenceExhausted => Error::SequenceExhausted,
+            })
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ft_mux_v1_adopt_phone_size(
     session: u64,
     pane_id: u64,
@@ -1226,6 +1280,32 @@ mod tests {
             unsafe { ft_mux_v1_receive(session, std::ptr::null(), 0) },
             Error::Stale as u32
         );
+    }
+
+    #[test]
+    fn pointer_c_boundary_rejects_invalid_tokens_phases_and_closed_handles() {
+        let mut session = 0u64;
+        // SAFETY: a live disjoint initialized scalar.
+        assert_eq!(unsafe { ft_mux_v1_create(&mut session) }, 0);
+        take_outgoing(session);
+        for (gesture, phase, button, column, row, modifiers) in [
+            (0, 2, 0, 0, 0, 0),
+            (1, 1, 0, 0, 0, 0),
+            (1, 5, 0, 0, 0, 0),
+            (1, 2, 3, 0, 0, 0),
+            (1, 2, 0, 4097, 0, 0),
+            (1, 2, 0, 0, 4097, 0),
+            (1, 2, 0, 0, 0, 32),
+        ] {
+            assert_eq!(
+                ft_mux_v1_pointer(session, 1, gesture, phase, button, column, row, modifiers),
+                Error::Invalid as u32
+            );
+        }
+        assert_eq!(ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0), Error::Closed as u32);
+        assert!(take_outgoing(session).is_empty(), "invalid calls emitted no input");
+        assert_eq!(ft_mux_v1_release(session), 0);
+        assert_eq!(ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0), Error::Stale as u32);
     }
 
     #[test]

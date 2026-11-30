@@ -143,6 +143,11 @@ public struct TerminalInputReceipt: Hashable, Sendable {
     fileprivate let owner: UUID, serial: UInt64
     public let source: TerminalSource
 }
+/// A prepaid release belongs to the exact writer captured before button-down.
+/// It cannot be redirected by a later focus or reconstructed after reconnect.
+public struct TerminalPointerReservation: Equatable, Sendable {
+    fileprivate let receipt: TerminalInputReceipt
+}
 public enum TerminalInputKind: Sendable { case encodedInput, paste, reply, cleanup }
 public enum TerminalInputDisposition: Equatable, Sendable {
     /// All original bytes crossed the adapter's bounded acceptance boundary.
@@ -208,6 +213,7 @@ public actor TerminalInputCoordinator {
         var closeTask: Task<Void, Never>?
         var queue: [Operation] = []
         var outcomes: [TerminalInputOutcome] = []
+        var pointerReleases: [UInt64: PointerRelease] = [:]
         var inFlight: UInt64?
         var inFlightBytes = 0
         var hasAcceptedBytes = false, hasUnknownTransportOutcome = false
@@ -215,9 +221,16 @@ public actor TerminalInputCoordinator {
             self.source = source; self.transport = transport
         }
         var inputBytes: Int { queue.reduce(0) { $0 + $1.inputCharge } }
-        var cleanupBytes: Int { queue.reduce(0) { $0 + $1.cleanupCharge } }
+        var cleanupBytes: Int { queue.reduce(0) { $0 + $1.cleanupCharge } + pointerReleases.count * 128 }
         var records: Int { queue.filter { $0.kind != .cleanup }.count + outcomes.filter { $0.kind != .cleanup }.count }
-        var cleanupRecords: Int { queue.filter { $0.kind == .cleanup }.count + outcomes.filter { $0.kind == .cleanup }.count }
+        var cleanupRecords: Int {
+            queue.filter { $0.kind == .cleanup }.count + outcomes.filter { $0.kind == .cleanup }.count + pointerReleases.count
+        }
+    }
+    private struct PointerRelease {
+        let receipt: TerminalInputReceipt, focus: TerminalFocus
+        let writer: any TerminalInputWriter
+        var bytes: Data
     }
     private final class Operation {
         let receipt: TerminalInputReceipt, kind: TerminalInputKind, originalBytes: Int
@@ -347,6 +360,58 @@ public actor TerminalInputCoordinator {
         guard try stream(focus).composition == nil else { throw TerminalInputError.compositionPending }
         return try enqueue(focusedConnection(focus), kind: .encodedInput, bytes: encodedBytes, writer: writer(focus))
     }
+    /// Reserve the complete release before admitting a held button. The fixed
+    /// charge includes a record and its serial, so a full input queue or serial
+    /// exhaustion after button-down cannot prevent cleanup.
+    public func beginPointer(_ focus: TerminalFocus, encodedBytes: Data, releaseBytes: Data)
+        throws -> (TerminalInputReceipt, TerminalPointerReservation) {
+        guard try stream(focus).composition == nil else { throw TerminalInputError.compositionPending }
+        guard !releaseBytes.isEmpty, releaseBytes.count <= 128,
+              limits.maximumCleanupBytes >= 128 else { throw TerminalInputError.capacity }
+        let connection = try focusedConnection(focus), writer = try writer(focus)
+        try writer.validateCleanupAdmission()
+        try checkCapacity(connection, kind: .cleanup, byteCount: 128)
+        try checkCapacity(connection, kind: .encodedInput, byteCount: encodedBytes.count)
+        guard serial <= UInt64.max - 2 else { throw TerminalInputError.sequenceExhausted }
+        let release = TerminalInputReceipt(owner: owner, serial: try nextSerial(), source: connection.source)
+        let receipt = try enqueue(connection, kind: .encodedInput, bytes: encodedBytes, writer: writer)
+        connection.pointerReleases[release.serial] = PointerRelease(receipt: release, focus: focus,
+                                                                    writer: writer, bytes: releaseBytes)
+        return (receipt, TerminalPointerReservation(receipt: release))
+    }
+
+    /// Motion shares the ordinary FIFO. Its new canonical release replaces the
+    /// frozen one only after local admission succeeds; zero-byte motion is valid
+    /// for click-only reporting modes.
+    public func movePointer(_ reservation: TerminalPointerReservation, focus: TerminalFocus,
+                            encodedBytes: Data, releaseBytes: Data) throws -> TerminalInputReceipt? {
+        let connection = try focusedConnection(focus)
+        guard reservation.receipt.owner == owner,
+              var release = connection.pointerReleases[reservation.receipt.serial],
+              release.receipt == reservation.receipt, release.focus == focus else { throw TerminalInputError.stale }
+        guard !releaseBytes.isEmpty, releaseBytes.count <= 128 else { throw TerminalInputError.capacity }
+        let receipt = encodedBytes.isEmpty ? nil
+            : try enqueue(connection, kind: .encodedInput, bytes: encodedBytes, writer: release.writer)
+        release.bytes = releaseBytes
+        connection.pointerReleases[reservation.receipt.serial] = release
+        return receipt
+    }
+
+    /// Consume the prepaid record without model access or current-focus lookup.
+    /// Source-wide revocation still applies through the captured writer.
+    public func finishPointer(_ reservation: TerminalPointerReservation) throws -> TerminalInputReceipt {
+        let connection = try connection(reservation.receipt.source)
+        guard reservation.receipt.owner == owner,
+              let release = connection.pointerReleases[reservation.receipt.serial],
+              release.receipt == reservation.receipt else { throw TerminalInputError.stale }
+        try release.writer.validateCleanupAdmission()
+        connection.pointerReleases[reservation.receipt.serial] = nil
+        connection.queue.append(Operation(release.receipt, .cleanup, release.bytes, writer: release.writer,
+            pastePayload: nil, bracketed: false, inputCharge: 0, cleanupCharge: release.bytes.count))
+        connection.transport.inputAvailable()
+        return release.receipt
+    }
+
     /// Source-owned key/button release uses the reserved cleanup lane. It does
     /// not finish/cancel a composition or advance focus, and never targets a new
     /// responder merely because the original source is still connected.
@@ -528,6 +593,13 @@ public actor TerminalInputCoordinator {
     }
     private func invalidate(_ connection: Connection) {
         connection.active = false
+        // Preserve evidence for every prepaid release on disconnect; never
+        // carry its bytes or ownership onto a replacement connection.
+        for release in connection.pointerReleases.values {
+            connection.queue.append(Operation(release.receipt, .cleanup, release.bytes, writer: release.writer,
+                pastePayload: nil, bracketed: false, inputCharge: 0, cleanupCharge: release.bytes.count))
+        }
+        connection.pointerReleases.removeAll()
         for operation in connection.queue where operation.receipt.serial != connection.inFlight {
             let disposition: TerminalInputDisposition = operation.acceptedOriginal == 0 && operation.acceptedCleanup == 0
                 ? .definitelyNotWritten : .connectionLost(leasedTailUnknown: false)

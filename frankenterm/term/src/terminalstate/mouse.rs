@@ -145,6 +145,29 @@ impl TerminalState {
         Ok(bytes)
     }
 
+    /// One transition for a native owner that has prepaid its cleanup release.
+    /// The owner supplies the held button explicitly; this pure encoder never
+    /// borrows the desktop's button state or mutates it on a refused admission.
+    #[cfg(feature = "native")]
+    pub(crate) fn encode_mouse_button_phase(&self, event: MouseEvent) -> anyhow::Result<Vec<u8>> {
+        if !matches!(
+            event.button,
+            MouseButton::Left | MouseButton::Middle | MouseButton::Right
+        ) || !self.current_mouse_buttons.is_empty()
+        {
+            bail!("native mouse phases require an independently owned button");
+        }
+        if !self.is_mouse_grabbed()
+            || (event.kind == MouseEventKind::Move
+                && !(self.button_event_mouse || self.any_event_mouse))
+        {
+            return Ok(Vec::new());
+        }
+        let (button, _) = self.mouse_report_button_number(&event);
+        let code = button + if event.kind == MouseEventKind::Move { 32 } else { 0 };
+        Ok(self.encode_mouse_report(event, code, event.kind == MouseEventKind::Release))
+    }
+
     fn mouse_report_button_number(&self, event: &MouseEvent) -> (i8, MouseButton) {
         let button = match event.button {
             MouseButton::None => self

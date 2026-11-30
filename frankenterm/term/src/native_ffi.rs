@@ -531,6 +531,18 @@ pub unsafe extern "C" fn ft_terminal_v1_encode_mouse(
         let action = match (action, steps) {
             (0, 0) => NativeMouseAction::Click,
             (1, steps) => NativeMouseAction::Wheel(steps),
+            (phase @ 2..=4, button @ 0..=2) => NativeMouseAction::Button {
+                button: match button {
+                    0 => crate::input::MouseButton::Left,
+                    1 => crate::input::MouseButton::Middle,
+                    _ => crate::input::MouseButton::Right,
+                },
+                phase: match phase {
+                    2 => crate::input::MouseEventKind::Press,
+                    3 => crate::input::MouseEventKind::Move,
+                    _ => crate::input::MouseEventKind::Release,
+                },
+            },
             _ => return Err(Error::Invalid),
         };
         let output = unsafe { output_bytes(output, capacity, MAX_INPUT_BYTES)? };
@@ -930,6 +942,42 @@ mod tests {
     }
 
     #[test]
+    fn c_owned_mouse_phases_keep_button_mapping_and_refuse_invalid_actions_atomically() {
+        let mut session = 0;
+        let mut bytes = [0xa5; 64];
+        let mut written = 9;
+        // SAFETY: all buffers/scalars are live, initialized and disjoint.
+        unsafe {
+            assert_eq!(ft_terminal_v1_create(&config(), &mut session), 0);
+            let modes = b"\x1b[?1002h\x1b[?1006h";
+            assert_eq!(ft_terminal_v1_feed(session, modes.as_ptr(), modes.len() as u32), 0);
+            for (phase, expected) in [
+                (2, &b"\x1b[<2;2;2M"[..]),
+                (3, &b"\x1b[<34;2;2M"[..]),
+                (4, &b"\x1b[<2;2;2m"[..]),
+            ] {
+                assert_eq!(
+                    ft_terminal_v1_encode_mouse(session, phase, 2, 1, 1, 0, 1,
+                        bytes.as_mut_ptr(), 64, &mut written),
+                    0
+                );
+                assert_eq!(&bytes[..written as usize], expected);
+            }
+            for (phase, button) in [(2, -1), (3, 3), (4, 64), (5, 0)] {
+                bytes.fill(0xa5);
+                assert_eq!(
+                    ft_terminal_v1_encode_mouse(session, phase, button, 1, 1, 0, 1,
+                        bytes.as_mut_ptr(), 64, &mut written),
+                    Error::Invalid as u32
+                );
+                assert_eq!(written, 0);
+                assert_eq!(bytes, [0xa5; 64]);
+            }
+            assert_eq!(ft_terminal_v1_release(session), 0);
+        }
+    }
+
+    #[test]
     fn c_mouse_encoding_rejects_invalid_handles_geometry_and_partial_click_capacity() {
         let mut session = 0;
         let mut bytes = [0xa5; 64];
@@ -963,7 +1011,7 @@ mod tests {
             assert_eq!(
                 ft_terminal_v1_encode_mouse(
                     session,
-                    2,
+                    5,
                     0,
                     1,
                     1,
