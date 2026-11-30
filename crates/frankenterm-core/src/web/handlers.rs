@@ -403,6 +403,7 @@ fn search_cursor_mac(
         "newest",
         &request.query,
         request.pane_id,
+        &request.pane_uuid,
         request.since,
         request.until,
         request.limit,
@@ -503,6 +504,9 @@ fn search_failure(error: crate::error::Error) -> Response {
 pub(super) struct SearchHit {
     pub(super) segment_id: i64,
     pub(super) pane_id: u64,
+    /// Immutable capture provenance; absent for legacy unbound segments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pane_uuid: Option<String>,
     pub(super) score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) snippet: Option<String>,
@@ -519,12 +523,19 @@ impl SearchHit {
         let CaptureSearchResult {
             result: r,
             cursor_epoch,
+            pane_uuid,
         } = hit;
         if r.segment.id <= 0
             || cursor_epoch.len() != 32
             || !cursor_epoch
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || pane_uuid.as_deref().is_some_and(|uuid| {
+                uuid.len() != 32
+                    || !uuid
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
         {
             return Err(crate::error::StorageError::Database(
                 "invalid capture search identity".to_string(),
@@ -539,6 +550,7 @@ impl SearchHit {
         Ok(Self {
             segment_id: r.segment.id,
             pane_id: r.segment.pane_id,
+            pane_uuid,
             score: r.score,
             snippet: r.snippet.map(|s| redactor.redact(&s)),
             captured_at: r.segment.captured_at,
@@ -597,7 +609,13 @@ pub(super) fn handle_search(
                 None => None,
             };
             let page = match storage
-                .search_captures_page_with_cx(&search_cx, &request.query, options, cursor)
+                .search_captures_page_with_cx(
+                    &search_cx,
+                    &request.query,
+                    options,
+                    request.pane_uuid.as_deref(),
+                    cursor,
+                )
                 .await
             {
                 Ok(page) => page,
@@ -640,7 +658,12 @@ pub(super) fn handle_search(
             });
         }
         let hits = storage
-            .search_captures_with_cx(&search_cx, &request.query, options)
+            .search_captures_with_cx(
+                &search_cx,
+                &request.query,
+                options,
+                request.pane_uuid.as_deref(),
+            )
             .await
             .and_then(|results| {
                 results
@@ -1066,6 +1089,7 @@ mod tests {
         let hit = SearchHit::from_result(
             CaptureSearchResult {
                 cursor_epoch: "0123456789abcdef0123456789abcdef".to_string(),
+                pane_uuid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 result: SearchResult {
                     segment: Segment {
                         id: 9,
@@ -1086,6 +1110,10 @@ mod tests {
         .unwrap();
         assert_eq!(hit.segment_id, 9);
         assert_eq!(hit.pane_id, 4);
+        assert_eq!(
+            hit.pane_uuid.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
         assert_eq!(hit.snippet.as_deref(), Some("needle"));
         assert_eq!(hit.content_len, 18);
         assert_eq!(
@@ -1097,15 +1125,22 @@ mod tests {
 
     #[test]
     fn search_hit_refuses_unbound_or_nonpositive_capture_identity() {
-        for (id, epoch) in [
-            (i64::MIN, "0123456789abcdef0123456789abcdef"),
-            (0, "0123456789abcdef0123456789abcdef"),
-            (1, ""),
-            (1, "0123456789ABCDEF0123456789ABCDEF"),
-            (1, "0123456789abcdef0123456789abcdef\0"),
+        for (id, epoch, pane_uuid) in [
+            (i64::MIN, "0123456789abcdef0123456789abcdef", None),
+            (0, "0123456789abcdef0123456789abcdef", None),
+            (1, "", None),
+            (1, "0123456789ABCDEF0123456789ABCDEF", None),
+            (1, "0123456789abcdef0123456789abcdef\0", None),
+            (1, "0123456789abcdef0123456789abcdef", Some("")),
+            (
+                1,
+                "0123456789abcdef0123456789abcdef",
+                Some("0123456789ABCDEF0123456789ABCDEF"),
+            ),
         ] {
             let hit = CaptureSearchResult {
                 cursor_epoch: epoch.to_string(),
+                pane_uuid: pane_uuid.map(str::to_string),
                 result: SearchResult {
                     segment: Segment {
                         id,
@@ -1475,8 +1510,169 @@ mod tests {
             assert_eq!(json["data"]["total"], 1);
             assert_eq!(json["data"]["results"][0]["pane_id"], 5);
             assert_eq!(json["data"]["results"][0]["content_len"], 18);
+            assert!(json["data"]["results"][0].get("pane_uuid").is_none());
 
             storage.shutdown().await.expect("shutdown storage");
+        });
+    }
+
+    #[test]
+    fn handle_search_rejects_invalid_capture_scope_before_accessing_storage() {
+        run_async_test(async {
+            for query in [
+                "q=needle&pane_uuid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "q=needle&pane_id=5&pane_uuid=",
+                "q=needle&pane_id=5&pane_uuid=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "q=needle&pane_id=5&pane_uuid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&%70%61%6e%65%5f%75%75%69%64=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ] {
+                let response = handle_search(&make_request("/search", Some(query), None)).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(response_json(response)["ok"], false);
+            }
+        });
+    }
+
+    #[test]
+    fn handle_search_preserves_capture_lifetimes_when_pane_numbers_are_recycled() {
+        run_async_test(async {
+            let (_dir, storage) = temp_storage().await;
+            let old_uuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let new_uuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let unknown_uuid = "cccccccccccccccccccccccccccccccc";
+            let mut pane = sample_pane(5);
+            pane.pane_uuid = Some(old_uuid.to_string());
+            storage.upsert_pane(pane.clone()).await.unwrap();
+            let mut old_segments = Vec::new();
+            for index in 0..3 {
+                old_segments.push(
+                    storage
+                        .append_segment(5, &format!("needle original lifetime {index}"), None)
+                        .await
+                        .unwrap(),
+                );
+            }
+            pane.pane_uuid = Some(new_uuid.to_string());
+            storage.upsert_pane(pane).await.unwrap();
+            let replacement = storage
+                .append_segment(5, "needle replacement lifetime", None)
+                .await
+                .unwrap();
+            let legacy = storage
+                .append_segment(5, "needle legacy without capture provenance", None)
+                .await
+                .unwrap();
+
+            // Retained provenance is immutable and independent of the live
+            // pane row, which now describes only the replacement producer.
+            let db = rusqlite::Connection::open(storage.db_path()).unwrap();
+            for uuid in [old_uuid, new_uuid] {
+                db.execute(
+                    "INSERT INTO pane_capture_bindings (capture_uuid, pane_id, created_at)
+                     VALUES (?1, 5, 1000)",
+                    rusqlite::params![uuid],
+                )
+                .unwrap();
+            }
+            for (id, uuid) in old_segments
+                .iter()
+                .map(|segment| (segment.id, old_uuid))
+                .chain(std::iter::once((replacement.id, new_uuid)))
+            {
+                db.execute(
+                    "INSERT INTO output_segment_captures (segment_id, capture_uuid)
+                     VALUES (?1, ?2)",
+                    rusqlite::params![id, uuid],
+                )
+                .unwrap();
+            }
+            drop(db);
+
+            for order in ["relevance", "newest"] {
+                for (uuid, mut expected) in [
+                    (
+                        old_uuid,
+                        old_segments.iter().map(|segment| segment.id).collect::<Vec<_>>(),
+                    ),
+                    (new_uuid, vec![replacement.id]),
+                    (unknown_uuid, Vec::new()),
+                ] {
+                    let query = format!("q=needle&pane_id=5&pane_uuid={uuid}&order={order}");
+                    let response = handle_search(&make_request(
+                        "/search",
+                        Some(&query),
+                        Some(storage.clone()),
+                    ))
+                    .await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = response_json(response);
+                    let hits = body["data"]["results"].as_array().unwrap();
+                    let mut actual = Vec::new();
+                    for hit in hits {
+                        assert_eq!(hit["pane_id"], 5);
+                        assert_eq!(hit["pane_uuid"], uuid);
+                        actual.push(hit["segment_id"].as_i64().unwrap());
+                    }
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected);
+                }
+
+                let query = format!("q=needle&pane_id=5&order={order}");
+                let unscoped = response_json(
+                    handle_search(&make_request(
+                        "/search",
+                        Some(&query),
+                        Some(storage.clone()),
+                    ))
+                    .await,
+                );
+                let hits = unscoped["data"]["results"].as_array().unwrap();
+                assert_eq!(hits.len(), 5);
+                for hit in hits {
+                    let id = hit["segment_id"].as_i64().unwrap();
+                    if id == legacy.id {
+                        assert!(hit.get("pane_uuid").is_none());
+                    } else if id == replacement.id {
+                        assert_eq!(hit["pane_uuid"], new_uuid);
+                    } else {
+                        assert!(old_segments.iter().any(|segment| segment.id == id));
+                        assert_eq!(hit["pane_uuid"], old_uuid);
+                    }
+                }
+            }
+
+            let base = format!("q=needle&pane_id=5&pane_uuid={old_uuid}&order=newest&limit=1");
+            let first = response_json(
+                handle_search(&make_request("/search", Some(&base), Some(storage.clone())))
+                    .await,
+            );
+            assert_eq!(first["ok"], true);
+            let cursor = first["data"]["next_cursor"].as_str().unwrap();
+            for switched in [
+                format!("q=needle&pane_id=5&pane_uuid={new_uuid}&order=newest&limit=1&cursor={cursor}"),
+                format!("q=needle&pane_id=5&order=newest&limit=1&cursor={cursor}"),
+            ] {
+                let response = handle_search(&make_request(
+                    "/search",
+                    Some(&switched),
+                    Some(storage.clone()),
+                ))
+                .await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(response_json(response)["error_code"], "invalid_search_cursor");
+            }
+            let query = format!("{base}&cursor={cursor}");
+            let continued = response_json(
+                handle_search(&make_request("/search", Some(&query), Some(storage.clone())))
+                    .await,
+            );
+            assert_eq!(continued["ok"], true);
+            assert_eq!(continued["data"]["results"][0]["pane_uuid"], old_uuid);
+            assert_ne!(
+                continued["data"]["results"][0]["segment_id"],
+                first["data"]["results"][0]["segment_id"]
+            );
+            storage.shutdown().await.unwrap();
         });
     }
 
@@ -1514,6 +1710,7 @@ mod tests {
             "q=private-needle&order=newest&pane_id=5&since=11&until=99&limit=2",
             "q=private-needle&order=newest&pane_id=5&since=10&until=98&limit=2",
             "q=private-needle&order=newest&pane_id=5&since=10&until=99&limit=3",
+            "q=private-needle&order=newest&pane_id=5&pane_uuid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&since=10&until=99&limit=2",
         ] {
             assert!(
                 decode_search_cursor(&key, &paging_request_for_test(changed), &token).is_err(),

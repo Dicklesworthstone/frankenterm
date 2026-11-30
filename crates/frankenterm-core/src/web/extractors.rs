@@ -171,6 +171,7 @@ pub(super) enum SearchOrder {
 pub(super) struct SearchRequestQuery {
     pub(super) query: String,
     pub(super) pane_id: Option<u64>,
+    pub(super) pane_uuid: Option<String>,
     pub(super) since: Option<i64>,
     pub(super) until: Option<i64>,
     pub(super) limit: usize,
@@ -258,14 +259,14 @@ pub(super) fn parse_search_request(
         ));
     }
 
-    let mut values: [Option<String>; 7] = std::array::from_fn(|_| None);
+    let mut values: [Option<String>; 8] = std::array::from_fn(|_| None);
     for (raw_key, raw_value) in qs.pairs() {
-        // The longest recognized key has seven ASCII bytes. Unknown keys do
+        // The longest recognized key has nine ASCII bytes. Unknown keys do
         // not affect this contract, but cannot conceal a recognized alias.
-        if raw_key.len() > 21 {
+        if raw_key.len() > 27 {
             continue;
         }
-        let key = decode_search_parameter(raw_key, 21)?;
+        let key = decode_search_parameter(raw_key, 27)?;
         let (index, max_bytes) = match key.as_str() {
             "q" => (0, 8192),
             "pane_id" => (1, 19),
@@ -274,6 +275,7 @@ pub(super) fn parse_search_request(
             "limit" => (4, 20),
             "order" => (5, 9),
             "cursor" => (6, 1024),
+            "pane_uuid" => (7, 32),
             _ => continue,
         };
         if values[index].is_some() {
@@ -284,7 +286,7 @@ pub(super) fn parse_search_request(
         }
         values[index] = Some(decode_search_parameter(raw_value, max_bytes)?);
     }
-    let [query, pane_id, since, until, limit, order, cursor] = values;
+    let [query, pane_id, since, until, limit, order, cursor, pane_uuid] = values;
     let query = query.ok_or_else(|| {
         invalid_search_parameter("missing_query", "Query parameter 'q' is required")
     })?;
@@ -310,6 +312,18 @@ pub(super) fn parse_search_request(
         .map_err(|_| {
             invalid_search_parameter("invalid_pane_id", "The pane ID is outside the storage range")
         })?;
+    if pane_uuid.as_deref().is_some_and(|uuid| {
+        pane_id.is_none()
+            || uuid.len() != 32
+            || !uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) {
+        return Err(invalid_search_parameter(
+            "invalid_pane_uuid",
+            "A capture UUID must contain 32 lowercase hexadecimal characters and accompany pane_id",
+        ));
+    }
     let since = since
         .as_deref()
         .map(|value| search_decimal(value, "invalid_search_time"))
@@ -368,6 +382,7 @@ pub(super) fn parse_search_request(
     Ok(SearchRequestQuery {
         query,
         pane_id,
+        pane_uuid,
         since,
         until,
         limit,
@@ -718,6 +733,7 @@ mod tests {
         assert_eq!(defaults.order, SearchOrder::Relevance);
         assert_eq!(defaults.limit, default_limits().default_list_limit);
         assert!(defaults.pane_id.is_none());
+        assert!(defaults.pane_uuid.is_none());
         assert!(defaults.since.is_none());
         assert!(defaults.until.is_none());
         assert!(defaults.cursor.is_none());
@@ -793,6 +809,39 @@ mod tests {
         .unwrap_or_else(|_| panic!("zero pane and inclusive equal time bounds"));
         assert_eq!(equal.pane_id, Some(0));
         assert_eq!(equal.since, equal.until);
+    }
+
+    #[test]
+    fn search_request_requires_an_exact_capture_uuid_paired_with_its_pane() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        // A fully escaped nine-byte name must be recognized just like its
+        // literal spelling, including when checking for duplicate scopes.
+        let encoded_name = "%70%61%6e%65%5f%75%75%69%64";
+        let query = format!(
+            "q=needle&pane_id=7&{encoded_name}=%30%31%32%33%34%35%36%37%38%39abcdef0123456789abcdef&unrelated_long_key=ignored"
+        );
+        let parsed = parse_search_request(&QueryString::parse(&query), default_limits())
+            .unwrap_or_else(|_| panic!("encoded canonical capture scope"));
+        assert_eq!(parsed.pane_id, Some(7));
+        assert_eq!(parsed.pane_uuid.as_deref(), Some(uuid));
+        for query in [
+            format!("q=needle&pane_uuid={uuid}"),
+            "q=needle&pane_id=7&pane_uuid".to_string(),
+            "q=needle&pane_id=7&pane_uuid=".to_string(),
+            "q=needle&pane_id=7&pane_uuid=0123456789ABCDEF0123456789ABCDEF".to_string(),
+            "q=needle&pane_id=7&pane_uuid=01234567-89ab-cdef-0123-456789abcdef".to_string(),
+            "q=needle&pane_id=7&pane_uuid=0123456789abcdef0123456789abcdeg".to_string(),
+            "q=needle&pane_id=7&pane_uuid=0123456789abcdef0123456789abcde".to_string(),
+            format!("q=needle&pane_id=7&pane_uuid=+{uuid}"),
+            format!("q=needle&pane_id=7&pane_uuid={uuid}%00"),
+            format!("q=needle&pane_id=7&{encoded_name}=%FF"),
+        ] {
+            assert_eq!(search_error(&query)["ok"], false);
+        }
+        for alias in ["pane_uuid", "pane%5Fuuid", encoded_name] {
+            let query = format!("q=needle&pane_id=7&pane_uuid={uuid}&{alias}={uuid}");
+            assert_eq!(search_error(&query)["error_code"], "duplicate_search_parameter");
+        }
     }
 
     #[test]

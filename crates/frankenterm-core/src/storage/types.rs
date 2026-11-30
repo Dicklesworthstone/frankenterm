@@ -138,6 +138,9 @@ pub struct CaptureSearchResult {
     pub result: SearchResult,
     /// Canonical database epoch selected in the same SQL statement.
     pub cursor_epoch: String,
+    /// Immutable capture lifetime recorded alongside this segment.
+    /// Absent for legacy segments without capture provenance.
+    pub pane_uuid: Option<String>,
 }
 
 /// Semantic retrieval hit keyed by segment id.

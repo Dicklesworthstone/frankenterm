@@ -1442,6 +1442,7 @@ mod tests {
             CaptureSearchResult {
                 result,
                 cursor_epoch: "0123456789abcdef0123456789abcdef".to_string(),
+                pane_uuid: None,
             },
             &redactor,
         )
@@ -1479,6 +1480,7 @@ mod tests {
             CaptureSearchResult {
                 result,
                 cursor_epoch: "0123456789abcdef0123456789abcdef".to_string(),
+                pane_uuid: None,
             },
             &redactor,
         )
@@ -1507,6 +1509,7 @@ mod tests {
             CaptureSearchResult {
                 result,
                 cursor_epoch: "0123456789abcdef0123456789abcdef".to_string(),
+                pane_uuid: None,
             },
             &redactor,
         )
