@@ -155,7 +155,8 @@ function fixture(t, options = {}) {
     if (request.url.pathname.endsWith("/events/capture") && options.captureReply) return options.captureReply();
     if (request.url.pathname.endsWith("/search") && options.pendingSearch) return searchGate.promise;
     if (request.url.pathname.endsWith("/search")) return new Response(JSON.stringify({ ok: true, data: {
-      results: [{ segment_id: 3, pane_id: 7, score: -0.5, captured_at: 1000, content_len: 6, snippet: "needle", capture_cursor: deltaCursor("2") }], total: 1,
+      results: [{ segment_id: 3, pane_id: 7, pane_uuid: options.searchPaneUuid ?? null, score: -0.5,
+        captured_at: 1000, content_len: 6, snippet: "needle", capture_cursor: deltaCursor("2") }], total: 1,
     } }));
     if (options.pendingSnapshots) return new Promise(() => {});
     if (request.url.pathname.endsWith("/panes") && options.paneSnapshot) return new Response(options.paneSnapshot);
@@ -233,6 +234,83 @@ test("manual output and real history search work before either WASM import settl
   assert.doesNotMatch(f.get("fleet-mode").textContent, /private|missing model/);
   f.get("pane-output-close").emit("click");
   assert.equal(f.doc.activeElement, f.get("pane-output-id"));
+});
+
+test("selected capture search stays bound across later fleet selection and lifetime changes", async (t) => {
+  const uuid = "a".repeat(32);
+  const f = fixture(t, { searchPaneUuid: uuid }); await f.app.ready; await flush();
+  const sourceCount = f.sources.length;
+  assert.equal(f.get("history-search-selected").disabled, false);
+  f.get("history-search-selected").emit("click");
+  assert.equal(f.get("history-search").open, true);
+  assert.equal(f.get("history-pane").value, "7");
+  assert.equal(f.get("history-pane").readOnly, true);
+  f.viewers[0].selected = "42";
+  f.viewers[0].selectedUuid = "b".repeat(32);
+  f.get("history-query").value = "needle";
+  f.get("history-search-form").requestSubmit(); await flush();
+  const search = f.requests.find((request) => request.url.pathname.endsWith("/search"));
+  assert.equal(search.url.searchParams.get("pane_id"), "7");
+  assert.equal(search.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(f.get("history-results").children.length, 1);
+  assert.equal(f.sources.length, sourceCount, "search does not attach or mutate a terminal");
+  f.get("history-scope-clear").emit("click");
+  f.get("history-search-form").requestSubmit(); await flush();
+  const broad = f.requests.filter((request) => request.url.pathname.endsWith("/search")).at(-1);
+  assert.equal(broad.url.searchParams.has("pane_uuid"), false);
+  assert.equal(broad.url.searchParams.has("pane_id"), false);
+});
+
+test("capture search requires a known identity and is retired with page and session ownership", async (t) => {
+  const f = fixture(t, { pendingModel: true, pendingRenderer: true });
+  assert.equal(f.get("history-search-selected").disabled, true);
+  f.get("history-search-selected").emit("click");
+  assert.equal(f.get("history-search").open, false);
+  f.resolveModel(); f.resolveRenderer(); await f.app.ready; await flush();
+  for (const [paneId, paneUuid] of [["7", null], ["7", "A".repeat(32)], ["9223372036854775808", "a".repeat(32)]]) {
+    f.viewers[0].selected = paneId; f.viewers[0].selectedUuid = paneUuid; f.viewers[0].dirty = true;
+    f.frame();
+    assert.equal(f.get("history-search-selected").disabled, true);
+    f.get("history-search-selected").emit("click");
+    assert.equal(f.get("history-search").open, false);
+  }
+  f.viewers[0].selected = "7"; f.viewers[0].selectedUuid = "a".repeat(32); f.viewers[0].dirty = true;
+  f.frame();
+  f.get("history-search-selected").emit("click");
+  assert.equal(f.get("history-pane").readOnly, true);
+  f.visibility("hidden");
+  assert.equal(f.get("history-search").open, false);
+  assert.equal(f.get("history-pane").readOnly, false);
+  assert.equal(f.get("history-search-selected").disabled, true);
+  f.get("history-search-selected").emit("click");
+  assert.equal(f.get("history-search").open, false);
+  f.visibility("visible");
+  f.get("history-search-selected").emit("click");
+  f.app.dispose();
+  assert.equal(f.get("history-search-selected").disabled, true);
+  assert.doesNotMatch(f.get("history-scope").textContent, /aaaaaaaa/);
+  f.get("history-search-selected").emit("click");
+  assert.equal(f.get("history-search").open, false);
+});
+
+test("an attributed search hit fences historical inspection against another capture reusing the pane", async (t) => {
+  const uuid = "a".repeat(32);
+  const f = fixture(t, { searchPaneUuid: uuid }); await f.app.ready; await flush();
+  f.get("history-search-selected").emit("click");
+  f.get("history-query").value = "needle";
+  f.get("history-search-form").requestSubmit(); await flush();
+  f.get("history-results").children[0].children[2].emit("click");
+  const source = f.sources.at(-1);
+  const cursor = deltaCursor("2");
+  source.message("ready", { schema: "ft.stream.v1", stream: "deltas", kind: "ready",
+    data: { pane_id: 7, resume_after_id: 2, cursor } }, cursor);
+  source.message("delta", { schema: "ft.stream.v1", stream: "deltas", kind: "delta",
+    data: { pane_id: 7, pane_uuid: "b".repeat(32), segment_id: 3, seq: 0,
+      captured_at: 1000, content_len: 6, content: "needle" } }, deltaCursor("3"));
+  f.frame();
+  assert.equal(source.closed, true);
+  assert.equal(f.get("pane-output-text").value, "");
+  assert.match(f.get("pane-output-status").textContent, /identity changed|unavailable/i);
 });
 
 test("a ranked history result carries its epoch through the panel into one finite capture read", async (t) => {

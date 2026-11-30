@@ -24,6 +24,7 @@
 <div id="web-auth-controls" hidden><span>Authenticated local session</span><button id="web-auth-logout" type="button">Sign out</button></div>
 <header id="inspect-toolbar" hidden>
   <button id="history-search-open" type="button" disabled>Search captured history</button>
+  <button id="history-search-selected" type="button" disabled title="Search only the selected pane's captured lifetime, including after its numeric ID is reused.">Search this capture</button>
   <button id="pane-output-open" type="button" disabled>Inspect selected pane (Enter)</button>
   <form id="pane-output-form">
     <label for="pane-output-id">Pane ID</label>
@@ -106,6 +107,8 @@
     <button id="history-close" type="button">Close</button>
   </div>
   <p id="history-help">Search the stored full-text index across panes, not just the loaded transcript. Phrase mode matches tokenized words; choose FTS syntax for operators such as OR. Times below are local.</p>
+  <p id="history-scope" role="status" aria-live="polite"></p>
+  <button id="history-scope-clear" type="button" hidden disabled>Search whole history</button>
   <details class="history-library">
     <summary>Saved searches and bookmarked panes</summary>
     <div class="output-toolbar">
@@ -142,7 +145,7 @@
       <select id="history-order"><option value="relevance">Relevance (capped)</option><option value="newest">Newest first (paged)</option></select>
     </label>
     <label for="history-pane">Pane ID (blank = all retained panes)
-      <input id="history-pane" type="text" inputmode="numeric" maxlength="20" pattern="[0-9]{1,20}" autocomplete="off">
+      <input id="history-pane" type="text" inputmode="numeric" maxlength="20" pattern="[0-9]{1,20}" autocomplete="off" aria-describedby="history-scope">
     </label>
     <label for="history-since">From local time<input id="history-since" type="datetime-local" step="0.001"></label>
     <label for="history-until">Through local time<input id="history-until" type="datetime-local" step="0.001"></label>

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mountHistorySearch } from "../../crates/frankenterm-browser-ui/web/history-panel.mjs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
+const CAPTURE_UUID = "abcdef0123456789abcdef0123456789";
 const captureCursor = (id, pane = "7") =>
   `delta-v2:${OUTPUT_EPOCH}:pane:${pane}:${BigInt(id) - 1n}`;
 
@@ -67,6 +68,112 @@ test("search form submits the real endpoint query and displays ranked matches", 
   assert.match(f.get("history-status").textContent, /2 ranked matches/);
   assert.match(f.get("history-status").textContent, /not a total-match count/);
   assert.equal(f.get("history-search-form").attrs["aria-busy"], "false");
+  f.panel.close();
+});
+
+test("Search this capture freezes the exact lifetime with visible scope and a locked pane filter", async () => {
+  const f = fixture();
+  const target = { paneId: "007", paneUuid: CAPTURE_UUID };
+  assert.equal(f.panel.openCapture(target), true);
+  target.paneId = "8"; target.paneUuid = "f".repeat(32);
+  assert.equal(f.get("history-pane").value, "7");
+  assert.equal(f.get("history-pane").readOnly, true);
+  assert.match(f.get("history-scope").textContent, new RegExp(CAPTURE_UUID));
+  assert.equal(f.get("history-scope-clear").hidden, false);
+  await f.submit();
+  const params = new URL(f.calls[0].path, "https://example.test/").searchParams;
+  assert.equal(params.get("pane_id"), "7");
+  assert.equal(params.get("pane_uuid"), CAPTURE_UUID);
+  f.calls[0].resolve(envelope([{ ...hit(), pane_uuid: CAPTURE_UUID }])); await flush();
+  f.get("history-results").children[0].children[2].emit("click");
+  assert.equal(f.captures[0].paneUuid, CAPTURE_UUID, "historical inspection preserves the captured lifetime");
+  f.panel.open();
+  assert.equal(f.get("history-pane").readOnly, true, "returning to results preserves scope");
+  assert.match(f.get("history-scope").textContent, new RegExp(CAPTURE_UUID));
+  f.panel.close();
+  assert.equal(f.get("history-pane").readOnly, false);
+  assert.equal(f.get("history-scope-clear").hidden, true);
+});
+
+test("a scoped pane field cannot silently retarget requests, and invalid capture selection keeps the current scope", async () => {
+  const f = fixture();
+  f.panel.openCapture({ paneId: "7", paneUuid: CAPTURE_UUID });
+  for (const target of [null, { paneId: "7" }, { paneId: "7", paneUuid: CAPTURE_UUID.toUpperCase() },
+    { paneId: "9223372036854775808", paneUuid: CAPTURE_UUID }]) {
+    assert.equal(f.panel.openCapture(target), false);
+  }
+  assert.match(f.get("history-scope").textContent, new RegExp(CAPTURE_UUID));
+  await f.submit();
+  f.get("history-pane").value = "8";
+  f.get("history-pane").emit("input");
+  await f.submit();
+  assert.equal(f.calls.length, 1, "a modified locked control cannot widen or retarget scope");
+  assert.equal(f.calls[0].signal.aborted, true);
+  assert.match(f.get("history-status").textContent, /Search whole history before changing/);
+  f.panel.close();
+});
+
+test("Search whole history explicitly clears capture and numeric filters and retires an outstanding page", async () => {
+  const f = fixture();
+  f.panel.openCapture({ paneId: "7", paneUuid: CAPTURE_UUID });
+  f.get("history-order").value = "newest";
+  await f.submit();
+  const tagged = (id) => ({ ...hit(id), pane_uuid: CAPTURE_UUID });
+  f.calls[0].resolve(pageEnvelope([tagged(9), tagged(8)], "first", "older")); await flush();
+  const oldCaptureAction = f.get("history-results").children[0].children[4];
+  f.get("history-page-next").emit("click"); await flush();
+  f.get("history-scope-clear").emit("click");
+  assert.equal(f.calls[1].signal.aborted, true);
+  assert.equal(f.get("history-pane").readOnly, false);
+  assert.equal(f.get("history-pane").value, "");
+  assert.equal(f.get("history-results").children.length, 0);
+  oldCaptureAction.emit("click");
+  assert.equal(f.get("history-scope-clear").hidden, true, "a retired result cannot restore old capture scope");
+  f.calls[1].resolve(pageEnvelope([tagged(7)], "older")); await flush();
+  assert.equal(f.get("history-results").children.length, 0);
+  await f.submit();
+  const params = new URL(f.calls[2].path, "https://example.test/").searchParams;
+  for (const name of ["pane_id", "pane_uuid", "cursor"]) assert.equal(params.has(name), false, name);
+  f.panel.close();
+});
+
+test("a result can scope a new search only when it carries valid capture provenance", async () => {
+  const f = fixture(); await f.submit("panic");
+  f.calls[0].resolve(envelope([{ ...hit(5), pane_uuid: CAPTURE_UUID }, hit(3)])); await flush();
+  const [known, legacy] = f.get("history-results").children;
+  assert.equal(known.children[4].textContent, "Search this capture");
+  assert.equal(known.children[4].disabled, false);
+  assert.equal(legacy.children[4].disabled, true);
+  legacy.children[4].emit("click");
+  assert.equal(f.get("history-pane").readOnly, false);
+  known.children[4].emit("click");
+  assert.equal(f.get("history-query").value, "panic");
+  assert.equal(f.get("history-pane").readOnly, true);
+  assert.equal(f.get("history-results").children.length, 0);
+  assert.equal(f.calls.length, 1, "changing scope never searches without submission");
+  await f.submit("panic");
+  assert.equal(new URL(f.calls[1].path, "https://example.test/").searchParams.get("pane_uuid"), CAPTURE_UUID);
+  f.panel.close();
+});
+
+test("saved searches cannot replace capture scope until the operator explicitly clears it", async () => {
+  const f = fixture();
+  f.panel.openCapture({ paneId: "7", paneUuid: CAPTURE_UUID });
+  await loadItems(f, [saved({ pane_id: 8 })]);
+  const item = f.get("history-saved-list").children[0];
+  assert.equal(item.children[2].disabled, true);
+  assert.match(item.children[3].textContent, /Search whole history/);
+  item.children[2].emit("click");
+  assert.equal(f.get("history-pane").value, "7");
+  f.get("history-scope-clear").emit("click");
+  const allowed = f.get("history-saved-list").children[0].children[2];
+  assert.equal(allowed.disabled, false);
+  allowed.emit("click");
+  assert.equal(f.get("history-pane").value, "8");
+  f.get("history-search-form").emit("submit"); await flush();
+  const params = new URL(f.calls[2].path, "https://example.test/").searchParams;
+  assert.equal(params.get("pane_id"), "8");
+  assert.equal(params.has("pane_uuid"), false);
   f.panel.close();
 });
 

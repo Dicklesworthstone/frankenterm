@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHistoryLibrary, createHistorySearch } from "../../crates/frankenterm-browser-ui/web/history-search.mjs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
+const CAPTURE_UUID = "abcdef0123456789abcdef0123456789";
 const captureCursor = (id, pane = "7", epoch = OUTPUT_EPOCH) =>
   `delta-v2:${epoch}:pane:${pane}:${BigInt(id) - 1n}`;
 
@@ -98,11 +99,103 @@ test("exact storage identities survive JSON numbers beyond 2^53", async () => {
   assert.equal(ok, true);
   assert.equal(calls[0].url.searchParams.get("pane_id"), "9223372036854775807");
   assert.deepEqual(search.snapshot().hits[0], {
-    segmentId: "9223372036854775807", paneId: "9223372036854775807", capturedAt: "9007199254740993",
+    segmentId: "9223372036854775807", paneId: "9223372036854775807", paneUuid: null, capturedAt: "9007199254740993",
     contentLength: "9007199254740995",
     captureCursor: captureCursor("9223372036854775807", "9223372036854775807"),
     score: 0, snippet: "literal 123",
   });
+});
+
+test("capture-scoped search sends the immutable pane pair and admits only attributed matching results", async () => {
+  const input = { query: "needle", paneId: "007", paneUuid: CAPTURE_UUID };
+  const f = fixture();
+  const pending = f.search.search(input);
+  input.paneId = "8"; input.paneUuid = "f".repeat(32);
+  await flush();
+  assert.equal(f.calls[0].url.searchParams.get("pane_id"), "7");
+  assert.equal(f.calls[0].url.searchParams.get("pane_uuid"), CAPTURE_UUID);
+  f.calls[0].resolve(envelope([hit(3, { pane_uuid: CAPTURE_UUID })]));
+  assert.equal(await pending, true);
+  assert.equal(f.search.snapshot().criteria.paneUuid, CAPTURE_UUID);
+  assert.equal(f.search.snapshot().hits[0].paneUuid, CAPTURE_UUID);
+  assert.throws(() => { f.search.snapshot().criteria.paneUuid = input.paneUuid; }, TypeError);
+  assert.throws(() => { f.search.snapshot().hits[0].paneUuid = input.paneUuid; }, TypeError);
+
+  for (const pane_uuid of [undefined, null, "f".repeat(32)]) {
+    const denied = await answer({ query: "needle", paneId: "7", paneUuid: CAPTURE_UUID },
+      envelope([hit(4, { pane_uuid: CAPTURE_UUID }), hit(3, { pane_uuid })]));
+    assert.equal(denied.ok, false, "a matching prefix cannot hide another lifetime or unknown provenance");
+    assert.equal(denied.search.snapshot().hits.length, 0);
+  }
+});
+
+test("capture identity must be canonical and paired with an in-range pane before any request", async () => {
+  const invalid = [
+    { paneUuid: CAPTURE_UUID }, { paneId: "", paneUuid: CAPTURE_UUID },
+    { paneId: "9223372036854775808", paneUuid: CAPTURE_UUID },
+    ...["", 123, true, {}, "a".repeat(31), "a".repeat(33), CAPTURE_UUID.toUpperCase(),
+      `${CAPTURE_UUID}\n`, ` ${CAPTURE_UUID}`, "abcd-ef01-2345-6789-abcdef0123456789", "g".repeat(32)]
+      .map((paneUuid) => ({ paneId: "7", paneUuid })),
+  ];
+  for (const input of invalid) {
+    const f = fixture();
+    assert.equal(await f.search.search({ query: "needle", ...input }), false);
+    assert.equal(f.calls.length, 0, "an invalid restriction must not become a broad search");
+  }
+  const general = await answer({ query: "needle", paneId: "7", paneUuid: null }, envelope());
+  assert.equal(general.ok, true);
+  assert.equal(general.calls[0].url.searchParams.has("pane_uuid"), false);
+  assert.equal(general.search.snapshot().hits[0].paneUuid, null);
+});
+
+test("unscoped results preserve known capture identities and reject malformed provenance atomically", async () => {
+  const f = await answer({ query: "needle" }, envelope([
+    hit(5, { pane_uuid: CAPTURE_UUID }), hit(4, { pane_uuid: null }), hit(3),
+  ]));
+  assert.equal(f.ok, true);
+  assert.deepEqual(f.search.snapshot().hits.map((row) => row.paneUuid), [CAPTURE_UUID, null, null]);
+  for (const pane_uuid of ["", 123, false, {}, CAPTURE_UUID.toUpperCase(), `${CAPTURE_UUID}\n`, "x".repeat(32)]) {
+    const denied = await answer({ query: "needle" }, envelope([hit(4), hit(3, { pane_uuid })]));
+    assert.equal(denied.ok, false);
+    assert.equal(denied.search.snapshot().hits.length, 0);
+  }
+});
+
+test("capture lifetime remains bound through pagination and failed cross-lifetime continuations", async () => {
+  const tagged = (id, uuid = CAPTURE_UUID) => hit(id, { pane_uuid: uuid });
+  const f = await answer({ query: "needle", paneId: "7", paneUuid: CAPTURE_UUID, order: "newest", limit: 2 },
+    pageEnvelope([tagged(9), tagged(8)], "scoped:first", "scoped:older"));
+  assert.equal(f.ok, true);
+  const first = f.search.snapshot();
+  const wrong = f.search.nextPage(); await flush();
+  assert.equal(f.calls[1].url.searchParams.get("pane_uuid"), CAPTURE_UUID);
+  f.calls[1].resolve(pageEnvelope([tagged(7, "f".repeat(32))], "scoped:older"));
+  assert.equal(await wrong, false);
+  assert.equal(f.search.snapshot().hits, first.hits);
+  assert.equal(f.search.snapshot().criteria.paneUuid, CAPTURE_UUID);
+  const retry = f.search.nextPage(); await flush();
+  f.calls[2].resolve(pageEnvelope([tagged(7)], "scoped:older"));
+  assert.equal(await retry, true);
+  const back = f.search.previousPage(); await flush();
+  assert.equal(f.calls[3].url.searchParams.get("pane_uuid"), CAPTURE_UUID);
+  f.calls[3].resolve(pageEnvelope([tagged(9), tagged(8)], "scoped:first", "scoped:older"));
+  assert.equal(await back, true);
+});
+
+test("changing capture lifetime or returning to all history cancels the prior scoped request", async () => {
+  for (const replacement of [{ paneId: "7", paneUuid: "f".repeat(32) }, {}]) {
+    const f = fixture();
+    const previous = f.search.search({ query: "needle", paneId: "7", paneUuid: CAPTURE_UUID });
+    await flush();
+    const next = f.search.search({ query: "needle", ...replacement }); await flush();
+    assert.equal(f.calls[0].signal.aborted, true);
+    f.calls[0].resolve(envelope([hit(3, { pane_uuid: CAPTURE_UUID })]));
+    f.calls[1].resolve(envelope([hit(4, { pane_uuid: replacement.paneUuid ?? null })]));
+    assert.equal(await previous, false);
+    assert.equal(await next, true);
+    assert.equal(f.search.snapshot().hits[0].segmentId, "4");
+    assert.equal(f.search.snapshot().criteria.paneUuid, replacement.paneUuid ?? null);
+  }
 });
 
 test("capture provenance is required and cannot retarget a result or admit a partial prefix", async () => {

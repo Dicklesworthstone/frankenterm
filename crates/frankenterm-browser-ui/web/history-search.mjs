@@ -13,6 +13,14 @@ function decimal(value, maximum = I64_MAX) {
   return parsed <= maximum ? parsed.toString() : null;
 }
 
+// Capture identity is independent of a reusable numeric pane ID. Only an
+// attributed lifetime can narrow a search; unknown legacy identity cannot.
+export function captureSearchScope(paneId, paneUuid) {
+  const pane = decimal(paneId);
+  return pane !== null && typeof paneUuid === "string" && paneUuid.length === 32
+    && /^[0-9a-f]{32}$/.test(paneUuid) ? Object.freeze({ paneId: pane, paneUuid }) : null;
+}
+
 function captureCursorFor(value, paneId, segmentId) {
   if (typeof value !== "string" || value.length > 128) return null;
   const match = /^delta-v2:([0-9a-f]{32}):pane:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,18})$/.exec(value);
@@ -27,7 +35,7 @@ function ftsQuery(query, mode) {
   return mode === "phrase" ? `"${query.replaceAll('"', '""')}"` : query;
 }
 
-function criteriaFor({ query, mode = "phrase", paneId = "", sinceMs = "", untilMs = "", limit = 50, order = "relevance" } = {}) {
+function criteriaFor({ query, mode = "phrase", paneId = "", paneUuid = null, sinceMs = "", untilMs = "", limit = 50, order = "relevance" } = {}) {
   if (typeof query !== "string" || !query.trim() || query.length > 2048 || query.includes("\0")) {
     throw new Error("Enter a query of 1–2048 characters.");
   }
@@ -45,12 +53,15 @@ function criteriaFor({ query, mode = "phrase", paneId = "", sinceMs = "", untilM
     return parsed;
   };
   const pane = optional(paneId, I64_MAX, "Pane ID must be between 0 and 9223372036854775807 for captured-history search.");
+  if (paneUuid !== null && captureSearchScope(paneId, paneUuid) === null) {
+    throw new Error("Capture search requires a pane ID and its exact 32-character lowercase capture identity.");
+  }
   const since = optional(sinceMs, I64_MAX, "Invalid start time.");
   const until = optional(untilMs, I64_MAX, "Invalid end time.");
   if (since !== null && until !== null && BigInt(since) > BigInt(until)) {
     throw new Error("Start time must not follow end time.");
   }
-  return Object.freeze({ query: query.trim(), mode, paneId: pane, sinceMs: since, untilMs: until, limit, order });
+  return Object.freeze({ query: query.trim(), mode, paneId: pane, paneUuid, sinceMs: since, untilMs: until, limit, order });
 }
 
 function searchPath(criteria, cursor = null) {
@@ -60,7 +71,7 @@ function searchPath(criteria, cursor = null) {
   const params = new URLSearchParams({ q, limit: String(criteria.limit) });
   if (criteria.order === "newest") params.set("order", "newest");
   if (cursor !== null) params.set("cursor", cursor);
-  for (const [key, value] of [["pane_id", criteria.paneId], ["since", criteria.sinceMs], ["until", criteria.untilMs]]) {
+  for (const [key, value] of [["pane_id", criteria.paneId], ["pane_uuid", criteria.paneUuid], ["since", criteria.sinceMs], ["until", criteria.untilMs]]) {
     if (value !== null) params.set(key, value);
   }
   return `search?${params}`;
@@ -111,10 +122,13 @@ function decodeResults(body, criteria, requestedCursor = null) {
     const paneId = integer("pane_id", U64_MAX);
     const capturedAt = integer("captured_at");
     const contentLength = integer("content_len", U64_MAX);
+    const paneUuid = row?.pane_uuid ?? null;
     const captureCursor = segmentId === null || paneId === null
       ? null : captureCursorFor(row.capture_cursor, paneId, segmentId);
     if (segmentId === null || segmentId === "0" || paneId === null || capturedAt === null || contentLength === null
         || captureCursor === null
+        || (paneUuid !== null && (typeof paneUuid !== "string" || paneUuid.length !== 32 || !/^[0-9a-f]{32}$/.test(paneUuid)))
+        || (criteria.paneUuid !== null && criteria.paneUuid !== paneUuid)
         || typeof row.score !== "number" || !Number.isFinite(row.score)
         || (row.snippet != null && (typeof row.snippet !== "string" || row.snippet.length > MAX_SNIPPET_CHARS))
         || seen.has(segmentId) || (criteria.paneId !== null && criteria.paneId !== paneId)
@@ -133,7 +147,7 @@ function decodeResults(body, criteria, requestedCursor = null) {
       captureEpoch = epoch;
       previous = { capturedAt, segmentId };
     }
-    return Object.freeze({ segmentId, paneId, capturedAt, contentLength, captureCursor,
+    return Object.freeze({ segmentId, paneId, paneUuid, capturedAt, contentLength, captureCursor,
       score: row.score, snippet: row.snippet ?? "" });
   }));
   return { hits, paging };

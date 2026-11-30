@@ -1,4 +1,4 @@
-import { createHistoryLibrary, createHistorySearch } from "./history-search.mjs";
+import { captureSearchScope, createHistoryLibrary, createHistorySearch } from "./history-search.mjs";
 
 function localTime(value) {
   if (!value) return "";
@@ -48,6 +48,8 @@ export function mountHistorySearch({
   const mode = element("history-mode");
   const order = element("history-order");
   const pane = element("history-pane");
+  const scopeLine = element("history-scope");
+  const clearScope = element("history-scope-clear");
   const since = element("history-since");
   const until = element("history-until");
   const limit = element("history-limit");
@@ -76,6 +78,16 @@ export function mountHistorySearch({
   let inputError = null;
   let savedSince = null;
   let criteriaEdited = false;
+  let captureScope = null;
+
+  function renderScope() {
+    pane.readOnly = captureScope !== null;
+    clearScope.hidden = captureScope === null;
+    clearScope.disabled = captureScope === null;
+    scopeLine.textContent = captureScope === null
+      ? "Search all captured lifetimes. A numeric pane filter can include different sessions that reused that ID."
+      : `Only capture ${captureScope.paneUuid} of pane ${captureScope.paneId}. This identity stays fixed if the pane ID is reused. Choose Search whole history to change scope or use a saved search.`;
+  }
 
   function hideResults() {
     opened = false;
@@ -100,6 +112,7 @@ export function mountHistorySearch({
     library.clear();
     savedSince = null;
     criteriaEdited = false;
+    captureScope = null;
     loadedSearch.textContent = "";
     libraryFilter.value = "";
     libraryLoad.textContent = "Load saved items";
@@ -107,6 +120,7 @@ export function mountHistorySearch({
     libraryCancel.disabled = true;
     query.value = pane.value = since.value = until.value = "";
     opener.textContent = openerLabel;
+    renderScope();
   }
   function close() {
     reset();
@@ -125,7 +139,7 @@ export function mountHistorySearch({
   }
   function useSavedSearch(saved) {
     const dateValue = localTimeValue(saved.sinceMs);
-    if (saved.unavailable || dateValue === null) return;
+    if (captureScope !== null || saved.unavailable || dateValue === null) return;
     search.clear();
     inputError = null;
     query.value = saved.query;
@@ -174,7 +188,8 @@ export function mountHistorySearch({
       const use = doc.createElement("button");
       use.type = "button";
       use.textContent = "Use search";
-      const unavailable = saved.unavailable ?? (localTimeValue(saved.sinceMs) === null
+      const unavailable = (captureScope !== null ? "Choose Search whole history before applying this saved search's pane and time scope." : null)
+        ?? saved.unavailable ?? (localTimeValue(saved.sinceMs) === null
         ? "The saved start time is outside this viewer's date range. Review it with ft." : null);
       use.disabled = unavailable !== null;
       use.addEventListener("click", () => {
@@ -226,6 +241,7 @@ export function mountHistorySearch({
   }
   function render() {
     if (!opened) return;
+    renderScope();
     const renderedVersion = ++viewVersion;
     const state = search.snapshot();
     results.replaceChildren();
@@ -263,6 +279,7 @@ export function mountHistorySearch({
         const capture = { segmentId: selected.segmentId, paneId: selected.paneId,
           capturedAt: selected.capturedAt, contentLength: selected.contentLength,
           captureCursor: selected.captureCursor };
+        if (selected.paneUuid !== null) capture.paneUuid = selected.paneUuid;
         leaveForResult();
         inspectCapture(capture);
       });
@@ -279,6 +296,18 @@ export function mountHistorySearch({
         inspectPane(exactPaneId);
       });
       item.append(heading, snippet, historical, inspect);
+      const searchCapture = doc.createElement("button");
+      searchCapture.type = "button";
+      searchCapture.textContent = "Search this capture";
+      searchCapture.disabled = captureSearchScope(hit.paneId, hit.paneUuid) === null;
+      searchCapture.title = searchCapture.disabled
+        ? "This result has no capture identity supported by history search."
+        : "Keep this query and search only the selected captured lifetime, even if its pane ID has been reused.";
+      searchCapture.addEventListener("click", () => {
+        const selected = opened && viewVersion === renderedVersion && search.hit(index, state.version);
+        if (selected && !searchCapture.disabled) openCapture(selected);
+      });
+      item.append(searchCapture);
       results.append(item);
     }
   }
@@ -291,12 +320,43 @@ export function mountHistorySearch({
     render();
     query.focus();
   }
+  function openCapture(target) {
+    const selected = captureSearchScope(target?.paneId, target?.paneUuid);
+    if (selected === null) return false;
+    search.clear();
+    captureScope = selected;
+    pane.value = selected.paneId;
+    inputError = null;
+    criteriaEdited = false;
+    loadedSearch.textContent = "";
+    returningToResults = false;
+    opener.textContent = openerLabel;
+    open();
+    renderLibrary();
+    render();
+    return true;
+  }
+  clearScope.addEventListener("click", () => {
+    if (!opened || captureScope === null) return;
+    search.clear();
+    captureScope = null;
+    pane.value = "";
+    inputError = null;
+    criteriaEdited = false;
+    loadedSearch.textContent = "";
+    renderLibrary();
+    render();
+    query.focus();
+  });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!opened) return;
     let input;
     try {
-      input = { query: query.value, mode: mode.value, paneId: pane.value.trim(),
+      if (captureScope !== null && pane.value.trim() !== captureScope.paneId) {
+        throw new Error("This search is fixed to the selected capture. Choose Search whole history before changing the pane ID.");
+      }
+      input = { query: query.value, mode: mode.value, paneId: pane.value.trim(), paneUuid: captureScope?.paneUuid ?? null,
         sinceMs: savedSince?.value === since.value ? savedSince.millis : localTime(since.value),
         untilMs: localTime(until.value), limit: Number(limit.value), order: order.value };
     } catch (error) {
@@ -344,5 +404,6 @@ export function mountHistorySearch({
   opener.addEventListener("click", open);
   opener.disabled = false;
   cancel.disabled = true;
-  return { open, close, suspend: close };
+  renderScope();
+  return { open, openCapture, close, suspend: close };
 }

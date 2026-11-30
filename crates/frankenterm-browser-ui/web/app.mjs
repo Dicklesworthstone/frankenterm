@@ -5,6 +5,7 @@
 // read-only: nothing here writes to a pane.
 import { createPaneOutput, decodeFrame, mountPaneOutput, mountPinnedOutputs } from "./pane-output.mjs";
 import { mountHistorySearch } from "./history-panel.mjs";
+import { captureSearchScope } from "./history-search.mjs";
 
 const REFRESH_MS = 15_000;
 const CLOCK_MS = 1_000;
@@ -890,6 +891,7 @@ export function mountFleetApp({
   const screenText = element("screen-text");
   const modeLine = element("fleet-mode");
   const selectionLine = element("fleet-selection");
+  const captureSearchButton = element("history-search-selected");
   const textToggle = element("fleet-text-toggle");
   const notificationToggle = element("fleet-notifications-toggle");
   const notificationStatus = element("fleet-notifications-status");
@@ -939,6 +941,8 @@ export function mountFleetApp({
     element("fleet-text-help").hidden = !asText || !viewer;
     for (const id of navigation.keys()) element(id).disabled = !viewer;
     element("pane-output-open").disabled = !viewer;
+    captureSearchButton.disabled = !active || disposed || !viewer
+      || captureSearchScope(viewer.selectedPaneId(), viewer.selectedPaneUuid()) === null;
     textToggle.disabled = !viewer || !term;
     notificationToggle.disabled = !viewer || disposed || notificationsHalted || typeof NotificationImpl !== "function"
       || typeof NotificationImpl.requestPermission !== "function" || notifications?.isRequesting();
@@ -970,6 +974,8 @@ export function mountFleetApp({
       setText(screenText, text);
     }
     const paneId = viewer.selectedPaneId();
+    captureSearchButton.disabled = !active || disposed
+      || captureSearchScope(paneId, viewer.selectedPaneUuid()) === null;
     setText(selectionLine, typeof paneId === "string" ? `Selected pane ${paneId}. Enter or Inspect selected pane opens its captured output.`
       : "No pane or detection selected. Open captured output by pane ID, or search history.");
   }
@@ -1074,6 +1080,14 @@ export function mountFleetApp({
       inspector.fillPaneForm(paneId);
       element("pane-output-form").requestSubmit();
     },
+  });
+  captureSearchButton.addEventListener("click", () => {
+    if (!active || disposed || !viewer) return;
+    // Drain navigation first, then freeze both identities. Later fleet updates
+    // or a reused numeric ID cannot retarget the search or its page cursors.
+    advance();
+    if (!viewer) return;
+    historySearch.openCapture({ paneId: viewer.selectedPaneId(), paneUuid: viewer.selectedPaneUuid() });
   });
 
   const attention = mountAttentionQueue(doc, (target, triggeringOutput = false) => {
@@ -1325,7 +1339,7 @@ export function mountFleetApp({
     selectionLine.textContent = "";
     element("pane-output-id").value = "";
     for (const id of [...navigation.keys(), "pane-output-open", "pane-output-submit", "pane-output-pin",
-      "pane-output-id", "history-search-open", "fleet-text-toggle", "fleet-notifications-toggle"]) element(id).disabled = true;
+      "pane-output-id", "history-search-open", "history-search-selected", "fleet-text-toggle", "fleet-notifications-toggle"]) element(id).disabled = true;
     doc.documentElement.dataset.viewerReady = "locked";
   }
   if (managePageLifecycle) {
