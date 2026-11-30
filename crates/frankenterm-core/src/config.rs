@@ -900,11 +900,11 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "sync.targets[].default_direction",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "ft sync status (display only)",
-        evidence: "sync plans take their direction from the push/pull subcommand; the per-target default is only echoed in status",
-        tracking_bead: "ft-l3m07",
-        validation: "Config::validate rejects non-default values as parsed but no-effect",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "ft sync run -> crate::sync::build_sync_plan",
+        evidence: "the selected target supplies the direction for previews and applies; explicit push and pull override it",
+        tracking_bead: "ft-mgy5t2.17",
+        validation: "sync-enabled builds accept push and pull; builds without sync reject a customized direction",
     },
     ConfigKeyWiringRecord {
         key: "patterns.pack_overrides.<pack>.extra",
@@ -6515,6 +6515,7 @@ impl Config {
         // ft-l3m07: parsed-but-inert keys fail closed when customized, so an
         // operator is never misled into thinking they took effect. Defaults
         // stay accepted.
+        #[cfg(not(feature = "sync"))]
         if let Some(target) = self
             .sync
             .targets
@@ -6524,7 +6525,7 @@ impl Config {
             return Err(crate::error::ConfigError::ValidationError(
                 parsed_but_unconsumed_config_key_message(
                     &format!("sync.targets[{}].default_direction", target.name),
-                    "sync plans take their direction from the push/pull subcommand",
+                    "target-default transfers require a build with the sync feature",
                 ),
             )
             .into());

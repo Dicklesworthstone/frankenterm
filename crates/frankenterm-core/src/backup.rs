@@ -2871,6 +2871,7 @@ mod tests {
         config.sync.enabled = true;
         config.sync.targets.push(SyncTargetConfig {
             name: "mounted".into(),
+            default_direction: SyncDirection::Pull,
             endpoint: "localhost".into(),
             transport: "local".into(),
             root: remote.display().to_string(),
@@ -2913,7 +2914,7 @@ mod tests {
         export("plain");
         compress_backup_dir(&export("compressed")).unwrap();
         fs::write(local.join("live.db"), "not a backup").unwrap();
-        let push = plan(&config, SyncDirection::Push);
+        let push = plan(&config, Some(SyncDirection::Push));
         assert_eq!(apply_snapshot_sync(&config, &push).unwrap().copied, 2);
         assert_eq!(
             apply_snapshot_sync(&config, &push).unwrap().already_present,
@@ -2927,7 +2928,7 @@ mod tests {
         config.backup.scheduled.destination =
             Some(tmp.path().join("restored").display().to_string());
         config.sync.deny_paths.push("compressed/**".to_string());
-        let pull = plan(&config, SyncDirection::Pull);
+        let pull = plan(&config, None);
         let receipt = apply_snapshot_sync(&config, &pull).unwrap();
         assert_eq!((receipt.copied, receipt.excluded), (1, 1));
         let restored = tmp.path().join("restored/plain");
@@ -2939,7 +2940,7 @@ mod tests {
             b"conflicting content"
         );
         config.sync.targets[0].transport = "ssh".into();
-        assert!(apply_snapshot_sync(&config, &plan(&config, SyncDirection::Pull)).is_err());
+        assert!(apply_snapshot_sync(&config, &plan(&config, None)).is_err());
     }
 
     #[test]

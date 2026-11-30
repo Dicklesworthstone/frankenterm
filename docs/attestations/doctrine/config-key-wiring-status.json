@@ -88,11 +88,11 @@
     },
     {
       "key": "sync.targets[].default_direction",
-      "status": "parsed_but_unconsumed",
-      "consumer": "ft sync status (display only)",
-      "evidence": "sync plans take their direction from the push/pull subcommand; the per-target default is only echoed in status",
-      "tracking_bead": "ft-l3m07",
-      "validation": "Config::validate rejects non-default values as parsed but no-effect"
+      "status": "consumed",
+      "consumer": "ft sync run -> crate::sync::build_sync_plan",
+      "evidence": "the selected target supplies the direction for previews and applies; explicit push and pull override it",
+      "tracking_bead": "ft-mgy5t2.17",
+      "validation": "sync-enabled builds accept push and pull; builds without sync reject a customized direction"
     },
     {
       "key": "patterns.pack_overrides.<pack>.extra",

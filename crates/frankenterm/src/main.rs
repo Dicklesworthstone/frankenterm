@@ -1850,6 +1850,7 @@ SEE ALSO:
     #[cfg(feature = "sync")]
     #[command(after_help = r#"EXAMPLES:
     ft sync status                    Show sync targets and defaults
+    ft sync run --target backup       Preview the backup target's configured direction
     ft sync push --dry-run            Preview a push plan
     ft sync pull --include snapshots --apply --yes    Restore backup archives from a local target
 
@@ -9359,66 +9360,44 @@ enum SyncCommands {
         #[arg(long, short = 'f', default_value = "auto")]
         format: String,
     },
+    /// Preview or apply a plan using the selected target's default direction
+    Run(SyncTransferArgs),
     /// Preview or apply a push plan
-    Push {
-        /// Target name (if multiple are configured)
-        #[arg(long)]
-        target: Option<String>,
-
-        /// Show what would change without modifying files
-        #[arg(long, conflicts_with = "apply")]
-        dry_run: bool,
-
-        /// Apply changes (requires confirmation)
-        #[arg(long)]
-        apply: bool,
-
-        /// Skip confirmation when applying
-        #[arg(long)]
-        yes: bool,
-
-        /// Allow overwriting existing files
-        #[arg(long)]
-        allow_overwrite: bool,
-
-        /// Limit payloads to the selected categories
-        #[arg(long, value_enum)]
-        include: Vec<SyncInclude>,
-
-        /// Output format: auto, plain, or json
-        #[arg(long, short = 'f', default_value = "auto")]
-        format: String,
-    },
+    Push(SyncTransferArgs),
     /// Preview or apply a pull plan
-    Pull {
-        /// Target name (if multiple are configured)
-        #[arg(long)]
-        target: Option<String>,
+    Pull(SyncTransferArgs),
+}
 
-        /// Show what would change without modifying files
-        #[arg(long, conflicts_with = "apply")]
-        dry_run: bool,
+#[cfg(feature = "sync")]
+#[derive(clap::Args)]
+struct SyncTransferArgs {
+    /// Target name (if multiple are configured)
+    #[arg(long)]
+    target: Option<String>,
 
-        /// Apply changes (requires confirmation)
-        #[arg(long)]
-        apply: bool,
+    /// Show what would change without modifying files
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
 
-        /// Skip confirmation when applying
-        #[arg(long)]
-        yes: bool,
+    /// Apply changes (requires confirmation)
+    #[arg(long)]
+    apply: bool,
 
-        /// Allow overwriting existing files
-        #[arg(long)]
-        allow_overwrite: bool,
+    /// Skip confirmation when applying
+    #[arg(long)]
+    yes: bool,
 
-        /// Limit payloads to the selected categories
-        #[arg(long, value_enum)]
-        include: Vec<SyncInclude>,
+    /// Allow overwriting existing files
+    #[arg(long)]
+    allow_overwrite: bool,
 
-        /// Output format: auto, plain, or json
-        #[arg(long, short = 'f', default_value = "auto")]
-        format: String,
-    },
+    /// Limit payloads to the selected categories
+    #[arg(long, value_enum)]
+    include: Vec<SyncInclude>,
+
+    /// Output format: auto, plain, or json
+    #[arg(long, short = 'f', default_value = "auto")]
+    format: String,
 }
 
 // =============================================================================
@@ -71988,87 +71967,35 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 Ok(())
             };
 
-            match command {
-                SyncCommands::Status { format } => {
-                    if let Err(err) = render_status(&format) {
-                        eprintln!("Error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-                SyncCommands::Push {
-                    target,
-                    dry_run,
-                    apply,
-                    yes,
-                    allow_overwrite,
-                    include,
-                    format,
-                } => {
-                    let mut dry_run = dry_run;
-                    if apply {
-                        dry_run = false;
-                    } else if !dry_run {
-                        dry_run = true;
-                    }
+            use frankenterm_core::config::SyncDirection;
+            let transfer =
+                |args: SyncTransferArgs, direction: Option<SyncDirection>| -> SyncResult<()> {
                     let plan = build_sync_plan(
                         &config,
                         &layout,
                         SyncPlanOptions {
-                            target,
-                            direction: frankenterm_core::config::SyncDirection::Push,
-                            dry_run,
-                            apply,
-                            yes,
-                            allow_overwrite,
-                            include: include.into_iter().map(Into::into).collect(),
+                            target: args.target,
+                            direction,
+                            dry_run: args.dry_run || !args.apply,
+                            apply: args.apply,
+                            yes: args.yes,
+                            allow_overwrite: args.allow_overwrite,
+                            include: args.include.into_iter().map(Into::into).collect(),
                             config_path: resolved_config_path.clone(),
                         },
-                    );
-                    match plan {
-                        Ok(plan) => run_plan(plan, &format)?,
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                SyncCommands::Pull {
-                    target,
-                    dry_run,
-                    apply,
-                    yes,
-                    allow_overwrite,
-                    include,
-                    format,
-                } => {
-                    let mut dry_run = dry_run;
-                    if apply {
-                        dry_run = false;
-                    } else if !dry_run {
-                        dry_run = true;
-                    }
-                    let plan = build_sync_plan(
-                        &config,
-                        &layout,
-                        SyncPlanOptions {
-                            target,
-                            direction: frankenterm_core::config::SyncDirection::Pull,
-                            dry_run,
-                            apply,
-                            yes,
-                            allow_overwrite,
-                            include: include.into_iter().map(Into::into).collect(),
-                            config_path: resolved_config_path.clone(),
-                        },
-                    );
-                    match plan {
-                        Ok(plan) => run_plan(plan, &format)?,
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
+                    )?;
+                    run_plan(plan, &args.format)
+                };
+
+            let result = match command {
+                SyncCommands::Status { format } => render_status(&format),
+                SyncCommands::Run(args) => transfer(args, None),
+                SyncCommands::Push(args) => transfer(args, Some(SyncDirection::Push)),
+                SyncCommands::Pull(args) => transfer(args, Some(SyncDirection::Pull)),
+            };
+            if let Err(err) = result {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
             }
         }
 

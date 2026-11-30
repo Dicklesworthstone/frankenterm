@@ -51,9 +51,10 @@ pub struct SyncTargetStatus {
 
 /// Plan options for sync operations.
 #[derive(Debug, Clone)]
-pub struct SyncPlanOptions {
+pub struct SyncPlanOptions<D = SyncDirection> {
     pub target: Option<String>,
-    pub direction: SyncDirection,
+    /// An explicit direction overrides the target default. Pass None to use the default.
+    pub direction: D,
     pub dry_run: bool,
     pub apply: bool,
     pub yes: bool,
@@ -337,7 +338,7 @@ fn include_category(include: &[SyncCategory], category: SyncCategory) -> bool {
 pub fn build_sync_plan(
     config: &Config,
     layout: &WorkspaceLayout,
-    options: SyncPlanOptions,
+    options: SyncPlanOptions<impl Into<Option<SyncDirection>>>,
 ) -> SyncResult<SyncPlan> {
     if !config.sync.enabled {
         return Err(SyncError::Disabled);
@@ -348,6 +349,7 @@ pub fn build_sync_plan(
     }
 
     let target = select_target(&config.sync.targets, options.target.as_deref())?;
+    let direction = options.direction.into().unwrap_or(target.default_direction);
     let target_info = target_status(config, target);
 
     let local_paths = LocalSyncPaths::from_config(config, layout, options.config_path.as_deref());
@@ -368,7 +370,7 @@ pub fn build_sync_plan(
             SyncCategory::Binary,
             &local_paths.binary_path,
             &remote_root_for(&target_info, "bin/ft"),
-            options.direction,
+            direction,
         ));
     } else if target_info.allow_binary {
         warnings.push("Binary sync excluded by --include filter.".to_string());
@@ -381,7 +383,7 @@ pub fn build_sync_plan(
             SyncCategory::Config,
             &local_paths.config_root,
             &remote_root_for(&target_info, "config"),
-            options.direction,
+            direction,
         ));
     } else if target_info.allow_config {
         warnings.push("Config sync excluded by --include filter.".to_string());
@@ -394,7 +396,7 @@ pub fn build_sync_plan(
             SyncCategory::Snapshots,
             &local_paths.snapshots_root,
             &remote_root_for(&target_info, "snapshots"),
-            options.direction,
+            direction,
         ));
     } else if target_info.allow_snapshots {
         warnings.push("Snapshot sync excluded by --include filter.".to_string());
@@ -408,7 +410,7 @@ pub fn build_sync_plan(
 
     Ok(SyncPlan {
         target: target_info,
-        direction: options.direction,
+        direction,
         dry_run: options.dry_run,
         apply: options.apply,
         allow_overwrite,
@@ -1128,7 +1130,7 @@ mod tests {
         )
     }
 
-    fn plan_options(direction: SyncDirection) -> SyncPlanOptions {
+    fn plan_options<D>(direction: D) -> SyncPlanOptions<D> {
         SyncPlanOptions {
             target: None,
             direction,
@@ -1254,6 +1256,33 @@ mod tests {
             }
             _ => panic!("expected AmbiguousTarget, got {err:?}"),
         }
+    }
+
+    #[test]
+    fn selected_target_default_and_explicit_override_reverse_snapshot_paths() {
+        let mut config = enabled_config_with_target("primary");
+        config.sync.allow_snapshots = true;
+        config.sync.targets.push(SyncTargetConfig {
+            default_direction: SyncDirection::Pull,
+            ..make_target("backup")
+        });
+        let layout = test_layout();
+        let mut options = plan_options(None::<SyncDirection>);
+        options.include = vec![SyncCategory::Snapshots];
+        assert!(matches!(
+            build_sync_plan(&config, &layout, options.clone()),
+            Err(SyncError::AmbiguousTarget { .. })
+        ));
+        options.target = Some("backup".to_string());
+        let pull = build_sync_plan(&config, &layout, options.clone()).unwrap();
+        assert_eq!(pull.direction, SyncDirection::Pull);
+        assert_eq!(pull.payloads.len(), 1);
+        options.direction = Some(SyncDirection::Push);
+        let push = build_sync_plan(&config, &layout, options).unwrap();
+        assert_eq!(push.direction, SyncDirection::Push);
+        assert_eq!(push.payloads.len(), 1);
+        assert_eq!(pull.payloads[0].source, push.payloads[0].destination);
+        assert_eq!(pull.payloads[0].destination, push.payloads[0].source);
     }
 
     #[test]

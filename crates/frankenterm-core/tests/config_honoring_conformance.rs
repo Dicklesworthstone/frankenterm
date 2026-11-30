@@ -204,12 +204,11 @@ fn workflows_audit_steps_is_not_silently_ignored() {
 }
 
 #[test]
-fn inert_workspace_sync_direction_and_pack_extra_are_not_silently_ignored() {
-    // ft-l3m07: three more parsed keys have no production consumer.
+fn workspace_sync_direction_and_pack_extra_validate_their_runtime_contracts() {
     assert_rejects("general", "general.workspace", |c| {
         c.general.workspace = Some("team-a".to_string());
     });
-    assert_rejects("sync", "sync.targets[backup].default_direction", |c| {
+    let configure_pull = |c: &mut Config| {
         c.sync
             .targets
             .push(frankenterm_core::config::SyncTargetConfig {
@@ -219,7 +218,15 @@ fn inert_workspace_sync_direction_and_pack_extra_are_not_silently_ignored() {
                 default_direction: frankenterm_core::config::SyncDirection::Pull,
                 ..Default::default()
             });
-    });
+    };
+    #[cfg(feature = "sync")]
+    assert_accepts("configured pull direction", configure_pull);
+    #[cfg(not(feature = "sync"))]
+    assert_rejects(
+        "sync",
+        "sync.targets[backup].default_direction",
+        configure_pull,
+    );
     assert_rejects(
         "patterns",
         "patterns.pack_overrides.{builtin:core}.extra",
