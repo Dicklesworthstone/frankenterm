@@ -334,6 +334,86 @@ final class OpticalCheckpointTests: XCTestCase {
         XCTAssertThrowsError(try receiver.receive(OpticalFrame(text: fields.joined(separator: "/")), using: crypto))
         XCTAssertEqual(receiver.receivedParts, 1)
     }
+    func testCompetingPageMetadataCannotEraseNearlyCompleteCheckpoint() throws {
+        let bytes = try envelope(blocks: 8), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        var original = OpticalReceiver(selecting: try frame(sender))
+        for sequence in 1..<count { try original.receive(frame(sender, 0, UInt32(sequence)), using: crypto) }
+        try original.receive(frame(sender, 1), using: crypto)
+        let saved = try original.decoderCheckpoint(using: crypto)
+        var receiver = try OpticalReceiver(decoderCheckpoint: saved, using: crypto)
+        let final = try frame(sender, 0, UInt32(count))
+        guard case let .multipart(part) = final.payload else { return XCTFail("expected multipart page") }
+
+        var fields = try sender.frame(page: 0, sequence: UInt32(count), using: crypto)
+            .split(separator: "/", maxSplits: 6).map(String.init)
+        var digest = final.pageDigest; digest[0] ^= 1
+        fields[5] = digest.ftHex
+        let wrongDigest = try OpticalFrame(text: fields.joined(separator: "/"))
+        fields[5] = final.pageDigest.ftHex
+        let competing = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                               checksum: part.checksum ^ 1, payload: part.payload)
+        fields[6] = "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(competing.encoded())
+        let wrongMessage = try OpticalFrame(text: fields.joined(separator: "/"))
+
+        // Each hostile frame passes wrapper and Bytewords validation, but it
+        // belongs to a different page message. Even a repeated flood cannot
+        // erase the selected solver's 128 independent pieces or verified tail.
+        for _ in 0..<3 {
+            for (rejected, error) in [(wrongDigest, FTError.malformed("qr.changed_page_digest")),
+                                      (wrongMessage, FTError.malformed("ur.changed_geometry"))] {
+                XCTAssertThrowsError(try receiver.receive(rejected, using: crypto)) {
+                    XCTAssertEqual($0 as? FTError, error)
+                }
+                XCTAssertEqual(receiver.independentParts, count - 1)
+                XCTAssertEqual(receiver.verifiedPages, 1)
+                XCTAssertEqual(try receiver.decoderCheckpoint(using: crypto), saved)
+                XCTAssertThrowsError(try receiver.envelope(using: crypto))
+            }
+        }
+        try receiver.receive(final, using: crypto)
+        XCTAssertEqual(try receiver.envelope(using: crypto), bytes)
+    }
+    func testContradictoryAdmittedEquationStillResetsOnlyItsIncompletePage() throws {
+        let bytes = try envelope(blocks: 8), sender = try OpticalSender(envelope: bytes, using: crypto)
+        var receiver = OpticalReceiver(selecting: try frame(sender))
+        for sequence in 1...8 { try receiver.receive(frame(sender, 0, UInt32(sequence)), using: crypto) }
+        try receiver.receive(frame(sender, 1), using: crypto)
+        receiver = try OpticalReceiver(decoderCheckpoint: receiver.decoderCheckpoint(using: crypto), using: crypto)
+        guard case let .multipart(part) = try frame(sender).payload else { return XCTFail("expected multipart page") }
+        var payload = part.payload; payload[0] ^= 1
+        let contradictory = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                                  checksum: part.checksum, payload: payload)
+        var fields = try sender.frame(page: 0, sequence: 1, using: crypto)
+            .split(separator: "/", maxSplits: 6).map(String.init)
+        fields[6] = "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(contradictory.encoded())
+        XCTAssertThrowsError(try receiver.receive(OpticalFrame(text: fields.joined(separator: "/")), using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .checksum)
+        }
+        XCTAssertEqual(receiver.independentParts, 0)
+        XCTAssertEqual(receiver.verifiedPages, 1)
+        XCTAssertEqual(receiver.verifiedBytes, 74)
+        try finish(&receiver, sender)
+        XCTAssertEqual(try receiver.envelope(using: crypto), bytes)
+    }
+    func testExplicitRepairCanReplaceAnEarlierPoisonedMessageSelection() throws {
+        let bytes = try envelope(), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let first = try frame(sender)
+        guard case let .multipart(part) = first.payload else { return XCTFail("expected multipart page") }
+        let competing = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                               checksum: part.checksum ^ 1, payload: part.payload)
+        var fields = try sender.frame(page: 0, sequence: 1, using: crypto)
+            .split(separator: "/", maxSplits: 6).map(String.init)
+        fields[6] = "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(competing.encoded())
+        let poisoned = try OpticalFrame(text: fields.joined(separator: "/"))
+        var receiver = OpticalReceiver(selecting: poisoned)
+        try receiver.receive(poisoned, using: crypto)
+        XCTAssertThrowsError(try receiver.receive(first, using: crypto))
+        XCTAssertEqual(receiver.independentParts, 1)
+        receiver.resetIncompletePage(0)
+        try finish(&receiver, sender)
+        XCTAssertEqual(try receiver.envelope(using: crypto), bytes)
+    }
     func testRecipientEnvelopeBytesRemainOpaque() throws {
         let bytes = try envelope(mode: .recipient), sender = try OpticalSender(envelope: bytes, using: crypto)
         var receiver = OpticalReceiver(selecting: try frame(sender))

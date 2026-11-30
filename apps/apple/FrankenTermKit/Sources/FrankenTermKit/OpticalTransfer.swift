@@ -241,9 +241,15 @@ struct URPageDecoder: Sendable {
         }
         self.rank = rank
     }
+    /// Admission to the selected page message, before any equation is reduced.
+    /// A different checksum or fragment geometry is a competing message, not
+    /// evidence that the already accepted equations contradict one another.
+    func hasSameMessage(as part: URPart) -> Bool {
+        part.count == count && part.messageLength == messageLength && part.checksum == checksum
+            && part.payload.count == fragmentLength
+    }
     mutating func receive<C: AirGapCryptography>(_ part: URPart, using crypto: C) throws -> Data? {
-        guard part.count == count, part.messageLength == messageLength, part.checksum == checksum,
-              part.payload.count == fragmentLength else { throw FTError.malformed("ur.changed_geometry") }
+        guard hasSameMessage(as: part) else { throw FTError.malformed("ur.changed_geometry") }
         var row = Row(bits: Array(repeating: 0, count: (count + 63) / 64), payload: part.payload)
         for index in try URDegree(count: count).indexes(sequence: part.sequence, checksum: checksum, using: crypto) {
             row.bits[index / 64] |= UInt64(1) << (index % 64)
@@ -708,6 +714,12 @@ public struct OpticalReceiver: Sendable {
             message = single
         case .multipart(let part):
             var decoder = decoders[frame.pageIndex] ?? URPageDecoder(part: part)
+            // Reject a competing page message without erasing useful progress.
+            // This check is deliberately outside the poison/reset boundary:
+            // no equation from this frame has entered the selected solver.
+            // An earlier poisoned selection can still be repaired explicitly
+            // with resetIncompletePage, without changing verified pages.
+            guard decoder.hasSameMessage(as: part) else { throw FTError.malformed("ur.changed_geometry") }
             do { message = try decoder.receive(part, using: crypto) }
             catch { resetIncompletePage(frame.pageIndex); throw error }
             decoders[frame.pageIndex] = decoder

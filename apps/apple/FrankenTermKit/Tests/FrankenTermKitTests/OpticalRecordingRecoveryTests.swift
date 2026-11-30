@@ -411,18 +411,145 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
     }
 
-    func testChangedPageDigestDoesNotKeepPoisonedEquations() async throws {
-        let sender = try OpticalSender(envelope: envelope(), using: crypto)
+    func testUnadmittedMetadataCannotDiscardNearlyCompleteSavedRecovery() async throws {
+        let bytes = try envelope(size: 40_000), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        var original = OpticalRecordingRecovery()
+        let recording = try original.beginRecording()
+        for page in 0..<sender.identity.pageCount {
+            let end = try sender.sourcePartCount(page: page) - (page == 0 ? 1 : 0)
+            for sequence in 1...end {
+                try original.observe([sender.frame(page: page, sequence: UInt32(sequence), using: crypto)],
+                                     recording: recording, using: crypto)
+            }
+        }
+        original.endRecording(recording)
+        let saved = try original.decoderCheckpoint(using: crypto)
+        let finalText = try sender.frame(page: 0, sequence: UInt32(count), using: crypto)
+        let final = try OpticalFrame(text: finalText)
+        guard case let .multipart(part) = final.payload else { return XCTFail("expected multipart page") }
+        var digest = final.pageDigest; digest[0] ^= 1
+        let wrongDigest = replacing(finalText, field: 5, with: digest.ftHex)
+        let competing = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                               checksum: part.checksum ^ 1, payload: part.payload)
+        let wrongMessage = replacing(finalText, field: 6,
+            with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(competing.encoded()))
+
+        for (text, error) in [(wrongDigest, FTError.malformed("qr.changed_page_digest")),
+                              (wrongMessage, FTError.malformed("ur.changed_geometry"))] {
+            var recovery = OpticalRecordingRecovery()
+            try recovery.resumeCheckpoint(saved, using: crypto)
+            let next = try recovery.beginRecording()
+            XCTAssertThrowsError(try recovery.observe([text], recording: next, using: crypto)) {
+                XCTAssertEqual($0 as? FTError, error)
+            }
+            XCTAssertEqual(recovery.progress, original.progress)
+            recovery.endRecording(next)
+            XCTAssertEqual(try recovery.decoderCheckpoint(using: crypto), saved)
+            let last = try recovery.beginRecording()
+            try recovery.observe([finalText], recording: last, using: crypto)
+            recovery.endRecording(last)
+            XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
+        }
+    }
+
+    func testExplicitRepairReopensPoisonedPageAndKeepsOtherSavedProgress() async throws {
+        let bytes = try envelope(size: 70_000), sender = try OpticalSender(envelope: bytes, using: crypto)
+        XCTAssertEqual(sender.identity.pageCount, 3)
+        let firstText = try sender.frame(page: 0, sequence: 1, using: crypto)
+        guard case let .multipart(part) = try OpticalFrame(text: firstText).payload else {
+            return XCTFail("expected multipart page")
+        }
+        let competing = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                               checksum: part.checksum ^ 1, payload: part.payload)
+        let poisoned = replacing(firstText, field: 6,
+            with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(competing.encoded()))
+        var original = OpticalRecordingRecovery()
+        let first = try original.beginRecording()
+        try original.observe([poisoned], recording: first, using: crypto)
+        for sequence in 1...(try sender.sourcePartCount(page: 1)) {
+            try original.observe([sender.frame(page: 1, sequence: UInt32(sequence), using: crypto)],
+                                 recording: first, using: crypto)
+        }
+        for sequence in 1...3 {
+            try original.observe([sender.frame(page: 2, sequence: UInt32(sequence), using: crypto)],
+                                 recording: first, using: crypto)
+        }
+        original.endRecording(first)
+        var recovery = OpticalRecordingRecovery()
+        try recovery.resumeCheckpoint(original.decoderCheckpoint(using: crypto), using: crypto)
+        let next = try recovery.beginRecording()
+        XCTAssertThrowsError(try recovery.observe([firstText], recording: next, using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .malformed("ur.changed_geometry"))
+        }
+        recovery.endRecording(next)
+        let repaired = try recovery.resetIncompletePage(0, identity: sender.identity)
+        XCTAssertEqual(repaired.identity, sender.identity)
+        XCTAssertEqual(repaired.verifiedPages, 1)
+        XCTAssertEqual(repaired.verifiedBytes, FTLimit.page)
+        XCTAssertEqual(repaired.receivedParts, try sender.sourcePartCount(page: 1) + 3)
+        XCTAssertEqual(repaired.incompletePageIndices, [0, 2])
+        let repairedCheckpoint = try recovery.decoderCheckpoint(using: crypto)
+        var reopened = OpticalRecordingRecovery()
+        try reopened.resumeCheckpoint(repairedCheckpoint, using: crypto)
+        XCTAssertEqual(reopened.progress, repaired)
+        XCTAssertThrowsError(try recovery.observe([firstText], recording: next, using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .stale)
+        }
+        let last = try reopened.beginRecording()
+        // Never retransmit the verified page or the other page's retained parts.
+        for page in [0, 2] {
+            let start = page == 0 ? 1 : 4
+            for sequence in start...(try sender.sourcePartCount(page: page)) {
+                try reopened.observe([sender.frame(page: page, sequence: UInt32(sequence), using: crypto)],
+                                     recording: last, using: crypto)
+            }
+        }
+        reopened.endRecording(last)
+        XCTAssertTrue(reopened.progress.incompletePageIndices.isEmpty)
+        XCTAssertEqual(try reopened.envelope(using: crypto), bytes)
+    }
+
+    func testPageRepairRejectsActiveReaderStaleSourceVerifiedPageAndCancellation() async throws {
+        let sender = try OpticalSender(envelope: envelope(size: 40_000), using: crypto)
         var recovery = OpticalRecordingRecovery()
         let recording = try recovery.beginRecording()
         try recovery.observe([sender.frame(page: 0, sequence: 1, using: crypto)], recording: recording, using: crypto)
-        let changed = replacing(try sender.frame(page: 0, sequence: 2, using: crypto),
-                                field: 5, with: String(repeating: "B", count: 64))
-        XCTAssertThrowsError(try recovery.observe([changed], recording: recording, using: crypto)) {
-            XCTAssertEqual($0 as? FTError, .malformed("qr.changed_page_digest"))
+        for sequence in 1...(try sender.sourcePartCount(page: 1)) {
+            try recovery.observe([sender.frame(page: 1, sequence: UInt32(sequence), using: crypto)],
+                                 recording: recording, using: crypto)
         }
-        XCTAssertEqual(recovery.progress.receivedParts, 0)
-        XCTAssertEqual(recovery.progress.identity, sender.identity)
+        let before = recovery.progress
+        XCTAssertThrowsError(try recovery.resetIncompletePage(0, identity: sender.identity)) {
+            XCTAssertEqual($0 as? WorkspaceStoreError, .busy)
+        }
+        XCTAssertEqual(recovery.progress, before)
+        recovery.endRecording(recording)
+        let checkpoint = try recovery.decoderCheckpoint(using: crypto)
+        for page in [-1, 1, sender.identity.pageCount] {
+            XCTAssertThrowsError(try recovery.resetIncompletePage(page, identity: sender.identity)) {
+                XCTAssertEqual($0 as? FTError, .malformed("recording.incomplete_page"))
+            }
+            XCTAssertEqual(try recovery.decoderCheckpoint(using: crypto), checkpoint)
+        }
+        let other = try OpticalSender(envelope: envelope(size: 40_000, marker: 99), using: crypto)
+        XCTAssertThrowsError(try recovery.resetIncompletePage(0, identity: other.identity)) {
+            XCTAssertEqual($0 as? FTError, .stale)
+        }
+        XCTAssertEqual(try recovery.decoderCheckpoint(using: crypto), checkpoint)
+        let cancelled = Task { [recovery] in
+            var candidate = recovery
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                try candidate.resetIncompletePage(0, identity: sender.identity)
+                return (false, candidate.progress)
+            } catch {
+                return (error is CancellationError, candidate.progress)
+            }
+        }
+        let result = await cancelled.value
+        XCTAssertTrue(result.0)
+        XCTAssertEqual(result.1, before)
     }
 
     func testWrongWholeDigestOrHeaderTransferIDCannotBecomeComplete() async throws {

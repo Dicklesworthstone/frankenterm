@@ -492,6 +492,9 @@ private actor MacExportEngine {
         try recordingRecovery.observe(texts, recording: lease, using: crypto)
     }
     func recordingRecoveryProgress() -> OpticalRecordingRecovery.Progress { recordingRecovery.progress }
+    func repairRecordingPage(_ page: Int, identity: OpticalFrame.Identity) throws -> OpticalRecordingRecovery.Progress {
+        try recordingRecovery.resetIncompletePage(page, identity: identity)
+    }
     func openRecordingCheckpoint(_ url: URL) throws -> Reopened {
         let bytes = try SelectedLocalFile.read(url, limit: OpticalReceiver.decoderCheckpointByteLimit)
         try recordingRecovery.resumeCheckpoint(bytes, using: crypto)
@@ -1348,6 +1351,26 @@ private final class MacExportModel {
             try await adoptReopenedTransfer(candidate, operation: operation)
         }
     }
+    func repairRecordingPage(_ page: Int, identity: OpticalFrame.Identity) {
+        guard !busy, sourceSheet == nil, let recovered = recordingRecovery,
+              recovered.identity == identity, recovered.incompletePageIndices.contains(page) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Restart page \(page + 1)?"
+        alert.informativeText = "Clear only this page's unfinished recovery pieces, then read a recording of the same transfer again. Verified pages and progress on other pages are kept. Existing saved recovery files are unchanged; save progress again to retain this repair."
+        alert.addButton(withTitle: "Restart Page")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, windowOpen, foreground, !busy,
+              recordingRecovery?.identity == identity,
+              recordingRecovery?.incompletePageIndices.contains(page) == true else { return }
+        perform { [self] operation in
+            let progress = try await engine.repairRecordingPage(page, identity: identity)
+            // The reset has committed. Reflect it even if cancellation arrives
+            // while this actor result returns; window closure owns its cleanup.
+            guard windowOpen, workOperationID == operation else { return }
+            recordingRecovery = progress; recordingReadProgress = nil
+            message = "Page \(page + 1) is ready to recover again. Verified pages and all other progress were kept. Read another recording of the same transfer, then save recovery progress if you want to keep the repaired state."
+        }
+    }
     func discardRecordingRecovery() {
         guard !busy else { return }
         perform { [self] operation in
@@ -1374,6 +1397,9 @@ private final class MacExportModel {
             }
         } else if error as? FTError == .malformed("recording.ambiguous_sources") {
             message = "This recording shows more than one transfer, or differs from the selected partial recovery. Those sources were not combined. Read another recording of the same transfer, or discard this recovery before choosing a different one."
+        } else if error as? FTError == .malformed("qr.changed_page_digest")
+                    || error as? FTError == .malformed("ur.changed_geometry") {
+            message = "A symbol disagrees with the selected page. Accepted pieces were kept. Try another recording of the same transfer. If an unfinished page keeps failing, choose Restart Incomplete Page to clear only that page's unfinished pieces; verified pages are kept."
         } else {
             message = "Recording recovery stopped: \(error.localizedDescription) "
                 + (recordingRecovery?.identity != nil
@@ -2262,6 +2288,16 @@ private struct MacExportView: View {
                         Button("Discard Recovery", role: .destructive) { model.discardRecordingRecovery() }
                             .disabled(model.busy || enrollment.busy)
                     }
+                }
+                if !model.isReadingRecording, let recovered = model.recordingRecovery,
+                   let identity = recovered.identity, !recovered.incompletePageIndices.isEmpty {
+                    Menu("Restart Incomplete Page") {
+                        ForEach(recovered.incompletePageIndices, id: \.self) { page in
+                            Button("Page \(page + 1)…") {
+                                model.repairRecordingPage(page, identity: identity)
+                            }
+                        }
+                    }.disabled(model.busy || enrollment.busy)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
         }

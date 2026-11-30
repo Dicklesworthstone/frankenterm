@@ -32,6 +32,7 @@ public struct OpticalRecordingRecovery: Sendable {
         public let verifiedPages: Int
         public let receivedParts: Int
         public let isComplete: Bool
+        public let incompletePageIndices: [Int]
         public var totalBytes: Int { identity?.envelopeLength ?? 0 }
         public var totalPages: Int { identity?.pageCount ?? 0 }
         public var totalParts: Int { identity?.sourcePartCount ?? 0 }
@@ -45,7 +46,8 @@ public struct OpticalRecordingRecovery: Sendable {
     public var progress: Progress {
         .init(identity: receiver?.identity, verifiedBytes: receiver?.verifiedBytes ?? 0,
               verifiedPages: receiver?.verifiedPages ?? 0, receivedParts: receiver?.receivedParts ?? 0,
-              isComplete: receiver?.isComplete ?? false)
+              isComplete: receiver?.isComplete ?? false,
+              incompletePageIndices: receiver?.incompletePageIndices ?? [])
     }
 
     public mutating func beginRecording() throws -> Recording {
@@ -82,9 +84,9 @@ public struct OpticalRecordingRecovery: Sendable {
         for frame in frames {
             do { try candidate.receive(frame, using: crypto) }
             catch {
-                // Keep verified pages, but retire the failed page's equations
-                // so a subsequent good recording can repair that same page.
-                candidate.resetIncompletePage(frame.pageIndex)
+                // The receiver retires equations only when reconstruction
+                // failed. Pre-admission metadata conflicts must not erase a
+                // nearly recovered page or progress restored from a checkpoint.
                 receiver = candidate
                 throw error
             }
@@ -151,6 +153,24 @@ public struct OpticalRecordingRecovery: Sendable {
         guard recording == nil else { throw WorkspaceStoreError.busy }
         guard let receiver else { throw FTError.malformed("qr.incomplete") }
         return try receiver.envelope(using: crypto)
+    }
+
+    /// Deliberately restart one unfinished page after the native reader has
+    /// relinquished its lease. The reviewed transfer identity fences a stale
+    /// repair control; verified pages and other incomplete equations survive.
+    /// This also releases an earlier poisoned page-message selection so a good
+    /// recording can start that page again. No incoming frame triggers it.
+    @discardableResult
+    public mutating func resetIncompletePage(_ page: Int, identity: OpticalFrame.Identity) throws -> Progress {
+        try Task.checkCancellation()
+        guard recording == nil else { throw WorkspaceStoreError.busy }
+        guard var selected = receiver, selected.identity == identity else { throw FTError.stale }
+        guard selected.incompletePageIndices.contains(page) else {
+            throw FTError.malformed("recording.incomplete_page")
+        }
+        selected.resetIncompletePage(page)
+        receiver = selected
+        return progress
     }
 
     /// Explicitly abandon the selected transfer. Late callbacks from its
