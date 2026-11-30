@@ -33,6 +33,10 @@ public struct OpticalRecordingRecovery: Sendable {
         public let receivedParts: Int
         public let isComplete: Bool
         public let incompletePageIndices: [Int]
+        /// Conflicting page-symbol observations skipped during the current or
+        /// most recent recording, including repeats. This diagnostic resets
+        /// when a new reader starts and is not saved in an FTDC checkpoint.
+        public let rejectedSymbols: Int
         public var totalBytes: Int { identity?.envelopeLength ?? 0 }
         public var totalPages: Int { identity?.pageCount ?? 0 }
         public var totalParts: Int { identity?.sourcePartCount ?? 0 }
@@ -40,6 +44,10 @@ public struct OpticalRecordingRecovery: Sendable {
 
     private var receiver: OpticalReceiver?
     private var recording: Recording?
+    private var rejectedSymbols = 0
+    private static let maximumRejectedSymbols =
+        max(OpticalRecordingLimits.maximumFrames, OpticalRecordingLimits.maximumImageFrames)
+        * OpticalRecordingLimits.maximumCodesPerFrame
 
     public init() {}
 
@@ -47,7 +55,8 @@ public struct OpticalRecordingRecovery: Sendable {
         .init(identity: receiver?.identity, verifiedBytes: receiver?.verifiedBytes ?? 0,
               verifiedPages: receiver?.verifiedPages ?? 0, receivedParts: receiver?.receivedParts ?? 0,
               isComplete: receiver?.isComplete ?? false,
-              incompletePageIndices: receiver?.incompletePageIndices ?? [])
+              incompletePageIndices: receiver?.incompletePageIndices ?? [],
+              rejectedSymbols: rejectedSymbols)
     }
 
     public mutating func beginRecording() throws -> Recording {
@@ -55,6 +64,7 @@ public struct OpticalRecordingRecovery: Sendable {
         guard recording == nil else { throw WorkspaceStoreError.busy }
         let lease = Recording()
         recording = lease
+        rejectedSymbols = 0
         return lease
     }
 
@@ -62,6 +72,10 @@ public struct OpticalRecordingRecovery: Sendable {
     /// transfer. Check the complete image before admitting any of its symbols;
     /// simultaneous or later competing identities never switch or mix sources.
     /// Unrelated QR text, transfer codes and unreadable wrappers are ignored.
+    /// A same-transfer symbol rejected before equation admission for conflicting
+    /// page metadata is counted and skipped, so later symbols in this image or
+    /// recording can still help. Reconstruction and full-envelope failures
+    /// still stop the reader.
     @discardableResult
     public mutating func observe<C: AirGapCryptography>(_ texts: [String],
         recording lease: Recording, using crypto: C
@@ -81,13 +95,24 @@ public struct OpticalRecordingRecovery: Sendable {
             throw FTError.malformed("recording.ambiguous_sources")
         }
         var candidate = receiver ?? OpticalReceiver(selecting: first)
+        var rejected = rejectedSymbols
         for frame in frames {
+            try Task.checkCancellation()
             do { try candidate.receive(frame, using: crypto) }
-            catch {
-                // The receiver retires equations only when reconstruction
-                // failed. Pre-admission metadata conflicts must not erase a
-                // nearly recovered page or progress restored from a checkpoint.
+            catch let error as FTError where error == .malformed("qr.changed_page_digest")
+                || error == .malformed("ur.changed_geometry") {
+                // These exact receiver failures precede equation admission.
+                // Keep the selected decoder and inspect the rest of the image,
+                // including a useful symbol after this rejected observation.
+                guard rejected < Self.maximumRejectedSymbols else {
+                    throw FTError.limit("recording.rejected_symbols")
+                }
+                rejected += 1
+            } catch {
+                // Reconstruction failures retain the receiver's page-retirement
+                // policy and stop the reader. Do not classify them as frame loss.
                 receiver = candidate
+                rejectedSymbols = rejected
                 throw error
             }
         }
@@ -98,11 +123,13 @@ public struct OpticalRecordingRecovery: Sendable {
                 // particular, a forged full digest or transfer ID must never
                 // leave progress looking complete or become a replay source.
                 receiver = nil
+                rejectedSymbols = rejected
                 throw error
             }
         }
         try Task.checkCancellation()
         receiver = candidate
+        rejectedSymbols = rejected
         return progress
     }
 
@@ -142,6 +169,7 @@ public struct OpticalRecordingRecovery: Sendable {
         }
         try Task.checkCancellation()
         receiver = candidate
+        rejectedSymbols = 0
     }
 
     /// Raw bytes become available only after reader cleanup and all ordinary
@@ -178,5 +206,6 @@ public struct OpticalRecordingRecovery: Sendable {
     public mutating func discard() {
         receiver = nil
         recording = nil
+        rejectedSymbols = 0
     }
 }

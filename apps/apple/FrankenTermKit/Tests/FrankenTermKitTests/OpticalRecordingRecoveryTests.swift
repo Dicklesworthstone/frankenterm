@@ -20,6 +20,19 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         return fields.joined(separator: "/")
     }
 
+    private func pageMetadataConflicts(_ text: String) throws -> [String] {
+        let frame = try OpticalFrame(text: text)
+        guard case let .multipart(part) = frame.payload else { throw FTError.malformed("test.multipart") }
+        var digest = frame.pageDigest; digest[0] ^= 1
+        let other = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                           checksum: part.checksum ^ 1, payload: part.payload)
+        return [
+            replacing(text, field: 5, with: digest.ftHex),
+            replacing(text, field: 6,
+                with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(other.encoded()))
+        ]
+    }
+
     func testPartialRecordingsRecoverExactCiphertextAndGenerateFreshTargetedRepair() async throws {
         let bytes = try envelope(size: 40_000)
         let sender = try OpticalSender(envelope: bytes, using: crypto)
@@ -77,6 +90,98 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         XCTAssertEqual(try phone?.envelope(using: crypto), bytes)
         XCTAssertEqual(replay.envelope, bytes)
         XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
+    }
+
+    func testRejectedEarlyFrameAllowsLaterFramesOfSameRecordingToComplete() async throws {
+        let bytes = try envelope(), sender = try OpticalSender(envelope: bytes, using: crypto)
+        var recovery = OpticalRecordingRecovery()
+        let recording = try recovery.beginRecording()
+        try recovery.observe([sender.frame(page: 0, sequence: 1, using: crypto)],
+                             recording: recording, using: crypto)
+        let before = recovery.progress
+        let next = try sender.frame(page: 0, sequence: 2, using: crypto)
+        for (index, conflict) in try pageMetadataConflicts(next).enumerated() {
+            let progress = try recovery.observe([conflict], recording: recording, using: crypto)
+            XCTAssertEqual(progress.rejectedSymbols, index + 1)
+            XCTAssertEqual(progress.identity, before.identity)
+            XCTAssertEqual(progress.receivedParts, before.receivedParts)
+            XCTAssertEqual(progress.verifiedBytes, before.verifiedBytes)
+        }
+        // Rejections do not end the reader or allow another one to take over.
+        XCTAssertThrowsError(try recovery.beginRecording()) {
+            XCTAssertEqual($0 as? WorkspaceStoreError, .busy)
+        }
+        XCTAssertEqual(recovery.progress.rejectedSymbols, 2)
+        for sequence in 2...(try sender.sourcePartCount(page: 0)) {
+            try recovery.observe([sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)],
+                                 recording: recording, using: crypto)
+        }
+        XCTAssertTrue(recovery.progress.isComplete)
+        XCTAssertEqual(recovery.progress.rejectedSymbols, 2)
+        XCTAssertEqual(recovery.progress.receivedParts, sender.identity.sourcePartCount)
+        XCTAssertThrowsError(try recovery.envelope(using: crypto)) {
+            XCTAssertEqual($0 as? WorkspaceStoreError, .busy)
+        }
+        recovery.endRecording(recording)
+        XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
+        let nextRecording = try recovery.beginRecording()
+        XCTAssertEqual(recovery.progress.rejectedSymbols, 0)
+        recovery.endRecording(recording)
+        XCTAssertThrowsError(try recovery.observe([next], recording: recording, using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .stale)
+        }
+        XCTAssertThrowsError(try recovery.envelope(using: crypto)) {
+            XCTAssertEqual($0 as? WorkspaceStoreError, .busy)
+        }
+        recovery.endRecording(nextRecording)
+        XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
+    }
+
+    func testUsefulSymbolAfterConflictsInSameImageCanCompleteRecovery() async throws {
+        let bytes = try envelope(), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        var recovery = OpticalRecordingRecovery()
+        let recording = try recovery.beginRecording()
+        for sequence in 1..<count {
+            try recovery.observe([sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)],
+                                 recording: recording, using: crypto)
+        }
+        let final = try sender.frame(page: 0, sequence: UInt32(count), using: crypto)
+        let complete = try recovery.observe(pageMetadataConflicts(final) + [final],
+                                            recording: recording, using: crypto)
+        XCTAssertTrue(complete.isComplete)
+        XCTAssertEqual(complete.rejectedSymbols, 2)
+        XCTAssertEqual(complete.receivedParts, sender.identity.sourcePartCount)
+        XCTAssertEqual(complete.verifiedBytes, bytes.count)
+        recovery.endRecording(recording)
+        XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
+    }
+
+    func testAdmittedContradictionStillStopsBeforeLaterSymbols() async throws {
+        let sender = try OpticalSender(envelope: envelope(), using: crypto)
+        let first = try sender.frame(page: 0, sequence: 1, using: crypto)
+        guard case let .multipart(part) = try OpticalFrame(text: first).payload else {
+            return XCTFail("expected multipart page")
+        }
+        var payload = part.payload; payload[0] ^= 1
+        let contradictory = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
+                                   checksum: part.checksum, payload: payload)
+        let poison = replacing(first, field: 6,
+            with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(contradictory.encoded()))
+        var recovery = OpticalRecordingRecovery()
+        let recording = try recovery.beginRecording()
+        try recovery.observe([first], recording: recording, using: crypto)
+        let next = try sender.frame(page: 0, sequence: 2, using: crypto)
+        let conflict = try XCTUnwrap(pageMetadataConflicts(next).first)
+        XCTAssertThrowsError(try recovery.observe([conflict, poison, next], recording: recording, using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .checksum)
+        }
+        XCTAssertEqual(recovery.progress.rejectedSymbols, 1)
+        XCTAssertEqual(recovery.progress.receivedParts, 0)
+        XCTAssertEqual(recovery.progress.verifiedBytes, 0)
+        XCTAssertFalse(recovery.progress.isComplete)
+        recovery.endRecording(recording)
+        XCTAssertThrowsError(try recovery.envelope(using: crypto))
     }
 
     func testSavedPartialCheckpointResumesExactEquationsAcrossRecoveryInstances() async throws {
@@ -305,9 +410,13 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         recovery.endRecording(first)
         let second = try recovery.beginRecording()
         let before = recovery.progress
+        let next = try a.frame(page: 0, sequence: 2, using: crypto)
+        let conflict = try XCTUnwrap(pageMetadataConflicts(next).first)
         XCTAssertThrowsError(try recovery.observe([
-            a.frame(page: 0, sequence: 2, using: crypto), b.frame(page: 0, sequence: 1, using: crypto)
-        ], recording: second, using: crypto))
+            conflict, next, b.frame(page: 0, sequence: 1, using: crypto)
+        ], recording: second, using: crypto)) {
+            XCTAssertEqual($0 as? FTError, .malformed("recording.ambiguous_sources"))
+        }
         XCTAssertEqual(recovery.progress, before)
         try recovery.observe([a.frame(page: 0, sequence: 2, using: crypto)], recording: second, using: crypto)
         XCTAssertEqual(recovery.progress.receivedParts, before.receivedParts + 1)
@@ -362,12 +471,13 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         let recording = try recovery.beginRecording()
         try recovery.observe([sender.frame(page: 0, sequence: 1, using: crypto)], recording: recording, using: crypto)
         let text = try sender.frame(page: 0, sequence: 2, using: crypto)
+        let observations = try pageMetadataConflicts(text) + [text]
         let before = recovery.progress
         let task = Task { [recovery] in
             var candidate = recovery
             withUnsafeCurrentTask { $0?.cancel() }
             do {
-                try candidate.observe([text], recording: recording, using: TestCryptography())
+                try candidate.observe(observations, recording: recording, using: TestCryptography())
                 return (false, candidate)
             } catch {
                 return (error is CancellationError, candidate)
@@ -379,8 +489,9 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         var resumed = result.1
         resumed.endRecording(recording)
         let next = try resumed.beginRecording()
-        try resumed.observe([text], recording: next, using: crypto)
+        try resumed.observe(observations, recording: next, using: crypto)
         XCTAssertEqual(resumed.progress.receivedParts, before.receivedParts + 1)
+        XCTAssertEqual(resumed.progress.rejectedSymbols, 2)
     }
 
     func testIncorrectPageDigestNeverPublishesAndGoodRecordingCanRepairPage() async throws {
@@ -401,6 +512,7 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         XCTAssertFalse(recovery.progress.isComplete)
         XCTAssertEqual(recovery.progress.verifiedBytes, 0)
         XCTAssertEqual(recovery.progress.receivedParts, 0)
+        XCTAssertEqual(recovery.progress.rejectedSymbols, 0)
         recovery.endRecording(first)
         XCTAssertThrowsError(try recovery.envelope(using: crypto))
         let second = try recovery.beginRecording()
@@ -426,29 +538,23 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         original.endRecording(recording)
         let saved = try original.decoderCheckpoint(using: crypto)
         let finalText = try sender.frame(page: 0, sequence: UInt32(count), using: crypto)
-        let final = try OpticalFrame(text: finalText)
-        guard case let .multipart(part) = final.payload else { return XCTFail("expected multipart page") }
-        var digest = final.pageDigest; digest[0] ^= 1
-        let wrongDigest = replacing(finalText, field: 5, with: digest.ftHex)
-        let competing = URPart(sequence: part.sequence, count: part.count, messageLength: part.messageLength,
-                               checksum: part.checksum ^ 1, payload: part.payload)
-        let wrongMessage = replacing(finalText, field: 6,
-            with: "UR:BYTES/\(part.sequence)-\(part.count)/" + Bytewords.encode(competing.encoded()))
-
-        for (text, error) in [(wrongDigest, FTError.malformed("qr.changed_page_digest")),
-                              (wrongMessage, FTError.malformed("ur.changed_geometry"))] {
+        for text in try pageMetadataConflicts(finalText) {
             var recovery = OpticalRecordingRecovery()
             try recovery.resumeCheckpoint(saved, using: crypto)
             let next = try recovery.beginRecording()
-            XCTAssertThrowsError(try recovery.observe([text], recording: next, using: crypto)) {
-                XCTAssertEqual($0 as? FTError, error)
-            }
-            XCTAssertEqual(recovery.progress, original.progress)
+            let rejected = try recovery.observe([text], recording: next, using: crypto)
+            XCTAssertEqual(rejected.rejectedSymbols, 1)
+            XCTAssertEqual(rejected.receivedParts, original.progress.receivedParts)
+            XCTAssertEqual(rejected.verifiedBytes, original.progress.verifiedBytes)
+            // Inspect a value snapshot without ending the real reader. A
+            // conflicting early frame leaves the saved equations byte-exact.
+            var retained = recovery
+            retained.endRecording(next)
+            XCTAssertEqual(try retained.decoderCheckpoint(using: crypto), saved)
+            try recovery.observe([finalText], recording: next, using: crypto)
+            XCTAssertTrue(recovery.progress.isComplete)
+            XCTAssertEqual(recovery.progress.rejectedSymbols, 1)
             recovery.endRecording(next)
-            XCTAssertEqual(try recovery.decoderCheckpoint(using: crypto), saved)
-            let last = try recovery.beginRecording()
-            try recovery.observe([finalText], recording: last, using: crypto)
-            recovery.endRecording(last)
             XCTAssertEqual(try recovery.envelope(using: crypto), bytes)
         }
     }
@@ -479,9 +585,9 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         var recovery = OpticalRecordingRecovery()
         try recovery.resumeCheckpoint(original.decoderCheckpoint(using: crypto), using: crypto)
         let next = try recovery.beginRecording()
-        XCTAssertThrowsError(try recovery.observe([firstText], recording: next, using: crypto)) {
-            XCTAssertEqual($0 as? FTError, .malformed("ur.changed_geometry"))
-        }
+        let rejected = try recovery.observe([firstText], recording: next, using: crypto)
+        XCTAssertEqual(rejected.rejectedSymbols, 1)
+        XCTAssertEqual(rejected.receivedParts, original.progress.receivedParts)
         recovery.endRecording(next)
         let repaired = try recovery.resetIncompletePage(0, identity: sender.identity)
         XCTAssertEqual(repaired.identity, sender.identity)
@@ -492,7 +598,9 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
         let repairedCheckpoint = try recovery.decoderCheckpoint(using: crypto)
         var reopened = OpticalRecordingRecovery()
         try reopened.resumeCheckpoint(repairedCheckpoint, using: crypto)
-        XCTAssertEqual(reopened.progress, repaired)
+        XCTAssertEqual(try reopened.decoderCheckpoint(using: crypto), repairedCheckpoint)
+        XCTAssertEqual(reopened.progress.rejectedSymbols, 0)
+        XCTAssertEqual(repaired.rejectedSymbols, 1)
         XCTAssertThrowsError(try recovery.observe([firstText], recording: next, using: crypto)) {
             XCTAssertEqual($0 as? FTError, .stale)
         }
@@ -569,6 +677,7 @@ final class OpticalRecordingRecoveryTests: XCTestCase {
             }
             XCTAssertNil(recovery.progress.identity)
             XCTAssertFalse(recovery.progress.isComplete)
+            XCTAssertEqual(recovery.progress.rejectedSymbols, 0)
             recovery.endRecording(recording)
             XCTAssertThrowsError(try recovery.envelope(using: crypto))
         }

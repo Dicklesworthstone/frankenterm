@@ -1252,7 +1252,8 @@ private final class MacExportModel {
                 try requireCurrentWork(operation)
                 switch result {
                 case let .ready(candidate):
-                    try await adoptReopenedTransfer(candidate, operation: operation)
+                    let rejected = recording ? (recordingRecovery?.rejectedSymbols ?? 0) : 0
+                    try await adoptReopenedTransfer(candidate, operation: operation, rejectedSymbols: rejected)
                 case let .partial(progress):
                     recordingRecovery = progress
                     message = progress.identity == nil
@@ -1331,7 +1332,9 @@ private final class MacExportModel {
         recordingRecovery = recovered
         recordingReadProgress = progress
     }
-    private func adoptReopenedTransfer(_ candidate: OpticalExportSession, operation: UUID) async throws {
+    private func adoptReopenedTransfer(_ candidate: OpticalExportSession, operation: UUID,
+        rejectedSymbols: Int = 0
+    ) async throws {
         try requireCurrentWork(operation)
         guard foreground, sessionActive, screensAwake else { throw CancellationError() }
         let result = try await engine.adoptEncryptedTransfer(candidate)
@@ -1342,13 +1345,17 @@ private final class MacExportModel {
         invalidatePrepared(); clearVisibleMaterial()
         prepared = result
         message = "Encrypted transfer opened. Playback and fresh repair reuse these exact recovered bytes; no workspace was decrypted or installed. The original code or matching iPhone request key is still required. Verify its comparison value on the iPhone before restoring."
+        if rejectedSymbols > 0 {
+            message = (message ?? "") + " Recovery skipped \(rejectedSymbols) symbols with conflicting page metadata."
+        }
     }
     func useRecoveredRecording() {
         guard !busy, sourceSheet == nil, recordingRecovery?.isComplete == true else { return }
         pause()
         perform { [self] operation in
             let candidate = try await engine.recoveredRecordingTransfer()
-            try await adoptReopenedTransfer(candidate, operation: operation)
+            try await adoptReopenedTransfer(candidate, operation: operation,
+                                           rejectedSymbols: recordingRecovery?.rejectedSymbols ?? 0)
         }
     }
     func repairRecordingPage(_ page: Int, identity: OpticalFrame.Identity) {
@@ -1397,9 +1404,6 @@ private final class MacExportModel {
             }
         } else if error as? FTError == .malformed("recording.ambiguous_sources") {
             message = "This recording shows more than one transfer, or differs from the selected partial recovery. Those sources were not combined. Read another recording of the same transfer, or discard this recovery before choosing a different one."
-        } else if error as? FTError == .malformed("qr.changed_page_digest")
-                    || error as? FTError == .malformed("ur.changed_geometry") {
-            message = "A symbol disagrees with the selected page. Accepted pieces were kept. Try another recording of the same transfer. If an unfinished page keeps failing, choose Restart Incomplete Page to clear only that page's unfinished pieces; verified pages are kept."
         } else {
             message = "Recording recovery stopped: \(error.localizedDescription) "
                 + (recordingRecovery?.identity != nil
@@ -2269,6 +2273,11 @@ private struct MacExportView: View {
                         .font(.caption).monospacedDigit()
                     Text("\(ByteCountFormatter.string(fromByteCount: Int64(recovered.verifiedBytes), countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: Int64(recovered.totalBytes), countStyle: .file)) verified")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let recovered = model.recordingRecovery, recovered.rejectedSymbols > 0,
+                   !model.isReadingRecording || model.recordingReadProgress != nil {
+                    Text("Skipped \(recovered.rejectedSymbols) conflicting page symbols in this recording. They did not add recovered data. If recovery stalls, use Restart Incomplete Page to try that page again.")
+                        .font(.caption).foregroundStyle(.orange)
                 }
                 Text("Save Recovery Progress to keep encrypted pieces across app restarts, then choose Open Saved Recovery and read more recordings of the same transfer. Unsaved progress is lost when this window closes. A complete envelope can generate fresh repair symbols; restoring on the iPhone still requires its original code or matching request key.")
                     .font(.caption).foregroundStyle(.secondary)
