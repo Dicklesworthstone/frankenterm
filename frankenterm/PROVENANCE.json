@@ -63,19 +63,19 @@
     {
       "authors_raw": "[\"Wez Furlong <wez@wezfurlong.org>\"]",
       "classification_summary": {
-        "cosmetic": 1,
+        "cosmetic": 2,
         "feat": 1,
-        "fix": 5,
+        "fix": 6,
         "other": 1,
         "test": 5
       },
-      "fork_side_commit_count": 13,
+      "fork_side_commit_count": 15,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-11-20T14:40:08-05:00",
-        "sha": "81306ef925370646211b3bbc978a2bb908abddd2",
-        "subject": "feat(bintree): clone pane trees with a bounded iterative arena"
+        "classification": "cosmetic",
+        "committed_at": "2026-11-20T20:18:05-05:00",
+        "sha": "c82c6646604da0d8d455aa667af7cb945023f3be",
+        "subject": "style: make cargo fmt --all --check pass on main again"
       },
       "name": "bintree",
       "path": "frankenterm/bintree",
@@ -109,19 +109,19 @@
         "docs": 1,
         "feat": 7,
         "fix": 23,
-        "other": 9,
+        "other": 10,
         "refactor": 1,
         "rename": 1,
         "security-fix": 2,
         "test": 5
       },
-      "fork_side_commit_count": 51,
+      "fork_side_commit_count": 52,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "classification": "other",
+        "committed_at": "2026-11-28T14:59:37-05:00",
+        "sha": "7336b7fa6763ad00d8578b564b3956cfb9cbbf58",
+        "subject": "term: reflow wrapped scrollback across the PageGrid storage boundary"
       },
       "name": "frankenterm-cell",
       "path": "frankenterm/cell",
@@ -158,7 +158,7 @@
         "cosmetic": 22,
         "docs": 1,
         "feat": 58,
-        "fix": 159,
+        "fix": 161,
         "other": 20,
         "refactor": 5,
         "rename": 2,
@@ -166,13 +166,13 @@
         "security-fix": 2,
         "test": 43
       },
-      "fork_side_commit_count": 321,
+      "fork_side_commit_count": 323,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-22T05:37:33-05:00",
+        "sha": "3226b822fd054b8441168af363ad609a9a54d3db",
+        "subject": "fix(client): expose remote tiered scrollback status on ClientPane (ft-mgy5t2.15)"
       },
       "name": "frankenterm-client",
       "path": "frankenterm/client",
@@ -236,21 +236,21 @@
         "cosmetic": 9,
         "docs": 1,
         "feat": 78,
-        "fix": 68,
-        "other": 17,
+        "fix": 69,
+        "other": 18,
         "refactor": 5,
         "rename": 1,
         "runtime-swap": 8,
         "security-fix": 2,
         "test": 16
       },
-      "fork_side_commit_count": 209,
+      "fork_side_commit_count": 211,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-11-18T23:39:08-05:00",
-        "sha": "6d444ad6389b69065311e19664b35a3cdbf36485",
-        "subject": "feat(gui,config): give Windows the Mac app's look by default (ft-vb1xj8)"
+        "classification": "fix",
+        "committed_at": "2026-11-28T16:03:19-05:00",
+        "sha": "b400b0b4e94063975832152c07e56087e1f16a85",
+        "subject": "fix(mobile): keep exported route and host trust identities distinct"
       },
       "name": "config",
       "path": "frankenterm/config",
@@ -409,19 +409,19 @@
         "docs": 1,
         "feat": 8,
         "fix": 24,
-        "other": 13,
+        "other": 14,
         "refactor": 1,
         "rename": 1,
         "security-fix": 57,
         "test": 6
       },
-      "fork_side_commit_count": 119,
+      "fork_side_commit_count": 120,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "classification": "other",
+        "committed_at": "2026-11-30T16:46:00-05:00",
+        "sha": "125241e532443a57df8a8b5dd9f6f99a6960cfbd",
+        "subject": "Preserve unknown exit status at OSC 133 command boundaries"
       },
       "name": "frankenterm-escape-parser",
       "path": "frankenterm/escape-parser",
@@ -431,17 +431,17 @@
       "authors_raw": "[\"Wez Furlong\"]",
       "classification_summary": {
         "feat": 3,
-        "fix": 9,
+        "fix": 11,
         "other": 2,
         "test": 4
       },
-      "fork_side_commit_count": 18,
+      "fork_side_commit_count": 20,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-23T17:44:45-05:00",
+        "sha": "166145b9ead1cb0f0e955bc721595c3e6c221607",
+        "subject": "fix(windows): clamp inverted WGL client rects, and poll an empty set like POSIX"
       },
       "name": "filedescriptor",
       "path": "frankenterm/filedescriptor",
@@ -458,15 +458,15 @@
         "other": 10,
         "refactor": 1,
         "rename": 1,
-        "test": 4
+        "test": 5
       },
-      "fork_side_commit_count": 63,
+      "fork_side_commit_count": 64,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "fix",
-        "committed_at": "2026-11-20T14:40:11-05:00",
-        "sha": "ca66aa3608584654dc1c0d52d353e235d1a01856",
-        "subject": "fix(font): rasterize padded CoreText glyphs without a vertical CTM shift"
+        "classification": "test",
+        "committed_at": "2026-11-26T17:16:16-05:00",
+        "sha": "b2ff4e26c06cc10edfae20ec39eaa0f7b8a1760e",
+        "subject": "test(font): require a glyph for every emoji-presentation T0 codepoint"
       },
       "name": "frankenterm-font",
       "path": "frankenterm/font",
@@ -794,24 +794,24 @@
       "classification_summary": {
         "chore": 10,
         "cleanup": 3,
-        "cosmetic": 34,
+        "cosmetic": 35,
         "docs": 7,
         "feat": 233,
-        "fix": 366,
+        "fix": 370,
         "other": 85,
         "refactor": 12,
         "rename": 2,
         "runtime-swap": 3,
         "security-fix": 7,
-        "test": 121
+        "test": 124
       },
-      "fork_side_commit_count": 883,
+      "fork_side_commit_count": 891,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-11-20T14:40:08-05:00",
-        "sha": "81306ef925370646211b3bbc978a2bb908abddd2",
-        "subject": "feat(bintree): clone pane trees with a bounded iterative arena"
+        "classification": "fix",
+        "committed_at": "2026-11-30T00:32:09-05:00",
+        "sha": "957b50e87d099a4e2fb7a8cb0960e47f5fbbe761",
+        "subject": "fix(ssh): cancel pending pane spawns before remote command dispatch"
       },
       "name": "mux",
       "path": "frankenterm/mux",
@@ -843,20 +843,20 @@
       "classification_summary": {
         "cosmetic": 1,
         "feat": 3,
-        "fix": 11,
+        "fix": 12,
         "other": 3,
         "refactor": 1,
         "rename": 1,
         "runtime-swap": 1,
         "test": 5
       },
-      "fork_side_commit_count": 26,
+      "fork_side_commit_count": 27,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-23T14:57:51-05:00",
+        "sha": "f755eb3f5c192a96fdbf84cc24df2a3ae3357299",
+        "subject": "fix(windows): clear the Windows-only clippy errors in window, filedescriptor and procinfo"
       },
       "name": "procinfo",
       "path": "frankenterm/procinfo",
@@ -890,19 +890,19 @@
       "classification_summary": {
         "cosmetic": 5,
         "feat": 7,
-        "fix": 28,
+        "fix": 30,
         "other": 5,
         "refactor": 2,
         "runtime-swap": 1,
         "test": 17
       },
-      "fork_side_commit_count": 65,
+      "fork_side_commit_count": 67,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-23T15:42:50-05:00",
+        "sha": "606480ad04e4072cddfcf303f4636cca5f06c7e9",
+        "subject": "fix(pty): build portable-pty on its own, and stop a test hanging on macOS"
       },
       "name": "portable-pty",
       "path": "frankenterm/pty",
@@ -981,7 +981,7 @@
         "chore": 1,
         "cosmetic": 5,
         "feat": 7,
-        "fix": 24,
+        "fix": 25,
         "other": 4,
         "refactor": 3,
         "rename": 1,
@@ -989,13 +989,13 @@
         "security-fix": 1,
         "test": 8
       },
-      "fork_side_commit_count": 61,
+      "fork_side_commit_count": 62,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-30T00:32:09-05:00",
+        "sha": "957b50e87d099a4e2fb7a8cb0960e47f5fbbe761",
+        "subject": "fix(ssh): cancel pending pane spawns before remote command dispatch"
       },
       "name": "frankenterm-ssh",
       "path": "frankenterm/ssh",
@@ -1008,20 +1008,20 @@
         "cleanup": 1,
         "cosmetic": 10,
         "feat": 16,
-        "fix": 63,
-        "other": 55,
+        "fix": 64,
+        "other": 56,
         "refactor": 4,
         "rename": 1,
         "security-fix": 2,
-        "test": 25
+        "test": 26
       },
-      "fork_side_commit_count": 180,
+      "fork_side_commit_count": 183,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "classification": "other",
+        "committed_at": "2026-11-28T14:59:37-05:00",
+        "sha": "7336b7fa6763ad00d8578b564b3956cfb9cbbf58",
+        "subject": "term: reflow wrapped scrollback across the PageGrid storage boundary"
       },
       "name": "frankenterm-surface",
       "path": "frankenterm/surface",
@@ -1054,21 +1054,21 @@
         "cleanup": 3,
         "cosmetic": 23,
         "docs": 4,
-        "feat": 103,
-        "fix": 200,
-        "other": 136,
+        "feat": 105,
+        "fix": 205,
+        "other": 143,
         "refactor": 5,
         "rename": 2,
         "security-fix": 6,
         "test": 87
       },
-      "fork_side_commit_count": 570,
+      "fork_side_commit_count": 584,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "classification": "other",
+        "committed_at": "2026-11-30T16:47:54-05:00",
+        "sha": "5b99b059b978413868dbb8410d8b602a9067add9",
+        "subject": "Honor configured shell startup directories and cover terminal status transitions"
       },
       "name": "frankenterm-term",
       "path": "frankenterm/term",
@@ -1081,7 +1081,7 @@
         "cleanup": 1,
         "cosmetic": 9,
         "feat": 11,
-        "fix": 64,
+        "fix": 65,
         "other": 9,
         "refactor": 2,
         "rename": 1,
@@ -1089,13 +1089,13 @@
         "security-fix": 5,
         "test": 10
       },
-      "fork_side_commit_count": 114,
+      "fork_side_commit_count": 115,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-23T15:42:31-05:00",
+        "sha": "0f96849d2eaf109bc640473da57622d9f48cc2c1",
+        "subject": "fix(windows): clear the Windows-only clippy errors in termwiz and portable-pty"
       },
       "name": "termwiz",
       "path": "frankenterm/termwiz",
@@ -1106,19 +1106,19 @@
       "classification_summary": {
         "cosmetic": 1,
         "feat": 3,
-        "fix": 7,
+        "fix": 8,
         "other": 3,
         "refactor": 1,
         "rename": 1,
         "test": 1
       },
-      "fork_side_commit_count": 17,
+      "fork_side_commit_count": 18,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-15T22:56:51-05:00",
-        "sha": "78869998f664e7f5e148704808ff970ae9fd3871",
-        "subject": "fix(repo): restore the 14,636 files 1b6e74080 deleted"
+        "committed_at": "2026-11-23T15:42:49-05:00",
+        "sha": "cb6423b40588d65fecb92c0cd4756df7a8b856c6",
+        "subject": "fix(toast-notification): link UserNotifications only when the target is macOS"
       },
       "name": "frankenterm-toast-notification",
       "path": "frankenterm/toast-notification",
@@ -1197,20 +1197,20 @@
         "cosmetic": 9,
         "docs": 2,
         "feat": 20,
-        "fix": 110,
+        "fix": 113,
         "other": 23,
         "refactor": 6,
         "rename": 1,
         "runtime-swap": 1,
-        "test": 3
+        "test": 4
       },
-      "fork_side_commit_count": 179,
+      "fork_side_commit_count": 183,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "fix",
-        "committed_at": "2026-11-19T01:08:53-05:00",
-        "sha": "19d3af8f52aff17e189b28690fb5ee70002d6564",
-        "subject": "fix(window): a resize a maximized Windows window refuses still completes (ft-vb1xj8)"
+        "committed_at": "2026-11-23T18:29:37-05:00",
+        "sha": "67752bf5914fedcd625d6c92bd2eace83704c4b2",
+        "subject": "fix(windows): what native clippy found in the last two Windows commits"
       },
       "name": "window",
       "path": "frankenterm/window",
@@ -1223,8 +1223,8 @@
     "subject": "Import WezTerm source at 05343b38 as FrankenTerm owned code"
   },
   "fork_repo": "frankenterm",
-  "fork_side_commit_total": 3703,
-  "generated_at": "2026-11-20T19:45:45.172443Z",
+  "fork_side_commit_total": 3749,
+  "generated_at": "2026-11-30T22:00:14Z",
   "produced_by": "scripts/regen-provenance.py",
   "schema_version": "1",
   "vendored_crate_count": 55,
