@@ -525,7 +525,7 @@ pub fn export_backup(
     let db_size = fs::metadata(&dest_db_path).map_or(0, |m| m.len());
 
     // Step 4: Gather stats from the backup copy
-    let stats = gather_stats(&dest_db_path)?;
+    let (schema_version, stats) = read_backup_metadata(&dest_db_path)?;
 
     // Step 5: Build manifest
     let now = SystemTime::now()
@@ -535,7 +535,7 @@ pub fn export_backup(
 
     let manifest = BackupManifest {
         wa_version: crate::VERSION.to_string(),
-        schema_version: SCHEMA_VERSION,
+        schema_version,
         created_at,
         workspace: workspace_root.display().to_string(),
         db_size_bytes: db_size,
@@ -1159,7 +1159,7 @@ fn backup_image_reader(file: fs::File, compressed: bool) -> Result<Box<dyn Read>
 fn stage_verified_database(
     backup_dir: &Path,
     manifest: &BackupManifest,
-) -> Result<tempfile::TempDir> {
+) -> Result<(tempfile::TempDir, i32)> {
     let mut stage = tempfile::Builder::new();
     stage.prefix(".ft-restore-");
     #[cfg(unix)]
@@ -1189,12 +1189,12 @@ fn stage_verified_database(
         ))));
     }
     drop(output);
-    verify_resolved_database(&image, manifest)?;
-    Ok(scratch)
+    let schema_version = verify_resolved_database(&image, manifest)?;
+    Ok((scratch, schema_version))
 }
 
 /// Verify an already-resolved (uncompressed) database file against its manifest.
-fn verify_resolved_database(db_path: &Path, manifest: &BackupManifest) -> Result<()> {
+fn verify_resolved_database(db_path: &Path, manifest: &BackupManifest) -> Result<i32> {
     let actual_checksum = sha256_file(db_path)?;
     if actual_checksum != manifest.db_checksum {
         return Err(Error::Storage(crate::StorageError::Database(format!(
@@ -1225,7 +1225,7 @@ fn verify_resolved_database(db_path: &Path, manifest: &BackupManifest) -> Result
         ))));
     }
 
-    Ok(())
+    crate::storage::get_user_version(&conn)
 }
 
 /// Verify the database image named in the manifest, independent of archive sidecars.
@@ -1282,6 +1282,16 @@ pub fn load_backup_manifest(backup_dir: &Path) -> Result<BackupManifest> {
     Ok(manifest)
 }
 
+fn check_import_schema(version: i32) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        return Err(Error::Storage(crate::StorageError::Database(format!(
+            "Backup schema version {version} is newer than supported version {SCHEMA_VERSION}. \
+             Upgrade ft before importing this backup."
+        ))));
+    }
+    Ok(())
+}
+
 /// Import (restore) a backup into the target database location.
 ///
 /// Safety:
@@ -1299,16 +1309,13 @@ pub fn import_backup(
     let manifest = load_backup_manifest(backup_dir)?;
 
     // Step 2: Check schema compatibility
-    if manifest.schema_version > SCHEMA_VERSION {
-        return Err(Error::Storage(crate::StorageError::Database(format!(
-            "Backup schema version {} is newer than supported version {}. \
-             Upgrade wa before importing this backup.",
-            manifest.schema_version, SCHEMA_VERSION
-        ))));
-    }
+    check_import_schema(manifest.schema_version)?;
 
     // Keep this verified private image alive through the destination transaction.
-    let verified = stage_verified_database(backup_dir, &manifest)?;
+    let (verified, image_schema_version) = stage_verified_database(backup_dir, &manifest)?;
+    // Older exporters wrote their build's supported version into the manifest.
+    // They can overstate an older image or understate a newer one.
+    check_import_schema(image_schema_version)?;
     let backup_db = verified.path().join("database.db");
 
     // Dry-run: report what would happen and return
@@ -1874,9 +1881,11 @@ fn dump_database_sql(db_path: &Path, sql_path: &Path) -> Result<()> {
 
     // Write header
     writeln!(file, "-- wa database backup (SQL dump)").map_err(&write_err)?;
-    writeln!(file, "-- Schema version: {}", SCHEMA_VERSION).map_err(&write_err)?;
+    let schema_version = crate::storage::get_user_version(&conn)?;
+    writeln!(file, "-- Schema version: {schema_version}").map_err(&write_err)?;
     writeln!(file, "PRAGMA foreign_keys=OFF;").map_err(&write_err)?;
     writeln!(file, "BEGIN TRANSACTION;").map_err(&write_err)?;
+    writeln!(file, "PRAGMA user_version={schema_version};").map_err(&write_err)?;
 
     let schema = load_dump_schema(&conn)?;
 
@@ -1978,8 +1987,8 @@ fn dump_database_sql(db_path: &Path, sql_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Gather row counts from the database for stats.
-fn gather_stats(db_path: &Path) -> Result<BackupStats> {
+/// Read the copied database's schema generation and row counts.
+fn read_backup_metadata(db_path: &Path) -> Result<(i32, BackupStats)> {
     let conn = Connection::open(db_path).map_err(|e| {
         Error::Storage(crate::StorageError::Database(format!(
             "Failed to open database for stats: {e}"
@@ -1995,13 +2004,15 @@ fn gather_stats(db_path: &Path) -> Result<BackupStats> {
         .unwrap_or(0) as u64
     };
 
-    Ok(BackupStats {
+    let schema_version = crate::storage::get_user_version(&conn)?;
+    let stats = BackupStats {
         panes: count("panes"),
         segments: count("output_segments"),
         events: count("events"),
         audit_actions: count("audit_actions"),
         workflow_executions: count("workflow_executions"),
-    })
+    };
+    Ok((schema_version, stats))
 }
 
 /// Compute SHA-256 of a file.
@@ -2836,8 +2847,14 @@ mod tests {
         assert!(output_dir.join("checksums.sha256").exists());
         assert!(output_dir.join("database.sql").exists());
 
+        let sql = fs::read_to_string(output_dir.join("database.sql")).unwrap();
+        assert!(sql.lines().any(|line| line == "-- Schema version: 7"));
+        let restored = Connection::open_in_memory().unwrap();
+        restored.execute_batch(&sql).unwrap();
+        assert_eq!(crate::storage::get_user_version(&restored).unwrap(), 7);
+
         // Check manifest
-        assert_eq!(result.manifest.schema_version, SCHEMA_VERSION);
+        assert_eq!(result.manifest.schema_version, 7);
         assert_eq!(result.manifest.stats.panes, 2);
         assert_eq!(result.manifest.stats.segments, 3);
         assert_eq!(result.manifest.stats.events, 1);
@@ -3584,7 +3601,8 @@ mod tests {
         let _conn = create_test_db(&db_path);
         drop(_conn);
 
-        let stats = gather_stats(&db_path).unwrap();
+        let (version, stats) = read_backup_metadata(&db_path).unwrap();
+        assert_eq!(version, 7);
         assert_eq!(stats.panes, 2);
         assert_eq!(stats.segments, 3);
         assert_eq!(stats.events, 1);
@@ -3920,6 +3938,55 @@ mod tests {
     }
 
     #[test]
+    fn import_checks_the_image_schema_even_for_legacy_exporter_manifests() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.db");
+        drop(create_test_db(&target));
+        let original = sha256_file(&target).unwrap();
+        for (name, version) in [("newer", SCHEMA_VERSION + 1), ("older", 7)] {
+            let source = tmp.path().join(format!("{name}.db"));
+            let conn = create_test_db(&source);
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let archive = tmp.path().join(name);
+            let mut manifest = export_backup(
+                &source,
+                tmp.path(),
+                &ExportOptions {
+                    output: Some(archive.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .manifest;
+            assert_eq!(manifest.schema_version, version);
+            // Previous exporters declared the build version on every archive.
+            manifest.schema_version = SCHEMA_VERSION;
+            fs::write(
+                archive.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+
+            for dry_run in [true, false] {
+                let opts = ImportOptions {
+                    dry_run,
+                    ..Default::default()
+                };
+                let result = import_backup(&archive, &target, tmp.path(), &opts);
+                if version > SCHEMA_VERSION {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(&format!("schema version {version} is newer")));
+                    assert_eq!(sha256_file(&target).unwrap(), original);
+                    assert!(!tmp.path().join(".ft/backups").exists());
+                } else {
+                    assert_eq!(result.unwrap().dry_run, dry_run);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn import_reads_only_the_manifest_image_when_archive_has_a_live_wal() {
         let tmp = TempDir::new().unwrap();
         let source = tmp.path().join("source.db");
@@ -4044,7 +4111,7 @@ mod tests {
         let _export = export_backup(&db_path, tmp.path(), &export_opts).unwrap();
 
         let manifest = load_backup_manifest(&backup_dir).unwrap();
-        assert_eq!(manifest.schema_version, SCHEMA_VERSION);
+        assert_eq!(manifest.schema_version, 7);
         assert_eq!(manifest.stats.panes, 2);
         assert_ne!(manifest.db_checksum, "");
     }
