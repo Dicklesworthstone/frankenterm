@@ -1232,6 +1232,7 @@ export function mountFleetApp({
   const pinnedOutputs = mountPinnedOutputs({
     document: doc, apiRoot,
     onInspect: (output) => inspector.openPinned(output),
+    onInspectSegment: (hit) => inspector.openCapture(hit),
     createOutput: () => createPaneOutput({
       apiRoot, EventSourceImpl, setTimer, clearTimer, maxChars: 128 * 1024, maxChunks: 1024,
       readBody: (path, signal) => active ? readSnapshot(path, apiRoot, fetchImpl, signal, 8 * 1024 * 1024)

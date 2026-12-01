@@ -207,6 +207,7 @@ function makePaneOutput(options, initial = null) {
   let received = null;
   let receivedCursor = null;
   let receivedSequence = null;
+  let segments = Object.freeze([]);
   let sequenceDiscontinuities = 0;
   let sequenceRestarted = false;
   let retainedPrefixMissing = false;
@@ -481,6 +482,22 @@ function makePaneOutput(options, initial = null) {
           received = segment;
           receivedCursor = incoming;
           receivedSequence = sequence;
+          // Only a UUID-bound, admitted delta with complete storage metadata
+          // can be reopened as an exact historical segment. Keep previews
+          // independently of transcript clipping and never retain the full frame.
+          const capturedAt = unsigned(exact.data.captured_at, I64_MAX);
+          const contentLength = unsigned(exact.data.content_len, U64_MAX);
+          if (selectedCapture !== null && typeof data.captured_at === "number" && capturedAt !== null
+              && typeof data.content_len === "number" && contentLength !== null) {
+            const clipped = data.content.length > 512;
+            // Force a short, owned string: engines can otherwise keep the
+            // original megabyte JSON string alive through a substring.
+            const prefix = clipped ? data.content.slice(0, 512).replace(/[\uD800-\uDBFF]$/, "") : data.content;
+            const preview = Array.from(prefix).join("");
+            const row = Object.freeze({ paneId: selectedPane, paneUuid, segmentId: segment, capturedAt, contentLength,
+              captureCursor: `delta-v2:${incoming.epoch}:pane:${selectedPane}:${BigInt(segment) - 1n}`, preview, clipped });
+            segments = Object.freeze([...segments.slice(1 - RECENT_SEGMENTS), row]);
+          }
           status = "connected";
           error = null;
           retryMs = 1000;
@@ -588,7 +605,7 @@ function makePaneOutput(options, initial = null) {
     }
     return {
       paneId: pane, status, paused, suspended, history, recent, cursor: received,
-      resumeCursor: receivedCursor?.token ?? null, terminal,
+      resumeCursor: receivedCursor?.token ?? null, terminal, segments,
       text, discardedChars, gapNotifications: gaps, gapScope, unanchored, error, capture, followFromSegment,
       captureIdentified: captureProvenance !== null, paneUuid: captureProvenance, expectedEpoch,
       sequence: receivedSequence, sequenceDiscontinuities, sequenceRestarted, retainedPrefixMissing,
@@ -611,6 +628,7 @@ function makePaneOutput(options, initial = null) {
     received = null;
     receivedCursor = null;
     receivedSequence = null;
+    segments = Object.freeze([]);
     sequenceDiscontinuities = 0;
     sequenceRestarted = retainedPrefixMissing = false;
     chunks = [];
@@ -719,6 +737,7 @@ function makePaneOutput(options, initial = null) {
     received = initial.cursor;
     receivedCursor = cursorFor(initial.resumeCursor, pane, true);
     receivedSequence = initial.sequence;
+    segments = initial.segments;
     followFromSegment = initial.followFromSegment;
     gaps = initial.gapNotifications;
     gapScope = initial.gapScope;
@@ -859,6 +878,7 @@ function makePaneOutput(options, initial = null) {
       received = null;
       receivedCursor = null;
       receivedSequence = null;
+      segments = Object.freeze([]);
       sequenceDiscontinuities = 0;
       sequenceRestarted = retainedPrefixMissing = false;
       chunks = [];
@@ -1293,6 +1313,7 @@ export function mountPinnedOutputs({
   apiRoot,
   createOutput = () => createPaneOutput({ apiRoot, maxChars: 128 * 1024, maxChunks: 1024 }),
   onInspect = null,
+  onInspectSegment = null,
 } = {}) {
   const workspace = doc.getElementById("workspace");
   const board = doc.getElementById("pinned-output");
@@ -1318,6 +1339,60 @@ export function mountPinnedOutputs({
     if (tag === "button") node.type = "button";
     return node;
   };
+  const activity = doc.getElementById("pinned-activity");
+  const filter = doc.getElementById("pinned-activity-filter");
+  const list = doc.getElementById("pinned-activity-list");
+  const count = doc.getElementById("pinned-activity-count");
+  const inspectSegment = doc.getElementById("pinned-activity-inspect");
+  let activityDirty = true;
+  let visible = new Map();
+  const clock = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+  function renderActivity() {
+    if (!activityDirty) return;
+    activityDirty = false;
+    const selected = list.value;
+    const scrollTop = list.scrollTop;
+    const matches = new Map();
+    if (activity.open && !disposed && !suspended && cards.size) {
+      const rows = [...cards.values()].flatMap(card => card.segments ?? []);
+      rows.sort((a, b) => {
+        for (const field of ["capturedAt", "segmentId"]) {
+          if (a[field] !== b[field]) return BigInt(a[field]) > BigInt(b[field]) ? -1 : 1;
+        }
+        return 0;
+      });
+      for (const row of rows) {
+        if (!row.preview.includes(filter.value)) continue;
+        const key = row.captureCursor + "/" + row.paneUuid;
+        const prior = visible.get(key);
+        let option = prior?.option;
+        if (prior?.row !== row) {
+          const date = new Date(Number(row.capturedAt));
+          const stamp = Number.isNaN(date.getTime()) ? row.capturedAt + " ms" : clock.format(date);
+          option = make("option", "",
+            `${stamp} · Pane ${row.paneId} · #${row.segmentId} · ${row.preview}${row.clipped ? "…" : ""}`);
+          option.value = key;
+        }
+        matches.set(key, { row, option });
+      }
+      text(count, matches.size ? `${matches.size} of ${rows.length} captured segments` :
+        rows.length ? "No matching previews." : "Waiting for identified output from pinned panes.");
+    } else {
+      text(count, "");
+    }
+    visible = matches;
+    list.replaceChildren(...[...matches.values()].map(entry => entry.option));
+    list.value = matches.has(selected) ? selected : "";
+    list.scrollTop = scrollTop;
+    inspectSegment.disabled = !onInspectSegment || !matches.has(list.value);
+  }
+  function updateActivity() { activityDirty = true; renderActivity(); }
+  activity.addEventListener("toggle", updateActivity);
+  filter.addEventListener("input", updateActivity);
+  list.addEventListener("change", () => { inspectSegment.disabled = !onInspectSegment || !visible.has(list.value); });
+  inspectSegment.addEventListener("click", () => {
+    if (activity.open && !suspended && !disposed && visible.has(list.value)) onInspectSegment?.(visible.get(list.value).row);
+  });
   const restoreControlFocus = () => {
     // The inspector may have been closed while its pins keep running. Never
     // return focus to a control inside that now-hidden panel.
@@ -1326,6 +1401,8 @@ export function mountPinnedOutputs({
     target.focus();
   };
   function layout() {
+    if (!cards.size) { activity.open = false; filter.value = ""; }
+    updateActivity();
     board.hidden = cards.size === 0;
     workspace.dataset.pinsOpen = String(cards.size > 0);
     workspace.dataset.pinnedFocus = String(focused !== null);
@@ -1462,6 +1539,11 @@ export function mountPinnedOutputs({
       if (!current()) return;
       let state = output.takeUpdate() ?? (force ? output.snapshot() : null);
       if (!state) return;
+      const card = cards.get(key);
+      if (state.segments !== card.segments) {
+        card.segments = state.segments;
+        activityDirty = true;
+      }
       const historical = state.capture !== null;
       const holdingSelection = !historical && transcript.selectionStart !== transcript.selectionEnd;
       heldSelection = holdingSelection;
@@ -1595,7 +1677,11 @@ export function mountPinnedOutputs({
   return {
     pin,
     showAll() { if (!disposed) { focused = null; layout(); } },
-    render() { if (!suspended && !disposed) for (const card of cards.values()) card.render(); },
+    render() {
+      if (suspended || disposed) return;
+      for (const card of cards.values()) card.render();
+      renderActivity();
+    },
     suspend() {
       if (suspended || disposed) return;
       suspended = true;

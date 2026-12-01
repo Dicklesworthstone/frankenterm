@@ -108,6 +108,16 @@
     </div>
     <p id="pinned-output-status" role="status"></p>
     <p class="output-note">Compare three pinned views alongside the inspector. Each keeps its own pause, history and scroll position with at most 128 Ki characters of retained text. Focus pane expands one view; Escape returns to all views. Pins remain only in this session and clear on sign-out. A pinned pane keeps its bounded transcript and resumes from the inspector’s last confirmed position. Paused panes stay paused. Historical captures stay fixed. These views do not control or resize native terminals.</p>
+    <details id="pinned-activity">
+      <summary>Combined pane activity</summary>
+      <p>Newest captures first. Live panes pinned from the directory or fleet selection keep their 32 latest received segments, including replay. Filter the first 512 characters or open a segment in the inspector.</p>
+      <label for="pinned-activity-filter">Filter previews (literal, case-sensitive)</label>
+      <input id="pinned-activity-filter" type="search" maxlength="256" autocomplete="off">
+      <label for="pinned-activity-list">Captured segments</label>
+      <select id="pinned-activity-list" size="5"></select>
+      <span id="pinned-activity-count"></span>
+      <button id="pinned-activity-inspect" type="button" disabled>Inspect selected segment</button>
+    </details>
     <div id="pinned-output-grid"></div>
   </section>
 </main>

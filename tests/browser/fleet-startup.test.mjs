@@ -1627,3 +1627,74 @@ test("a pinned capture interrupted by a hidden page or a failed read is read aga
   assert.equal(tile.transcript.value, "needle");
   assert.match(tile.state.textContent, /^historical/);
 });
+
+function watchSegment(source, id, at, content, { uuid = source.url.searchParams.get("pane_uuid"), length = content.length } = {}) {
+  const pane = source.url.searchParams.get("pane_id"), scope = source.url.searchParams.get("pane_uuid");
+  source.emit("delta", { lastEventId: deltaCursor(id, pane, scope),
+    data: '{"schema":"ft.stream.v1","stream":"deltas","kind":"delta","data":{"pane_id":' + pane
+      + ',"pane_uuid":' + JSON.stringify(uuid) + ',"seq":' + id + ',"segment_id":' + id
+      + ',"captured_at":' + at + ',"content_len":' + JSON.stringify(length) + ',"content":' + JSON.stringify(content) + '}}' });
+}
+
+test("combined pinned activity merges distinct captures, preserves replay identity and opens the exact stored segment", async t => {
+  const f = fixture(t); await f.app.ready; await flush();
+  const huge = "18446744073709551615", segment = "9007199254740993";
+  const uuid = "a".repeat(32), second = "b".repeat(32);
+  function inspect(pane, scope) {
+    f.viewers[0].selected = pane; f.viewers[0].selectedUuid = scope;
+    f.get("pane-output-open").emit("click");
+    const source = f.sources.at(-1); readyPinned(source); return source;
+  }
+  const first = inspect(huge, uuid);
+  watchSegment(first, segment, 2000, "<needle> first"); f.frame();
+  f.get("pane-output-pin").emit("click");
+  const tile1 = f.sources.at(-1); readyPinned(tile1, segment);
+  watchSegment(tile1, segment, 2000, "duplicate");
+  inspect("7", second); f.get("pane-output-pin").emit("click");
+  const tile2 = f.sources.at(-1); readyPinned(tile2);
+  watchSegment(tile2, "8", 1000, "needle second");
+  const activity = f.get("pinned-activity"), rows = f.get("pinned-activity-list");
+  activity.open = true; activity.emit("toggle"); f.frame();
+  assert.deepEqual(rows.children.map(o => o.textContent.split(" · ").slice(1).join(" ")),
+    ["Pane " + huge + " #" + segment + " <needle> first", "Pane 7 #8 needle second"]);
+  const selected = rows.children[0].value;
+  rows.value = selected; rows.emit("change");
+  const count = f.sources.length;
+  watchSegment(tile2, "9", 3000, "unrelated"); f.frame();
+  assert.equal(rows.value, selected, "newer content does not retarget the selected capture");
+  const query = f.get("pinned-activity-filter"); query.value = "needle"; query.emit("input");
+  assert.equal(rows.children.length, 2); assert.equal(f.sources.length, count);
+  f.get("pinned-activity-inspect").emit("click");
+  const historical = f.sources.at(-1), before = "9007199254740992";
+  assert.equal(historical.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(historical.url.searchParams.get("cursor"), deltaCursor(before, huge));
+  readyPinned(historical, before); watchSegment(historical, segment, 2000, "<needle> first"); f.frame();
+  assert.equal(f.get("pane-output-text").value, "<needle> first");
+  assert.equal(historical.closed, true);
+  pinnedTile(f).remove.emit("click"); assert.equal(rows.children.length, 1);
+  assert.equal(f.get("pinned-activity-inspect").disabled, true);
+  f.app.dispose();
+  assert.equal(rows.children.length, 0); assert.equal(query.value, ""); assert.equal(activity.open, false);
+});
+
+test("pinned activity bounds previews and excludes unscoped, malformed and recycled capture identities", async t => {
+  const f = fixture(t); await f.app.ready; await flush();
+  f.get("pane-output-open").emit("click"); f.get("pane-output-pin").emit("click");
+  const tile = f.sources.at(-1); readyPinned(tile);
+  const uuid = tile.url.searchParams.get("pane_uuid");
+  for (let id = 1; id <= 40; id++) watchSegment(tile, String(id), 1000, "line " + id);
+  watchSegment(tile, "41", 1001, "x".repeat(511) + "😀secret");
+  watchSegment(tile, "42", 1002, "malformed metadata", { length: "18" });
+  watchSegment(tile, "43", 1003, "reassigned", { uuid: "c".repeat(32) });
+  assert.equal(tile.closed, true);
+  f.openPane("11"); f.get("pane-output-pin").emit("click");
+  const numeric = f.sources.at(-1); readyPinned(numeric); watchSegment(numeric, "51", 1010, "unscoped", { uuid });
+  const activity = f.get("pinned-activity"), rows = f.get("pinned-activity-list");
+  activity.open = true; activity.emit("toggle"); f.frame();
+  assert.equal(rows.children.length, 32);
+  assert.match(rows.children[0].textContent, /#41.*x…$/);
+  assert.match(rows.children.at(-1).textContent, /line 10$/);
+  const query = f.get("pinned-activity-filter"); query.value = "secret"; query.emit("input");
+  assert.equal(rows.children.length, 0);
+  f.visibility("hidden"); assert.equal(rows.children.length, 0);
+});

@@ -166,3 +166,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, #terminal:foc
 #fleet-attention p { margin: 4px 0; font-size: 12px; }
 #attention-items { display: block; width: 100%; background: #20242c; color: #eee; font: inherit; }
 #fleet-attention button { margin: 4px 4px 0 0; }
+
+#pinned-activity { margin: .5rem 0; flex-shrink: 0; }
+#pinned-activity summary { cursor: pointer; }
+#pinned-activity-list { display: block; width: 100%; max-width: 100%; min-width: 0; background: #20242c; color: #eee; font: inherit; }
