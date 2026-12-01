@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import Vision
 @testable import FrankenTermKit
 @testable import FrankenTerm
 
@@ -119,6 +120,14 @@ final class MobileOpticalRestoreTests: XCTestCase {
                 bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: raster.pixelSide,
                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            #if targetEnvironment(simulator)
+            if files.isEmpty {
+                do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([VNDetectBarcodesRequest()]) }
+                catch let error as NSError where error.domain == VNErrorDomain && error.code == VNErrorCode.internalError.rawValue {
+                    throw XCTSkip("This simulator cannot run Vision barcode inference. Run the recording intake test on a device.")
+                }
+            }
+            #endif
             let file = directory.appendingPathComponent("piece-\(number).png")
             try XCTUnwrap(UIImage(cgImage: image).pngData()).write(to: file)
             files.append(file)

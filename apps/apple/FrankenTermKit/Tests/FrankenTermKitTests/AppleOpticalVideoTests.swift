@@ -28,9 +28,10 @@ final class AppleOpticalVideoTests: XCTestCase {
 
     /// Independently reread the published file, converting decoded pixels to
     /// CGImage before Vision. Production verifies CVPixelBuffer directly.
-    private func assertPublishedMovie(_ url: URL, source: OpticalVideoSource, rate: Int) async throws {
+    private func decodePublishedMovie(_ url: URL, source: OpticalVideoSource, rate: Int,
+                                      repairPage: Int? = nil, continuing initial: OpticalReceiver? = nil) async throws -> OpticalReceiver {
         let sender = try OpticalSender(envelope: source.envelope, using: crypto)
-        let plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: rate)
+        let plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: rate, repairPage: repairPage)
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.load(.tracks)
         let duration = try await asset.load(.duration)
@@ -46,7 +47,8 @@ final class AppleOpticalVideoTests: XCTestCase {
         XCTAssertTrue(reader.canAdd(output)); reader.add(output)
         XCTAssertTrue(reader.startReading())
         let context = CIContext(options: [.cacheIntermediates: false])
-        var received = 0, receiver: OpticalReceiver?
+        var received = 0
+        var receiver = initial
         while true {
             let present = try autoreleasepool {
                 guard let sample = output.copyNextSampleBuffer() else { return false }
@@ -82,7 +84,66 @@ final class AppleOpticalVideoTests: XCTestCase {
         }
         XCTAssertEqual(reader.status, .completed)
         XCTAssertEqual(received, plan.frameCount)
-        XCTAssertEqual(try receiver?.envelope(using: crypto), source.envelope)
+        return try XCTUnwrap(receiver)
+    }
+
+    private func assertPublishedMovie(_ url: URL, source: OpticalVideoSource, rate: Int) async throws {
+        let receiver = try await decodePublishedMovie(url, source: source, rate: rate)
+        XCTAssertEqual(try receiver.envelope(using: crypto), source.envelope)
+    }
+
+    func testPageSetPublishesTwoNumberedMoviesThatRecoverTheOriginalEnvelope() async throws {
+        try skipIfSimulatorLacksVisionBarcodeInference()
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("Recordings", isDirectory: true)
+        let encrypted = try source(bytes: 40_000)
+        let count = try await NativeOpticalVideo.savePageSet(source: encrypted, to: destination, symbolsPerSecond: 10)
+        XCTAssertEqual(count, 2)
+        let names = try FileManager.default.contentsOfDirectory(atPath: destination.path).sorted()
+        XCTAssertEqual(names, ["Page-001.mp4", "Page-002.mp4"])
+
+        // The receiver starts with the last page. Neither filename ordering nor
+        // the writer's in-memory symbols participate in reconstruction.
+        let partial = try await decodePublishedMovie(destination.appendingPathComponent("Page-002.mp4"),
+            source: encrypted, rate: 10, repairPage: 1)
+        XCTAssertFalse(partial.isComplete)
+        XCTAssertThrowsError(try partial.envelope(using: crypto))
+        let complete = try await decodePublishedMovie(destination.appendingPathComponent("Page-001.mp4"),
+            source: encrypted, rate: 10, repairPage: 0, continuing: partial)
+        XCTAssertEqual(try complete.envelope(using: crypto), encrypted.envelope)
+    }
+
+    func testInterruptedPageSetLeavesNoCompletedOrStagingDirectory() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let encrypted = try source(bytes: 40_000)
+        let destination = root.appendingPathComponent("Interrupted", isDirectory: true)
+        do {
+            _ = try await NativeOpticalVideo.savePageSet(source: encrypted, to: destination) { _, _ in
+                throw CancellationError()
+            }
+            XCTFail("Interrupted set was published")
+        } catch is CancellationError {}
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    func testPageSetPreservesAnExistingDestinationDirectory() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("Recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let occupied = destination.appendingPathComponent("Page-001.mp4")
+        let original = Data("previous recording".utf8)
+        try original.write(to: occupied, options: .withoutOverwriting)
+        let encrypted = try source(bytes: 20)
+        do {
+            _ = try await NativeOpticalVideo.savePageSet(source: encrypted, to: destination, symbolsPerSecond: 10)
+            XCTFail("An existing directory must never be replaced or merged into a new page set")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: occupied), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Page-001.mp4"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["Recordings"])
     }
 
     /// FTAG pads plaintext to 4096-byte multiples, so even a 20-byte archive is a

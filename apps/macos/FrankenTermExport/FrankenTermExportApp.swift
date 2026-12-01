@@ -1809,6 +1809,32 @@ private final class MacExportModel {
                 + (recipientOnly ? "The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : "Keep its transfer code separate.")
         }
     }
+    func saveVideoSet() {
+        guard !busy, let prepared, prepared.pages > 1 else { return }
+        let resume = playing, exportID = prepared.id, speed = rate
+        pause()
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "FrankenTerm-QR-Pages"
+        panel.title = "Save QR Recording Set"
+        panel.prompt = "Save Set"
+        panel.message = "Choose a name for a new folder. FrankenTerm will encode and verify \(prepared.pages) MP4s, one per encrypted page. On iPhone, select them together in Restore."
+            + (prepared.protection == .recipient ? " The original phone request key is required." : " Keep the transfer code separate.")
+        guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
+            if resume { play() }; return
+        }
+        perform(resumingPlayback: resume) { [self] operation in
+            let bytes = try await engine.encryptedEnvelope(exportID: exportID)
+            try requireCurrentWork(operation)
+            let count = try await NativeOpticalVideo.savePageSet(source: OpticalVideoSource(envelope: bytes),
+                to: url, symbolsPerSecond: speed) { @MainActor [self] page, total in
+                    try requireCurrentWork(operation)
+                    message = "Preparing and verifying recording \(page) of \(total)…"
+                }
+            try requireCurrentWork(operation)
+            message = "Saved all \(count) verified MP4s in \(url.lastPathComponent). Select the recordings together on your iPhone to recover this transfer."
+        }
+    }
+
     func saveVideo(repairPage: Int? = nil) {
         guard !busy, let prepared else { return }
         let resume = playing, exportID = prepared.id
@@ -1940,7 +1966,11 @@ private final class MacExportModel {
             } else if error == .malformed("export.machine_selection") {
                 message = "Keep at least one machine selected from the chosen groups. Select a group first to include one of its machines."
             } else if error == .limit("video.use_live_transfer") {
-                message = "This package exceeds the bounded video duration or symbol count. Choose each page in the Repair page picker and save its MP4, continue live playback, or save the encrypted .ftairgap file."
+                message = "This package exceeds the bounded video duration or symbol count. Choose One MP4 per Page to save the complete set, continue live playback, or save the encrypted .ftairgap file."
+            } else if error == .unsupported("video_set.destination_exists") {
+                message = "Choose a new folder name for this recording set. The selected destination already exists."
+            } else if error == .unsupported("video_set.published_durability_unconfirmed") {
+                message = "All verified recordings were saved in the new folder, but the filesystem could not confirm that it would survive a sudden power loss."
             } else if error == .unsupported("video.published_durability_unconfirmed") {
                 message = "The MP4 was verified and saved. The filesystem could not confirm that the directory change would survive a sudden system failure. The completed movie is retained at the selected destination."
             } else if error == .unsupported("ssh.no_concrete_hosts") {
@@ -2350,7 +2380,14 @@ private struct MacExportView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("Encrypted File…") { model.saveEncryptedFile() }
-                    Button("MP4 Video…") { model.saveVideo() }
+                    if prepared.pages > 1 {
+                        Menu("MP4 Video") {
+                            Button("Entire Transfer in One MP4…") { model.saveVideo() }
+                            Button("One MP4 per Page…") { model.saveVideoSet() }
+                        }
+                    } else {
+                        Button("MP4 Video…") { model.saveVideo() }
+                    }
                     Button("QR Animation…") { model.saveAnimation() }
                 }.disabled(model.busy)
                 Text("Saved recordings contain every planned source symbol and a finite repair set. For fresh repair symbols later, reopen the encrypted .ftairgap file on this Mac.")

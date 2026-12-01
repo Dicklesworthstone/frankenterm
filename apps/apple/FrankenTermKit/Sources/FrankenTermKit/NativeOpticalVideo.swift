@@ -164,6 +164,48 @@ public actor NativeOpticalVideo {
         }
     }
 
+    /// Publish one verified movie per page. The new directory appears only
+    /// after every page has passed the ordinary H.264 decode/QR comparison.
+    public static func savePageSet(source: OpticalVideoSource, to destination: URL, symbolsPerSecond: Int = 5,
+                                   onPage: @Sendable (Int, Int) async throws -> Void = { _, _ in }) async throws -> Int {
+        try Task.checkCancellation()
+        guard destination.isFileURL, !destination.lastPathComponent.isEmpty,
+              [3, 5, 10].contains(symbolsPerSecond) else { throw FTError.malformed("video.destination") }
+        let access = destination.startAccessingSecurityScopedResource()
+        defer { if access { destination.stopAccessingSecurityScopedResource() } }
+        let parent = destination.deletingLastPathComponent()
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw FTError.unsupported("video_set.destination_exists")
+        }
+        let volume = try parent.resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey])
+        guard volume.volumeSupportsExclusiveRenaming == true else { throw FTError.unsupported("video.atomic_publication") }
+        let staging = try makeStagingDirectory(in: parent, prefix: ".ft-video-set-")
+        var published = false
+        defer { if !published { try? FileManager.default.removeItem(at: staging) } }
+
+        let count = (source.envelopeByteCount + FTLimit.page - 1) / FTLimit.page
+        let renderer = NativeOpticalVideo()
+        for page in 0..<count {
+            try Task.checkCancellation()
+            try await onPage(page + 1, count)
+            let name = String(format: "Page-%03d.mp4", page + 1)
+            do {
+                _ = try await renderer.save(source: source, to: staging.appendingPathComponent(name),
+                                            symbolsPerSecond: symbolsPerSecond, repairPage: page)
+            } catch FTError.unsupported("video.published_durability_unconfirmed") {
+                // Only a private staging file was published. The set is still
+                // incomplete and must not surface a single-movie success.
+                throw FTError.storage
+            }
+        }
+        try Task.checkCancellation()
+        try publishExclusively(staging, to: destination)
+        published = true
+        do { try synchronizePublishedDirectory(parent) }
+        catch { throw FTError.unsupported("video_set.published_durability_unconfirmed") }
+        return count
+    }
+
     private func expire(_ id: UUID) {
         guard operationID == id else { return }
         expired = true
@@ -208,12 +250,7 @@ public actor NativeOpticalVideo {
 
         // AVAssetWriter requires a nonexistent output file. An exclusively
         // created, owner-only directory reserves its candidate without a race.
-        let temporary = parent.appendingPathComponent(".ft-video-" + UUID().uuidString + ".partial", isDirectory: true)
-        let created = temporary.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return false }
-            return Darwin.mkdir(path, 0o700) == 0
-        }
-        guard created else { throw FTError.storage }
+        let temporary = try Self.makeStagingDirectory(in: parent, prefix: ".ft-video-")
         defer {
             cancelNativeWork()
             try? FileManager.default.removeItem(at: temporary)
@@ -294,15 +331,9 @@ public actor NativeOpticalVideo {
         guard try fileSize(candidate) == bytes else { throw FTError.checksum }
         // RENAME_EXCL combines publication and destination absence in one
         // filesystem operation, preserving a file created during encoding too.
-        let published = candidate.withUnsafeFileSystemRepresentation { from in
-            destination.withUnsafeFileSystemRepresentation { to in
-                guard let from, let to else { return false }
-                return Darwin.renamex_np(from, to, UInt32(RENAME_EXCL)) == 0
-            }
-        }
-        guard published else { throw FTError.unsupported("video.atomic_publication") }
+        try Self.publishExclusively(candidate, to: destination)
         didPublish = true
-        try synchronizePublishedDirectory(parent)
+        try Self.synchronizePublishedDirectory(parent)
         return .init(symbolCount: plan.symbolCount, frameCount: plan.frameCount,
                      symbolsPerSecond: plan.symbolsPerSecond, byteCount: bytes)
     }
@@ -311,7 +342,27 @@ public actor NativeOpticalVideo {
         CMTime(value: Int64(frame), timescale: CMTimeScale(OpticalVideoPlan.framesPerSecond))
     }
 
-    private func synchronizePublishedDirectory(_ directory: URL) throws {
+    private static func makeStagingDirectory(in parent: URL, prefix: String) throws -> URL {
+        let directory = parent.appendingPathComponent(prefix + UUID().uuidString + ".partial", isDirectory: true)
+        let created = directory.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return Darwin.mkdir(path, 0o700) == 0
+        }
+        guard created else { throw FTError.storage }
+        return directory
+    }
+
+    private static func publishExclusively(_ candidate: URL, to destination: URL) throws {
+        let published = candidate.withUnsafeFileSystemRepresentation { from in
+            destination.withUnsafeFileSystemRepresentation { to in
+                guard let from, let to else { return false }
+                return Darwin.renamex_np(from, to, UInt32(RENAME_EXCL)) == 0
+            }
+        }
+        guard published else { throw FTError.unsupported("video.atomic_publication") }
+    }
+
+    private static func synchronizePublishedDirectory(_ directory: URL) throws {
         let descriptor = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { return -1 }
             return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
