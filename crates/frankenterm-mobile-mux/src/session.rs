@@ -112,7 +112,8 @@ pub enum Event {
     /// `desktop` is the size to give back. Kept across connections, it lets
     /// the next session restore a pane after a lost connection. An absent
     /// `desktop` is not a successful restoration receipt: only
-    /// [`Event::PhoneSizeRestored`] or removal of the pane retires the record.
+    /// a confirmed restore, a superseding observed grid or pane removal
+    /// retires the saved record.
     PhoneSize {
         pane_id: usize,
         desktop: Option<TerminalSize>,
@@ -125,6 +126,9 @@ pub enum Event {
     PhoneSizeRestored {
         pane_id: usize,
     },
+    /// After observing the phone's grid, a newer read observed a different
+    /// grid without an intervening phone resize. Drop the old restore target.
+    PhoneSizeSuperseded { pane_id: usize },
     /// The pane's program asked for the mouse, or stopped: while it has it,
     /// a tap is a click ([`Session::click`]).
     MouseGrab {
@@ -445,13 +449,46 @@ struct PaneSizing {
     /// this serial is answered, a listed size may still be the phone's
     /// (`u64::MAX`: not restored yet).
     phone_until: Option<u64>,
-    /// Only a list requested after this serial may replace `desktop`.
-    /// A successful restore advances it past every already-issued request,
-    /// excluding delayed snapshots captured before its acknowledgement.
+    /// Reads issued through this serial predate the last size evidence.
+    /// They cannot establish a later transition or replace the desktop target.
     desktop_list_after: u64,
     /// A v72 enqueue receipt cannot prove that asynchronous reflow finished.
     /// Keep the original desktop target until a newer list actually shows it.
     restore_observation: Option<RestoreObservation>,
+    phone_grid: Option<PhoneGrid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PhoneGrid {
+    Awaiting(TerminalSize),
+    Observed(TerminalSize),
+}
+
+impl PaneSizing {
+    /// Only reads issued after the preceding observation can establish a
+    /// transition. The two PDU families may answer in either order.
+    fn observe_phone_grid(&mut self, size: TerminalSize, serial: u64, issued: u64) -> bool {
+        if serial <= self.desktop_list_after {
+            return false;
+        }
+        match self.phone_grid {
+            Some(PhoneGrid::Awaiting(target)) if size == target => {
+                self.phone_grid = Some(PhoneGrid::Observed(target));
+                self.desktop_list_after = issued;
+                false
+            }
+            Some(PhoneGrid::Observed(target))
+                if (size.rows, size.cols) != (target.rows, target.cols) =>
+            {
+                self.desktop = size;
+                self.desktop_list_after = issued;
+                self.phone_until = None;
+                self.phone_grid = None;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1670,9 +1707,11 @@ impl Session {
             phone_until: None,
             desktop_list_after: 0,
             restore_observation: None,
+            phone_grid: None,
         });
         sizing.phone_until = Some(u64::MAX);
         sizing.restore_observation = None;
+        sizing.phone_grid = None;
         let desktop = sizing.desktop;
         let Some(pixel_width) = (desktop.pixel_width / desktop.cols.max(1)).checked_mul(cols)
         else {
@@ -1725,12 +1764,17 @@ impl Session {
         rows: usize,
         cols: usize,
     ) -> bool {
-        let still_phone_sized = self.panes.iter().any(|pane| {
+        let Some(listed) = self.panes.iter().find(|pane| {
             pane.pane_id == pane_id && (pane.size.rows, pane.size.cols) == (rows, cols)
-        });
+        }) else {
+            return false;
+        };
         if !self.is_ready()
-            || !still_phone_sized
             || (desktop.rows, desktop.cols) == (rows, cols)
+            || self.sizing.get(&pane_id).is_some_and(|sizing| {
+                sizing.phone_until.is_some()
+                    || (sizing.desktop.rows, sizing.desktop.cols) != (rows, cols)
+            })
             || (self.conditional_resize_enabled()
                 && (!self.identities.contains_key(&pane_id)
                     || !wire::conditional_resize_size_is_valid(desktop)))
@@ -1742,8 +1786,11 @@ impl Session {
             PaneSizing {
                 desktop,
                 phone_until: Some(u64::MAX),
-                desktop_list_after: 0,
+                desktop_list_after: self.next_serial,
                 restore_observation: None,
+                phone_grid: self
+                    .conditional_resize_enabled()
+                    .then_some(PhoneGrid::Observed(listed.size)),
             },
         );
         true
@@ -1763,12 +1810,14 @@ impl Session {
         else {
             return;
         };
-        let Some(sizing) = self.sizing.get(&pane_id).copied() else {
+        let Some(sizing) = self.sizing.get_mut(&pane_id) else {
             return;
         };
         if sizing.phone_until != Some(u64::MAX) {
             return;
         }
+        let desktop = sizing.desktop;
+        sizing.phone_grid = None;
         if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
             mirror.size_settled();
             if self.codec_version >= wire::OBSERVED_LINES_MIN_VERSION {
@@ -1778,7 +1827,7 @@ impl Session {
         self.send_resize(
             tab_id,
             pane_id,
-            sizing.desktop,
+            desktop,
             Request::RestoreSize { pane_id },
         );
     }
@@ -2545,8 +2594,15 @@ impl Session {
                 phone_until: None,
                 desktop_list_after: 0,
                 restore_observation: None,
+                phone_grid: None,
             });
             if serial <= sizing.desktop_list_after {
+                continue;
+            }
+            if sizing.observe_phone_grid(pane.size, serial, self.next_serial) {
+                self.events.push_back(Event::PhoneSizeSuperseded {
+                    pane_id: pane.pane_id,
+                });
                 continue;
             }
             if sizing.restore_observation.is_some() {
@@ -2903,6 +2959,12 @@ impl Session {
                         }
                     }
                     if !self.resize_successors.contains_key(&pane_id) {
+                        if !intent.restore
+                            && let Some(sizing) = self.sizing.get_mut(&pane_id)
+                        {
+                            sizing.desktop_list_after = self.next_serial;
+                            sizing.phone_grid = Some(PhoneGrid::Awaiting(intent.request.size));
+                        }
                         // Even a restore can supersede an outstanding phone
                         // resize. Its fresh render read releases that view's
                         // gate; the independent pane list still proves when
@@ -3242,6 +3304,21 @@ impl Session {
                             .is_none_or(|mirror| !mirror.requires_render_metadata())
                     {
                         self.render_read_answered(pane_id);
+                    }
+                    if correlated
+                        && let Some(sizing) = self.sizing.get_mut(&pane_id)
+                    {
+                        let dims = head.dimensions;
+                        let size = TerminalSize {
+                            rows: dims.viewport_rows,
+                            cols: dims.cols,
+                            pixel_height: dims.pixel_height,
+                            pixel_width: dims.pixel_width,
+                            dpi: dims.dpi,
+                        };
+                        if sizing.observe_phone_grid(size, frame.serial, self.next_serial) {
+                            self.events.push_back(Event::PhoneSizeSuperseded { pane_id });
+                        }
                     }
                     self.update_title(pane_id, &head.title);
                     let grabbed = head.mouse_grabbed;

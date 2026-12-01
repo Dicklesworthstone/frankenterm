@@ -1151,7 +1151,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 state.queries.receive(pane: pane, context: context)
             case .phoneSize(let pane, let desktop, let rows, let columns):
                 state.rememberPhoneSize(pane: pane, desktop: desktop, rows: rows, columns: columns)
-            case .phoneSizeRestored(let pane):
+            case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane):
+                // Keep the visible view's sizing policy. Clearing controllingSize
+                // here would immediately fit a superseding desktop grid back to the phone.
                 state.sizes.remove(pane: pane)
             case .mouseGrab(let pane, let grabbed):
                 guard state.panes.contains(where: { $0.paneId == pane }) else { continue }
@@ -1664,7 +1666,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         func settle() {
             while let event = try? state.client.nextEvent() {
                 switch event {
-                case .phoneSizeRestored(let pane), .paneGone(let pane):
+                case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane), .paneGone(let pane):
                     state.sizes.remove(pane: pane)
                 case .phoneSize(let pane, let desktop, let rows, let columns):
                     state.rememberPhoneSize(pane: pane, desktop: desktop, rows: rows, columns: columns)

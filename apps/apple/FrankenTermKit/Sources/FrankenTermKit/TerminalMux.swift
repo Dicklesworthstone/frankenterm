@@ -162,6 +162,9 @@ public enum TerminalMuxEvent: Equatable, Sendable {
     /// The server acknowledged the current desktop-size restore, with no
     /// newer phone resize superseding it. The saved record may be retired.
     case phoneSizeRestored(paneID: Int)
+    /// A fresh read observed another grid after the confirmed phone geometry.
+    /// The old size record no longer applies to this pane.
+    case phoneSizeSuperseded(paneID: Int)
     /// The pane's program asked for the mouse (a tap is then a click), or stopped.
     case mouseGrab(paneID: Int, grabbed: Bool)
     /// A pane not on screen has new output.

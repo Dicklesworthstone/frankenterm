@@ -54,6 +54,7 @@ const EVENT_PALETTE: u32 = 17;
 const EVENT_INPUT_REJECTED: u32 = 18;
 const EVENT_SHELL_CREATED: u32 = 19;
 const EVENT_SHELL_CREATION_FAILED: u32 = 20;
+const EVENT_PHONE_SIZE_SUPERSEDED: u32 = 21;
 /// Search flags.
 const SEARCH_CASE_SENSITIVE: u32 = 1;
 const SEARCH_REGEX: u32 = 2;
@@ -317,6 +318,9 @@ fn event_parts(event: Option<Event>) -> Result<(u32, u64, u32, u32, Vec<u8>), Er
             0,
             vec![u8::from(waiting)],
         ),
+        Some(Event::PhoneSizeSuperseded { pane_id }) => {
+            (EVENT_PHONE_SIZE_SUPERSEDED, pane_id as u64, 0, 0, Vec::new())
+        }
         Some(Event::PhoneSizeRestored { pane_id }) => {
             (EVENT_PHONE_SIZE_RESTORED, pane_id as u64, 0, 0, Vec::new())
         }

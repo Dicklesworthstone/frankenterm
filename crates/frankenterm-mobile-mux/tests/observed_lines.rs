@@ -536,6 +536,44 @@ fn a_retry_or_new_visit_cannot_poll_a_size_effect_before_its_receipt() {
 }
 
 #[test]
+fn a_desktop_grid_must_be_read_after_phone_geometry_was_observed() {
+    let mut harness = connected(codec::CODEC_VERSION);
+    let pane = harness.server.pane_id;
+    harness.session.resize(pane, 4, 22);
+    let (resize, request) = take_one(&mut harness.session);
+    acknowledge_size(&mut harness.session, resize, request);
+    let (poll, pdu) = take_one(&mut harness.session);
+    assert!(matches!(pdu, Pdu::GetPaneRenderStateV1(_)));
+
+    // The list captured the old desktop size while the phone's post-receipt
+    // render read was outstanding. Its response arrives *after* that read.
+    harness.hold = true;
+    harness.session.refresh_panes();
+    harness.pump();
+    harness.server.term.resize(support::size(4, 22));
+    let phone = observation(&mut harness, std::iter::once(0..4).collect(), true);
+    deliver(&mut harness.session, 25, poll, &phone);
+    harness.hold = false;
+    harness.pump();
+    assert!(!harness.events.iter().any(|event| matches!(event,
+        frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. })));
+
+    harness.server.term.resize(support::size(5, 26));
+    let unsolicited = observation(&mut harness, std::iter::once(0..5).collect(), true);
+    deliver(&mut harness.session, 25, 0, &unsolicited);
+    while let Some(event) = harness.session.next_event() {
+        assert!(!matches!(event, frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. }));
+    }
+    harness.session.refresh_panes();
+    harness.pump();
+    assert!(harness.events.iter().any(|event| matches!(event,
+        frankenterm_mobile_mux::Event::PhoneSizeSuperseded { pane_id } if *pane_id == pane)));
+    harness.session.restore_size(pane);
+    assert!(harness.session.take_outgoing().is_empty());
+    assert!(harness.session.is_ready());
+}
+
+#[test]
 fn a_queued_restore_releases_the_view_with_its_own_fresh_observation() {
     let mut harness = connected(codec::CODEC_VERSION);
     let pane = harness.server.pane_id;

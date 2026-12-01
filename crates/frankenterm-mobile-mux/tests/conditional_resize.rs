@@ -205,6 +205,49 @@ fn geometry_coalesces_only_the_unsent_successor_and_restore_can_follow_an_unansw
 }
 
 #[test]
+fn a_later_desktop_grid_retires_only_an_observed_phone_size() {
+    let mut harness = connected(75, true);
+    let pane = harness.server.pane_id;
+    harness.server.defer_conditional_resize = true;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+
+    // The worker has not yet changed the grid. A third size in a list
+    // after the enqueue receipt does not establish that the phone lost it.
+    harness.server.term.resize(size(10, 40));
+    harness.session.refresh_panes();
+    harness.pump();
+    assert!(!harness.events.iter().any(|event| matches!(event,
+        Event::PhoneSizeSuperseded { .. })));
+
+    harness.server.term.resize(size(9, 37));
+    harness.session.refresh_panes();
+    harness.pump();
+    harness.server.term.resize(size(12, 48));
+    harness.session.refresh_panes();
+    harness.pump();
+    harness.session.restore_size(pane);
+    harness.pump();
+
+    assert!(harness.session.is_ready());
+    assert_eq!(harness.server.resizes, [size(9, 37)]);
+    assert_eq!(harness.server.term.get_size(), size(12, 48));
+    assert!(!harness.session.restoring());
+    assert_eq!(restored(&harness), 0, "yielding sends no restore");
+    assert_eq!(harness.events.iter().filter(|event| matches!(event,
+        Event::PhoneSizeSuperseded { pane_id } if *pane_id == pane)).count(), 1);
+
+    // The next deliberate phone resize must now give back the newer grid.
+    harness.server.defer_conditional_resize = false;
+    harness.session.resize(pane, 8, 32);
+    harness.pump();
+    harness.session.restore_size(pane);
+    harness.pump();
+    assert_eq!(harness.server.resizes, [size(9, 37), size(8, 32), size(12, 48)]);
+    assert_eq!(restored(&harness), 1);
+}
+
+#[test]
 fn enqueue_ack_does_not_clear_restoration_until_fresh_geometry_arrives() {
     let mut harness = connected(75, true);
     let pane = harness.server.pane_id;
