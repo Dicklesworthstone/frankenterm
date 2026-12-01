@@ -806,6 +806,29 @@ mod casr_export {
         chunks: Vec<(usize, usize, usize)>,
     }
 
+    impl TextStream {
+        fn append(&mut self, idx: usize, text: &str) {
+            let start = self.text.len();
+            self.text.push_str(text);
+            self.chunks.push((idx, start, self.text.len()));
+        }
+    }
+
+    fn contains_normalized_secret(redactor: &Redactor, text: &str) -> bool {
+        if !text.chars().any(char::is_control) {
+            return false;
+        }
+        let stripped = crate::output::strip_ansi(text);
+        let invisible_removed: String = stripped.chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+            .collect();
+        if invisible_removed != text && redactor.contains_secrets(&invisible_removed) {
+            return true;
+        }
+        let normalized = crate::output::normalize_terminal_text_for_redaction(text);
+        normalized != text && normalized != invisible_removed && redactor.contains_secrets(&normalized)
+    }
+
     struct SessionBuilder {
         canonical: CanonicalSession,
         raw_session_id: Option<String>,
@@ -994,12 +1017,32 @@ mod casr_export {
                     index
                 });
                 let stream = &mut self.streams[stream_index];
-                let start = stream.text.len();
-                stream.text.push_str(content);
-                stream.chunks.push((idx, start, stream.text.len()));
+                stream.append(idx, content);
             }
             self.last_ordinal = ordinal;
             self.last_observed_ms = event.occurred_at_ms;
+        }
+
+        /// Inspect the actual pane transcript as well as each producing subsystem.
+        /// A second subsystem may continue a token or interleave unrelated text.
+        /// Separate snapshots, directions and sessions keep their own boundaries.
+        fn collect_mixed_stream(&self, kind: u8) -> Option<TextStream> {
+            let mut sources = self.stream_lookup.iter().filter(|(_, k, _)| *k == kind);
+            let first = sources.next()?;
+            let second = sources.next()?;
+            let mut parts = Vec::new();
+            for &(_, _, index) in [first, second].into_iter().chain(sources) {
+                let stream = &self.streams[index];
+                for &(message, start, end) in &stream.chunks {
+                    parts.push((message, &stream.text[start..end]));
+                }
+            }
+            parts.sort_unstable_by_key(|&(message, _)| message);
+            let mut stream = TextStream { text: String::new(), chunks: Vec::new() };
+            for (idx, text) in parts {
+                stream.append(idx, text);
+            }
+            Some(stream)
         }
 
         fn finish(
@@ -1008,6 +1051,11 @@ mod casr_export {
             redactor: &Redactor,
             max_bytes: usize,
         ) -> Result<(CanonicalSession, usize), CasrExportError> {
+            for kind in [0, 1] {
+                if let Some(mixed) = self.collect_mixed_stream(kind) {
+                    self.streams.push(mixed);
+                }
+            }
             for stream in &self.streams {
                 checkpoint(cx)?;
                 // Dense and zero-width patterns can produce millions of matches.
@@ -1021,13 +1069,7 @@ mod casr_export {
                 // matcher. Inspect the whole stream after ANSI removal too.
                 // Without a byte mapping for that normalization, mask the
                 // entire affected stream conservatively.
-                let normalized = crate::output::strip_ansi(&stream.text);
-                let normalized = normalized
-                    .chars()
-                    .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
-                    .collect::<String>();
-                let mask_stream =
-                    unmapped || (normalized != stream.text && redactor.contains_secrets(&normalized));
+                let mask_stream = unmapped || contains_normalized_secret(redactor, &stream.text);
                 let mut span_index = 0;
                 for &(idx, start, end) in &stream.chunks {
                     while span_index < spans.len()
@@ -1041,7 +1083,11 @@ mod casr_export {
                         .any(|(_, secret_start, secret_end)| {
                             *secret_end > start && *secret_start < end
                         });
-                    if mask_stream || touched {
+                    // A whole-frame rule (e.g. ^...$) can stop matching
+                    // after adjacent messages are joined into the same stream.
+                    let chunk = &stream.text[start..end];
+                    if mask_stream || touched || (!self.redacted[idx] && stream.chunks.len() > 1
+                        && (redactor.contains_secrets(chunk) || contains_normalized_secret(redactor, chunk))) {
                         self.canonical.messages[idx].content = REDACTED_MARKER.into();
                         self.redacted[idx] = true;
                     }
@@ -1551,6 +1597,35 @@ mod casr_export {
                 assert_eq!(message["tool_calls"], json!([]));
                 assert_eq!(message["tool_results"], json!([]));
             }
+        }
+
+        #[test]
+        fn workspace_redaction_covers_mixed_producers_and_anchored_message_rules() {
+            let mut second = output("鍵 suffix", 7);
+            second.source = RecorderEventSource::Mcp;
+            let source = Snapshot::new(vec![
+                output("ordinary", 7),
+                output("cross 秘", 7),
+                second,
+                output("ANCHOR-77", 7),
+                output(" end", 7),
+            ]);
+            let policy = Redactor::with_custom_patterns_and_placeholder(
+                &["秘鍵".into(), "^ANCHOR-[0-9]+$".into()], None,
+            ).unwrap();
+            let export = export_casr_with_redactor(
+                &Cx::for_testing(), &source,
+                &ActorIdentity::new(ActorKind::Human, "test"), &request(),
+                &AuditLog::new(AuditLogConfig::default()), 2_000, &policy,
+            ).unwrap();
+            let json = bundle(&export);
+            let messages = json["sessions"][0]["messages"].as_array().unwrap();
+            assert_eq!(export.redacted_events, 3);
+            assert_eq!(messages[0]["content"], "ordinary");
+            for i in [1, 2, 3] {
+                assert_eq!(messages[i]["content"], REDACTED_MARKER);
+            }
+            assert_eq!(messages[4]["content"], " end");
         }
 
         #[test]
