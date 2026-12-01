@@ -63,6 +63,9 @@ final class MobileOpticalRestoreTests: XCTestCase {
 
         model.importFile(file)
         XCTAssertFalse(model.hasPendingImport); XCTAssertEqual(model.state?.generation, partial.generation)
+        model.importRestoreFiles([file, file])
+        XCTAssertFalse(model.hasPendingImport); XCTAssertEqual(model.state?.generation, partial.generation)
+        XCTAssertEqual(model.state?.receivedParts, partial.receivedParts)
         var current = partial
         for sequence in 2...(try sender.sourcePartCount(page: 0)) {
             let text = try sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)
@@ -72,6 +75,74 @@ final class MobileOpticalRestoreTests: XCTestCase {
         XCTAssertEqual(current.verifiedBytes, envelope.count); XCTAssertNil(current.review)
         XCTAssertThrowsError(try network.beginConnection())
         XCTAssertNil(persistence.bytes(.catalog)); XCTAssertNil(persistence.bytes(.journal))
+    }
+
+    func testFilesCombinesSelectedProgressBeforeAdmittingAnEncryptedTransfer() async throws {
+        let crypto = AppleCryptography(), persistence = StoreTestPersistence(), network = WorkspaceNetworkActivity()
+        let restore = OfflineRestore(using: crypto,
+            store: WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault()), networkActivity: network)
+        let idle = await restore.status()
+        let ready = try await restore.createRecipientRequest(generation: idle.generation)
+        let envelope = try FTAG.sealArchiveBytes(Data(repeating: 9, count: 100),
+            recipient: XCTUnwrap(ready.recipientRequest), transferID: Data(repeating: 4, count: 16),
+            compress: false, using: crypto)
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        XCTAssertGreaterThan(count, 1)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = ["left.ftqrprogress", "right.ftqrprogress"].map { directory.appendingPathComponent($0) }
+        for (offset, url) in files.enumerated() {
+            var progress = OpticalRecordingRecovery()
+            let recording = try progress.beginRecording()
+            for sequence in stride(from: 1 + offset, through: count, by: 2) {
+                let frame = try sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)
+                try progress.observe([frame], recording: recording, using: crypto)
+            }
+            progress.endRecording(recording)
+            XCTAssertFalse(progress.progress.isComplete)
+            try progress.decoderCheckpoint(using: crypto).write(to: url)
+        }
+
+        let model = MobileWorkspaceModel(restore: restore)
+        let priorBookmark = UserDefaults.standard.data(forKey: "live-screen")
+        defer {
+            model.setRestoreVisible(false); model.active = false
+            if let priorBookmark { UserDefaults.standard.set(priorBookmark, forKey: "live-screen") }
+        }
+        model.active = true; model.state = ready
+        func open(_ selection: [URL]) async throws {
+            model.importRestoreFiles(selection)
+            await model.restoreSettled()
+            for _ in 0..<200 where model.busy || model.hasPendingImport {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertFalse(model.busy); XCTAssertFalse(model.hasPendingImport)
+        }
+
+        // Even after the first two files solve the transfer, the last selected
+        // file must validate before any decoder is admitted to the phone.
+        let damaged = directory.appendingPathComponent("damaged.ftqrprogress")
+        try Data("invalid".utf8).write(to: damaged)
+        try await open(files + [damaged])
+        XCTAssertNotNil(model.message)
+        XCTAssertEqual(model.state?.phase, .idle)
+        XCTAssertEqual(model.state?.recipientRequest, ready.recipientRequest)
+        XCTAssertNil(model.state?.identity)
+
+        try await open(Array(files.reversed()))
+        let locked = try XCTUnwrap(model.state)
+        XCTAssertEqual(locked.source, .optical); XCTAssertEqual(locked.phase, .locked)
+        XCTAssertEqual(locked.identity, sender.identity); XCTAssertEqual(locked.verifiedBytes, envelope.count)
+        XCTAssertTrue(locked.canUnlockRecipient); XCTAssertNil(locked.review); XCTAssertNil(locked.receipt)
+        XCTAssertFalse(model.cameraRequested); XCTAssertFalse(model.isSavingScanProgress)
+        XCTAssertThrowsError(try network.beginConnection())
+        XCTAssertNil(persistence.bytes(.catalog)); XCTAssertNil(persistence.bytes(.journal))
+
+        model.importRestoreFiles(files)
+        XCTAssertFalse(model.hasPendingImport); XCTAssertEqual(model.state?.generation, locked.generation)
+        XCTAssertTrue(model.message?.contains("Start Over") == true)
     }
 
     private func partialScan() async throws

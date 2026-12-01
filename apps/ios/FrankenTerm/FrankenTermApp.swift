@@ -333,11 +333,12 @@ final class MobileWorkspaceModel {
     /// Import settlement retains its own reservation across scene transitions
     /// and any older callback that releases the shared operation flag.
     var busy: Bool {
-        get { operationBusy || credentialImportOperation != nil || deviceKeyOperation != nil || hostKeyOperation != nil || enrollmentResultsOperation != nil || certificateRenewalOperation != nil || documentInspection != nil || isReadingRecording || connectionPreferenceBusy || connectionApproval != nil }
+        get { operationBusy || credentialImportOperation != nil || deviceKeyOperation != nil || hostKeyOperation != nil || enrollmentResultsOperation != nil || certificateRenewalOperation != nil || documentInspection != nil || restoreFileRead != nil || isReadingRecording || connectionPreferenceBusy || connectionApproval != nil }
         set { operationBusy = newValue }
     }
     private(set) var isReadingRecording = false
     private(set) var recordingProgress: OpticalRecordingProgress?
+    private var restoreFileRead: Task<Void, Never>?
     @ObservationIgnored private var recordingRead: (id: UUID, task: Task<Void, Never>)?
     var requestingCameraAccess = false
     var offlineModeBlocked = false
@@ -397,13 +398,13 @@ final class MobileWorkspaceModel {
         let id = UUID()
         let url: URL
         var bytes: Data?
-        var additionalRecordings: [URL] = []
+        var additionalFiles: [URL] = []
         var recordingIndex = 0
         var needsExplicitRetry = false
     }
     var recordingPosition: (number: Int, total: Int)? {
-        guard isReadingRecording, let pendingImport, !pendingImport.additionalRecordings.isEmpty else { return nil }
-        return (pendingImport.recordingIndex + 1, pendingImport.additionalRecordings.count + 1)
+        guard isReadingRecording, let pendingImport, !pendingImport.additionalFiles.isEmpty else { return nil }
+        return (pendingImport.recordingIndex + 1, pendingImport.additionalFiles.count + 1)
     }
     var hasPendingImport: Bool { pendingImport != nil }
     var pendingImportNeedsRetry: Bool { pendingImport?.needsExplicitRetry == true }
@@ -1025,6 +1026,8 @@ final class MobileWorkspaceModel {
         workspaceRefresh?.cancel()
         observations?.finish(); observations = nil
         observationTask?.cancel(); observationTask = nil; lastObservation = nil
+        let pendingFile = restoreFileRead
+        pendingFile?.cancel()
         let pendingRecording = recordingRead?.task
         pendingRecording?.cancel()
         let pendingDocument = documentInspection?.task
@@ -1048,6 +1051,7 @@ final class MobileWorkspaceModel {
             for session in pendingFiles { await session.close() }
             // The exact reader retires before a lifecycle transition rotates
             // receive authority. A background callback cannot start more work.
+            await pendingFile?.value
             await pendingRecording?.value
             await pendingDocument?.value
             await pendingEnrollment?.value
@@ -2749,16 +2753,21 @@ final class MobileWorkspaceModel {
         guard let first = urls.first else { return }
         if urls.count == 1 { importFile(first); return }
         guard !busy else { message = "Finish the current operation before opening another file."; return }
+        guard urls.allSatisfy(\.isFileURL) else { report(FTError.malformed("file.local_url_required")); return }
+        if urls.allSatisfy({ $0.pathExtension.lowercased() == "ftqrprogress" }) {
+            importCheckpointFiles(first, additionalFiles: Array(urls.dropFirst()))
+            return
+        }
+        guard urls.allSatisfy(OpticalRecordingLimits.accepts) else {
+            message = "Select recordings together or select saved QR progress files together. Open a workspace or results file individually."
+            return
+        }
         guard urls.count <= FTLimit.envelope / FTLimit.page else {
             message = "Select at most \(FTLimit.envelope / FTLimit.page) QR recordings at once."
             return
         }
-        guard urls.allSatisfy(OpticalRecordingLimits.accepts) else {
-            message = "Select recordings from one transfer together. Open a workspace, results file, or saved progress file individually."
-            return
-        }
         documentRetryURL = nil
-        importWorkspaceFile(first, additionalRecordings: Array(urls.dropFirst()))
+        importWorkspaceFile(first, additionalFiles: Array(urls.dropFirst()))
     }
 
     func importFile(_ url: URL) {
@@ -2766,11 +2775,7 @@ final class MobileWorkspaceModel {
         guard !busy else { message = "Finish the current operation before opening another file."; return }
         documentRetryURL = nil
         if url.pathExtension.lowercased() == "ftqrprogress" {
-            if let state, ![.idle, .complete].contains(state.phase) {
-                message = "Finish the current restore or choose Start Over before opening saved QR progress."
-                return
-            }
-            importWorkspaceFile(url)
+            importCheckpointFiles(url)
             return
         }
         if OpticalRecordingLimits.accepts(url) { importWorkspaceFile(url); return }
@@ -2783,6 +2788,15 @@ final class MobileWorkspaceModel {
             return
         }
         openPendingDocumentIfReady()
+    }
+
+    private func importCheckpointFiles(_ first: URL, additionalFiles: [URL] = []) {
+        if let state, ![.idle, .complete].contains(state.phase) {
+            message = "Finish the current restore or choose Start Over before opening saved QR progress."
+            return
+        }
+        documentRetryURL = nil
+        importWorkspaceFile(first, additionalFiles: additionalFiles)
     }
 
     var canRetryDocument: Bool { documentRetryURL != nil }
@@ -2843,11 +2857,11 @@ final class MobileWorkspaceModel {
         documentInspection = (id, task)
     }
 
-    private func importWorkspaceFile(_ url: URL, bytes: Data? = nil, additionalRecordings: [URL] = []) {
+    private func importWorkspaceFile(_ url: URL, bytes: Data? = nil, additionalFiles: [URL] = []) {
         guard !busy else { return }
         scannedCode = nil
         if !OpticalRecordingLimits.accepts(url) { stopSavingScanProgress() }
-        pendingImport = PendingFileImport(url: url, bytes: bytes, additionalRecordings: additionalRecordings)
+        pendingImport = PendingFileImport(url: url, bytes: bytes, additionalFiles: additionalFiles)
         guard active, restore != nil else {
             if !bootstrapStarted { Task { await bootstrap() } }
             return
@@ -2868,12 +2882,12 @@ final class MobileWorkspaceModel {
             startRecording(selected, restore: restore)
             return
         }
-        busy = true; message = nil
+        message = nil
         let ticket = epoch, pendingLifecycle = lifecycle
-        Task { [weak self] in
+        restoreFileRead = Task { [weak self] in
             await pendingLifecycle?.value
             guard let self else { return }
-            defer { self.busy = false }
+            defer { self.restoreFileRead = nil }
             guard self.active, self.showRestore, self.epoch == ticket, self.pendingImport?.id == selected.id else {
                 self.markPendingImportInterrupted(selected.id)
                 return
@@ -2895,7 +2909,9 @@ final class MobileWorkspaceModel {
                 }
                 let bytes: Data
                 let isCheckpoint = selected.url.pathExtension.lowercased() == "ftqrprogress"
-                if let inspected = selected.bytes { bytes = inspected }
+                if isCheckpoint, !selected.additionalFiles.isEmpty {
+                    bytes = try await Self.readCheckpointSet([selected.url] + selected.additionalFiles)
+                } else if let inspected = selected.bytes { bytes = inspected }
                 else {
                     bytes = try await Self.readSelectedDocument(selected.url,
                         limit: isCheckpoint ? OpticalReceiver.decoderCheckpointByteLimit : FTLimit.envelope)
@@ -2935,6 +2951,19 @@ final class MobileWorkspaceModel {
         }
     }
 
+    nonisolated private static func readCheckpointSet(_ urls: [URL]) async throws -> Data {
+        let reader = Task.detached(priority: .userInitiated) {
+            try OpticalReceiver.mergedDecoderCheckpoint(fileCount: urls.count, using: AppleCryptography()) { index in
+                try SelectedLocalFile.read(urls[index], limit: OpticalReceiver.decoderCheckpointByteLimit)
+            }
+        }
+        return try await withTaskCancellationHandler {
+            let checkpoint = try await reader.value
+            try Task.checkCancellation()
+            return checkpoint
+        } onCancel: { reader.cancel() }
+    }
+
     /// The selected reader has one owner until cancellation and native cleanup
     /// have joined. Each decoded frame is backpressured by the existing receiver
     /// and optional checkpoint writer; no per-frame tasks or image queue exist.
@@ -2971,7 +3000,7 @@ final class MobileWorkspaceModel {
                     throw WorkspaceStoreError.busy
                 }
                 self.state = ready
-                let files = [selected.url] + selected.additionalRecordings
+                let files = [selected.url] + selected.additionalFiles
                 var framesRead = 0
                 var latest = ready
                 for index in selected.recordingIndex..<files.count {
@@ -3072,6 +3101,8 @@ final class MobileWorkspaceModel {
         if let error = error as? FTError {
             if error == .authentication, state?.encryptionMode == .recipient || state?.recipientRequest != nil {
                 message = "This transfer could not be verified for the active phone request. Check the recipient value on both screens and create a new export on the Mac."
+            } else if error == .limit("scan.file_count") {
+                message = "Choose up to 128 saved QR progress files from one transfer."
             } else if error == .limit("recipient.envelope_limit") {
                 message = "This transfer exceeds the phone request's accepted size. Select fewer groups or identities on the Mac, then prepare a new transfer."
             } else if error == .unsupported("envelope.requires_recipient_key"), state?.recipientRequest != nil {
@@ -3652,7 +3683,7 @@ struct OfflineRestoreSheet: View {
                     chooseFile = true
                 }
                 Button("Open QR Recording or Saved Progress") { chooseFile = true }
-                Text("Select one or more local QR recordings from the same transfer, or open a saved .ftqrprogress file. You can continue a partial transfer with the camera. Unlocking still requires the original code or matching phone request.")
+                Text("Select recordings from one transfer, or select its saved .ftqrprogress files to combine them. Continue a partial transfer with the camera. Unlock with the original code or matching phone request.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding(.top, 8)
         }
