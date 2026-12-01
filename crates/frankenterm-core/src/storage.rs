@@ -24241,6 +24241,37 @@ fn compare_exchange_workflow_budget_backend(
                 .map_err(workflow_budget_storage_error)?;
             let payload = serde_json::to_string(next)
                 .map_err(|_| workflow_budget_storage_error("workflow_budget_invalid_payload"))?;
+            // A pane number can be reused while a step waits or the watcher
+            // is stopped. Check the original UUID under this writer lock
+            // before granting a fresh attempt. An already admitted effect
+            // must still be able to record its result.
+            if previous.phase != WorkflowAttemptPhase::InFlight
+                && next.phase == WorkflowAttemptPhase::InFlight
+            {
+                let mismatch = backend
+                    .query_row_typed(
+                        "SELECT e.id FROM workflow_executions e
+                         WHERE e.id = ?1 AND CASE
+                           WHEN e.context IS NULL THEN 0
+                           WHEN NOT json_valid(e.context) THEN 1
+                           WHEN COALESCE(json_type(e.context, '$.source_pane_uuid'), 'null')
+                                = 'null' THEN 0
+                           ELSE NOT EXISTS (
+                             SELECT 1 FROM panes p WHERE p.pane_id = e.pane_id
+                               AND p.observed = 1
+                               AND json_type(e.context, '$.source_pane_uuid') = 'text'
+                               AND length(trim(json_extract(e.context, '$.source_pane_uuid'))) > 0
+                               AND p.pane_uuid = json_extract(e.context, '$.source_pane_uuid'))
+                         END",
+                        &[ToSqlValue::Text(workflow_id)],
+                    )
+                    .map_err(|error| storage_backend_error("Check workflow attempt source", error))?;
+                if mismatch.is_some() {
+                    return Err(workflow_budget_storage_error(
+                        "workflow_source_identity_mismatch",
+                    ));
+                }
+            }
             let changed = backend
                 .query_row_typed(
                     "UPDATE workflow_execution_budgets SET revision = ?1, budget_json = ?2
@@ -40031,6 +40062,46 @@ fn assert_source_bound_trigger_rejected(
         "SELECT handled_at, handled_by_workflow_id, handled_status FROM events WHERE id = ?1",
         &[ToSqlValue::Integer(event_id)],
     ).unwrap(), before, "rejection must not consume the stored event");
+}
+
+#[test]
+fn workflow_attempt_requires_original_observed_pane_even_after_trigger_retention() {
+    let (backend, workflow) = source_bound_workflow_fixture();
+    create_workflow_backend(&backend, &workflow).unwrap();
+    let budget = WorkflowExecutionBudget::new(
+        workflow.started_at, workflow.started_at, 10_000, 2, 2.0,
+    ).unwrap();
+    create_workflow_budget_backend(&backend, &workflow.id, &budget).unwrap();
+    let mut admitted = budget.clone();
+    admitted.revision = 1;
+    admitted.phase = WorkflowAttemptPhase::InFlight;
+
+    // Retention detaches a deleted event. This must not erase the binding
+    // carried by the execution's own stored context.
+    backend.execute("UPDATE workflow_executions SET trigger_event_id = NULL").unwrap();
+    for change in [
+        "UPDATE panes SET pane_uuid = 'replacement' WHERE pane_id = 1",
+        "UPDATE panes SET pane_uuid = 'source-pane', observed = 0 WHERE pane_id = 1",
+    ] {
+        backend.execute(change).unwrap();
+        let err = compare_exchange_workflow_budget_backend(&backend, &workflow.id, 0, &admitted)
+            .expect_err("a replacement or excluded pane cannot receive the pending attempt");
+        assert!(err.to_string().contains("workflow_source_identity_mismatch"));
+        assert_eq!(query_workflow_budget_backend(&backend, &workflow.id).unwrap(), Some(budget.clone()));
+    }
+    backend.execute("UPDATE panes SET observed = 1 WHERE pane_id = 1").unwrap();
+    assert!(compare_exchange_workflow_budget_backend(&backend, &workflow.id, 0, &admitted).unwrap());
+    // A replacement after admission cannot suppress the result of that attempt.
+    backend.execute("UPDATE panes SET pane_uuid = 'replacement' WHERE pane_id = 1").unwrap();
+    let mut progressed = admitted;
+    progressed.revision = 2;
+    progressed.current_step = 1;
+    progressed.phase = WorkflowAttemptPhase::Ready;
+    assert!(compare_exchange_workflow_budget_backend(&backend, &workflow.id, 1, &progressed).unwrap());
+    let mut second = progressed;
+    second.revision = 3;
+    second.phase = WorkflowAttemptPhase::InFlight;
+    assert!(compare_exchange_workflow_budget_backend(&backend, &workflow.id, 2, &second).is_err());
 }
 
 #[test]

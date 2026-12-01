@@ -1816,6 +1816,35 @@ impl WorkflowRunner {
         }
     }
 
+    async fn attempt_source_guard<'a>(
+        &'a self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+        source_uuid: Option<&str>,
+    ) -> Result<
+        Option<crate::runtime_async::RwLockReadGuard<'a, crate::ingest::PaneRegistry>>,
+        &'static str,
+    > {
+        let Some(expected) = source_uuid else {
+            return Ok(None);
+        };
+        let registry = self
+            .source_registry
+            .as_ref()
+            .ok_or("workflow_source_identity_unavailable")?;
+        let guard = registry
+            .read_with_cx(cx)
+            .await
+            .map_err(|_| "workflow_source_identity_unavailable")?;
+        let pane = guard
+            .get_entry(pane_id)
+            .ok_or("workflow_source_identity_unavailable")?;
+        if !pane.should_observe() || pane.pane_uuid != expected {
+            return Err("workflow_source_identity_mismatch");
+        }
+        Ok(Some(guard))
+    }
+
     async fn replay_source_uuid_with_cx(
         &self,
         cx: &crate::cx::Cx,
@@ -2035,6 +2064,26 @@ impl WorkflowRunner {
                 execution_id,
                 "terminal workflow execution cannot start or resume",
             );
+        }
+
+        if execution_record.pane_id != pane_id || execution_record.workflow_name != workflow_name {
+            return workflow_execution_error(execution_id, "workflow_execution_identity_mismatch");
+        }
+        // Retention detaches trigger_event_id when it deletes the original
+        // event. The source binding lives in the execution's own context.
+        let source_uuid = execution_record
+            .context
+            .as_ref()
+            .and_then(|context| context.get("source_pane_uuid"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        // Discovery may still be populating its registry during startup.
+        // Leave the execution and its audit untouched until it is available.
+        if let Err(reason) = self
+            .attempt_source_guard(cx, pane_id, source_uuid.as_deref())
+            .await
+        {
+            return workflow_execution_error(execution_id, reason);
         }
 
         // A missing legacy budget cannot establish how many attempts or how
@@ -2421,7 +2470,17 @@ impl WorkflowRunner {
             // an indeterminate attempt, never a fresh allowance on restart.
             let mut admitted_budget = budget.clone();
             admitted_budget.phase = WorkflowAttemptPhase::InFlight;
-            if let Err(error) = self
+            // Discovery updates the live registry before its durable upsert.
+            // Hold its read guard through the writer's matching UUID check,
+            // then release it before entering user workflow code.
+            let source_guard = match self
+                .attempt_source_guard(cx, pane_id, source_uuid.as_deref())
+                .await
+            {
+                Ok(guard) => guard,
+                Err(reason) => return workflow_execution_error(execution_id, reason),
+            };
+            let admission = self
                 .persist_execution_budget_with_cx(
                     cx,
                     execution_id,
@@ -2429,8 +2488,15 @@ impl WorkflowRunner {
                     admitted_budget,
                     &mut budget_observed_at,
                 )
-                .await
-            {
+                .await;
+            drop(source_guard);
+            if let Err(error) = admission {
+                if matches!(&error, crate::Error::Storage(crate::error::StorageError::Database(reason))
+                    if reason == "workflow_source_identity_mismatch")
+                {
+                    // A refused attempt has no authority to settle the execution.
+                    return workflow_execution_error(execution_id, "workflow_source_identity_mismatch");
+                }
                 return self
                     .settle_budget_write_failure(
                         &workflow_name,
@@ -4667,6 +4733,7 @@ impl WorkflowRunner {
             &result,
             WorkflowExecutionResult::Error { error, .. }
                 if error == "workflow_budget_load_unavailable"
+                    || (error == "workflow_source_identity_unavailable" && self.source_registry.is_some())
         );
         WorkflowResumeAttempt {
             result: Some(result),
@@ -7658,6 +7725,51 @@ mod tests {
             .unwrap();
             assert!(registry_guard.adopt_uuid(78, "pane-78".to_string()));
             drop(registry_guard);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn admitted_workflow_and_restart_refuse_a_reused_live_pane_number() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("bound-step.db");
+            let (storage, runner, locks) = unlimited_gate_runner(path.to_str().unwrap()).await;
+            let registry = durable_ingress_registry(&storage, &[78]).await;
+            let runner = runner.with_watcher_registry(Arc::clone(&registry));
+            let probe = Arc::new(StartupIngressProbeWorkflow::new());
+            runner.register_workflow(probe.clone());
+            let cx = crate::cx::for_testing();
+            let event_id = persist_durable_ingress_detection(&storage, 78).await;
+            let events = storage.get_events(crate::storage::EventQuery::default()).await.unwrap();
+            let event = events.iter().find(|row| row.id == event_id).unwrap();
+            let detection = workflow_detection_from_stored(event).unwrap();
+            let source = RecoveredWorkflowSource {
+                pane_uuid: "pane-78".to_string(),
+                event_epoch: storage.get_event_retention_snapshot_with_cx(&cx).await.unwrap().cursor_epoch,
+                detected_at: event.detected_at,
+            };
+            let start = runner.handle_detection_for_source_with_cx(
+                &cx, 78, &detection, Some(event_id), Some(&source),
+            ).await;
+            let execution_id = start.execution_id().expect("admitted trigger").to_owned();
+            // Discovery has published the replacement but the DB still holds
+            // the original pane. Neither the queued child nor a restart may run.
+            assert!(registry.write_with_cx(&cx).await.unwrap().adopt_uuid(78, "replacement".to_string()));
+            let first = runner.run_workflow_with_cx(&cx, 78, probe.clone(), &execution_id, 0).await;
+            assert!(matches!(first, WorkflowExecutionResult::Error { error, .. }
+                if error == "workflow_source_identity_mismatch"));
+            let resumed = runner.resume_incomplete_with_cx(&cx).await;
+            assert!(matches!(resumed.as_slice(), [WorkflowExecutionResult::Error { error, .. }]
+                if error == "workflow_source_identity_mismatch"));
+            assert!(probe.executions.lock().unwrap().is_empty());
+            let budget = storage.get_workflow_budget_with_cx(&cx, &execution_id).await.unwrap().unwrap();
+            assert_eq!(budget.revision, 0);
+            assert_eq!(locks.active_count(), 0);
+            assert!(registry.write_with_cx(&cx).await.unwrap().adopt_uuid(78, "pane-78".to_string()));
+            let resumed = runner.resume_incomplete_with_cx(&cx).await;
+            assert!(matches!(resumed.as_slice(), [WorkflowExecutionResult::Completed { .. }]));
+            assert_eq!(*probe.executions.lock().unwrap(), vec![(78, execution_id)]);
             storage.shutdown().await.unwrap();
         });
     }
