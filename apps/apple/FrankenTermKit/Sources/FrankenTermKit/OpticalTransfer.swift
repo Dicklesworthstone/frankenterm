@@ -254,6 +254,43 @@ struct URPageDecoder: Sendable {
         for index in try URDegree(count: count).indexes(sequence: part.sequence, checksum: checksum, using: crypto) {
             row.bits[index / 64] |= UInt64(1) << (index % 64)
         }
+        try insert(row)
+        return try solvedMessage()
+    }
+
+    /// Combine already validated FTDC equations directly. A stored row can be
+    /// the XOR of many optical frames and has no single source sequence number.
+    mutating func combine(_ other: Self) throws -> Data? {
+        guard count == other.count, checksum == other.checksum,
+              messageLength == other.messageLength, fragmentLength == other.fragmentLength else {
+            throw FTError.malformed("ur.changed_geometry")
+        }
+        for case let row? in other.rows {
+            try Task.checkCancellation()
+            try insert(row)
+        }
+        return try solvedMessage()
+    }
+
+    /// Even an equation supplied after a page is complete must agree with the
+    /// encoded CBOR byte string, including its last fragment's zero padding.
+    func verify(against page: Data) throws {
+        let source = URPageEncoder(page: page)
+        guard source.fragments.count == count, source.message.count == messageLength,
+              source.checksum == checksum else { throw FTError.checksum }
+        for case let row? in rows {
+            try Task.checkCancellation()
+            var remainder = row.payload
+            for index in 0..<count where row.bits[index / 64] & (UInt64(1) << (index % 64)) != 0 {
+                let fragment = source.fragments[index]
+                for i in remainder.indices { remainder[i] ^= fragment[i] }
+            }
+            guard remainder.allSatisfy({ $0 == 0 }) else { throw FTError.checksum }
+        }
+    }
+
+    private mutating func insert(_ incoming: Row) throws {
+        var row = incoming
         func xor(_ source: Row, into target: inout Row) {
             for i in target.bits.indices { target.bits[i] ^= source.bits[i] }
             for i in target.payload.indices { target.payload[i] ^= source.payload[i] }
@@ -264,6 +301,9 @@ struct URPageDecoder: Sendable {
             else { rows[pivot] = row; rank += 1; inserted = true; break }
         }
         if !inserted && row.payload.contains(where: { $0 != 0 }) { throw FTError.checksum }
+    }
+
+    private func solvedMessage() throws -> Data? {
         guard rank == count else { return nil }
         var solved = Array(repeating: Data(), count: count)
         for pivot in (0..<count).reversed() {
@@ -700,6 +740,69 @@ public struct OpticalReceiver: Sendable {
         // unrelated FTAG envelope, even when it recomputes the outer checksum.
         if isComplete { _ = try envelope(using: crypto) }
     }
+    /// Combine explicitly selected FTDC files into a new in-memory checkpoint.
+    /// Read one bounded file at a time. The caller can review the result using
+    /// the ordinary single-file import only after all inputs have validated.
+    public static func mergedDecoderCheckpoint<C: AirGapCryptography>(
+        fileCount: Int, using crypto: C, read: (Int) throws -> Data
+    ) throws -> Data {
+        guard (1...128).contains(fileCount) else { throw FTError.limit("scan.file_count") }
+        try Task.checkCancellation()
+        var merged = try Self(decoderCheckpoint: read(0), using: crypto)
+        for index in 1..<fileCount {
+            try Task.checkCancellation()
+            let next = try Self(decoderCheckpoint: read(index), using: crypto)
+            try merged.combine(next, using: crypto)
+        }
+        guard merged.receivedParts > 0 else { throw FTError.malformed("scan.empty") }
+        if merged.isComplete { _ = try merged.envelope(using: crypto) }
+        try Task.checkCancellation()
+        let checkpoint = try merged.decoderCheckpoint(using: crypto)
+        try Task.checkCancellation()
+        return checkpoint
+    }
+
+    private mutating func combine<C: AirGapCryptography>(_ other: Self, using crypto: C) throws {
+        guard identity == other.identity else { throw OpticalRecordingRecoveryError.differentTransfer }
+        for (index, digest) in other.expectedDigests {
+            try Task.checkCancellation()
+            if let known = expectedDigests[index], known != digest {
+                throw FTError.malformed("qr.changed_page_digest")
+            }
+            expectedDigests[index] = digest
+            if let page = other.verified[index] {
+                if let known = verified[index], known != page { throw FTError.checksum }
+                try decoders[index]?.verify(against: page)
+                verified[index] = page
+                decoders[index] = nil
+            } else if let partial = other.decoders[index] {
+                if let page = verified[index] {
+                    try partial.verify(against: page)
+                } else if var existing = decoders[index] {
+                    if let message = try existing.combine(partial) {
+                        verified[index] = try checkedPage(message, at: index, digest: digest, using: crypto)
+                        decoders[index] = nil
+                    } else {
+                        decoders[index] = existing
+                    }
+                } else {
+                    decoders[index] = partial
+                }
+            }
+        }
+    }
+
+    private func checkedPage<C: AirGapCryptography>(
+        _ message: Data, at index: Int, digest: Data, using crypto: C
+    ) throws -> Data {
+        var reader = CBORReader(message)
+        let page = try reader.bytes(cap: FTLimit.page)
+        try reader.finish()
+        let expectedLength = min(FTLimit.page, identity.envelopeLength - index * FTLimit.page)
+        guard page.count == expectedLength, crypto.sha256(page) == digest else { throw FTError.checksum }
+        return page
+    }
+
     public mutating func resetIncompletePage(_ page: Int) {
         guard verified[page] == nil else { return }
         decoders[page] = nil; expectedDigests[page] = nil
@@ -727,10 +830,7 @@ public struct OpticalReceiver: Sendable {
         expectedDigests[frame.pageIndex] = frame.pageDigest
         guard let message else { return }
         do {
-            var reader = CBORReader(message)
-            let page = try reader.bytes(cap: FTLimit.page)
-            try reader.finish()
-            guard page.count == frame.expectedPageLength, crypto.sha256(page) == frame.pageDigest else { throw FTError.checksum }
+            let page = try checkedPage(message, at: frame.pageIndex, digest: frame.pageDigest, using: crypto)
             verified[frame.pageIndex] = page; decoders[frame.pageIndex] = nil
         } catch { resetIncompletePage(frame.pageIndex); throw error }
     }
