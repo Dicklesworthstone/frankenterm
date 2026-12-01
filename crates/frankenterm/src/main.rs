@@ -21417,14 +21417,24 @@ fn robot_fleet_scale_failure(
             ));
         }
         Some("failed" | "compensated" | "compensation_failed") => {
-            let code = data
-                .get("receipt")
-                .and_then(|receipt| receipt.get("steps"))
+            let step_error = data.pointer("/receipt/steps")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|steps| steps.iter().find_map(|step| step.get("error")))
+                .and_then(|steps| steps.iter().find_map(|step| step["error"].as_object()));
+            let code = step_error
                 .and_then(|error| error.get("error_code"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("robot.fleet.mutation_failed");
+            if code == "robot.fleet.compensation_failed" {
+                let message = step_error
+                    .and_then(|error| error.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Fleet scale could not confirm cleanup of a spawned pane.");
+                return Some((
+                    "robot.fleet.compensation_failed",
+                    message.to_string(),
+                    Some("Inspect the reported pane in the live mux before retrying.".to_string()),
+                ));
+            }
             return Some((
                 if code == "robot.fleet.daemon_unavailable" {
                     "robot.fleet.daemon_unavailable"
@@ -22561,6 +22571,25 @@ fn robot_fleet_reassign_work(
     Ok(output)
 }
 
+/// Preserve the startup failure if the pane is gone. An unconfirmed stop
+/// must surface both failures so operators can reconcile the spawned pane.
+fn robot_spawn_error_after_cleanup<E: std::fmt::Display>(
+    pane_id: u64,
+    failure: E,
+    cleanup: frankenterm_core::Result<()>,
+    compensation_failed: impl FnOnce(String) -> E,
+) -> E {
+    match cleanup {
+        Ok(()) => failure,
+        Err(frankenterm_core::Error::Wezterm(
+            frankenterm_core::error::WeztermError::PaneNotFound(missing),
+        )) if missing == pane_id => failure,
+        Err(err) => compensation_failed(format!(
+            "{failure}. Could not confirm cleanup of spawned pane {pane_id}: {err}"
+        )),
+    }
+}
+
 struct RobotFleetMuxExecutor {
     mux: frankenterm_core::wezterm::MuxHandle,
     db_path: String,
@@ -22657,25 +22686,33 @@ impl RobotFleetMuxExecutor {
         // paste, a pasted newline is inserted rather than accepted, so the
         // launch would sit unexecuted at the prompt.
         if let Err(err) = runtime.block_on(self.mux.send_text_no_paste(pane_id, &launch)) {
-            let _ = runtime.block_on(self.mux.kill_pane(pane_id));
-            return Err(
-                frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
-                    "robot.fleet.launch_failed",
-                    format!(
-                        "spawned pane {pane_id} for profile `{profile_name}` but failed to send launch command: {err}"
-                    ),
-                ),
+            let failure = frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                "robot.fleet.launch_failed",
+                format!("failed to send launch to pane {pane_id} for profile `{profile_name}`: {err}"),
             );
+            return Err(robot_spawn_error_after_cleanup(
+                pane_id,
+                failure,
+                runtime.block_on(self.mux.kill_pane(pane_id)),
+                |reason| frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                    "robot.fleet.compensation_failed", reason,
+                ),
+            ));
         }
 
         if let Err(err) = robot_fleet_record_spawn(&self.db_path, pane_id, program) {
-            let _ = runtime.block_on(self.mux.kill_pane(pane_id));
-            return Err(
-                frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
-                    "robot.fleet.spawn_record_failed",
-                    format!("spawned pane {pane_id} but could not record its provider: {err}"),
-                ),
+            let failure = frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                "robot.fleet.spawn_record_failed",
+                format!("spawned pane {pane_id} but could not record its provider: {err}"),
             );
+            return Err(robot_spawn_error_after_cleanup(
+                pane_id,
+                failure,
+                runtime.block_on(self.mux.kill_pane(pane_id)),
+                |reason| frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                    "robot.fleet.compensation_failed", reason,
+                ),
+            ));
         }
 
         let mut output = frankenterm_core::fleet_mutation::FleetMutationStepOutput {
@@ -23505,8 +23542,14 @@ impl frankenterm_core::robot_profile_handler::ProfileApplyMutationExecutor
             })?;
 
         if let Err(err) = self.send_setup(pane_id, spec) {
-            let _ = self.stop_agent(pane_id, "profile setup failed after spawn");
-            return Err(err);
+            return Err(robot_spawn_error_after_cleanup(
+                pane_id,
+                err,
+                runtime.block_on(self.mux.kill_pane(pane_id)),
+                |reason| frankenterm_core::robot_profile_handler::ProfileApplyExecutionError::new(
+                    "robot.profile.compensation_failed", reason,
+                ),
+            ));
         }
 
         Ok(pane_id)
@@ -142919,6 +142962,65 @@ printf x > "$MINISIGN_MARKER"
         );
         let (code, _, _) = robot_fleet_rebalance_failure(&data, false).expect("rebalance failure");
         assert_eq!(code, "robot.fleet.mutation_failed");
+    }
+
+    #[test]
+    fn spawn_setup_failure_preserves_cleanup_outcome_and_pane_id() {
+        use frankenterm_core::error::WeztermError;
+        use frankenterm_core::robot_profile_handler::ProfileApplyExecutionError;
+
+        for (cleanup, unresolved) in [
+            (Ok(()), false),
+            (Err(WeztermError::PaneNotFound(42).into()), false),
+            (Err(WeztermError::PaneNotFound(99).into()), true),
+            (Err(WeztermError::Timeout(3).into()), true),
+        ] {
+            let err = robot_spawn_error_after_cleanup(
+                42,
+                ProfileApplyExecutionError::new("robot.profile.bootstrap_failed", "setup failed"),
+                cleanup,
+                |reason| ProfileApplyExecutionError::new("robot.profile.compensation_failed", reason),
+            );
+            if unresolved {
+                assert_eq!(err.error_code, "robot.profile.compensation_failed");
+                assert!(err.message.contains("setup failed"));
+                assert!(err.message.contains("spawned pane 42"));
+            } else {
+                assert_eq!(err.error_code, "robot.profile.bootstrap_failed");
+                assert_eq!(err.message, "setup failed");
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_scale_surfaces_unconfirmed_cleanup_from_a_later_spawn() {
+        let data = serde_json::json!({"receipt": {"status": "compensated", "steps": [
+            {"status": "compensated", "error": null},
+            {"status": "failed", "error": {"error_code": "robot.fleet.compensation_failed",
+                "message": "Could not confirm cleanup of spawned pane 42"}}
+        ]}});
+        let (code, message, _) = robot_fleet_scale_failure(&data, false).unwrap();
+        assert_eq!(code, "robot.fleet.compensation_failed");
+        assert!(message.contains("spawned pane 42"));
+    }
+
+    #[test]
+    fn fleet_provider_record_failure_removes_the_spawned_pane() {
+        use frankenterm_core::runtime_async::CompatRuntime;
+        use frankenterm_core::wezterm::{MockWezterm, MuxHandle};
+
+        let tmp = tempfile::tempdir().unwrap();
+        // A directory cannot be opened as the fleet's SQLite database.
+        let mux: MuxHandle = std::sync::Arc::new(MockWezterm::new());
+        let executor = RobotFleetMuxExecutor::new(
+            mux.clone(), tmp.path().to_str().unwrap(), tmp.path(),
+        );
+        let err = executor
+            .spawn_agent("ready", "codex", None, None, &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(err.error_code, "robot.fleet.spawn_record_failed");
+        let runtime = RobotFleetMuxExecutor::runtime().unwrap();
+        assert!(runtime.block_on(mux.list_panes()).unwrap().is_empty());
     }
 
     #[test]
