@@ -97,6 +97,60 @@ final class MobileOpticalRestoreTests: XCTestCase {
         return (restore, state, persistence, network, sender)
     }
 
+    func testRecordingSelectionFinishesPartialScanAndStopsBeforeOpeningAnotherFile() async throws {
+        let (restore, partial, _, network, sender) = try await partialScan()
+        let crypto = AppleCryptography()
+        let count = try sender.sourcePartCount(page: 1)
+        XCTAssertGreaterThan(count, 3)
+        var current = partial
+        for number in 2..<(count - 1) {
+            let text = try sender.frame(page: 1, sequence: UInt32(number), using: crypto)
+            current = try await restore.observeRecordingFrame([text], generation: current.generation)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var files: [URL] = []
+        for number in (count - 1)...count {
+            let text = try sender.frame(page: 1, sequence: UInt32(number), using: crypto)
+            let raster = try FixedQRCode(text: text).raster(pixelSide: 1024)
+            let provider = try XCTUnwrap(CGDataProvider(data: raster.pixels as CFData))
+            let image = try XCTUnwrap(CGImage(width: raster.pixelSide, height: raster.pixelSide,
+                bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: raster.pixelSide,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let file = directory.appendingPathComponent("piece-\(number).png")
+            try XCTUnwrap(UIImage(cgImage: image).pngData()).write(to: file)
+            files.append(file)
+        }
+        let model = MobileWorkspaceModel(restore: restore)
+        let priorBookmark = UserDefaults.standard.data(forKey: "live-screen")
+        defer {
+            model.active = false; model.showRestore = false
+            if let priorBookmark { UserDefaults.standard.set(priorBookmark, forKey: "live-screen") }
+        }
+        model.active = true; model.showRestore = true; model.state = current
+        model.importRestoreFiles(files + [directory.appendingPathComponent("workspace.json")])
+        XCTAssertFalse(model.hasPendingImport)
+        XCTAssertTrue(model.message?.contains("individually") == true)
+        XCTAssertEqual(model.state?.receivedParts, current.receivedParts)
+
+        // The third recording deliberately does not exist. Completing the
+        // transfer in the second recording must retire the remaining URLs.
+        model.importRestoreFiles(files + [directory.appendingPathComponent("never-open.mp4")])
+        await model.restoreSettled()
+        for _ in 0..<1000 where model.busy || model.hasPendingImport {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.busy)
+        XCTAssertFalse(model.hasPendingImport)
+        XCTAssertEqual(model.state?.identity, sender.identity)
+        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertEqual(model.state?.verifiedBytes, sender.identity.envelopeLength)
+        XCTAssertTrue(model.message?.contains("Encrypted transfer recovered") == true)
+        XCTAssertThrowsError(try network.beginConnection())
+    }
+
     func testExportedPhoneScanFinishesInMacRecoveryWithoutChangingThePhoneScan() async throws {
         let (restore, partial, persistence, network, sender) = try await partialScan()
         let model = MobileWorkspaceModel(restore: restore)

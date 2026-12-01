@@ -397,7 +397,13 @@ final class MobileWorkspaceModel {
         let id = UUID()
         let url: URL
         var bytes: Data?
+        var additionalRecordings: [URL] = []
+        var recordingIndex = 0
         var needsExplicitRetry = false
+    }
+    var recordingPosition: (number: Int, total: Int)? {
+        guard isReadingRecording, let pendingImport, !pendingImport.additionalRecordings.isEmpty else { return nil }
+        return (pendingImport.recordingIndex + 1, pendingImport.additionalRecordings.count + 1)
     }
     var hasPendingImport: Bool { pendingImport != nil }
     var pendingImportNeedsRetry: Bool { pendingImport?.needsExplicitRetry == true }
@@ -2739,6 +2745,22 @@ final class MobileWorkspaceModel {
             }
         }
     }
+    func importRestoreFiles(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        if urls.count == 1 { importFile(first); return }
+        guard !busy else { message = "Finish the current operation before opening another file."; return }
+        guard urls.count <= FTLimit.envelope / FTLimit.page else {
+            message = "Select at most \(FTLimit.envelope / FTLimit.page) QR recordings at once."
+            return
+        }
+        guard urls.allSatisfy(OpticalRecordingLimits.accepts) else {
+            message = "Select recordings from one transfer together. Open a workspace, results file, or saved progress file individually."
+            return
+        }
+        documentRetryURL = nil
+        importWorkspaceFile(first, additionalRecordings: Array(urls.dropFirst()))
+    }
+
     func importFile(_ url: URL) {
         guard url.isFileURL else { report(FTError.malformed("file.local_url_required")); return }
         guard !busy else { message = "Finish the current operation before opening another file."; return }
@@ -2821,11 +2843,11 @@ final class MobileWorkspaceModel {
         documentInspection = (id, task)
     }
 
-    private func importWorkspaceFile(_ url: URL, bytes: Data? = nil) {
+    private func importWorkspaceFile(_ url: URL, bytes: Data? = nil, additionalRecordings: [URL] = []) {
         guard !busy else { return }
         scannedCode = nil
         if !OpticalRecordingLimits.accepts(url) { stopSavingScanProgress() }
-        pendingImport = PendingFileImport(url: url, bytes: bytes)
+        pendingImport = PendingFileImport(url: url, bytes: bytes, additionalRecordings: additionalRecordings)
         guard active, restore != nil else {
             if !bootstrapStarted { Task { await bootstrap() } }
             return
@@ -2949,30 +2971,46 @@ final class MobileWorkspaceModel {
                     throw WorkspaceStoreError.busy
                 }
                 self.state = ready
-                let result = try await reader.read(selected.url) { [weak self] texts, progress in
-                    guard let self else { throw CancellationError() }
-                    try await self.checkRecordingOwner(selected.id, epoch: ticket)
-                    let next = try await restore.observeRecordingFrame(texts, generation: ready.generation)
-                    return try await self.receivedRecordingFrame(next, progress: progress,
-                        restore: restore, id: selected.id, epoch: ticket)
+                let files = [selected.url] + selected.additionalRecordings
+                var framesRead = 0
+                var latest = ready
+                for index in selected.recordingIndex..<files.count {
+                    try self.checkRecordingOwner(selected.id, epoch: ticket)
+                    self.pendingImport?.recordingIndex = index
+                    self.recordingProgress = nil
+                    let result = try await reader.read(files[index]) { [weak self] texts, progress in
+                        guard let self else { throw CancellationError() }
+                        try await self.checkRecordingOwner(selected.id, epoch: ticket)
+                        let next = try await restore.observeRecordingFrame(texts, generation: ready.generation)
+                        return try await self.receivedRecordingFrame(next, progress: progress,
+                            restore: restore, id: selected.id, epoch: ticket)
+                    }
+                    framesRead += result.framesRead
+                    try self.checkRecordingOwner(selected.id, epoch: ticket)
+                    latest = await restore.status()
+                    await self.saveScanSnapshot(latest, restore: restore, epoch: ticket, force: true)
+                    try self.checkRecordingOwner(selected.id, epoch: ticket)
+                    if latest.phase == .locked || self.canRetryScanSave || !result.reachedEnd { break }
                 }
-                try self.checkRecordingOwner(selected.id, epoch: ticket)
-                let latest = await restore.status()
-                await self.saveScanSnapshot(latest, restore: restore, epoch: ticket, force: true)
-                try self.checkRecordingOwner(selected.id, epoch: ticket)
-                self.state = latest; self.pendingImport = nil
+                self.state = latest
+                if self.canRetryScanSave && latest.phase != .locked {
+                    self.markPendingImportInterrupted(selected.id)
+                } else {
+                    self.pendingImport = nil
+                }
                 if latest.phase == .locked {
                     self.message = "Encrypted transfer recovered. Unlock it using the separately saved code or this phone's active recipient request, then review what will be restored."
                 } else if self.canRetryScanSave {
                     self.message = "Reading paused because saving progress needs attention. Your recovered pieces remain available."
                 } else if latest.identity == nil {
-                    self.message = "No usable transfer symbols were found in \(result.framesRead) frames. Choose a QR recording exported by FrankenTerm."
+                    self.message = "No usable transfer symbols were found in \(framesRead) frames. Choose a QR recording exported by FrankenTerm."
                 } else {
-                    self.message = "Read \(result.framesRead) frames. This recording did not complete the transfer. Recovered pieces are kept; read another recording of the same transfer or resume the camera and use Repair Page on your Mac."
+                    self.message = "Read \(framesRead) frames. More pieces are needed. Read another recording of the same transfer or scan the missing page from your Mac."
                 }
             } catch {
                 let latest = await restore.status()
                 let interrupted = Task.isCancelled || !self.active || self.epoch != ticket || latest.isSuspended
+                let position = self.recordingPosition
                 if self.pendingImport?.id == selected.id {
                     if interrupted { self.markPendingImportInterrupted(selected.id) }
                     else { self.pendingImport = nil }
@@ -2993,7 +3031,12 @@ final class MobileWorkspaceModel {
                 guard self.active, self.showRestore, self.epoch == ticket,
                       self.recordingRead?.id == selected.id else { return }
                 if interrupted { self.message = "Reading stopped. Recovered pieces are kept; continue with another recording or the camera." }
-                else { self.report(error) }
+                else {
+                    self.report(error)
+                    if let position, let reason = self.message {
+                        self.message = "Reading stopped at recording \(position.number) of \(position.total). \(reason)"
+                    }
+                }
             }
         }
         recordingRead = (selected.id, job)
@@ -3414,9 +3457,9 @@ struct OfflineRestoreSheet: View {
                 Text("Discard the saved pages and unfinished progress for transfer \(TransferCodeFrame.digestPrefix(saved.identity.envelopeDigest))? Your current scan and installed workspaces stay available. Saving further progress will stop.")
             }
         }
-        .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.json, .data, .movie, .png], allowsMultipleSelection: false) { result in
+        .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.json, .data, .movie, .png], allowsMultipleSelection: true) { result in
             switch result {
-            case .success(let urls): if let url = urls.first { model.importFile(url) }
+            case .success(let urls): model.importRestoreFiles(urls)
             case .failure(let error): model.report(error)
             }
         }
@@ -3459,6 +3502,9 @@ struct OfflineRestoreSheet: View {
 
     @ViewBuilder private var recordingProgressContent: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let position = model.recordingPosition {
+                Text("Recording \(position.number) of \(position.total)").monospacedDigit()
+            }
             if let progress = model.recordingProgress {
                 if let total = progress.totalFrames {
                     ProgressView(value: Double(progress.framesRead), total: Double(total)) {
@@ -3606,7 +3652,7 @@ struct OfflineRestoreSheet: View {
                     chooseFile = true
                 }
                 Button("Open QR Recording or Saved Progress") { chooseFile = true }
-                Text("Choose a local MP4, animated PNG, or .ftqrprogress file saved by FrankenTerm Export. Continue a partial transfer with the camera or another recording. Unlocking still requires the original code or matching phone request.")
+                Text("Select one or more local QR recordings from the same transfer, or open a saved .ftqrprogress file. You can continue a partial transfer with the camera. Unlocking still requires the original code or matching phone request.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding(.top, 8)
         }
@@ -3650,7 +3696,7 @@ struct OfflineRestoreSheet: View {
             Button("Resume Camera") { model.requestCamera() }
                 .buttonStyle(.borderedProminent).disabled(model.requestingCameraAccess)
         }
-        Button("Read Another QR Recording") { chooseFile = true }
+        Button("Read More QR Recordings") { chooseFile = true }
         if !state.incompletePageIndices.isEmpty {
             DisclosureGroup("Repair a page", isExpanded: $showPageRepair) {
                 Text("Select the same page in Repair Page on your Mac to send fresh pieces. Keep scanning first; reset this unfinished page only if it still cannot recover. Verified pages are kept.")
