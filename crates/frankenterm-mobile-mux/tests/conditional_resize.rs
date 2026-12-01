@@ -494,3 +494,205 @@ fn unanswered_geometry_cannot_grow_beyond_the_per_connection_pane_budget() {
         }
     }
 }
+
+#[test]
+fn v76_preserves_desktop_resize_between_phone_observation_and_dispatch() {
+    for adopted in [false, true] {
+        let mut harness = connected(76, true);
+        let pane = harness.server.pane_id;
+        if adopted {
+            harness.server.term.resize(size(9, 37));
+        } else {
+            harness.session.resize(pane, 9, 37);
+            harness.pump();
+        }
+        harness.session.refresh_panes();
+        harness.pump();
+        if adopted {
+            assert!(harness.session.adopt_phone_size(
+                pane,
+                wire::TerminalSize {
+                    rows: 6,
+                    cols: 20,
+                    pixel_width: 160,
+                    pixel_height: 96,
+                    dpi: 96,
+                },
+                9,
+                37
+            ));
+        }
+
+        harness.hold_requests = true;
+        harness.session.restore_size(pane);
+        harness.pump();
+        assert!(harness.session.restoring());
+        // The phone can no longer retract its request. No pane-list or
+        // render observation has reported this new desktop grid to it.
+        harness.server.term.resize(size(12, 48));
+        harness.hold_requests = false;
+        harness.pump();
+        assert_eq!(harness.server.term.get_size(), size(12, 48));
+        assert_eq!(harness.server.resizes.len(), usize::from(!adopted));
+        assert_eq!(restored(&harness), 0);
+        assert!(harness.session.is_ready());
+        assert!(!harness.session.restoring());
+        assert!(harness.events.iter().any(
+            |event| matches!(event, Event::PhoneSizeSuperseded { pane_id } if *pane_id == pane)
+        ));
+        assert_eq!(
+            harness
+                .server
+                .requests
+                .iter()
+                .filter(|pdu| **pdu == "ResizePaneConditionalV2")
+                .count(),
+            if adopted { 1 } else { 2 }
+        );
+        assert!(!harness.server.requests.contains(&"Resize"));
+    }
+}
+
+#[test]
+fn v76_restore_compares_the_last_sent_grid_even_when_unsent_rotations_were_coalesced() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.hold = true;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    harness.session.resize(pane, 10, 40);
+    harness.session.resize(pane, 11, 41);
+    harness.session.restore_size(pane);
+    harness.hold = false;
+    harness.pump();
+    assert_eq!(harness.server.resizes, [size(9, 37), size(6, 20)]);
+    assert_eq!(restored(&harness), 1);
+    let persisted: Vec<_> = harness
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::PhoneSize { rows, cols, .. } => Some((*rows, *cols)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted, [(9, 37)]);
+}
+
+#[test]
+fn v76_an_unavailable_guard_keeps_unobserved_phone_recovery_for_explicit_retry() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.server.defer_conditional_resize = true;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    harness.server.refuse_grid_resize = true;
+    harness.session.restore_size(pane);
+    harness.pump();
+    assert!(harness.session.is_ready());
+    assert_eq!(restored(&harness), 0);
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PhoneSizeSuperseded { .. }))
+    );
+    assert_eq!(harness.server.resizes, [size(9, 37)]);
+    assert!(!harness.session.restoring());
+    harness.server.term.resize(size(9, 37));
+    harness.server.defer_conditional_resize = false;
+    harness.server.refuse_grid_resize = false;
+    harness.session.restore_size(pane);
+    harness.pump();
+    assert_eq!(harness.server.resizes, [size(9, 37), size(6, 20)]);
+    assert_eq!(restored(&harness), 1);
+}
+
+#[test]
+fn v76_rejects_an_older_receipt_on_a_grid_guarded_restore() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    harness.session.restore_size(pane);
+    let bytes = harness.session.take_outgoing();
+    let decoded =
+        Pdu::decode_for_dialect(bytes.as_slice(), MuxWireDialect::current(76).unwrap()).unwrap();
+    let (serial, MuxWireDecodedPayload::Pdu(Pdu::ResizePaneConditionalV2(request))) =
+        decoded.into_parts()
+    else {
+        panic!("expected a grid-guarded restore");
+    };
+    harness.session.receive(&server_frame(
+        120,
+        serial,
+        &varbincode::serialize(&codec::ResizePaneConditionalV1Response {
+            pane_id: pane,
+            identity: request.identity,
+            outcome: codec::ResizePaneConditionalOutcomeV1::Enqueued,
+        })
+        .unwrap(),
+        false,
+    ));
+    harness.pump();
+    assert!(!harness.session.is_ready());
+    assert_eq!(harness.server.resizes, [size(9, 37)]);
+    assert_eq!(restored(&harness), 0);
+}
+
+#[test]
+fn delegated_v76_takeover_leaves_the_original_grid_and_releases_provisional_recovery() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.server.refuse_grid_resize = true;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    assert!(harness.session.is_ready());
+    assert!(harness.server.resizes.is_empty());
+    assert_eq!(harness.server.term.get_size(), size(6, 20));
+    assert!(harness.events.iter().any(|event| matches!(event,
+        Event::PhoneSizeRefused { pane_id, withdraw_record: true } if *pane_id == pane)));
+    harness.session.restore_size(pane);
+    assert!(harness.session.take_outgoing().is_empty());
+    assert!(!harness.server.requests.contains(&"ResizePaneConditionalV1"));
+    assert!(!harness.server.requests.contains(&"Resize"));
+}
+
+#[test]
+fn refused_rotation_retains_the_previous_phone_grid_for_a_guarded_restore() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    harness.server.refuse_grid_resize = true;
+    harness.session.resize(pane, 12, 48);
+    harness.pump();
+    let latest_record = harness.events.iter().rev().find_map(|event| match event {
+        Event::PhoneSize { rows, cols, .. } => Some((*rows, *cols)),
+        _ => None,
+    });
+    assert_eq!(latest_record, Some((9, 37)));
+    assert!(harness.events.iter().any(|e| matches!(e, Event::PhoneSizeRefused { withdraw_record: false, .. })));
+    harness.server.refuse_grid_resize = false;
+    harness.session.restore_size(pane);
+    harness.pump();
+    assert_eq!(harness.server.resizes, [size(9, 37), size(6, 20)]);
+    assert_eq!(restored(&harness), 1);
+}
+
+#[test]
+fn reacquiring_after_an_enqueued_restore_compares_the_returned_desktop_grid() {
+    let mut harness = connected(76, true);
+    let pane = harness.server.pane_id;
+    harness.session.resize(pane, 9, 37);
+    harness.pump();
+    harness.hold = true;
+    harness.session.restore_size(pane);
+    harness.pump();
+    harness.session.resize(pane, 10, 39);
+    harness.hold = false;
+    harness.pump();
+    harness.session.restore_size(pane);
+    harness.pump();
+    assert_eq!(harness.server.resizes, [size(9, 37), size(6, 20), size(10, 39), size(6, 20)]);
+    assert_eq!(restored(&harness), 1);
+}

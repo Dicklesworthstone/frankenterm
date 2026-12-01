@@ -129,6 +129,9 @@ pub enum Event {
     /// After observing the phone's grid, a newer read observed a different
     /// grid without an intervening phone resize. Drop the old restore target.
     PhoneSizeSuperseded { pane_id: usize },
+    /// A compare-and-resize was definitively refused. A first takeover has
+    /// no preceding phone claim, so withdraw its provisional recovery record.
+    PhoneSizeRefused { pane_id: usize, withdraw_record: bool },
     /// The pane's program asked for the mouse, or stopped: while it has it,
     /// a tap is a click ([`Session::click`]).
     MouseGrab {
@@ -468,7 +471,7 @@ impl PaneSizing {
     /// Only reads issued after the preceding observation can establish a
     /// transition. The two PDU families may answer in either order.
     fn observe_phone_grid(&mut self, size: TerminalSize, serial: u64, issued: u64) -> bool {
-        if serial <= self.desktop_list_after {
+        if serial <= self.desktop_list_after || self.phone_until != Some(u64::MAX) {
             return false;
         }
         match self.phone_grid {
@@ -501,6 +504,7 @@ struct RestoreObservation {
 struct ResizeIntent {
     request: wire::ResizePaneConditional,
     restore: bool,
+    preceding_phone: Option<PhoneGrid>,
     deadline_ns: u64,
 }
 
@@ -1702,6 +1706,7 @@ impl Session {
             return;
         };
         let tab_id = pane.tab_id;
+        let guarded_resize = self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION;
         let sizing = self.sizing.entry(pane_id).or_insert(PaneSizing {
             desktop: pane.size,
             phone_until: None,
@@ -1709,9 +1714,11 @@ impl Session {
             restore_observation: None,
             phone_grid: None,
         });
-        sizing.phone_until = Some(u64::MAX);
-        sizing.restore_observation = None;
-        sizing.phone_grid = None;
+        if !guarded_resize {
+            sizing.phone_until = Some(u64::MAX);
+            sizing.restore_observation = None;
+            sizing.phone_grid = None;
+        }
         let desktop = sizing.desktop;
         let Some(pixel_width) = (desktop.pixel_width / desktop.cols.max(1)).checked_mul(cols)
         else {
@@ -1742,12 +1749,14 @@ impl Session {
         if !self.send_resize(tab_id, pane_id, size, request) {
             return;
         }
-        self.events.push_back(Event::PhoneSize {
-            pane_id,
-            desktop: Some(desktop),
-            rows,
-            cols,
-        });
+        if !guarded_resize {
+            self.events.push_back(Event::PhoneSize {
+                pane_id,
+                desktop: Some(desktop),
+                rows,
+                cols,
+            });
+        }
     }
 
     /// Takes over a pane an earlier session left at the phone's size
@@ -1814,10 +1823,16 @@ impl Session {
             return;
         };
         if sizing.phone_until != Some(u64::MAX) {
+            // A restore already on the wire wins over an unsent rotation.
+            if self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION {
+                self.resize_successors.remove(&pane_id);
+            }
             return;
         }
         let desktop = sizing.desktop;
-        sizing.phone_grid = None;
+        if self.codec_version < wire::RESIZE_AT_GRID_MIN_VERSION {
+            sizing.phone_grid = None;
+        }
         if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
             mirror.size_settled();
             if self.codec_version >= wire::OBSERVED_LINES_MIN_VERSION {
@@ -2355,6 +2370,7 @@ impl Session {
                     size,
                 },
                 restore,
+                preceding_phone: None,
                 deadline_ns,
             };
             if self.requests.values().any(|request| {
@@ -2379,7 +2395,7 @@ impl Session {
         !self.failed
     }
 
-    fn dispatch_conditional_resize(&mut self, intent: ResizeIntent) -> bool {
+    fn dispatch_conditional_resize(&mut self, mut intent: ResizeIntent) -> bool {
         if self
             .requests
             .values()
@@ -2390,11 +2406,45 @@ impl Session {
             self.fail("too many mux panes have unconfirmed size requests".to_owned());
             return false;
         }
-        self.send(
-            ident::RESIZE_PANE_CONDITIONAL,
-            &intent.request,
-            Request::ConditionalResize { intent },
-        );
+        let pane_id = intent.request.pane_id;
+        if self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION {
+            let Some(sizing) = self.sizing.get(&pane_id) else { return false };
+            intent.preceding_phone = sizing.phone_grid;
+            let expected = match sizing.phone_grid {
+                _ if !intent.restore && sizing.restore_observation.is_some() => sizing.desktop,
+                Some(PhoneGrid::Observed(grid) | PhoneGrid::Awaiting(grid)) => grid,
+                None if !intent.restore => sizing.desktop,
+                None => return false,
+            };
+            self.send(
+                ident::RESIZE_PANE_AT_GRID,
+                &wire::ResizePaneAtGrid {
+                    resize: intent.request,
+                    expected_rows: expected.rows,
+                    expected_cols: expected.cols,
+                },
+                Request::ConditionalResize { intent },
+            );
+            if !intent.restore && !self.failed && let Some(sizing) = self.sizing.get_mut(&pane_id) {
+                // A lost reply may follow a real resize. Retain this target
+                // until fresh evidence or an exact refusal settles it.
+                sizing.phone_until = Some(u64::MAX);
+                sizing.restore_observation = None;
+                sizing.phone_grid = None;
+                self.events.push_back(Event::PhoneSize {
+                    pane_id,
+                    desktop: Some(sizing.desktop),
+                    rows: intent.request.size.rows,
+                    cols: intent.request.size.cols,
+                });
+            }
+        } else {
+            self.send(
+                ident::RESIZE_PANE_CONDITIONAL,
+                &intent.request,
+                Request::ConditionalResize { intent },
+            );
+        }
         if intent.restore && !self.failed {
             if let Some(sizing) = self.sizing.get_mut(&intent.request.pane_id) {
                 sizing.phone_until = Some(self.next_serial);
@@ -2612,6 +2662,7 @@ impl Session {
                 if pane.size == sizing.desktop {
                     sizing.restore_observation = None;
                     sizing.phone_until = None;
+                    sizing.phone_grid = None;
                     sizing.desktop_list_after = serial;
                     self.events.push_back(Event::PhoneSizeRestored {
                         pane_id: pane.pane_id,
@@ -2926,12 +2977,20 @@ impl Session {
                 self.fail("the mux refused a conditional size request; its outcome was not replayed through a numeric resize".to_owned());
                 return Ok(());
             }
-            if frame.ident != ident::RESIZE_PANE_CONDITIONAL_RESPONSE {
-                return Err(crate::Error::Frame(
-                    "a conditional size request received an unexpected reply",
-                ));
-            }
-            let response = wire::decode_conditional_resize_receipt(&frame.body)?;
+            let guarded_resize = self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION;
+            let response = match (guarded_resize, frame.ident) {
+                (true, ident::RESIZE_PANE_AT_GRID_RESPONSE) => {
+                    wire::decode_grid_resize_receipt(&frame.body)?
+                }
+                (false, ident::RESIZE_PANE_CONDITIONAL_RESPONSE) => {
+                    wire::decode_conditional_resize_receipt(&frame.body)?
+                }
+                _ => {
+                    return Err(crate::Error::Frame(
+                        "a conditional size request received an unexpected reply",
+                    ));
+                }
+            };
             let pane_id = intent.request.pane_id;
             if response.pane_id != pane_id
                 || response.identity != intent.request.identity
@@ -2943,28 +3002,32 @@ impl Session {
             }
             match response.outcome {
                 wire::ConditionalResizeOutcome::Enqueued => {
-                    if intent.restore && !self.resize_successors.contains_key(&pane_id) {
-                        if let Some(sizing) = self.sizing.get_mut(&pane_id)
-                            && sizing.phone_until == Some(frame.serial)
-                        {
-                            sizing.desktop_list_after = self.next_serial;
-                            sizing.restore_observation = Some(RestoreObservation {
-                                deadline_ns: intent.deadline_ns,
-                                next_read_ns: self
-                                    .monotonic_ns
-                                    .unwrap_or(0)
-                                    .saturating_add(RESTORE_OBSERVATION_INTERVAL_NS),
-                            });
+                    if intent.restore
+                        && (guarded_resize || !self.resize_successors.contains_key(&pane_id))
+                        && let Some(sizing) = self.sizing.get_mut(&pane_id)
+                        && sizing.phone_until == Some(frame.serial)
+                    {
+                        sizing.desktop_list_after = self.next_serial;
+                        sizing.restore_observation = Some(RestoreObservation {
+                            deadline_ns: intent.deadline_ns,
+                            next_read_ns: self
+                                .monotonic_ns
+                                .unwrap_or(0)
+                                .saturating_add(RESTORE_OBSERVATION_INTERVAL_NS),
+                        });
+                        if !self.resize_successors.contains_key(&pane_id) {
                             self.refresh_panes();
                         }
                     }
+                    if !intent.restore
+                        && (self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION
+                            || !self.resize_successors.contains_key(&pane_id))
+                        && let Some(sizing) = self.sizing.get_mut(&pane_id)
+                    {
+                        sizing.desktop_list_after = self.next_serial;
+                        sizing.phone_grid = Some(PhoneGrid::Awaiting(intent.request.size));
+                    }
                     if !self.resize_successors.contains_key(&pane_id) {
-                        if !intent.restore
-                            && let Some(sizing) = self.sizing.get_mut(&pane_id)
-                        {
-                            sizing.desktop_list_after = self.next_serial;
-                            sizing.phone_grid = Some(PhoneGrid::Awaiting(intent.request.size));
-                        }
                         // Even a restore can supersede an outstanding phone
                         // resize. Its fresh render read releases that view's
                         // gate; the independent pane list still proves when
@@ -2974,6 +3037,33 @@ impl Session {
                     if let Some(successor) = self.resize_successors.remove(&pane_id) {
                         self.dispatch_conditional_resize(successor);
                     }
+                }
+                wire::ConditionalResizeOutcome::GridMismatch
+                | wire::ConditionalResizeOutcome::Unavailable => {
+                    self.resize_successors.remove(&pane_id);
+                    if let Some(sizing) = self.sizing.get_mut(&pane_id) {
+                        sizing.phone_grid = intent.preceding_phone;
+                        sizing.phone_until = intent.preceding_phone.map(|_| u64::MAX);
+                        sizing.restore_observation = None;
+                        sizing.desktop_list_after = self.next_serial;
+                        if !intent.restore
+                            && let Some(PhoneGrid::Observed(prior) | PhoneGrid::Awaiting(prior)) = intent.preceding_phone
+                        {
+                            // The rejected rotation never replaced the last
+                            // real phone geometry. Revert its provisional record.
+                            self.events.push_back(Event::PhoneSize {
+                                pane_id, desktop: Some(sizing.desktop), rows: prior.rows, cols: prior.cols,
+                            });
+                        }
+                        self.events.push_back(Event::PhoneSizeRefused {
+                            pane_id, withdraw_record: intent.preceding_phone.is_none(),
+                        });
+                    }
+                    if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
+                        mirror.size_settled();
+                    }
+                    self.refresh_panes();
+                    self.poll(pane_id);
                 }
                 wire::ConditionalResizeOutcome::PaneGone => self.pane_gone(pane_id),
                 wire::ConditionalResizeOutcome::IdentityMismatch => {
@@ -3138,6 +3228,7 @@ impl Session {
                 | ident::RELIABLE_PANE_WRITE_RESPONSE
                 | ident::SEND_PANE_INPUT_CONDITIONAL_RESPONSE
                 | ident::GET_PANE_IDENTITY_RESPONSE
+                | ident::RESIZE_PANE_AT_GRID_RESPONSE
         ) {
             return Err(crate::Error::Frame(
                 "an unsolicited input authority receipt was received",

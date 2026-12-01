@@ -244,6 +244,9 @@ uint32_t ft_terminal_v1_frame_release(uint64_t frame);
  *              phone's requested geometry was observed, a newer read showed
  *              a different grid. Discard the old recovery record; this event
  *              does not acknowledge a restore.
+ *   PHONE_SIZE_REFUSED pane_id; rows and cols 0; one byte. The server
+ *              refused a geometry effect. 1 withdraws the provisional first
+ *              takeover record. 0 preserves the preceding phone claim.
  *   MOUSE_GRAB pane_id; payload: one byte, 1 when the pane's program has
  *              asked for the mouse (a tap is then a click), 0 when not
  *   ACTIVITY   pane_id: a pane not on screen has new output. A hidden pane
@@ -295,6 +298,7 @@ uint32_t ft_terminal_v1_frame_release(uint64_t frame);
 #define FT_MUX_EVENT_SHELL_CREATED 19u
 #define FT_MUX_EVENT_SHELL_CREATION_FAILED 20u
 #define FT_MUX_EVENT_PHONE_SIZE_SUPERSEDED 21u
+#define FT_MUX_EVENT_PHONE_SIZE_REFUSED 22u
 #define FT_MUX_SEARCH_CASE_SENSITIVE 1u
 #define FT_MUX_SEARCH_REGEX 2u
 #define FT_MUX_MAX_RECEIVE_BYTES 1048576u

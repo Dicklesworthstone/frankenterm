@@ -67,6 +67,16 @@ fn acknowledge_size(session: &mut Session, serial: u64, request: Pdu) {
                 outcome: codec::ResizePaneConditionalOutcomeV1::Enqueued,
             },
         ),
+        Pdu::ResizePaneConditionalV2(request) => deliver(
+            session,
+            126,
+            serial,
+            &codec::ResizePaneConditionalV2Response {
+                pane_id: request.pane_id,
+                identity: request.identity,
+                outcome: codec::ResizePaneConditionalOutcomeV2::Enqueued,
+            },
+        ),
         _ => panic!("expected a geometry effect, never a read"),
     }
 }
@@ -584,9 +594,13 @@ fn a_queued_restore_releases_the_view_with_its_own_fresh_observation() {
     harness.server.term.resize(support::size(4, 22));
     acknowledge_size(&mut harness.session, resize, request);
     let (restore, request) = take_one(&mut harness.session);
-    let Pdu::ResizePaneConditionalV1(ref request_body) = request else {
+    let Pdu::ResizePaneConditionalV2(ref request_body) = request else {
         panic!("queued restore")
     };
+    assert_eq!(
+        (request_body.expected_rows, request_body.expected_cols),
+        (4, 22)
+    );
     assert_eq!(request_body.size, support::size(4, 30));
 
     let prior_reads = harness

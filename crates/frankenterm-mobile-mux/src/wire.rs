@@ -27,8 +27,8 @@ pub const LEGACY_VERSIONS: RangeInclusive<usize> = 46..=47;
 /// are gated by the negotiated version; neither silently falls back to a
 /// numeric-pane legacy write on a current connection. v74 adds exact-pane
 /// paste and mouse requests. v75 changes the positional Cell schema to carry
-/// its authoritative width; older current bodies cannot be decoded safely.
-pub const CURRENT_VERSIONS: RangeInclusive<usize> = 75..=75;
+/// its authoritative width; v76 adds grid-guarded restoration without changing cells.
+pub const CURRENT_VERSIONS: RangeInclusive<usize> = 75..=76;
 
 /// Which of the two layouts a server speaks. They differ, for this client,
 /// in SendPaste (an input serial follows the text) and ErrorResponse (a
@@ -108,6 +108,8 @@ pub mod ident {
     pub const RESIZE_PANE_CONDITIONAL_RESPONSE: u64 = 120;
     pub const SEND_PANE_INPUT_CONDITIONAL: u64 = 123;
     pub const SEND_PANE_INPUT_CONDITIONAL_RESPONSE: u64 = 124;
+    pub const RESIZE_PANE_AT_GRID: u64 = 125;
+    pub const RESIZE_PANE_AT_GRID_RESPONSE: u64 = 126;
 }
 
 /// `codec::TopologyCapabilities::FENCED_SNAPSHOT_V1`, the one capability a
@@ -727,6 +729,7 @@ pub struct Resize {
 }
 
 pub const CONDITIONAL_RESIZE_MIN_VERSION: usize = 72;
+pub const RESIZE_AT_GRID_MIN_VERSION: usize = 76;
 pub const MAX_CONDITIONAL_RESIZE_RESPONSE_BYTES: usize = 128;
 pub const MAX_CONDITIONAL_RESIZE_CELLS: usize = 4 * 1024 * 1024;
 
@@ -736,6 +739,14 @@ pub struct ResizePaneConditional {
     pub pane_id: usize,
     pub identity: PaneIdentity,
     pub size: TerminalSize,
+}
+
+/// PDU 125 begins with the exact V1 fields in the same positional order.
+#[derive(Serialize)]
+pub struct ResizePaneAtGrid {
+    pub resize: ResizePaneConditional,
+    pub expected_rows: usize,
+    pub expected_cols: usize,
 }
 
 pub fn conditional_resize_size_is_valid(size: TerminalSize) -> bool {
@@ -761,6 +772,8 @@ pub enum ConditionalResizeOutcome {
     IdentityUnavailable,
     Retired,
     Indeterminate,
+    GridMismatch,
+    Unavailable,
 }
 
 #[derive(Debug, Deserialize)]
@@ -771,6 +784,19 @@ pub struct ResizePaneConditionalResponse {
 }
 
 pub fn decode_conditional_resize_receipt(
+    body: &[u8],
+) -> Result<ResizePaneConditionalResponse, crate::Error> {
+    let receipt = decode_grid_resize_receipt(body)?;
+    if matches!(
+        receipt.outcome,
+        ConditionalResizeOutcome::GridMismatch | ConditionalResizeOutcome::Unavailable
+    ) {
+        return Err(crate::Error::Schema);
+    }
+    Ok(receipt)
+}
+
+pub fn decode_grid_resize_receipt(
     body: &[u8],
 ) -> Result<ResizePaneConditionalResponse, crate::Error> {
     if body.len() > MAX_CONDITIONAL_RESIZE_RESPONSE_BYTES {

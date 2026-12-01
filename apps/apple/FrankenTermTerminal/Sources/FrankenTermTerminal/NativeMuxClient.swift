@@ -211,6 +211,11 @@ public final class NativeMuxClient: TerminalMuxClient, @unchecked Sendable {
                 decoder.keyDecodingStrategy = .convertFromSnakeCase
                 let desktop = payload.isEmpty ? nil : try decoder.decode(TerminalMuxSize.self, from: payload)
                 return .phoneSize(paneID: paneID, desktop: desktop, rows: Int(rows), columns: Int(cols))
+            case UInt32(FT_MUX_EVENT_PHONE_SIZE_REFUSED):
+                guard rows == 0, cols == 0, payload.count == 1, payload[payload.startIndex] <= 1 else {
+                    throw TerminalModelError.invalid
+                }
+                return .phoneSizeRefused(paneID: paneID, withdrawRecord: payload[payload.startIndex] == 1)
             case UInt32(FT_MUX_EVENT_PHONE_SIZE_SUPERSEDED):
                 guard payload.isEmpty, rows == 0, cols == 0 else { throw TerminalModelError.invalid }
                 return .phoneSizeSuperseded(paneID: paneID)

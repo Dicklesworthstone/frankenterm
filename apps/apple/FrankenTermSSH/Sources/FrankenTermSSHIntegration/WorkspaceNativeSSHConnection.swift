@@ -1151,6 +1151,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 state.queries.receive(pane: pane, context: context)
             case .phoneSize(let pane, let desktop, let rows, let columns):
                 state.rememberPhoneSize(pane: pane, desktop: desktop, rows: rows, columns: columns)
+            case .phoneSizeRefused(let pane, let withdrawRecord):
+                if withdrawRecord { state.sizes.remove(pane: pane) }
+                state.control.recordNotice("The mux left the shared pane at its current size.")
             case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane):
                 // Keep the visible view's sizing policy. Clearing controllingSize
                 // here would immediately fit a superseding desktop grid back to the phone.
@@ -1666,6 +1669,8 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         func settle() {
             while let event = try? state.client.nextEvent() {
                 switch event {
+                case .phoneSizeRefused(let pane, let withdrawRecord):
+                    if withdrawRecord { state.sizes.remove(pane: pane) }
                 case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane), .paneGone(let pane):
                     state.sizes.remove(pane: pane)
                 case .phoneSize(let pane, let desktop, let rows, let columns):

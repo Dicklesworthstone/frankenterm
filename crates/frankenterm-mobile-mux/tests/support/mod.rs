@@ -229,6 +229,7 @@ pub struct Server {
     pub quiet_resize: bool,
     /// A conditional enqueue ACK can precede the worker's geometry change.
     pub defer_conditional_resize: bool,
+    pub refuse_grid_resize: bool,
     /// A current server's incarnation, in its coherent pane list.
     pub incarnation: [u8; 16],
     /// Exact live pane authority; changing this simulates reuse of its number.
@@ -275,6 +276,7 @@ impl Server {
             search_ranges: Vec::new(),
             quiet_resize: false,
             defer_conditional_resize: false,
+            refuse_grid_resize: false,
             incarnation: [0x1c; 16],
             registration: [0x27; 16],
             durable_identity: true,
@@ -724,6 +726,42 @@ impl Server {
                     && !self.defer_conditional_resize
                     && !self.quiet_resize
                 {
+                    self.push();
+                }
+            }
+            MuxWireDecodedPayload::Pdu(Pdu::ResizePaneConditionalV2(request)) => {
+                use codec::ResizePaneConditionalOutcomeV2 as Outcome;
+                self.requests.push("ResizePaneConditionalV2");
+                let current = self.term.get_size();
+                let outcome = if request.pane_id != self.pane_id {
+                    Outcome::PaneGone
+                } else if !self.durable_identity {
+                    Outcome::IdentityUnavailable
+                } else if request.identity.session_incarnation.as_bytes() != self.incarnation
+                    || request.identity.durable_pane_id != [0xd1; 16]
+                    || request.identity.pane_registration.as_bytes() != self.registration
+                    || request.containing_tab_id != self.tab_id
+                {
+                    Outcome::IdentityMismatch
+                } else if self.refuse_grid_resize {
+                    Outcome::Unavailable
+                } else if (request.expected_rows, request.expected_cols) != (current.rows, current.cols) {
+                    Outcome::GridMismatch
+                } else {
+                    self.resizes.push(request.size);
+                    if !self.defer_conditional_resize { self.term.resize(request.size); }
+                    Outcome::Enqueued
+                };
+                self.reply(
+                    126,
+                    serial,
+                    &codec::ResizePaneConditionalV2Response {
+                        pane_id: request.pane_id,
+                        identity: request.identity,
+                        outcome,
+                    },
+                );
+                if outcome == Outcome::Enqueued && !self.defer_conditional_resize && !self.quiet_resize {
                     self.push();
                 }
             }
