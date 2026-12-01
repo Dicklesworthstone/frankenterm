@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { recoverCheckpoints } from "../scripts/recover-qr-checkpoints.mjs";
+import { mergeCheckpoints, recoverCheckpoints } from "../scripts/recover-qr-checkpoints.mjs";
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
 const checksumDomain = Buffer.from("FrankenTerm/FTDC/v1/checksum\0");
@@ -191,6 +191,37 @@ test("CLI publishes exact bytes once and leaves insufficient output unpublished"
     assert.deepEqual(readFileSync(destination), sentinel);
     assert.notEqual(run(incomplete, [a]).status, 0);
     assert.equal(existsSync(incomplete), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("merged FTDC preserves unfinished equations for another scan", () => {
+  const { source, count, row, partial } = fixture();
+  const a = partial([row([0, 1])]);
+  const b = partial([row([1])]);
+  const merged = Buffer.from(mergeCheckpoints([a, a, b]));
+  assert.deepEqual(merged, partial([row([0, 1]), row([1])]));
+  assert.throws(() => recoverCheckpoints([merged]));
+  const remaining = partial(Array.from({length: count - 2}, (_, i) => row([i + 2])));
+  assert.deepEqual(Buffer.from(recoverCheckpoints([merged, remaining])), source);
+  const completed = Buffer.from(mergeCheckpoints([remaining, merged]));
+  assert.deepEqual(completed, wrap(source, [verifiedPage(source, 0)]));
+});
+
+test("--save-progress publishes a checkpoint that --output can finish", () => {
+  const directory = mkdtempSync(join(tmpdir(), "ftqr-progress-"));
+  try {
+    const { left, right, source } = fixture();
+    const script = fileURLToPath(new URL("../scripts/recover-qr-checkpoints.mjs", import.meta.url));
+    const file = name => join(directory, name);
+    writeFileSync(file("left"), left);
+    writeFileSync(file("right"), right);
+    const save = spawnSync(process.execPath, [script, "--save-progress", file("merged.ftqrprogress"), file("left")]);
+    assert.equal(save.status, 0, save.stderr.toString());
+    const finish = spawnSync(process.execPath, [script, "--output", file("result.ftairgap"), file("merged.ftqrprogress"), file("right")]);
+    assert.equal(finish.status, 0, finish.stderr.toString());
+    assert.deepEqual(readFileSync(file("result.ftairgap")), source);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

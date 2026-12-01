@@ -260,14 +260,81 @@ function finish(state) {
     return output;
 }
 
-export function recoverCheckpoints(checkpoints) {
+// Re-emit the same bounded FTDC format used by OpticalReceiver. Rows are
+// serialized in increasing pivot order, retaining only independent equations.
+function savedCheckpoint(state) {
+    requireValue(state.identity, "No checkpoints supplied");
+    const pages = state.pages.flatMap((page, index) => page ? [{ page, index }] : []);
+    requireValue(pages.length, "No recovered pages or independent equations to save");
+    if (state.pages.every(page => page?.bytes)) finish(state);
+
+    let length = 0;
+    const chunks = [];
+    function append(bytes) {
+        length += bytes.length;
+        requireValue(length <= MAX_CHECKPOINT - 32, "Merged checkpoint exceeds FTDC limit");
+        chunks.push(bytes);
+    }
+    function head(major, value) {
+        const tag = major << 5;
+        if (value < 24) append([tag | value]);
+        else if (value <= 255) append([tag | 24, value]);
+        else if (value <= 65535) append([tag | 25, value >>> 8, value & 255]);
+        else append([tag | 26, value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255]);
+    }
+    function byteString(bytes) {
+        head(2, bytes.length);
+        append(bytes);
+    }
+    append([70, 84, 68, 67]); head(4, 5); head(0, 1);
+    byteString(state.identity.id); byteString(state.identity.hash); head(0, state.identity.length);
+    head(4, pages.length);
+    for (const { page, index } of pages) {
+        head(4, 4); head(0, index); byteString(page.hash);
+        if (page.bytes) {
+            head(0, 0); byteString(page.bytes);
+            continue;
+        }
+        const basis = page.basis;
+        head(0, 1); head(4, 4); head(0, basis.count); head(0, basis.length); head(0, basis.checksum);
+        head(4, basis.rank);
+        for (let i = 0; i < basis.count; i++) {
+            const row = basis.rows[i];
+            if (!row) continue;
+            const mask = new Uint8Array(Math.ceil(basis.count / 64) * 8);
+            const view = new DataView(mask.buffer);
+            for (let start = 0; start < mask.length; start += 8) {
+                view.setBigUint64(start, row.mask >> BigInt(8 * start), false);
+            }
+            head(4, 3); head(0, i); byteString(mask); byteString(row.value);
+        }
+    }
+    const data = new Uint8Array(length + 32);
+    let offset = 0;
+    for (const chunk of chunks) {
+        data.set(chunk, offset);
+        offset += chunk.length;
+    }
+    data.set(digest(data.subarray(0, length), DOMAIN), length);
+    return data;
+}
+
+function readInputs(checkpoints) {
     const state = {};
     let count = 0;
     for (const checkpoint of checkpoints) {
         requireValue(++count <= MAX_INPUTS, "Too many checkpoints");
         absorb(state, checkpoint);
     }
-    return finish(state);
+    return state;
+}
+
+export function recoverCheckpoints(checkpoints) {
+    return finish(readInputs(checkpoints));
+}
+
+export function mergeCheckpoints(checkpoints) {
+    return savedCheckpoint(readInputs(checkpoints));
 }
 
 async function readCheckpoint(path) {
@@ -319,8 +386,10 @@ async function publish(output, data) {
 }
 
 const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap SCAN.ftqrprogress [MORE.ftqrprogress ...]
+   or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress SCAN.ftqrprogress [MORE.ftqrprogress ...]
 Combine saved Mac or iPhone FTDC v1 checkpoints for the same transfer, including unfinished pages.
-The new file contains the original encrypted FTAG envelope. Open it in FrankenTerm with the original
+Use --save-progress to resume the combined equations in FrankenTerm when more pieces are needed.
+With --output, the new file contains the original encrypted FTAG envelope. Open it in FrankenTerm with the original
 transfer code or recipient key to authenticate and review the workspace. Existing files are preserved.`;
 
 async function main(args) {
@@ -328,7 +397,8 @@ async function main(args) {
         console.log(usage);
         return;
     }
-    requireValue(args[0] === "--output" && args[1] && args.length >= 3 && args.length <= MAX_INPUTS + 2, usage);
+    const progress = args[0] === "--save-progress";
+    requireValue((args[0] === "--output" || progress) && args[1] && args.length >= 3 && args.length <= MAX_INPUTS + 2, usage);
     const state = {};
     for (const path of args.slice(2)) {
         try {
@@ -337,9 +407,14 @@ async function main(args) {
             throw new Error(path + ": " + error.message);
         }
     }
-    const output = finish(state);
+    const output = progress ? savedCheckpoint(state) : finish(state);
     await publish(args[1], output);
-    console.log("Recovered " + output.length + " encrypted bytes in " + args[1]);
+    if (progress) {
+        const verified = state.pages.filter(page => page?.bytes).length;
+        console.log("Saved combined progress (" + verified + "/" + state.pages.length + " pages verified) in " + args[1]);
+    } else {
+        console.log("Recovered " + output.length + " encrypted bytes in " + args[1]);
+    }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -3,6 +3,38 @@ import XCTest
 @testable import FrankenTermKit
 
 final class OpticalCheckpointTests: XCTestCase {
+    #if canImport(CryptoKit)
+    // Output from the portable FTDC merger: pivot zero is fragment 0 XOR 1,
+    // and pivot one is systematic. The remaining pieces come from the native sender.
+    func testPortableMergedCheckpointContinuesWithNativeOpticalFrames() throws {
+        let crypto = AppleCryptography()
+        let data = try XCTUnwrap(Data(base64Encoded: """
+        RlREQ4UBUAEgP159nLva+Rg3VnWUs9JYIDNZs6lyZ9QJDhgg23v21Yt9NVBCUgJHsWXGLTNM+3bBGRBKgYQAWCAzWbOpcmfU
+        CQ4YINt79tWLfTVQQlICR7Flxi0zTPt2wQGEERkQTRpWC0k5goMASAAAAAAAAAADWPYvhf6VplB3Tm+NrMrKNnY6+j5+Ovo2
+        dkrKzk672ukIN0reXlra1lZKys5OSsr2Nno6/j56OvY2SkrOzkpK1tZaWt7eWlrW1kpKzs5KSjb2Ono+/jp6NvbKSk7OykpW
+        1tpaXt7aWlbWykpOzspKdjb6On4++jp2NsrKTk7KylZW2tpeXtraVlbKyk5Oyso2djr6Pn46+jZ2SsrOTkrK1lZa2t5eWtrW
+        VkrKzk5KyvY2ejr+Pno69jZKSs7OSkrW1lpa3t5aWtbWSkrOzkpKNvY6ej7+Ono29spKTs7KSlbW2lpe3tpaVtbKSk7Oykp2
+        Nvo6fj76OnaDAUgAAAAAAAAAAlj2dpW00/IRME9ujazL6gkoR2aFpMPiASA/Xn2cu9r5GDdWdZSz0vEQL05tjKvK6QgnRmWE
+        o8LhAB8+XXybutn4FzZVdJOy0fAPLk1si6rJ6AcmRWSDosHg/x49XHuaudj3FjVUc5Kx0O8OLUxriqnI5wYlRGOCocDf/h08
+        W3qZuNf2FTRTcpGwz+4NLEtqiajH5gUkQ2KBoL/e/Rw7WnmYt9b1FDNScZCvzu0MK0ppiKfG5QQjQmGAn77d/Bs6WXiXttX0
+        EzJRcI+uzewLKkloh6bF5AMiQWB/nr3c+xo5WHeWtdTzEjFQb46tzOsKKUhnhqXE4wIhnyZj1bWbe6Fb6M59hIMQyLSVHgTN
+        LYVuPQUjcqCCNBk=
+        """, options: .ignoreUnknownCharacters))
+        var envelope = Data((0..<4170).map { UInt8(truncatingIfNeeded: $0 * 31 + 9) })
+        envelope.replaceSubrange(0..<8, with: [70, 84, 65, 71, 1, 1, 0, 0])
+        envelope.replaceSubrange(24..<30, with: [0, 0, 16, 16, 0, 28])
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        var receiver = try OpticalReceiver(decoderCheckpoint: data, using: crypto)
+        XCTAssertEqual(receiver.identity, sender.identity)
+        XCTAssertEqual(receiver.independentParts, 2)
+        for sequence in 3...(try sender.sourcePartCount(page: 0)) {
+            let text = try sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)
+            try receiver.receive(OpticalFrame(text: text), using: crypto)
+        }
+        XCTAssertEqual(try receiver.envelope(using: crypto), envelope)
+    }
+    #endif
+
     private let crypto = TestCryptography()
     private let domain = Data("FrankenTerm/FTDC/v1/checksum\0".utf8)
 
