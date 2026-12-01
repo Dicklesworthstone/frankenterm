@@ -774,9 +774,8 @@ final class TerminalSessionController {
     /// close on this phone is not a drop. A retry of a drop that cannot reach
     /// the machine is still one: the network may be back for the next try.
     private(set) var dropped = false
-    /// This View Only connection ended because its shared pane was larger
-    /// than the phone can draw; only the phone's own size can show it.
-    private(set) var paneTooLargeToView = false
+    /// Other panes and history queries remain available on this attachment.
+    var paneTooLargeToView: Bool { phase == .live && muxState?.paneTooLargeToView == true }
     @ObservationIgnored private let retriesDrop: Bool
     private(set) var cleanupFailure: String?
     var remoteFilesTarget: TerminalRemoteFilesTarget? {
@@ -1609,7 +1608,12 @@ final class TerminalSessionController {
         muxObservation = TerminalMuxObservation(control: control, initiallyActive: presentationVisible) {
             [weak self, weak control] state, routing in
             guard let self, let control, !self.stopped, self.connection?.muxControl === control else { return }
+            let wasTooLarge = self.paneTooLargeToView
             self.muxState = state
+            if state.paneTooLargeToView, self.requestedMuxPane == state.shown {
+                self.requestedMuxPane = nil; self.requestedMuxNavigation = nil
+            }
+            if wasTooLarge != self.paneTooLargeToView { self.onChange?() }
             self.rememberPersistentShellOutcome(state)
             self.terminal?.remoteMouseGrabbed = state.mouseGrabbed && control.accessMode.permitsInput
             if let notice = state.notice, self.noticedMux !== control {
@@ -2602,26 +2606,19 @@ final class TerminalSessionController {
             rememberPersistentShellOutcome(control.current)
         }
         if phase == .live {
-            // This phone ended it, and viewing again would end the same way:
-            // not a drop to reconnect automatically.
-            paneTooLargeToView = connection?.muxControl?.current.paneTooLargeToView == true
             switch end {
             case let .success(reason):
                 switch reason {
-                case .disconnected, .transportFailed: dropped = !paneTooLargeToView
+                case .disconnected, .transportFailed: dropped = true
                 default: break
                 }
                 if let failure = connection?.muxControl?.current.failure {
-                    // The mux server's own reason when it ended the session;
-                    // a pane too large to view was this phone's own.
-                    phase = .ended(paneTooLargeToView ? failure
-                        : "The machine's FrankenTerm mux ended the session: \(failure)")
+                    phase = .ended("The machine's FrankenTerm mux ended the session: \(failure)")
                 } else {
                     phase = .ended(Self.describe(reason))
                 }
             case let .failure(error):
-                dropped = !paneTooLargeToView && (error is TerminalTransportError
-                    || (error as? NativeSSHError)?.isConnectionFailure == true)
+                dropped = error is TerminalTransportError || (error as? NativeSSHError)?.isConnectionFailure == true
                 phase = .failed(Self.describe(error))
             }
         }

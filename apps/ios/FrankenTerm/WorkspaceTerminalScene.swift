@@ -1727,7 +1727,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// SSH shell.
     func takePaneAtPhoneSize(_ machineID: String, from session: TerminalSessionController) {
         guard permitsTerminalCreation, sessions[machineID] === session, session.paneTooLargeToView,
-              !session.muxAccessMode.controlsSize, muxModeJobs[machineID] == nil else { return }
+              !session.clipboardIsPresenting, !session.localInputNeedsDecision, muxModeJobs[machineID] == nil else { return }
         muxAccessSelections[machineID] = .interactive
         existingMuxRequired.insert(machineID)
         changingMuxModes.insert(machineID)
@@ -2328,7 +2328,8 @@ struct WorkspaceTerminalScreen: View {
             }
             ZStack {
                 WorkspaceCanvasHost(scene: scene, panes: canvasMachines.map {
-                    WorkspaceCanvasPane(machineID: $0.id, terminal: scene.displayedSession($0.id)?.terminal)
+                    let session = scene.displayedSession($0.id)
+                    return WorkspaceCanvasPane(machineID: $0.id, terminal: session?.paneTooLargeToView == true ? nil : session?.terminal)
                 })
                 .background {
                     GeometryReader { geometry in
@@ -2746,7 +2747,18 @@ struct WorkspaceTerminalScreen: View {
             case .ready:
                 readyCard(machine, session: session, accent: accent)
             case .live:
-                if session.terminal == nil {
+                if session.paneTooLargeToView {
+                    sceneCard(symbol: "rectangle.dashed", title: "Pane exceeds the phone’s display limit",
+                              message: "You can search this pane or select another tab. The screen will return if its desktop size fits.",
+                              accent: accent) {
+                        Button(session.muxAccessMode.controlsSize ? "Retry Fit to Phone" : "Fit to Phone") {
+                            scene.takePaneAtPhoneSize(machine.id, from: session)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("terminal.mux.oversized.fit")
+                        Button("Search Output") { muxSearch = session }.buttonStyle(.bordered)
+                    }
+                } else if session.terminal == nil {
                     if let mux = session.muxState, mux.shown == nil {
                         if mux.panes.isEmpty {
                             sceneCard(symbol: "terminal", title: "No Tabs Open",
@@ -2854,10 +2866,6 @@ struct WorkspaceTerminalScreen: View {
 
     private func endedCard(_ machine: SceneMachine, message: String, session: TerminalSessionController,
                            accent: Color) -> some View {
-        // Viewing a pane too large to view would end the same way again;
-        // only the phone's own size can show it. The scene fits it by itself
-        // (takePaneAtPhoneSize); this button is the fallback when it could not.
-        let fits = session.paneTooLargeToView
         let routeChanged = session.terminalSessionID.map { scene.invalidatedTerminalSlots.contains($0) } == true
         return sceneCard(symbol: "moon.zzz", title: "Session ended", message: routeChanged
             ? "This tab used the earlier connection choice. Remove it and open a new terminal after connecting with the new route."
@@ -2865,11 +2873,6 @@ struct WorkspaceTerminalScreen: View {
             Group {
                 if routeChanged {
                     Button("Remove This Tab", systemImage: "xmark.rectangle") { scene.removeTerminal(session) }
-                } else if fits {
-                    Button("Fit to Phone", systemImage: "arrow.down.right.and.arrow.up.left") {
-                        scene.takePaneAtPhoneSize(machine.id, from: session)
-                    }
-                    .accessibilityIdentifier("terminal.ended.fit")
                 } else {
                     Button(session.route.mux ? "Reconnect Existing Panes" : "New Session", systemImage: "arrow.clockwise") {
                         scene.openTerminal(session)

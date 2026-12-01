@@ -790,6 +790,26 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         var selectWhenListed: Int?
         /// The shown pane is subscribed, independently of size ownership.
         var showing = false
+        var oversizedPane: Int?
+        var refusedFitPane: Int?
+
+        func exceedsDisplayLimit(rows: Int, columns: Int) -> Bool {
+            guard rows > 0, columns > 0 else { return false }
+            if rows > 512 || columns > 512 || rows > TerminalSessionGeometry.maximumShownCells / columns {
+                return true
+            }
+            let own = rows == Int(geometry.rows) && columns == Int(geometry.columns)
+            return control.controlsSize && !own && (rows * 2 + 256) * columns > 65_536
+        }
+
+        func suspendOversizedPane(_ pane: Int) throws {
+            guard oversizedPane != pane else { return }
+            if showing { try client.hide(pane: pane); showing = false }
+            try control.suspendOversizedPane(pane)
+            oversizedPane = pane
+            control.setMouseGrabbed(false)
+            nextListing = .now + Self.listingInterval(visible: true)
+        }
         var controllingSize = false
         var outgoing = Data()
         /// Events taken from the client so far, to tell whether a drain found any.
@@ -1061,6 +1081,13 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 state.identityQueries.formIntersection(present)
                 state.sizeRecovery.formIntersection(present)
                 state.panes = panes; state.listed = true
+                if let blocked = state.oversizedPane,
+                   !panes.contains(where: { $0.paneId == blocked &&
+                       state.exceedsDisplayLimit(rows: $0.size.rows, columns: $0.size.cols) }) {
+                    // A smaller listed grid permits a fresh subscription. The
+                    // screen stays unavailable until its own output is consumed.
+                    state.oversizedPane = nil
+                }
                 state.control.enableShellCreation(incarnation: state.incarnation)
                 if let shown = state.shown {
                     // The record follows a pane the desktop moved; one that left clears it.
@@ -1080,18 +1107,18 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 // larger is asked back to the phone's size: by the focused
                 // view, and by an interactive companion when the phone could
                 // not draw it at all.
-                let own = rows == Int(state.geometry.rows) && columns == Int(state.geometry.columns)
-                guard (1...512).contains(rows), (1...512).contains(columns),
-                      rows * columns <= TerminalSessionGeometry.maximumShownCells,
-                      !state.control.controlsSize || own || (rows * 2 + 256) * columns <= 65536 else {
+                guard rows > 0, columns > 0, !state.exceedsDisplayLimit(rows: rows, columns: columns) else {
                     // A real pane bigger than the phone can be taken at the
                     // phone's size; a grid no pane can have cannot.
                     let real = rows > 0 && columns > 0
-                    guard state.control.controlsSize || (real && state.control.accessMode.controlsSize) else {
-                        let reason = "This shared pane is too large to view on this phone. Its size was not changed."
-                        if real { state.control.recordPaneTooLargeToView(reason) }
-                        else { state.control.recordFailure(reason) }
+                    guard real else {
+                        let reason = "The mux reported an invalid terminal size."
+                        state.control.recordFailure(reason)
                         throw TerminalMuxError.failed(reason)
+                    }
+                    if !state.control.accessMode.controlsSize || state.refusedFitPane == pane {
+                        try state.suspendOversizedPane(pane)
+                        continue
                     }
                     // The mirror counts this output as drawn; draw the pane
                     // again from scratch once it is back at the phone's size.
@@ -1152,6 +1179,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             case .phoneSize(let pane, let desktop, let rows, let columns):
                 state.rememberPhoneSize(pane: pane, desktop: desktop, rows: rows, columns: columns)
             case .phoneSizeRefused(let pane, let withdrawRecord):
+                if state.shown == pane { state.refusedFitPane = pane }
                 if withdrawRecord { state.sizes.remove(pane: pane) }
                 state.control.recordNotice("The mux left the shared pane at its current size.")
             case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane):
@@ -1203,6 +1231,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 if state.controllingSize { try state.client.restoreSize(pane: old) }
             }
             state.shown = pane; state.showing = false; state.controllingSize = false
+            state.oversizedPane = nil; state.refusedFitPane = nil
             state.shownPane.set(state.panes.first { $0.paneId == pane }, incarnation: state.incarnation,
                                 identity: state.identities[pane])
             try state.control.inputRouting.select(pane: pane)
@@ -1257,17 +1286,18 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         guard !visible || state.identifiedPanes.contains(pane) else { return }
         // Inventory already carries the authenticated shared geometry.
         let tooLarge = state.panes.first(where: { $0.paneId == pane }).map { listed in
-            let size = listed.size
-            return size.rows > 0 && size.cols > 0
-                && (size.rows > 512 || size.cols > 512 || size.rows > TerminalSessionGeometry.maximumShownCells / size.cols)
+            state.exceedsDisplayLimit(rows: listed.size.rows, columns: listed.size.cols)
         } ?? false
-        // Reject an oversized pane this connection may not size while its
-        // mirror is starting: waiting for render bytes can leave the session
-        // live without a usable view.
-        if visible, state.showing, !state.control.accessMode.controlsSize, tooLarge {
-            let reason = "This shared pane is too large to view on this phone. Its size was not changed."
-            state.control.recordPaneTooLargeToView(reason)
-            throw TerminalMuxError.failed(reason)
+        if state.oversizedPane == pane {
+            if !visible, state.controllingSize {
+                try state.client.restoreSize(pane: pane)
+                state.controllingSize = false
+            }
+            return
+        }
+        if visible, tooLarge, !state.control.accessMode.controlsSize || state.refusedFitPane == pane {
+            try state.suspendOversizedPane(pane)
+            return
         }
         // Only the focused view fits the pane to the phone's grid. An
         // interactive connection keeps a size it took for as long as the pane
@@ -1276,10 +1306,10 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         // the phone's size only for a pane too large to draw at its own.
         let focused = visible && state.control.controlsSize
         let holdsSize = visible && state.control.accessMode.controlsSize
-        if focused, !state.controllingSize || !state.showing {
+        if focused, state.refusedFitPane != pane, !state.controllingSize || !state.showing {
             try state.client.resize(pane: pane, rows: Int(state.geometry.rows), columns: Int(state.geometry.columns))
             state.controllingSize = true
-        } else if holdsSize, !state.controllingSize, tooLarge {
+        } else if holdsSize, state.refusedFitPane != pane, !state.controllingSize, tooLarge {
             try state.client.resize(pane: pane, rows: Int(state.geometry.rows), columns: Int(state.geometry.columns))
             state.controllingSize = true
         } else if !holdsSize, state.controllingSize {
@@ -1373,7 +1403,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
 
     func didApplyOutput(_ update: TerminalSessionUpdate) async {
         guard !closed, let destination = update.muxDestination else { return }
-        muxControl?.inputRouting.didApplyOutput(destination)
+        muxControl?.didApplyPaneOutput(destination)
     }
 
     private func serviceMux(driver: NativeSSHDriver) async throws -> TerminalSessionUpdate {
@@ -1401,7 +1431,8 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         let now = ContinuousClock.now
         if let state = mux, now >= state.nextListing {
             try state.client.refreshPanes()
-            state.nextListing = now + MuxAttachment.listingInterval(visible: state.showing)
+            let watching = state.showing || (state.oversizedPane != nil && state.control.current.visible)
+            state.nextListing = now + MuxAttachment.listingInterval(visible: watching)
         }
         let untilListing = max(.milliseconds(1), now.duration(to: mux?.nextListing ?? now + serviceTimeout()))
         let event = try await pumpMux(timeout: min(serviceTimeout(), untilListing), driver: driver)

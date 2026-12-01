@@ -618,8 +618,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
         /// Why the mux server ended an attached session (a reply this app
         /// could not read, say), when it was not the connection dropping.
         public var failure: String?
-        /// The shown pane is larger than this View Only phone can draw. Only a
-        /// connection that sizes it to the phone can show it.
+        /// This pane's display is suspended until a fresh visit receives a bounded grid.
         public var paneTooLargeToView = false
         /// What changed while the phone was away that the screen should say,
         /// such as the pane it was showing having closed.
@@ -1175,6 +1174,28 @@ public final class TerminalMuxControl: @unchecked Sendable {
         }
     }
 
+    /// Keep discovery and history available while the selected viewport is too
+    /// large. Retire its old visit before an already queued frame can reopen input.
+    public func suspendOversizedPane(_ pane: Int) throws {
+        _ = try inputRouting.select(pane: pane, renewingVisit: true)
+        update { state in
+            guard state.shown == pane, !state.paneTooLargeToView else { return false }
+            state.paneTooLargeToView = true
+            return true
+        }
+    }
+
+    public func didApplyPaneOutput(_ destination: TerminalMuxInputRouting.Destination) {
+        inputRouting.didApplyOutput(destination)
+        update { state in
+            guard state.paneTooLargeToView, state.shown == destination.paneID else { return false }
+            let routing = inputRouting.current
+            guard routing.ready, routing.destination == destination else { return false }
+            state.paneTooLargeToView = false
+            return true
+        }
+    }
+
     /// Something the screen should say once about this attachment.
     public func recordNotice(_ notice: String) {
         update { state in
@@ -1335,6 +1356,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 leftScreen = leftScreen.filter { existing.contains($0.key) }
             }
             _ = moveScreen(shown: shown, visible: state.visible)
+            if shown != state.shown { state.paneTooLargeToView = false }
             state.shown = shown
             state.revision = UUID()
             return (observer, state, hadUnread && state.unread.isEmpty ? unreadObserver : nil)
@@ -1359,7 +1381,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
     public func remove(pane: Int) {
         let (notify, snapshot, read) = lock.withLock { () -> ((@Sendable (State) -> Void)?, State, (@Sendable (Bool) -> Void)?) in
             state.panes.removeAll { $0.paneId == pane }
-            if state.shown == pane { state.shown = nil }
+            if state.shown == pane { state.shown = nil; state.paneTooLargeToView = false }
             removeQueryPane(pane)
             if requested?.paneID == pane {
                 state.rejectedNavigation = requested; requested = nil

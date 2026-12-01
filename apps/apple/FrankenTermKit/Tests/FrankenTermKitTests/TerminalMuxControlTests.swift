@@ -177,6 +177,51 @@ final class TerminalMuxControlTests: XCTestCase {
         }
     }
 
+    func testOversizedViewKeepsSiblingNavigationAndRequiresFreshOutputForInput() throws {
+        for mode in [TerminalMuxAccessMode.viewOnly, .inputOnly] {
+            let control = TerminalMuxControl(accessMode: mode), routing = control.inputRouting
+            try routing.replaceInventory([1, 2])
+            let first = try routing.select(pane: 1)
+            control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
+            control.setVisible(true)
+            control.didApplyPaneOutput(first)
+            try control.suspendOversizedPane(1)
+            XCTAssertTrue(control.current.paneTooLargeToView)
+            XCTAssertNil(control.current.failure)
+            let search = control.search(queryNeedle, panes: [1])
+            XCTAssertEqual(control.takeSearch()?.id, search)
+            XCTAssertFalse(control.controlsSize)
+            XCTAssertThrowsError(try routing.validateAdmission(first))
+            let resumed = try routing.capture()
+            XCTAssertNotEqual(resumed, first)
+            control.didApplyPaneOutput(first)
+            XCTAssertTrue(control.current.paneTooLargeToView)
+            XCTAssertFalse(routing.current.ready)
+            control.didApplyPaneOutput(resumed)
+            XCTAssertFalse(control.current.paneTooLargeToView)
+            XCTAssertTrue(routing.current.ready)
+
+            try control.suspendOversizedPane(1)
+            let paused = try routing.capture()
+            let sibling = try routing.navigation(pane: 2)
+            try control.request(sibling)
+            XCTAssertEqual(control.takeRequest(), 2)
+            let other = try routing.select(pane: 2)
+            control.publish(shown: 2)
+            XCTAssertFalse(control.current.paneTooLargeToView)
+            XCTAssertThrowsError(try control.suspendOversizedPane(1))
+            control.didApplyPaneOutput(paused)
+            XCTAssertFalse(routing.current.ready)
+            control.didApplyPaneOutput(other)
+            XCTAssertTrue(routing.current.ready)
+            if mode.permitsInput {
+                XCTAssertNoThrow(try routing.validateAdmission(other))
+            } else {
+                XCTAssertThrowsError(try routing.validateAdmission(other))
+            }
+        }
+    }
+
     func testInputPermissionDoesNotGrantSharedGeometryPermission() throws {
         let cases: [(TerminalMuxAccessMode, input: Bool, size: Bool)] = [
             (.viewOnly, false, false), (.inputOnly, true, false), (.interactive, true, true)

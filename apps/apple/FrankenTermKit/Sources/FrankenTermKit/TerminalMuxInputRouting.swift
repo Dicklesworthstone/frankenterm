@@ -376,9 +376,16 @@ public final class TerminalMuxInputRouting: @unchecked Sendable {
     /// its output has been consumed; A -> B -> A never revives A's old focus.
     @discardableResult
     public func select(pane: Int) throws -> Destination {
+        try select(pane: pane, renewingVisit: false)
+    }
+
+    func select(pane: Int, renewingVisit: Bool) throws -> Destination {
         let (selected, notification) = try lock.withLock { () -> (Destination, ((@Sendable (State) -> Void)?, State)?) in
             guard !retired, let registration = registrations[pane] else { throw TerminalInputError.unavailable }
-            if let destination, destination.paneID == pane, destination.registration == registration {
+            if renewingVisit, destination?.paneID != pane || destination?.registration != registration {
+                throw TerminalInputError.stale
+            }
+            if !renewingVisit, let destination, destination.paneID == pane, destination.registration == registration {
                 return (destination, nil)
             }
             let selected = Destination(paneID: pane, owner: owner, registration: registration, visit: UUID())

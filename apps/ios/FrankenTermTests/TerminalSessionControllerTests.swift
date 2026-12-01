@@ -3560,8 +3560,8 @@ final class TerminalSessionControllerTests: XCTestCase {
     /// A desktop pane larger than View Only can draw (the mux reached by
     /// TEST_RUNNER_FT_LIVE_LARGE_MUX_COMMAND has one 300 x 120 pane) is fitted
     /// to the phone by itself. Choosing View Only in Screen Size afterwards
-    /// restores the desktop size and is not overridden; Fit to Phone on the
-    /// ended card takes it again.
+    /// restores the desktop size. The attachment can switch to a smaller
+    /// sibling and back before the person explicitly takes the large pane.
     func testAPaneTooLargeToViewIsFittedToThePhoneUnlessViewOnlyWasChosen() async throws {
         guard let command = ProcessInfo.processInfo.environment["FT_LIVE_LARGE_MUX_COMMAND"] else {
             throw XCTSkip("Set TEST_RUNNER_FT_LIVE_LARGE_MUX_COMMAND to reach a disposable mux whose pane is too large to view")
@@ -3579,7 +3579,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         let observer = try await connect(scene, "alpha")
         let fitted = try await replacement(of: observer)
         XCTAssertNotIdentical(fitted, observer)
-        XCTAssertTrue(observer.paneTooLargeToView); XCTAssertTrue(observer.settled)
+        XCTAssertTrue(observer.settled)
         XCTAssertFalse(observer.dropped, "a pane too large to view is not a drop to retry")
         XCTAssertEqual(fitted.muxAccessMode, .interactive); XCTAssertTrue(fitted.requiresExistingMux)
         XCTAssertNil(scene.changingMuxMode("alpha"))
@@ -3598,11 +3598,29 @@ final class TerminalSessionControllerTests: XCTestCase {
 
         try await type("trap 'stty size >> \(sizesPath)' WINCH; echo TRAP-\(run)-$((6*7)) >> \(sizesPath)", into: view)
         _ = try await hostFile(sizesPath, containing: "TRAP-\(run)-42")
-        view.removeFromSuperview()
+        let largePane = try XCTUnwrap(fitted.muxState?.shown)
+        fitted.newPersistentShell()
+        for _ in 0..<600 where fitted.muxState?.shown == largePane || fitted.paneNavigationBusy
+            || fitted.terminal == nil || fitted.terminal === view {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let smallPane = try XCTUnwrap(fitted.muxState?.shown)
+        XCTAssertNotEqual(smallPane, largePane)
+        let smallView = try shown(fitted)
+        try await type("echo SIBLING-\(run)-$((6*7)) > \(sizesPath)-sibling", into: smallView)
+        let siblingOutput = try await hostFile(sizesPath + "-sibling", containing: "SIBLING-\(run)-42")
+        XCTAssertTrue(siblingOutput.contains("SIBLING-\(run)-42"))
+        fitted.showPane(largePane)
+        for _ in 0..<400 where fitted.muxState?.shown != largePane || fitted.paneNavigationBusy
+            || fitted.terminal == nil || fitted.terminal === smallView {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(fitted.muxState?.shown, largePane)
+        smallView.removeFromSuperview(); view.removeFromSuperview()
         scene.reconnectMux(.viewOnly, machineID: "alpha", controllerID: fitted.id)
         XCTAssertEqual(scene.changingMuxMode("alpha"), .viewOnly)
         XCTAssertEqual(scene.status(of: "alpha"), .connecting)
-        for _ in 0..<400 where scene.sessions["alpha"] === fitted || scene.sessions["alpha"]?.settled != true {
+        for _ in 0..<400 where scene.sessions["alpha"] === fitted || scene.sessions["alpha"]?.paneTooLargeToView != true {
             try await Task.sleep(for: .milliseconds(25))
         }
         let viewer = try XCTUnwrap(scene.sessions["alpha"])
@@ -3612,9 +3630,27 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(restored.contains("120 300"), "leaving gave the desktop its size back (\(restored))")
         try await Task.sleep(for: .seconds(2))
         XCTAssertIdentical(scene.sessions["alpha"], viewer, "the chosen View Only is neither retaken nor retried")
-        XCTAssertEqual(scene.status(of: "alpha"), .attention)
+        XCTAssertEqual(scene.status(of: "alpha"), .live)
+        XCTAssertFalse(viewer.settled)
+        let control = try XCTUnwrap(viewer.muxControl)
+        viewer.showPane(smallPane)
+        for _ in 0..<400 where viewer.muxState?.shown != smallPane || viewer.paneNavigationBusy
+            || viewer.paneTooLargeToView || viewer.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertIdentical(scene.sessions["alpha"], viewer)
+        XCTAssertIdentical(viewer.muxControl, control)
+        XCTAssertEqual(viewer.muxState?.shown, smallPane)
+        XCTAssertFalse(viewer.paneTooLargeToView)
+        XCTAssertTrue(control.inputRouting.current.ready)
+        viewer.showPane(largePane)
+        for _ in 0..<400 where viewer.muxState?.shown != largePane || !viewer.paneTooLargeToView {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(viewer.paneTooLargeToView)
+        XCTAssertFalse(control.inputRouting.current.ready)
 
-        // Fit to Phone, on the ended card.
+        // Fit to Phone from the oversized pane's live attachment.
         scene.takePaneAtPhoneSize("alpha", from: viewer)
         XCTAssertEqual(scene.changingMuxMode("alpha"), .interactive)
         let taken = try await replacement(of: viewer)
@@ -3622,7 +3658,19 @@ final class TerminalSessionControllerTests: XCTestCase {
         let again = try shown(taken)
         try await type("trap - WINCH; echo UNTRAP-\(run)-$((6*7)) >> \(sizesPath)", into: again)
         _ = try await hostFile(sizesPath, containing: "UNTRAP-\(run)-42")
-        again.removeFromSuperview()
+        taken.showPane(smallPane)
+        for _ in 0..<400 where taken.muxState?.shown != smallPane || taken.paneNavigationBusy
+            || taken.terminal == nil || taken.terminal === again {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(taken.muxState?.shown, smallPane)
+        let cleanup = try shown(taken)
+        try await type("exit", into: cleanup)
+        for _ in 0..<400 where taken.muxState?.panes.contains(where: { $0.paneId == smallPane }) == true {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(taken.muxState?.panes.contains(where: { $0.paneId == smallPane }) == true)
+        cleanup.removeFromSuperview(); again.removeFromSuperview()
         await scene.close()
         for session in [observer, fitted, viewer, taken] { await assertReleased(session, connections: live.connections) }
     }
