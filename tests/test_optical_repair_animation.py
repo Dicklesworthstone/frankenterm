@@ -51,6 +51,17 @@ class RepairAnimationTests(unittest.TestCase):
             run("--repair-apng", answer, "--source", source, "--request-image", request)
             with Image.open(answer) as animation:
                 self.assertEqual(animation.n_frames, 9)
+                slots = []
+                for index in range(animation.n_frames):
+                    animation.seek(index)
+                    dwell = round(animation.info["duration"] / 200)
+                    self.assertGreaterEqual(dwell, 1)
+                    slots.extend([index] * dwell)
+                self.assertEqual(len(slots), 11)
+                for stride in range(2, 11):
+                    for start in range(stride):
+                        observed = {slots[(start + step * stride) % len(slots)] for step in range(len(slots))}
+                        self.assertEqual(observed, set(range(9)))
             run("--output", result, partial, "--recording", answer)
             self.assertEqual(result.read_bytes(), source.read_bytes())
             run("--save-progress", root / "bad.ftqrprogress", "--recording", request, success=False)

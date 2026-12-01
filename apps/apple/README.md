@@ -304,7 +304,9 @@ node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng \
 Play the animation while continuing the recipient's scan, or open the recording
 in FrankenTerm. Every QR symbol supplies one missing independent piece. For a
 large transfer, add `--page N` to repair one page at a time (numbered from 1).
-The APNG holds up to 256 symbols. Use `--repair-frames repair.txt` for all pages
+The APNG holds up to 256 symbols. The animation can hold some symbols longer
+so a camera reading at a fixed interval sees a different part of the loop on
+its next pass. Use `--repair-frames repair.txt` for all pages
 as raw scanner text. Omitting the checkpoint replays the full selected page or
 transfer.
 

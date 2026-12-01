@@ -36,6 +36,7 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
     private var playback: Playback?
     private var requestedPieces: OpticalRepairRequest?
     private var requestOffset = 0
+    private var requestCycleLength = 1
 
     /// A newly sealed code-protected transfer retains its generated code only
     /// in memory. `FTAG.Export` is minted by the actual envelope sealer.
@@ -85,6 +86,15 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         if request != requestedPieces {
             requestedPieces = request
             requestOffset = 0
+            let count = request?.sequences.count ?? 0
+            if count <= 1 {
+                requestCycleLength = 1
+            } else {
+                // Every fixed sampling stride from 2 through 10 visits every
+                // slot of this prime period, whatever the camera's start phase.
+                let minimum = max(11, count)
+                requestCycleLength = OpticalCadence.primeLength(atLeast: minimum, atMost: minimum * 2) ?? count
+            }
         }
         symbolsPerSecond = rate; repairPage = page
     }
@@ -110,8 +120,9 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         let text: String
         if let request = requestedPieces {
             // A parsed request contains at least one systematic sequence.
-            text = try sender.frame(page: request.pageIndex, sequence: request.sequences[requestOffset], using: crypto)
-            requestOffset = (requestOffset + 1) % request.sequences.count
+            let sequence = request.sequences[requestOffset % request.sequences.count]
+            text = try sender.frame(page: request.pageIndex, sequence: sequence, using: crypto)
+            requestOffset = (requestOffset + 1) % requestCycleLength
         } else {
             text = try sender.next(repairPage: repairPage, using: crypto)
         }

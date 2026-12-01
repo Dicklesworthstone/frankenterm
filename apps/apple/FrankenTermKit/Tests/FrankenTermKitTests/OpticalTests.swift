@@ -95,6 +95,28 @@ final class OpticalTests: XCTestCase {
         XCTAssertEqual(try session.next(normal, using: crypto).text, try sender.frame(page: 0, sequence: 1, using: crypto))
     }
 
+    func testRequestedRepairDoesNotPhaseLockWithEveryThirdCameraObservation() throws {
+        let envelope = try makeEnvelope(size: 100)
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 1, using: crypto))
+        var partial = OpticalReceiver(selecting: first)
+        let count = try sender.sourcePartCount(page: 0)
+        for sequence in 1...(count - 9) {
+            try partial.receive(OpticalFrame(text: sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)), using: crypto)
+        }
+        let request = try partial.repairRequest(page: 0)
+        XCTAssertEqual(request.sequences.count, 9)
+        var session = try OpticalExportSession(envelope: envelope, using: crypto)
+        let lease = try session.beginPlayback(repairRequest: request)
+        // All three starting phases recover, without changing rate or request.
+        var receivers = [partial, partial, partial]
+        for tick in 0..<33 {
+            let frame = try OpticalFrame(text: session.next(lease, using: crypto).text)
+            try receivers[tick % 3].receive(frame, using: crypto)
+        }
+        for receiver in receivers { XCTAssertEqual(try receiver.envelope(using: crypto), envelope) }
+    }
+
     func testBytewordsIntegrityAndBounds() throws {
         for text in ["", "AAAA", "FDIHJZJZJLBKEHMTECCC", "FDIHJZJZJLBKEHMTECC", "!!!!!!!!!!!!!!!!!!!!", String(repeating: "AA", count: 1025)] {
             XCTAssertThrowsError(try Bytewords.decode(Substring(text)))

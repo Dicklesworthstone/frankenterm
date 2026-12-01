@@ -1,4 +1,5 @@
 """Render the repair planner's FTQR1 ciphertext symbols as a looping PNG on stdout."""
+from math import isqrt
 import re
 import struct
 import sys
@@ -87,6 +88,14 @@ def chunk(output, tag, data):
     output.write(struct.pack(">I", zlib.crc32(data, zlib.crc32(tag))))
 
 
+def cycle_slots(count):
+    if count == 1:
+        return 1
+    minimum = max(11, count)
+    return next(period for period in range(minimum, 2 * minimum + 1)
+                if all(period % divisor for divisor in range(2, isqrt(period) + 1)))
+
+
 def write_animation(symbols, output):
     # Finish admission before emitting any PNG, keeping at most 256 * 105²
     # module bytes plus one full-size frame in memory. The first IDAT is a
@@ -96,9 +105,13 @@ def write_animation(symbols, output):
     chunk(output, b"IHDR", struct.pack(">IIBBBBB", CANVAS, CANVAS, 1, 0, 0, 0, 0))
     chunk(output, b"acTL", struct.pack(">II", len(matrices), 0))
     sequence = 0
+    slots = cycle_slots(len(matrices))
     for index, matrix in enumerate(matrices):
-        # Full-canvas source replacement, no disposal, exactly 1/5 second.
-        control = struct.pack(">IIIIIHHBB", sequence, CANVAS, CANVAS, 0, 0, 1, 5, 0, 0)
+        # Spread the extra fifth-second slots across the original symbols.
+        # A camera reading every 2..10 slots visits the entire prime loop.
+        count = len(matrices)
+        dwell = (index + 1) * slots // count - index * slots // count
+        control = struct.pack(">IIIIIHHBB", sequence, CANVAS, CANVAS, 0, 0, dwell, 5, 0, 0)
         chunk(output, b"fcTL", control)
         sequence += 1
         data = image_data(matrix)
