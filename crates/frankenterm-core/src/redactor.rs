@@ -1023,7 +1023,13 @@ impl Redactor {
     /// is identical to redact; allocation failure also returns None.
     #[must_use]
     pub fn redact_bounded(&self, text: &str, max_bytes: usize) -> Option<String> {
-        self.redact_bounded_observed(text, max_bytes, |_, _, _, _, _| Some(()))
+        self.redact_bounded_with_extra(text, max_bytes, &[])
+    }
+
+    /// Include replay-export expressions after the configured workspace policy.
+    #[allow(dead_code, reason = "shared file also compiled without replay exports")]
+    pub(crate) fn redact_bounded_with_extra(&self, text: &str, max_bytes: usize, extra: &[Regex]) -> Option<String> {
+        self.redact_bounded_observed(text, max_bytes, extra, |_, _, _, _, _| Some(()))
     }
 
     /// Source-byte ranges from the sequential policy, with a ceiling on every
@@ -1036,9 +1042,16 @@ impl Redactor {
         max_bytes: usize,
         max_matches: usize,
     ) -> Option<Vec<(&'static str, usize, usize)>> {
+        self.bounded_spans_with_extra(text, max_bytes, max_matches, &[])
+    }
+
+    #[allow(dead_code, reason = "shared file also compiled without replay exports")]
+    pub(crate) fn bounded_spans_with_extra(
+        &self, text: &str, max_bytes: usize, max_matches: usize, extra: &[Regex],
+    ) -> Option<Vec<(&'static str, usize, usize)>> {
         let mut provenance = RedactionProvenance::new(text.len());
         let mut remaining = max_matches;
-        self.redact_bounded_observed(text, max_bytes, |name, regex, input, marker_len, matches| {
+        self.redact_bounded_observed(text, max_bytes, extra, |name, regex, input, marker_len, matches| {
             remaining = remaining.checked_sub(matches)?;
             provenance.record_pass(name, regex, input, marker_len);
             Some(())
@@ -1050,6 +1063,7 @@ impl Redactor {
         &self,
         text: &str,
         max_bytes: usize,
+        extra: &[Regex],
         mut observe: impl FnMut(&'static str, &Regex, &str, usize, usize) -> Option<()>,
     ) -> Option<String> {
         if text.len() > max_bytes {
@@ -1099,6 +1113,12 @@ impl Redactor {
             result = replace_all_bounded_literal(
                 custom, result, replacement, max_bytes,
                 |input, matches| observe("custom_pattern", custom, input, replacement.len(), matches),
+            )?;
+        }
+        for regex in extra {
+            result = replace_all_bounded_literal(
+                regex, result, default_marker, max_bytes,
+                |input, matches| observe("extra_pattern", regex, input, default_marker.len(), matches),
             )?;
         }
         Some(result)
@@ -1254,9 +1274,7 @@ impl Redactor {
     /// Check if text contains any detected secrets.
     #[must_use]
     pub fn contains_secrets(&self, text: &str) -> bool {
-        SECRET_PATTERNS
-            .iter()
-            .any(|pattern| pattern.regex.is_match(text))
+        SECRET_PATTERN_SET.is_match(text)
             || self
                 .custom_patterns
                 .iter()
@@ -2738,6 +2756,13 @@ mod tests {
         let expected = policy.redact_with_replacement_spans(text);
         assert_eq!(policy.bounded_replacement_spans(text, 128, 2), Some(expected.replacements));
         assert!(policy.bounded_replacement_spans(text, 128, 1).is_none());
+        // Additional export patterns see the result of the workspace policy.
+        // The literal marker contributes no source bytes to the new span.
+        let extra = [Regex::new("X z").unwrap()];
+        assert_eq!(policy.redact_bounded_with_extra(text, 128, &extra).as_deref(), Some("a X"));
+        let spans = policy.bounded_spans_with_extra(text, 128, 3, &extra).unwrap();
+        assert!(spans.contains(&("extra_pattern", 11, 13)));
+        assert!(policy.bounded_spans_with_extra(text, 128, 2, &extra).is_none());
         let expanding = Redactor::with_custom_patterns_and_placeholder(
             &[".".into()], Some("oversized"),
         ).unwrap();

@@ -849,13 +849,13 @@ impl<'a> RecordingExportRedactor<'a> {
     }
 
     fn redact_patterns(&self, text: &str) -> String {
-        let mut redacted = self.redactor.redact(text);
-        for pattern in &self.extra_patterns {
-            redacted = pattern
-                .replace_all(&redacted, regex::NoExpand(self.redactor.marker()))
-                .into_owned();
-        }
-        redacted
+        self.redactor.redact_bounded_with_extra(
+            text, MAX_RECORDING_BYTES as usize, &self.extra_patterns,
+        ).unwrap_or_else(|| crate::redactor::REDACTED_MARKER.to_owned())
+    }
+
+    fn contains_secret(&self, text: &str) -> bool {
+        self.redactor.contains_secrets(text) || self.extra_patterns.iter().any(|p| p.is_match(text))
     }
 
     fn redact_title(&self, text: &str) -> String {
@@ -876,6 +876,86 @@ impl<'a> RecordingExportRedactor<'a> {
     }
 }
 
+/// Map matched UTF-8 source bytes back to their frames. For the initial text,
+/// per-frame masking already handles matches entirely within one frame.
+fn mark_joined_matches(
+    policy: &RecordingExportRedactor<'_>,
+    text: &str,
+    ends: &[(usize, usize)],
+    masked: &mut [bool],
+    cross_only: bool,
+) -> bool {
+    let Some(spans) = policy.redactor.bounded_spans_with_extra(
+        text, MAX_RECORDING_BYTES as usize, 65_536, &policy.extra_patterns,
+    ) else {
+        return false;
+    };
+    for (_, start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        let first = ends.partition_point(|&(_, frame_end)| frame_end <= start);
+        let last = ends.partition_point(|&(_, frame_end)| frame_end < end);
+        if !cross_only || first < last {
+            for &(index, _) in &ends[first..=last] {
+                masked[index] = true;
+            }
+        }
+    }
+    true
+}
+
+fn inspect_joined_output(
+    frames: &[RecordingFrame],
+    masked: &mut [bool],
+    cross_only: bool,
+    policy: &RecordingExportRedactor<'_>,
+) -> Result<()> {
+    let mut text = String::new();
+    let mut ends = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        if frame.header.frame_type == FrameType::Output && !frame.payload.is_empty() {
+            let piece = String::from_utf8_lossy(&frame.payload);
+            checked_recording_len(
+                "replay.redact_recording", "joined output",
+                (text.len() as u64).saturating_add(piece.len() as u64),
+            )?;
+            text.push_str(&piece);
+            ends.push((index, text.len()));
+        }
+    }
+    if ends.len() < 2 {
+        return Ok(());
+    }
+    let mut mapped = mark_joined_matches(policy, &text, &ends, masked, cross_only);
+    if mapped && text.chars().any(char::is_control) {
+        let normalized = crate::output::normalize_terminal_text_for_redaction(&text);
+        if normalized != text && policy.contains_secret(&normalized) {
+            let mut separately = String::new();
+            let mut normalized_ends = Vec::with_capacity(ends.len());
+            let mut start = 0;
+            for &(index, end) in &ends {
+                let piece = crate::output::normalize_terminal_text_for_redaction(&text[start..end]);
+                if !piece.is_empty() {
+                    separately.push_str(&piece);
+                    normalized_ends.push((index, separately.len()));
+                }
+                start = end;
+            }
+            // An escape sequence can itself span frames. In that case there
+            // may be no trustworthy mapping back to individual frame ranges.
+            mapped = separately == normalized
+                && mark_joined_matches(policy, &normalized, &normalized_ends, masked, cross_only);
+        }
+    }
+    if !mapped {
+        for (index, _) in ends {
+            masked[index] = true;
+        }
+    }
+    Ok(())
+}
+
 /// Redact text-bearing export frames, including annotations rendered by the
 /// cast/HTML player. Resize and detection frames retain their binary encoding.
 fn redact_recording(
@@ -883,24 +963,40 @@ fn redact_recording(
     redactor: &RecordingExportRedactor<'_>,
 ) -> Result<Recording> {
     let mut new_frames = Vec::with_capacity(recording.frames.len());
+    let mut retained_bytes = 0_u64;
     for frame in &recording.frames {
-        match frame.header.frame_type {
+        let redacted_frame = match frame.header.frame_type {
             FrameType::Output | FrameType::Input | FrameType::Marker => {
                 let text = String::from_utf8_lossy(&frame.payload);
                 let payload = redactor.redact_frame(&text).into_bytes();
                 let payload_len =
                     checked_frame_payload_len("redacted replay export", payload.len())?;
-                new_frames.push(RecordingFrame {
+                RecordingFrame {
                     header: FrameHeader {
                         payload_len,
                         ..frame.header
                     },
                     payload,
-                });
+                }
             }
-            _ => {
-                new_frames.push(frame.clone());
-            }
+            _ => frame.clone(),
+        };
+        retained_bytes = retained_bytes.saturating_add(redacted_frame.payload.len() as u64);
+        checked_recording_len("replay.redact_recording", "redacted transcript", retained_bytes)?;
+        new_frames.push(redacted_frame);
+    }
+    let mut masked = vec![false; new_frames.len()];
+    // Check the original before a partial in-frame match can hide the rest
+    // of a credential, and the emitted text after independent substitutions.
+    inspect_joined_output(&recording.frames, &mut masked, true, redactor)?;
+    inspect_joined_output(&new_frames, &mut masked, false, redactor)?;
+    for (frame, mask) in new_frames.iter_mut().zip(masked) {
+        if mask {
+            retained_bytes = retained_bytes.saturating_sub(frame.payload.len() as u64)
+                .saturating_add(crate::redactor::REDACTED_MARKER.len() as u64);
+            checked_recording_len("replay.redact_recording", "redacted transcript", retained_bytes)?;
+            frame.payload = crate::redactor::REDACTED_MARKER.as_bytes().to_vec();
+            frame.header.payload_len = checked_frame_payload_len("redacted replay export", frame.payload.len())?;
         }
     }
 
@@ -2120,6 +2216,36 @@ mod tests {
         );
         assert_eq!(raw_lines[2][2], custom);
         assert_eq!(raw_lines[3][2], "fixture-123");
+    }
+
+    #[test]
+    fn exported_cast_and_html_mask_split_output_and_preserve_unrelated_frames() {
+        let data = build_recording(&[
+            (0, FrameType::Output, b"public start ".to_vec()),
+            (1, FrameType::Output, "prefix 密".as_bytes().to_vec()),
+            (2, FrameType::Marker, b"public annotation".to_vec()),
+            (3, FrameType::Output, "\x1b[31m鍵 suffix ".as_bytes().to_vec()),
+            (4, FrameType::Output, b"partial WORKKEY-12".to_vec()),
+            (5, FrameType::Output, b"345 hidden continuation ".to_vec()),
+            (6, FrameType::Output, b"public end".to_vec()),
+        ]);
+        let recording = Recording::from_bytes(&data).unwrap();
+        let opts = ExportOptions {
+            extra_redact_patterns: vec!["密鍵".to_string(), "WORKKEY-[0-9]+".to_string()],
+            ..Default::default()
+        };
+        let mut cast = Vec::new();
+        export_asciinema(&recording, &opts, &mut cast).unwrap();
+        let mut html = Vec::new();
+        export_html(&recording, &opts, &mut html).unwrap();
+        for output in [cast, html] {
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("public start") && text.contains("public end"));
+            assert!(text.contains("public annotation"));
+            assert!(!text.contains("prefix") && !text.contains("suffix"));
+            assert!(!text.contains('密') && !text.contains('鍵'));
+            assert!(!text.contains("hidden continuation"));
+        }
     }
 
     #[test]
