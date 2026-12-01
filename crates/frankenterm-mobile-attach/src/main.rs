@@ -1,4 +1,4 @@
-//! `frankenterm-mobile-attach [--socket PATH] [--pane ID]`
+//! `frankenterm-mobile-attach [--read-only] [--socket PATH] [--pane ID]`
 //!
 //! Run by the FrankenTerm iPhone app over an SSH PTY: attaches the phone's
 //! terminal to one pane of this machine's running FrankenTerm mux server.
@@ -27,13 +27,15 @@ mod attach {
     use std::sync::mpsc::{self, Sender};
 
     use frankenterm_mobile_attach::default_socket_path;
-    use frankenterm_mobile_attach::session::{Event, PtySize, SessionConfig, run_session};
+    use frankenterm_mobile_attach::session::{
+        Event, PtySize, SessionConfig, run_session, watch_session,
+    };
     use rustix::termios::{OptionalActions, Termios, isatty, tcgetattr, tcgetwinsize, tcsetattr};
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
     use signal_hook::iterator::Signals;
 
     const USAGE: &str = "\
-usage: frankenterm-mobile-attach [--socket PATH] [--pane ID]
+usage: frankenterm-mobile-attach [--read-only] [--socket PATH] [--pane ID]
 
 Attach this terminal (normally an SSH PTY from the FrankenTerm iPhone app)
 to one pane of this machine's running FrankenTerm mux server.
@@ -42,12 +44,14 @@ to one pane of this machine's running FrankenTerm mux server.
                  $XDG_RUNTIME_DIR/frankenterm/sock)
   --pane ID      pane to attach first (default: the pane the desktop
                  most recently used)
+  --read-only    watch without typing into panes or resizing them (Ctrl-C to leave)
   -h, --help     show this help
   -V, --version  show the version";
 
     struct Args {
         socket: Option<PathBuf>,
         pane: Option<u64>,
+        read_only: bool,
     }
 
     enum Parsed {
@@ -59,6 +63,7 @@ to one pane of this machine's running FrankenTerm mux server.
         let mut parsed = Args {
             socket: None,
             pane: None,
+            read_only: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -76,6 +81,7 @@ to one pane of this machine's running FrankenTerm mux server.
                     .ok_or_else(|| format!("{name} needs a value"))
             };
             match name.as_str() {
+                "--read-only" if inline.is_none() => parsed.read_only = true,
                 "--socket" => parsed.socket = Some(PathBuf::from(value("--socket")?)),
                 "--pane" => {
                     let id = value("--pane")?;
@@ -241,8 +247,13 @@ to one pane of this machine's running FrankenTerm mux server.
         let config = SessionConfig::new(socket, args.pane, window_size());
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        let result =
-            std::panic::catch_unwind(AssertUnwindSafe(|| run_session(&config, &events, &mut out)));
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if args.read_only {
+                watch_session(&config, &events, &mut out)
+            } else {
+                run_session(&config, &events, &mut out)
+            }
+        }));
         if result.is_err() {
             // The session could not reset the phone's terminal modes itself.
             let _ = out.write_all(b"\x1b[?2026l\x1b[?1049l\x1b[0m\x1b[?25h\x1b[0 q\x1b[?2004l\r\n");
@@ -273,15 +284,18 @@ to one pane of this machine's running FrankenTerm mux server.
 
         #[test]
         fn flags_take_separate_or_inline_values() {
-            let Ok(Parsed::Run(args)) = parse(&["--socket", "/run/s", "--pane=7"]) else {
+            let flags = ["--read-only", "--socket", "/run/s", "--pane=7"];
+            let Ok(Parsed::Run(args)) = parse(&flags) else {
                 panic!("expected a run");
             };
             assert_eq!(args.socket, Some(PathBuf::from("/run/s")));
             assert_eq!(args.pane, Some(7));
+            assert!(args.read_only);
             let Ok(Parsed::Run(args)) = parse(&[]) else {
                 panic!("expected a run");
             };
             assert!(args.socket.is_none() && args.pane.is_none());
+            assert!(!args.read_only);
         }
 
         #[test]
@@ -289,6 +303,7 @@ to one pane of this machine's running FrankenTerm mux server.
             assert!(parse(&["--pane", "x"]).is_err());
             assert!(parse(&["--pane"]).is_err());
             assert!(parse(&["--bogus"]).is_err());
+            assert!(parse(&["--read-only=false"]).is_err());
             assert!(parse(&["extra"]).is_err());
         }
     }

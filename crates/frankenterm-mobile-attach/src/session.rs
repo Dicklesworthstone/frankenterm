@@ -135,8 +135,33 @@ pub fn run_session(
     events: &Receiver<Event>,
     out: &mut dyn Write,
 ) -> Result<SessionEnd, SessionError> {
+    run_with_access(config, events, out, Access::Control)
+}
+
+/// Mirror a pane without sending keys, pasting, or changing its dimensions.
+/// Pane-list and switch controls operate locally. Ctrl-C ends the watcher.
+pub fn watch_session(
+    config: &SessionConfig,
+    events: &Receiver<Event>,
+    out: &mut dyn Write,
+) -> Result<SessionEnd, SessionError> {
+    run_with_access(config, events, out, Access::ReadOnly)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Control,
+    ReadOnly,
+}
+
+fn run_with_access(
+    config: &SessionConfig,
+    events: &Receiver<Event>,
+    out: &mut dyn Write,
+    access: Access,
+) -> Result<SessionEnd, SessionError> {
     let mux = Mux::connect(&config.socket_path)?;
-    let mut session = Session::new(mux, config, out);
+    let mut session = Session::new(mux, config, out, access);
     let result = session.run(events);
     let abandon_attachment = match &result {
         Err(SessionError::PaneNotFound(id)) => session.attached.is_some_and(|attached| {
@@ -377,6 +402,7 @@ enum Attach {
 
 struct Session<'w> {
     mux: Mux,
+    access: Access,
     out: &'w mut dyn Write,
     requested: Option<u64>,
     phone: PtySize,
@@ -485,10 +511,11 @@ fn phone_terminal_size(phone: PtySize, original: TerminalSize) -> TerminalSize {
 }
 
 impl<'w> Session<'w> {
-    fn new(mux: Mux, config: &SessionConfig, out: &'w mut dyn Write) -> Self {
+    fn new(mux: Mux, config: &SessionConfig, out: &'w mut dyn Write, access: Access) -> Self {
         let now = Instant::now();
         Self {
             mux,
+            access,
             out,
             requested: config.pane,
             phone: config.size,
@@ -511,8 +538,8 @@ impl<'w> Session<'w> {
         }
     }
 
-    fn phone_known(&self) -> bool {
-        self.phone.rows > 0 && self.phone.cols > 0
+    fn controls_size(&self) -> bool {
+        self.access == Access::Control && self.phone.rows > 0 && self.phone.cols > 0
     }
 
     fn write_now(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
@@ -545,7 +572,11 @@ impl<'w> Session<'w> {
                     // The scanner may already have consumed later input in
                     // this read. A dispatch failure ends the session; keeping
                     // only part of that batch would lose its framing/owner.
-                    Event::Input(bytes) => self.on_input(&bytes)?,
+                    Event::Input(bytes) => {
+                        if self.on_input(&bytes)? {
+                            return Ok(SessionEnd::Terminated);
+                        }
+                    }
                     Event::Resize(size) => resize = Some(size),
                     Event::InputClosed => return Ok(SessionEnd::InputClosed),
                     Event::Terminate => return Ok(SessionEnd::Terminated),
@@ -612,9 +643,14 @@ impl<'w> Session<'w> {
 
     // ----- input -----------------------------------------------------------
 
-    fn on_input(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+    /// Returns true when the viewer used the local detach key.
+    fn on_input(&mut self, bytes: &[u8]) -> Result<bool, SessionError> {
         self.last_input = Instant::now();
-        for item in self.scanner.feed(bytes) {
+        let (items, detach) = match self.access {
+            Access::Control => (self.scanner.feed(bytes), false),
+            Access::ReadOnly => self.scanner.feed_read_only(bytes),
+        };
+        for item in items {
             match item {
                 ScanItem::Data(data) => self.parse_input(&data, true)?,
                 ScanItem::Control(message) => {
@@ -632,7 +668,7 @@ impl<'w> Session<'w> {
                 }
             }
         }
-        Ok(())
+        Ok(detach)
     }
 
     /// Release input held back for disambiguation once the phone went quiet.
@@ -650,6 +686,9 @@ impl<'w> Session<'w> {
     }
 
     fn parse_input(&mut self, bytes: &[u8], maybe_more: bool) -> Result<(), SessionError> {
+        if self.access == Access::ReadOnly {
+            return Ok(());
+        }
         let events = self.parser.parse_as_vec(bytes, maybe_more);
         self.parser_pending = maybe_more;
         let Some(attached) = self.attached else {
@@ -694,7 +733,7 @@ impl<'w> Session<'w> {
         let Some(attached) = self.attached else {
             return Ok(());
         };
-        if self.phone_known() {
+        if self.controls_size() {
             self.mux.resize(
                 attached.tab,
                 attached.pane,
@@ -732,6 +771,9 @@ impl<'w> Session<'w> {
     /// Give the attached pane back its original size, if it still exists.
     fn release_attachment(&mut self) -> Result<(), SessionError> {
         if let Some(attached) = self.attached.take() {
+            if self.access == Access::ReadOnly {
+                return Ok(());
+            }
             if !self.panes.iter().any(|pane| pane.id == attached.pane) {
                 return Err(SessionError::PaneNotFound(attached.pane));
             }
@@ -799,7 +841,7 @@ impl<'w> Session<'w> {
             },
         };
         self.attached = Some(attached);
-        if self.phone_known() {
+        if self.controls_size() {
             let size = phone_terminal_size(self.phone, attached.original);
             self.mux.resize(attached.tab, pane, size)?;
             self.wait_for_size(pane, size)?;

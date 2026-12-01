@@ -130,6 +130,23 @@ impl ControlScanner {
         out.finish()
     }
 
+    /// Watchers can navigate with the same framed controls, or leave with Ctrl-C.
+    /// Discard other bytes as they arrive, including whole bracketed pastes.
+    pub(crate) fn feed_read_only(&mut self, bytes: &[u8]) -> (Vec<ScanItem>, bool) {
+        let mut out = Output {
+            items: Vec::new(),
+            data: Vec::new(),
+        };
+        for &byte in bytes {
+            if byte == 0x03 && !matches!(self.state, State::Paste { .. }) {
+                return (out.items, true);
+            }
+            self.step(byte, &mut out);
+            out.data.clear();
+        }
+        (out.items, false)
+    }
+
     /// Settle held bytes after `idle` without further input: release a
     /// partial prefix as ordinary input, or drop an unterminated payload.
     pub fn on_idle(&mut self, idle: Duration) -> Vec<ScanItem> {

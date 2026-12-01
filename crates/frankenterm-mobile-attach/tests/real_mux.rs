@@ -21,7 +21,7 @@ use frankenterm_core::runtime_async::{CompatRuntime, Runtime, RuntimeBuilder};
 use frankenterm_core::vendored::{DirectMuxClient, DirectMuxClientConfig, DirectMuxError};
 use frankenterm_mobile_attach::panes::{PaneSummary, summarize};
 use frankenterm_mobile_attach::session::{
-    Event, PtySize, SessionConfig, SessionEnd, SessionError, run_session,
+    Event, PtySize, SessionConfig, SessionEnd, SessionError, run_session, watch_session,
 };
 use frankenterm_term::TerminalSize;
 
@@ -616,5 +616,101 @@ fn lost_or_missing_selected_panes_end_without_typing_into_a_survivor() {
     );
     probe.write(second, b"Z");
     missing.expect(b'Z');
+    probe.close();
+}
+
+#[test]
+fn read_only_viewer_watches_switches_and_leaves_both_desktop_ptys_alone() {
+    fn desktop_resize(probe: &mut Probe, pane: u64, cols: usize, rows: usize) {
+        let snapshot = probe.pane(pane).expect("live pane");
+        let size = TerminalSize {
+            cols,
+            rows,
+            ..snapshot.size
+        };
+        probe
+            .runtime
+            .block_on(Box::pin(probe.client.resize(snapshot.tab, pane, size)))
+            .expect("resize from another client");
+        wait_until("desktop geometry", || {
+            (size_of(probe, pane) == Some((cols, rows))).then_some(())
+        });
+    }
+
+    let mut server = MuxServer::start();
+    let mut probe = Probe::connect(&mut server);
+    let first = wait_until("first pane", || probe.panes().into_iter().next());
+    let second = probe.spawn_window();
+    let second_original = wait_until("second pane", || size_of(&mut probe, second));
+
+    let output = SharedOutput::default();
+    let (events, inbox) = mpsc::channel();
+    let config = SessionConfig::new(
+        server.socket.clone(),
+        Some(first.id),
+        PtySize {
+            cols: 53,
+            rows: 17,
+            ..PtySize::default()
+        },
+    );
+    let mut terminal = output.clone();
+    let session = thread::spawn(move || watch_session(&config, &inbox, &mut terminal));
+    wait_until("first pane announcement", || {
+        pane_lists(&output.snapshot())
+            .into_iter()
+            .any(|list| list["attached"] == first.id)
+            .then_some(())
+    });
+    assert_eq!(size_of(&mut probe, first.id), Some((first.cols, first.rows)));
+    probe.write(first.id, b"echo WATCH-$((6*7))\r");
+    wait_until("live rendered shell output", || {
+        find(&output.snapshot(), b"WATCH-42")
+    });
+
+    let first_input = ByteCapture::start(&mut probe, first.id, server.root.path(), "watch-first");
+    let second_input = ByteCapture::start(&mut probe, second, server.root.path(), "watch-second");
+    desktop_resize(&mut probe, first.id, 87, 29);
+    events
+        .send(Event::Resize(PtySize {
+            cols: 52,
+            rows: 16,
+            ..PtySize::default()
+        }))
+        .unwrap();
+    let mark = output.snapshot().len();
+    events.send(Event::Input(b"A\x1b[20".to_vec())).unwrap();
+    let pasted = format!("0~\x03\x1bPft-mobile;attach;{second}\x1b\\\x1b[201~");
+    let mut bytes = pasted.into_bytes();
+    bytes.extend_from_slice(b"\x1bPft-mobile;panes\x1b\\");
+    events.send(Event::Input(bytes)).unwrap();
+    wait_until("first pane after pasted controls", || {
+        pane_lists(&output.snapshot()[mark..])
+            .into_iter()
+            .any(|list| list["attached"] == first.id)
+            .then_some(())
+    });
+    let switch = format!("\x1bPft-mobile;attach;{second}\x1b\\B");
+    events.send(Event::Input(switch.into_bytes())).unwrap();
+    wait_until("second pane announcement", || {
+        pane_lists(&output.snapshot())
+            .into_iter()
+            .any(|list| list["attached"] == second)
+            .then_some(())
+    });
+    assert_eq!(size_of(&mut probe, first.id), Some((87, 29)));
+    assert_eq!(size_of(&mut probe, second), Some(second_original));
+    desktop_resize(&mut probe, second, 91, 27);
+
+    events.send(Event::Input(b"\x03C".to_vec())).unwrap();
+    wait_until("Ctrl-C to close the watcher", || {
+        session.is_finished().then_some(())
+    });
+    assert_eq!(session.join().unwrap().unwrap(), SessionEnd::Terminated);
+    assert_eq!(size_of(&mut probe, second), Some((91, 27)));
+    probe.write(first.id, b"X");
+    probe.write(second, b"Y");
+    first_input.expect(b'X');
+    second_input.expect(b'Y');
     probe.close();
 }
