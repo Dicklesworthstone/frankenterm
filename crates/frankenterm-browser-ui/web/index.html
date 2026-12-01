@@ -23,6 +23,7 @@
 </section>
 <div id="web-auth-controls" hidden><span>Authenticated local session</span><button id="web-auth-logout" type="button">Sign out</button></div>
 <header id="inspect-toolbar" hidden>
+  <button id="pane-directory-open" type="button" disabled>Find a pane</button>
   <button id="history-search-open" type="button" disabled>Search captured history</button>
   <button id="history-search-selected" type="button" disabled title="Search only the selected pane's captured lifetime, including after its numeric ID is reused.">Search this capture</button>
   <button id="fleet-detection-capture" type="button" disabled>Open selected detection’s triggering output</button>
@@ -110,6 +111,21 @@
     <div id="pinned-output-grid"></div>
   </section>
 </main>
+<dialog id="pane-directory" aria-labelledby="pane-directory-title">
+  <div class="output-toolbar">
+    <h1 id="pane-directory-title">Find a recorded pane</h1>
+    <button id="pane-directory-refresh" type="button">Refresh inventory</button>
+    <button id="pane-directory-close" type="button">Close</button>
+  </div>
+  <label for="pane-directory-query">Search by title, domain, working directory, or exact pane ID</label>
+  <input id="pane-directory-query" type="search" maxlength="256" autocomplete="off">
+  <p id="pane-directory-status" role="status"></p>
+  <ul id="pane-directory-results" aria-label="Choose a capture to inspect"></ul>
+  <nav class="output-toolbar" aria-label="Pane directory pages">
+    <button id="pane-directory-previous" type="button" disabled>Previous</button>
+    <button id="pane-directory-next" type="button" disabled>Next</button>
+  </nav>
+</dialog>
 <dialog id="history-search" aria-labelledby="history-title" aria-describedby="history-help">
   <div class="output-toolbar">
     <h1 id="history-title">Search captured history</h1>

@@ -1127,12 +1127,16 @@ export function mountPaneOutput({
   function openSelected() {
     let target;
     try { target = getSelectedPane(); } catch (_) { /* finite hint below */ }
+    openRegisteredPane(target);
+  }
+
+  function openRegisteredPane(target, recentHistory = false) {
     if (typeof target?.paneId !== "string" || typeof target.paneUuid !== "string"
         || !/^[0-9a-f]{32}$/.test(target.paneUuid)) {
       hint.textContent = "Select a pane with a verified capture identity, search captured history, or enter a numeric pane ID explicitly.";
       return;
     }
-    show(target.paneId, { paneUuid: target.paneUuid });
+    show(target.paneId, { paneUuid: target.paneUuid, recentHistory });
   }
 
   function close() {
@@ -1269,7 +1273,7 @@ export function mountPaneOutput({
   });
   render();
   return {
-    render, openSelected, openCapture, openPinned, openLinkedCapture, fillPaneForm, close,
+    render, openSelected, openRegisteredPane, openCapture, openPinned, openLinkedCapture, fillPaneForm, close,
     suspend() { output.suspend(); render(); },
     restore() { output.restore(); render(); },
   };

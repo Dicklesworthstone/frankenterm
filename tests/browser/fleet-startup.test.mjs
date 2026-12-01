@@ -166,6 +166,7 @@ function fixture(t, options = {}) {
     if (options.pendingSnapshots) return new Promise(() => {});
     if (request.url.pathname.endsWith("/events") && options.eventSnapshot) return new Response(options.eventSnapshot);
     if (request.url.pathname.endsWith("/panes") && options.paneSnapshot) return new Response(options.paneSnapshot);
+    if (request.url.pathname.endsWith("/panes") && options.directoryReply) return options.directoryReply();
     return new Response('{"ok":true,"data":[]}');
   };
   const app = mountFleetApp({
@@ -241,6 +242,75 @@ test("manual output and real history search work before either WASM import settl
   f.get("pane-output-close").emit("click");
   assert.equal(f.doc.activeElement, f.get("pane-output-id"));
 });
+
+test("the pane directory searches the authenticated inventory and opens exact capture lifetimes without WASM", async (t) => {
+  const uuid = "b".repeat(32), id = "18446744073709551615";
+  const records = Array.from({ length: 29 }, (_, i) => '{"pane_id":' + i + ',"domain":"other"}');
+  records.push('{"pane_id":' + id + ',"pane_uuid":"' + uuid + '","title":"<build log>","domain":"Studio","cwd":"/' + "x".repeat(400) + '/project"}');
+  const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+    paneSnapshot: '{"ok":true,"data":{"panes":[' + records.join(",") + ']}}' });
+  await f.app.ready;
+  assert.equal(f.requests.length, 0, "directory is loaded on demand");
+  f.get("pane-directory-open").emit("click"); await flush();
+  assert.equal(f.requests[0].url.pathname, "/prefix/panes");
+  assert.equal(f.requests[0].credentials, "same-origin");
+  const items = f.get("pane-directory-results");
+  assert.equal(items.children.length, 25);
+  const stale = items.children[0].children[0];
+  assert.equal(stale.disabled, true, "legacy numeric IDs cannot silently attach");
+  f.get("pane-directory-next").emit("click");
+  assert.equal(items.children.length, 5);
+  const oldButton = items.children[4].children[0];
+  const search = f.get("pane-directory-query");
+  search.value = "PROJECT studio BUILD"; search.emit("input");
+  assert.equal(items.children.length, 1);
+  assert.match(items.children[0].children[0].textContent, /<build log>/);
+  assert.doesNotMatch(items.children[0].children[0].textContent, /project/, "long paths remain searchable past the display limit");
+  oldButton.emit("click");
+  assert.equal(f.sources.length, 0, "retired results cannot select a capture");
+  search.value = "18446744073709551614"; search.emit("input");
+  assert.equal(items.children.length, 0);
+  search.value = id; search.emit("input");
+  items.children[0].children[0].emit("click");
+  assert.equal(f.get("pane-directory").open, false);
+  assert.equal(items.children.length, 0);
+  assert.equal(search.value, "");
+  const source = f.sources.at(-1);
+  assert.equal(source.url.searchParams.get("pane_id"), id);
+  assert.equal(source.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(source.url.searchParams.get("recent"), "32");
+});
+
+test("directory retirement fences late responses and never attaches an ambiguous registration", async (t) => {
+  const pending = deferred();
+  let response = pending.promise;
+  const f = fixture(t, { pendingModel: true, pendingRenderer: true, directoryReply: () => response });
+  f.get("pane-directory-open").emit("click");
+  const first = f.requests.at(-1);
+  f.visibility("hidden");
+  assert.equal(first.signal.aborted, true);
+  assert.equal(f.get("pane-directory").open, false);
+  f.visibility("visible");
+  const body = id => JSON.stringify({ ok: true, data: { panes: [{ pane_id: id,
+    pane_uuid: "a".repeat(32), title: "private" }] } });
+  response = Promise.resolve(new Response(body(8)));
+  f.get("pane-directory-open").emit("click"); await flush();
+  pending.resolve(new Response(body(7))); await flush();
+  const items = f.get("pane-directory-results");
+  assert.match(items.children[0].children[0].textContent, /Pane 8/);
+  const old = items.children[0].children[0];
+  response = Promise.resolve(new Response('{"ok":true,"data":{"panes":[{"pane_id":8},{"pane_id":8}]}}'));
+  f.get("pane-directory-refresh").emit("click"); await flush();
+  assert.equal(items.children.length, 0);
+  assert.match(f.get("pane-directory-status").textContent, /could not be loaded/);
+  old.emit("click");
+  assert.equal(f.sources.length, 0);
+  f.app.dispose();
+  assert.equal(f.get("pane-directory-open").disabled, true);
+  f.get("pane-directory-open").emit("click");
+  assert.equal(f.get("pane-directory").open, false);
+});
+
 
 test("selected capture search stays bound across later fleet selection and lifetime changes", async (t) => {
   const uuid = "a".repeat(32);

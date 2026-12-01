@@ -1,4 +1,4 @@
-#history-search {
+#history-search, #pane-directory {
   width: min(58rem, calc(100vw - 3rem));
   max-height: calc(100vh - 3rem);
   box-sizing: border-box;
@@ -9,8 +9,12 @@
   border-radius: 5px;
   padding: 1rem;
 }
-#history-search::backdrop { background: #000b; }
-#history-search h1 { font-size: 1.25rem; flex: 1; margin: 0; }
+#history-search::backdrop, #pane-directory::backdrop { background: #000b; }
+#history-search h1, #pane-directory h1 { font-size: 1.25rem; flex: 1; margin: 0; }
+#pane-directory label { display: block; margin-top: 1rem; }
+#pane-directory-query { width: 100%; margin-top: .25rem; box-sizing: border-box; }
+#pane-directory-results { list-style: none; padding: 0; max-height: 50vh; overflow: auto; }
+#pane-directory-results button { width: 100%; text-align: start; overflow-wrap: anywhere; }
 #history-search-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin-top: 1rem; }
 #history-search-form label { display: flex; flex-direction: column; gap: .25rem; }
 #history-search-form .history-wide { grid-column: 1 / -1; }

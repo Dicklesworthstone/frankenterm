@@ -344,6 +344,113 @@ export function notificationPaneExists(target, payload) {
   } catch (_) { return false; }
 }
 
+function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTimer }) {
+  const el = (name) => doc.getElementById("pane-directory" + name);
+  const dialog = el(""), query = el("-query"), results = el("-results"), status = el("-status");
+  const openButton = el("-open"), refreshButton = el("-refresh");
+  const previous = el("-previous"), next = el("-next");
+  const pageSize = 25;
+  let rows = null;
+  let page = 0;
+  let request = null;
+  let revision = 0;
+
+  function clear() {
+    request?.abort();
+    request = null;
+    revision++;
+    rows = null;
+    page = 0;
+    results.replaceChildren();
+    status.textContent = "";
+    previous.disabled = next.disabled = true;
+  }
+  function close() {
+    clear();
+    query.value = "";
+    if (dialog.open) dialog.close();
+  }
+  function render() {
+    if (!rows || !dialog.open || !active()) return;
+    const revisionAtRender = ++revision;
+    const terms = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const numeric = terms.length === 1 && /^[0-9]+$/.test(terms[0]);
+    const matches = rows.filter(row => numeric ? row.paneId === terms[0] : terms.every(term => row.search.includes(term)));
+    page = Math.min(page, Math.max(0, Math.ceil(matches.length / pageSize) - 1));
+    const first = page * pageSize, shown = matches.slice(first, first + pageSize);
+    results.replaceChildren(...shown.map(row => {
+      const item = doc.createElement("li"), button = doc.createElement("button");
+      button.type = "button";
+      button.textContent = row.label + (row.paneUuid ? "" : " · capture identity unavailable");
+      button.disabled = !row.paneUuid;
+      button.addEventListener("click", () => {
+        if (revision !== revisionAtRender || !row.paneUuid || !dialog.open || !active()) return;
+        close();
+        inspect(row);
+      });
+      item.append(button);
+      return item;
+    }));
+    previous.disabled = page === 0;
+    next.disabled = first + shown.length === matches.length;
+    status.textContent = !rows.length ? "No panes have been recorded."
+      : !matches.length ? "No panes match this search."
+      : "Showing " + (first + 1) + "–" + (first + shown.length) + " of " + matches.length + " matching panes.";
+  }
+
+  async function refresh() {
+    if (!dialog.open || !active()) return;
+    clear();
+    const controller = new AbortController();
+    request = controller;
+    status.textContent = "Loading recorded panes…";
+    const timer = setTimer(() => controller.abort(), 10_000);
+    try {
+      const body = await readPanes(controller.signal);
+      if (request !== controller || !dialog.open || !active()) return;
+      const { frame, exact } = decodeFrame(body);
+      if (frame?.ok !== true || !Array.isArray(frame.data?.panes)) throw new Error("invalid pane inventory");
+      const ids = new Set();
+      rows = frame.data.panes.map((pane, index) => {
+        const paneId = exact.data.panes[index]?.pane_id;
+        if (typeof pane?.pane_id !== "number" || !exactPaneId(paneId) || ids.has(paneId)) throw new Error("invalid pane identity");
+        ids.add(paneId);
+        const paneUuid = typeof pane.pane_uuid === "string" && pane.pane_uuid.length === 32
+          && /^[0-9a-f]{32}$/.test(pane.pane_uuid) ? pane.pane_uuid : null;
+        const fields = [pane.domain, pane.title, pane.cwd].filter(value => typeof value === "string" && value);
+        // Search full paths and titles while bounding the amount of captured
+        // metadata the browser must lay out for any one result.
+        const label = ["Pane " + paneId, ...fields.map(value =>
+          value.length > 256 ? value.slice(0, 255).replace(/[\uD800-\uDBFF]$/, "") + "…" : value)].join(" · ");
+        return { paneId, paneUuid, label, search: [paneId, ...fields].join(" ").toLowerCase() };
+      });
+      render();
+    } catch (_) {
+      if (request === controller && dialog.open && active()) {
+        rows = null;
+        status.textContent = "Pane inventory could not be loaded. Refresh to try again.";
+      }
+    } finally {
+      clearTimer(timer);
+      if (request === controller) request = null;
+    }
+  }
+  openButton.disabled = false;
+  openButton.addEventListener("click", () => {
+    if (!active() || dialog.open) return;
+    dialog.showModal();
+    query.focus();
+    void refresh();
+  });
+  el("-close").addEventListener("click", close);
+  dialog.addEventListener("close", () => { if (!dialog.open) close(); });
+  refreshButton.addEventListener("click", () => { void refresh(); });
+  query.addEventListener("input", () => { page = 0; render(); });
+  previous.addEventListener("click", () => { if (!previous.disabled) { page--; render(); } });
+  next.addEventListener("click", () => { if (!next.disabled) { page++; render(); } });
+  return { close };
+}
+
 // This feed subscribes to all panes. Retain the complete server token, and
 // compare IDs only within its epoch and scope. Number would round i64 IDs.
 function eventCursor(token) {
@@ -1029,7 +1136,7 @@ export function mountFleetApp({
     doc.documentElement.dataset.viewerReady = !active ? "suspended"
       : viewer ? "1" : modelFailed ? "capture-only" : "loading";
     const message = modelFailed
-      ? "Fleet inventory is unavailable. Search captured history or open a pane by ID above; both tools remain available."
+      ? "The fleet display is unavailable. Find a pane, search captured history, or open a pane by ID above."
       : !viewer ? "Loading fleet inventory. Search captured history or open a pane by ID above."
       : !asText ? "Live fleet inventory. Text view and captured output are read-only."
       : textSelected() ? "Text is held steady while selected. Clear the selection to show the latest fleet frame."
@@ -1098,8 +1205,8 @@ export function mountFleetApp({
     viewer = null;
     modelFailed = true;
     retireRenderer();
-    setText(screenText, "Captured history and manual pane output remain available in the toolbar above.");
-    setText(selectionLine, "Enter a pane ID above, or search captured history.");
+    setText(screenText, "Use Find a pane to browse recorded captures, or search captured history.");
+    setText(selectionLine, "Find a pane by title, domain, working directory, or pane ID.");
   }
 
   function advance() {
@@ -1152,6 +1259,11 @@ export function mountFleetApp({
   // A directly mounted, initially hidden page must not open manual output
   // while its model imports are pending. The auth owner also defers mounting.
   inspector.suspend();
+  const paneDirectory = mountPaneDirectory({
+    doc, active: () => active && !disposed, setTimer, clearTimer,
+    readPanes: signal => readSnapshot("panes", apiRoot, fetchImpl, signal, 8 * 1024 * 1024),
+    inspect: target => inspector.openRegisteredPane(target, true),
+  });
   const historySearch = mountHistorySearch({
     document: doc,
     inspectCapture: (hit) => inspector.openCapture(hit),
@@ -1427,6 +1539,7 @@ export function mountFleetApp({
     stopFleet({ keepNotifications });
     inspector.suspend();
     pinnedOutputs.suspend();
+    paneDirectory.close();
     historySearch.suspend();
     if (frameHandle !== null) cancelFrame(frameHandle);
     frameHandle = null;
@@ -1456,7 +1569,7 @@ export function mountFleetApp({
     screenText.textContent = "";
     selectionLine.textContent = "";
     element("pane-output-id").value = "";
-    for (const id of [...navigation.keys(), "pane-output-open", "pane-output-submit", "pane-output-pin",
+    for (const id of [...navigation.keys(), "pane-directory-open", "pane-output-open", "pane-output-submit", "pane-output-pin",
       "pane-output-id", "history-search-open", "history-search-selected", "fleet-text-toggle", "fleet-notifications-toggle"]) element(id).disabled = true;
     doc.documentElement.dataset.viewerReady = "locked";
   }
