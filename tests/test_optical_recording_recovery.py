@@ -77,6 +77,24 @@ class OpticalRecordingTests(unittest.TestCase):
             self.assertEqual(len(result), self.vector["envelope_length"])
             self.assertEqual(hashlib.sha256(result).hexdigest(), self.vector["envelope_sha256"])
 
+    def test_sender_repair_animation_completes_an_interrupted_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = root / "reference.ftairgap"
+            partial = root / "camera.ftqrprogress"
+            animation = root / "repair.apng"
+            self.run_cli("--output", original, "--frames", FIXTURES / "ftqr1-repair-symbols.txt")
+            save_animation(root / "first.apng", self.frames[:8])
+            self.run_cli("--save-progress", partial, "--recording", root / "first.apng")
+            self.run_cli("--repair-apng", animation, "--source", original, partial)
+            with Image.open(animation) as image:
+                self.assertEqual(image.n_frames, 9)
+            expected_animation = animation.read_bytes()
+            self.run_cli("--repair-apng", animation, "--source", original, partial, ok=False)
+            self.assertEqual(animation.read_bytes(), expected_animation)
+            self.run_cli("--output", root / "repaired.ftairgap", partial, "--recording", animation)
+            self.assertEqual((root / "repaired.ftairgap").read_bytes(), original.read_bytes())
+
     def test_late_foreign_symbol_and_non_ciphertext_recordings_never_publish(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

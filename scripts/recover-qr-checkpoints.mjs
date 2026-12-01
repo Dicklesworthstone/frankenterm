@@ -409,11 +409,11 @@ async function readFrameFile(path, state, budget) {
     }
 }
 
-async function readRecording(path, state, budget) {
+function startRecordingWorker(filename, args, stdio) {
     const python = process.platform === "win32" ? "python" : "python3";
-    const worker = fileURLToPath(new URL("./read-optical-recording.py", import.meta.url));
-    const child = spawn(python, [worker, path], {
-        stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 600_000, killSignal: "SIGKILL",
+    const worker = fileURLToPath(new URL(filename, import.meta.url));
+    const child = spawn(python, [worker, ...args], {
+        stdio, windowsHide: true, timeout: 600_000, killSignal: "SIGKILL",
     });
     const settled = new Promise(resolve => {
         child.once("error", error => resolve({ error }));
@@ -421,29 +421,49 @@ async function readRecording(path, state, budget) {
     });
     let diagnostic = "";
     child.stderr.on("data", bytes => { diagnostic = (diagnostic + bytes.toString()).slice(-1024); });
+    async function wait() {
+        const { code, signal, error } = await settled;
+        if (error) throw new Error("Cannot start the local Python QR helper: " + error.message);
+        requireValue(code === 0, signal ? "QR helper was interrupted or timed out" :
+            (diagnostic.trim() || "QR helper failed"));
+    }
+    return { child, wait };
+}
+
+async function readRecording(path, state, budget) {
+    const { child, wait } = startRecordingWorker("./read-optical-recording.py", [path], ["ignore", "pipe", "pipe"]);
     let seen;
     try {
         seen = await readFrameLines(child.stdout, state, budget);
     } catch (error) {
         child.kill("SIGKILL");
-        await settled;
+        await wait().catch(() => {});
         throw error;
     }
-    const { code, signal, error } = await settled;
-    if (error) throw new Error("Cannot start the local Python recording reader: " + error.message);
-    requireValue(code === 0, signal ? "Recording reader was interrupted or timed out" :
-        (diagnostic.trim() || "Recording reader failed"));
+    await wait();
     return seen;
 }
 
-async function publish(output, data) {
+async function writeRepairRecording(file, symbols) {
+    // The child writes into the private staging file. Only the parent can
+    // publish the animation, after the encoder closes successfully.
+    const { child, wait } = startRecordingWorker("./write-optical-repair.py", [], ["pipe", file.fd, "pipe"]);
+    let pipeError;
+    child.stdin.on("error", error => { pipeError = error; });
+    child.stdin.end(symbols.join("\n") + "\n", "ascii");
+    await wait();
+    if (pipeError) throw pipeError;
+    requireValue((await file.stat()).size > 0, "QR helper produced an empty animation");
+}
+
+async function publish(output, write) {
     const parent = dirname(resolve(output));
     const staging = await mkdtemp(join(parent, ".ftqr-recover-"));
     const path = join(staging, "recovered.ftairgap");
     try {
         const file = await open(path, "wx", 0o600);
         try {
-            await file.writeFile(data);
+            await write(file);
             await file.sync();
         } finally {
             await file.close();
@@ -466,7 +486,8 @@ async function publish(output, data) {
 
 const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap INPUT...
    or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress INPUT...
-   or: node scripts/recover-qr-checkpoints.mjs --repair-frames repair.txt --source original.ftairgap [--page N] [INPUT...]
+   or: node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng --source original.ftairgap [--page N] [INPUT...]
+Use --repair-frames repair.txt for a line-delimited symbol file. A scannable APNG holds at most 256 symbols.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
 Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.
 Recordings: PNG, APNG, JPEG, MP4, MOV and M4V. Install Python packages Pillow and zxing-cpp, plus av for movies.
@@ -481,7 +502,8 @@ async function main(args) {
         return;
     }
     const progress = args[0] === "--save-progress";
-    const repair = args[0] === "--repair-frames";
+    const animatedRepair = args[0] === "--repair-apng";
+    const repair = animatedRepair || args[0] === "--repair-frames";
     requireValue((args[0] === "--output" || progress || repair) && args[1] && args.length >= 3, usage);
     let source = null, pageNumber = null;
     const inputs = [];
@@ -525,13 +547,15 @@ async function main(args) {
     }
     if (repair) {
         const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
-        const symbols = repairSymbols(state, original, pageNumber, Infinity);
-        await publish(args[1], Buffer.from(symbols.join("\n") + "\n", "ascii"));
+        const symbols = repairSymbols(state, original, pageNumber, animatedRepair ? 256 : Infinity);
+        await publish(args[1], file => animatedRepair
+            ? writeRepairRecording(file, symbols)
+            : file.writeFile(symbols.join("\n") + "\n", "ascii"));
         console.log("Saved " + symbols.length + " QR repair symbols in " + args[1]);
         return;
     }
     const output = progress ? savedCheckpoint(state) : finish(state);
-    await publish(args[1], output);
+    await publish(args[1], file => file.writeFile(output));
     if (progress) {
         const verified = state.pages.filter(page => page?.bytes).length;
         console.log("Saved combined progress (" + verified + "/" + state.pages.length + " pages verified) in " + args[1]);

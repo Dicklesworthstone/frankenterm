@@ -293,6 +293,21 @@ iPhone restore picker or the Mac exporter's saved recovery picker to continue.
 Open a recovered `.ftairgap` with its original transfer code or the matching
 recipient key to authenticate and review the workspace.
 
+If you have the original encrypted file and a checkpoint from the interrupted
+scan, generate a repair animation on the sender:
+
+```sh
+node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng \
+  --source original.ftairgap combined.ftqrprogress
+```
+
+Play the animation while continuing the recipient's scan, or open the recording
+in FrankenTerm. Every QR symbol supplies one missing independent piece. For a
+large transfer, add `--page N` to repair one page at a time (numbered from 1).
+The APNG holds up to 256 symbols. Use `--repair-frames repair.txt` for all pages
+as raw scanner text. Omitting the checkpoint replays the full selected page or
+transfer.
+
 ## Restored workspaces stay offline
 
 **Done**, closing or cancelling Offline Restore, and relaunching the app keep restored and deliberately disconnected workspaces offline. The catalog's `connectLater` gate now controls native scene admission and remembered-terminal reopening. A fresh **Connect** action durably approves the exact saved workspace revision before its terminal opens or its group prepares connections. Imported auto-connect settings and phone-local preferences remain intact; they cannot approve themselves. Identical recordings and changed exports both re-arm the gate without duplicating identities or weakening host policy.
