@@ -789,6 +789,13 @@ pub fn list_backup_entries(base_dir: &Path) -> Result<Vec<BackupEntry>> {
     Ok(entries)
 }
 
+#[cfg(feature = "sync")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaMode {
+    Preview,
+    Apply,
+}
+
 /// Replicate the restorable payload of a finished, redacted backup. Stage and
 /// verify an immutable copy before publishing it. An identical verified
 /// destination is a successful retry. Optional SQL dumps are not required
@@ -798,6 +805,7 @@ pub(crate) fn replicate_backup(
     source: &Path,
     destination: &Path,
     compressed: bool,
+    mode: ReplicaMode,
 ) -> Result<bool> {
     use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
     let invalid =
@@ -814,17 +822,17 @@ pub(crate) fn replicate_backup(
     let source_dir =
         cap_std::fs::Dir::open_ambient_dir(source_parent, cap_std::ambient_authority())?
             .open_dir_nofollow(Path::new(name))?;
-    let open_member = |name: &str| -> std::io::Result<_> {
+    let open_member = |dir: &cap_std::fs::Dir, name: &str| -> std::io::Result<_> {
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
-        let file = source_dir.open_with(name, &options)?;
+        let file = dir.open_with(name, &options)?;
         if !file.metadata()?.is_file() {
             return Err(invalid("backup member is not a regular file"));
         }
         Ok(file.into_std())
     };
     let mut manifest_bytes = Vec::new();
-    open_member("manifest.json")?
+    open_member(&source_dir, "manifest.json")?
         .take(1024 * 1024 + 1)
         .read_to_end(&mut manifest_bytes)?;
     if manifest_bytes.len() > 1024 * 1024 {
@@ -843,26 +851,53 @@ pub(crate) fn replicate_backup(
     } else {
         "database.db"
     };
-    fs::create_dir_all(parent)?;
-    if !fs::symlink_metadata(parent)?.is_dir() {
-        return Err(invalid("snapshot destination must be a plain directory").into());
+    if mode == ReplicaMode::Apply {
+        fs::create_dir_all(parent)?;
     }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => {
-            let existing = rotation_manifest(destination)?
-                .ok_or_else(|| invalid("snapshot name conflicts with an existing entry"))?;
-            if sha256_file(&destination.join("manifest.json"))? != sha256_bytes(&manifest_bytes) {
-                return Err(invalid("snapshot name conflicts with a different manifest").into());
-            }
-            verify_backup(destination, &existing)?;
-            return Ok(false);
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(invalid("snapshot destination must be a plain directory").into());
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {}
+        Err(e) if mode == ReplicaMode::Preview && e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let scratch = tempfile::Builder::new()
-        .prefix(".ft-sync-")
-        .tempdir_in(parent)?;
+
+    // Existing archives are immutable. Verify their database in private scratch
+    // as well, so SQLite can never create a journal beside a source or replica.
+    let existing = match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            rotation_manifest(destination)?
+                .ok_or_else(|| invalid("snapshot name conflicts with an existing entry"))?;
+            let dest_name = destination
+                .file_name()
+                .ok_or_else(|| invalid("missing replica name"))?;
+            let dest_dir =
+                cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?
+                    .open_dir_nofollow(Path::new(dest_name))?;
+            let mut dest_manifest = Vec::new();
+            open_member(&dest_dir, "manifest.json")?
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut dest_manifest)?;
+            if dest_manifest != manifest_bytes {
+                return Err(invalid("snapshot name conflicts with a different manifest").into());
+            }
+            Some(open_member(&dest_dir, member)?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let needs_copy = existing.is_none();
+    let publish = mode == ReplicaMode::Apply && needs_copy;
+    let scratch = if publish {
+        tempfile::Builder::new()
+            .prefix(".ft-sync-")
+            .tempdir_in(parent)?
+    } else {
+        tempfile::Builder::new()
+            .prefix(".ft-sync-check-")
+            .tempdir()?
+    };
     let archive = scratch.path().join("archive");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -873,7 +908,10 @@ pub(crate) fn replicate_backup(
     builder.create(&archive)?;
     let db_path = archive.join(member);
     let mut db = fs::File::create_new(&db_path)?;
-    let original = open_member(member)?;
+    let original = match existing {
+        Some(file) => file,
+        None => open_member(&source_dir, member)?,
+    };
     let expected_len = original.metadata()?.len();
     if !compressed && expected_len != manifest.db_size_bytes {
         return Err(invalid("snapshot size differs from its manifest").into());
@@ -881,9 +919,14 @@ pub(crate) fn replicate_backup(
     if std::io::copy(&mut original.take(expected_len), &mut db)? != expected_len {
         return Err(invalid("snapshot changed while copying; retry").into());
     }
-    db.sync_all()?;
+    if publish {
+        db.sync_all()?;
+    }
     drop(db);
     verify_backup(&archive, &manifest)?;
+    if !publish {
+        return Ok(needs_copy);
+    }
     let checksums = format!(
         "{}  {member}\n{}  manifest.json\n",
         sha256_file(&db_path)?,
@@ -2859,7 +2902,10 @@ mod tests {
     #[test]
     fn snapshot_transfer_publishes_verified_immutable_backups_and_retries() {
         use crate::config::{Config, SyncDirection, SyncTargetConfig, WorkspaceLayout};
-        use crate::sync::{SyncCategory, SyncPlanOptions, apply_snapshot_sync, build_sync_plan};
+        use crate::sync::{
+            SnapshotDecision, SyncCategory, SyncPlan, SyncPlanOptions, apply_snapshot_sync,
+            build_sync_plan, preview_snapshot_sync,
+        };
 
         let tmp = TempDir::new().unwrap();
         let local = tmp.path().join("custom-backups");
@@ -2899,6 +2945,12 @@ mod tests {
             )
             .unwrap()
         };
+        let preview = |config: &Config, plan: &SyncPlan| {
+            let mut dry = plan.clone();
+            dry.apply = false;
+            dry.dry_run = true;
+            preview_snapshot_sync(config, &dry).unwrap()
+        };
         let export = |name: &str| {
             export_backup(
                 &db,
@@ -2915,10 +2967,33 @@ mod tests {
         compress_backup_dir(&export("compressed")).unwrap();
         fs::write(local.join("live.db"), "not a backup").unwrap();
         let push = plan(&config, Some(SyncDirection::Push));
+        let entries = preview(&config, &push).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["compressed", "plain"]
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.decision == SnapshotDecision::Copy && e.blocked_by.is_none())
+        );
+        assert!(
+            !remote.exists(),
+            "preview must not create even the destination root"
+        );
         assert_eq!(apply_snapshot_sync(&config, &push).unwrap().copied, 2);
         assert_eq!(
             apply_snapshot_sync(&config, &push).unwrap().already_present,
             2
+        );
+        assert!(
+            preview(&config, &push)
+                .unwrap()
+                .iter()
+                .all(|e| e.decision == SnapshotDecision::AlreadyPresent)
         );
         let copies = remote.join("snapshots");
         assert!(!copies.join("live.db").exists());
@@ -2929,17 +3004,62 @@ mod tests {
             Some(tmp.path().join("restored").display().to_string());
         config.sync.deny_paths.push("compressed/**".to_string());
         let pull = plan(&config, None);
+        let entries = preview(&config, &pull).unwrap();
+        assert_eq!(entries[0].decision, SnapshotDecision::Excluded);
+        assert_eq!(entries[1].decision, SnapshotDecision::Copy);
+        assert!(!tmp.path().join("restored").exists());
         let receipt = apply_snapshot_sync(&config, &pull).unwrap();
         assert_eq!((receipt.copied, receipt.excluded), (1, 1));
         let restored = tmp.path().join("restored/plain");
         verify_backup(&restored, &load_backup_manifest(&restored).unwrap()).unwrap();
         fs::write(restored.join("database.db"), "conflicting content").unwrap();
+        let entries = preview(&config, &pull).unwrap();
+        assert!(matches!(
+            &entries[1].decision,
+            SnapshotDecision::Rejected { .. }
+        ));
         assert!(apply_snapshot_sync(&config, &pull).is_err());
         assert_eq!(
             fs::read(restored.join("database.db")).unwrap(),
             b"conflicting content"
         );
+        // A conflicting first archive stops apply. Preview still inspects the
+        // later names, but identifies which earlier archive prevents their copy.
+        config.sync.deny_paths.clear();
+        config.backup.scheduled.destination = Some(local.display().to_string());
+        config.sync.targets[0].root = tmp.path().join("conflicts").display().to_string();
+        let conflicted = plan(&config, Some(SyncDirection::Push));
+        let conflicts = tmp.path().join("conflicts/snapshots");
+        fs::create_dir_all(&conflicts).unwrap();
+        fs::write(conflicts.join("compressed"), b"operator data").unwrap();
+        let entries = preview(&config, &conflicted).unwrap();
+        assert!(matches!(
+            &entries[0].decision,
+            SnapshotDecision::Rejected { .. }
+        ));
+        assert_eq!(entries[1].decision, SnapshotDecision::Copy);
+        assert_eq!(entries[1].blocked_by.as_deref(), Some("compressed"));
+        assert!(apply_snapshot_sync(&config, &conflicted).is_err());
+        assert_eq!(
+            fs::read(conflicts.join("compressed")).unwrap(),
+            b"operator data"
+        );
+        assert!(!conflicts.join("plain").exists());
+
+        fs::write(local.join("compressed/database.db.zst"), b"corrupt frame").unwrap();
+        config.sync.targets[0].root = tmp.path().join("new-target").display().to_string();
+        let corrupt = plan(&config, Some(SyncDirection::Push));
+        let entries = preview(&config, &corrupt).unwrap();
+        assert!(matches!(
+            &entries[0].decision,
+            SnapshotDecision::Rejected { .. }
+        ));
+        assert!(!tmp.path().join("new-target").exists());
+        assert!(apply_snapshot_sync(&config, &corrupt).is_err());
+        assert!(!tmp.path().join("new-target/snapshots/compressed").exists());
+
         config.sync.targets[0].transport = "ssh".into();
+        assert!(preview(&config, &plan(&config, None)).is_none());
         assert!(apply_snapshot_sync(&config, &plan(&config, None)).is_err());
     }
 

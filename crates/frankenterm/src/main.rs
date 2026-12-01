@@ -71948,6 +71948,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 } else {
                     None
                 };
+                let preview = frankenterm_core::sync::preview_snapshot_sync(&config, &plan)?;
                 let output_format = match format.to_lowercase().as_str() {
                     "json" => OutputFormat::Json,
                     "plain" => OutputFormat::Plain,
@@ -71960,6 +71961,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         "version": frankenterm_core::VERSION,
                         "data": plan,
                     });
+                    if let Some(entries) = preview {
+                        result["data"]["snapshot_preview"] = serde_json::json!(entries);
+                    }
                     if let Some(receipt) = transfer {
                         result["data"]["transfer"] = serde_json::json!(receipt);
                     }
@@ -72003,6 +72007,23 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             );
                             if let Some(ref note) = payload.note {
                                 println!("      note: {note}");
+                            }
+                        }
+                    }
+                    if let Some(entries) = preview {
+                        use frankenterm_core::sync::SnapshotDecision;
+                        println!("\nSnapshot archives ({}):", entries.len());
+                        for entry in entries {
+                            let action = match entry.decision {
+                                SnapshotDecision::Copy => "would copy".to_string(),
+                                SnapshotDecision::AlreadyPresent => "already present".to_string(),
+                                SnapshotDecision::Excluded => "excluded by filters".to_string(),
+                                SnapshotDecision::Rejected { reason } => format!("rejected: {reason}"),
+                            };
+                            if let Some(first) = entry.blocked_by {
+                                println!("  - {:?}: {action} (apply stops at {first:?})", entry.name);
+                            } else {
+                                println!("  - {:?}: {action}", entry.name);
                             }
                         }
                     }

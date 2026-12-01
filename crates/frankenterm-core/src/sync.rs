@@ -92,24 +92,106 @@ pub struct SnapshotTransfer {
     pub excluded: usize,
 }
 
-/// Apply the snapshot-only subset of sync. Validate the entire plan before
-/// writing anything. Each archive publishes independently and can be retried.
-pub fn apply_snapshot_sync(config: &Config, plan: &SyncPlan) -> SyncResult<SnapshotTransfer> {
+/// The decision for one immutable archive at the time of inspection.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SnapshotDecision {
+    Copy,
+    AlreadyPresent,
+    Excluded,
+    Rejected { reason: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotPreviewEntry {
+    pub name: String,
+    #[serde(flatten)]
+    pub decision: SnapshotDecision,
+    /// Apply stops at the first rejection, although preview inspects later entries too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
+}
+
+fn local_snapshot_payload(plan: &SyncPlan) -> Option<&SyncPayload> {
     let [payload] = plan.payloads.as_slice() else {
-        return Err(SyncError::UnsupportedApply);
+        return None;
     };
-    if !plan.apply
-        || plan.dry_run
-        || payload.category != SyncCategory::Snapshots
-        || plan.target.transport != "local"
-        || !matches!(
+    (payload.category == SyncCategory::Snapshots
+        && plan.target.transport == "local"
+        && matches!(
             plan.target.endpoint.as_str(),
             "localhost" | "127.0.0.1" | "::1"
         )
-        || !Path::new(&plan.target.root).is_absolute()
-    {
+        && Path::new(&plan.target.root).is_absolute())
+    .then_some(payload)
+}
+
+/// Inspect every eligible archive without modifying either sync endpoint.
+/// Other transports and categories retain their ordinary path-only preview.
+pub fn preview_snapshot_sync(
+    config: &Config,
+    plan: &SyncPlan,
+) -> SyncResult<Option<Vec<SnapshotPreviewEntry>>> {
+    let Some(payload) = local_snapshot_payload(plan) else {
+        return Ok(None);
+    };
+    if plan.apply || !plan.dry_run {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    let mut first_rejection = None;
+    visit_snapshot_archives(
+        config,
+        payload,
+        crate::backup::ReplicaMode::Preview,
+        |name, decision| {
+            let blocked_by = first_rejection.clone();
+            if first_rejection.is_none() && matches!(&decision, SnapshotDecision::Rejected { .. }) {
+                first_rejection = Some(name.to_owned());
+            }
+            entries.push(SnapshotPreviewEntry {
+                name: name.to_owned(),
+                decision,
+                blocked_by,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(Some(entries))
+}
+
+/// Apply a local snapshot plan. Each archive publishes independently and can be retried.
+pub fn apply_snapshot_sync(config: &Config, plan: &SyncPlan) -> SyncResult<SnapshotTransfer> {
+    if !plan.apply || plan.dry_run {
         return Err(SyncError::UnsupportedApply);
     }
+    let payload = local_snapshot_payload(plan).ok_or(SyncError::UnsupportedApply)?;
+    let mut receipt = SnapshotTransfer::default();
+    visit_snapshot_archives(
+        config,
+        payload,
+        crate::backup::ReplicaMode::Apply,
+        |name, decision| {
+            match decision {
+                SnapshotDecision::Copy => receipt.copied += 1,
+                SnapshotDecision::AlreadyPresent => receipt.already_present += 1,
+                SnapshotDecision::Excluded => receipt.excluded += 1,
+                SnapshotDecision::Rejected { reason } => {
+                    return Err(std::io::Error::other(format!("snapshot {name}: {reason}")).into());
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(receipt)
+}
+
+fn visit_snapshot_archives(
+    config: &Config,
+    payload: &SyncPayload,
+    mode: crate::backup::ReplicaMode,
+    mut visit: impl FnMut(&str, SnapshotDecision) -> SyncResult<()>,
+) -> SyncResult<()> {
     let source = Path::new(&payload.source);
     let destination = Path::new(&payload.destination);
     if !source.symlink_metadata()?.is_dir() {
@@ -117,7 +199,6 @@ pub fn apply_snapshot_sync(config: &Config, plan: &SyncPlan) -> SyncResult<Snaps
     }
     let mut archives = crate::backup::list_backup_entries(source).map_err(std::io::Error::other)?;
     archives.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut receipt = SnapshotTransfer::default();
     for archive in archives {
         let name = archive
             .path
@@ -146,19 +227,25 @@ pub fn apply_snapshot_sync(config: &Config, plan: &SyncPlan) -> SyncResult<Snaps
                     && (config.sync.allow_paths.is_empty()
                         || config.sync.allow_paths.iter().any(matches))
             });
-        if !included {
-            receipt.excluded += 1;
-            continue;
-        }
-        if crate::backup::replicate_backup(&archive.path, &destination.join(name), compressed)
-            .map_err(|error| std::io::Error::other(format!("snapshot {name}: {error}")))?
-        {
-            receipt.copied += 1;
+        let decision = if included {
+            match crate::backup::replicate_backup(
+                &archive.path,
+                &destination.join(name),
+                compressed,
+                mode,
+            ) {
+                Ok(true) => SnapshotDecision::Copy,
+                Ok(false) => SnapshotDecision::AlreadyPresent,
+                Err(error) => SnapshotDecision::Rejected {
+                    reason: error.to_string(),
+                },
+            }
         } else {
-            receipt.already_present += 1;
-        }
+            SnapshotDecision::Excluded
+        };
+        visit(name, decision)?;
     }
-    Ok(receipt)
+    Ok(())
 }
 
 /// Paths that must never be synced (secret/sensitive patterns).
