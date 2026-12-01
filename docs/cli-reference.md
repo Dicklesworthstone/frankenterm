@@ -102,6 +102,7 @@ ft workflow status <execution_id> [-v|-vv]
 ### Mission control
 
 ```bash
+ft mission schedule --request <snapshot.json> --mission-file <draft.json> --title <title> [--max-assignments <1-100>] [--dry-run] [-f <plain|json>]
 ft mission plan [--mission-file <path>] [--include-dispatch-contracts] [-f <plain|json>]
 ft mission run [--mission-file <path>] [-f <plain|json>]
 ft mission status [--mission-file <path>] [-f <plain|json>]
@@ -112,6 +113,23 @@ ft mission abort [--mission-file <path>] [--reason <text>] [-f <plain|json>]
 ft steer plan --objective <text> --scenario <clean-ready|dirty-overlap|rch-blocked|approval-required|capacity-red> [--workspace-id <id>] [--ttl-ms <n>] [--contract-file <path>] [-f <plain|json>]
 ft steer run --receipt <steer:id> [--contract-file <path>] [--mission-file <path>] [--plan-hash <hash>] [--fail-step <step-id>] [--paused] [--kill-switch <level>] [--dry-run] [-f <plain|json>]
 ```
+
+A version-1 mission schedule snapshot can declare work that cannot run together.
+For example, two independently ready beads may both need exclusive use of the
+same test cluster. Include this optional member alongside the snapshot's
+`issues`, `agents`, and `actions` fields.
+
+```json
+"conflicts": [{"bead_a": "ft-migrate", "bead_b": "ft-rebuild"}]
+```
+
+Each pair must name two distinct beads present in the snapshot. Order does not
+matter. The scheduler considers the higher-ranked eligible bead first and can
+use remaining panes for independent work. If either bead is in progress or has
+an assignee and is still open, blocked, or deferred, its peer is excluded for
+this pass. Closing the occupied bead releases that constraint on the next
+snapshot. `--dry-run` previews the selection. Recheck current ownership before
+approving the draft.
 
 `ft steer plan` binds the receipt to a transaction contract: `--contract-file`,
 or `.ft/mission/tx-active.json` when it exists. A receipt planned without a

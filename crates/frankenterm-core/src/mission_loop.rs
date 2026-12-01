@@ -39,7 +39,7 @@ use std::time::Instant;
 use crate::beads_types::{BeadIssueDetail, BeadReadinessReport};
 use crate::plan::MissionAgentCapabilityProfile;
 use crate::planner_features::{
-    Assignment, AssignmentSet, GovernorConfig, GovernorReport, PlannerExtractionConfig,
+    Assignment, AssignmentSet, ConflictPair, GovernorConfig, GovernorReport, PlannerExtractionConfig,
     PlannerExtractionContext, PlannerExtractionReport, RejectedCandidate, RejectionReason,
     SafetyGate, ScorerConfig, ScorerInput, ScorerReport, SolverConfig, ThrashGovernor,
     extract_planner_features, score_candidates, solve_assignments,
@@ -414,6 +414,10 @@ pub struct MissionScheduleRequest {
     pub issues: Vec<BeadIssueDetail>,
     pub agents: Vec<MissionScheduleAgent>,
     pub actions: Vec<MissionScheduleAction>,
+    /// Unordered pairs of supplied beads that must not be scheduled together.
+    /// An in-progress or assigned, unclosed peer also reserves the pair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ConflictPair>,
 }
 
 /// A selected action ready for Pending-approval draft authoring. Deliberately
@@ -446,6 +450,8 @@ pub enum MissionScheduleError {
     InvalidGraph,
     #[error("agent/pane bindings or literal bead actions are invalid, duplicate or unknown")]
     InvalidBinding,
+    #[error("schedule conflicts require distinct known bead IDs and unique unordered pairs")]
+    InvalidConflict,
     #[error("no ready bead with literal input can be assigned to an idle robot.send agent")]
     NoAssignments,
 }
@@ -459,6 +465,7 @@ impl MissionScheduleError {
             Self::BudgetExceeded => "mission.schedule.budget_exceeded",
             Self::InvalidGraph => "mission.schedule.invalid_graph",
             Self::InvalidBinding => "mission.schedule.invalid_binding",
+            Self::InvalidConflict => "mission.schedule.invalid_conflict",
             Self::NoAssignments => "mission.schedule.no_assignments",
         }
     }
@@ -500,6 +507,7 @@ pub fn schedule_mission_pass(
     if request.issues.len() > BEAD_WORK_GRAPH_MAX_NODES
         || request.agents.len() > 100
         || request.actions.len() > BEAD_WORK_GRAPH_MAX_NODES
+        || request.conflicts.len() > BEAD_WORK_GRAPH_MAX_EDGES
     {
         return Err(MissionScheduleError::BudgetExceeded);
     }
@@ -524,7 +532,9 @@ pub fn schedule_mission_pass(
     }
     let mut successors = vec![Vec::new(); request.issues.len()];
     let mut incoming = vec![0usize; request.issues.len()];
-    let mut edges = 0usize;
+    // The solver scans declared pairs for each candidate. Include them in
+    // both the edge ceiling and the existing graph-work bound.
+    let mut edges = request.conflicts.len();
     for (index, issue) in request.issues.iter().enumerate() {
         let mut seen = HashSet::new();
         for dependency in &issue.dependencies {
@@ -635,6 +645,7 @@ pub fn schedule_mission_pass(
         }
     }
     let mut config = MissionLoopConfig::default();
+    apply_schedule_conflicts(request, &nodes, &mut config.solver_config)?;
     config.solver_config.max_assignments = max_assignments;
     config.safety_envelope.max_assignments_per_cycle = max_assignments;
     config.solver_config.safety_gates.push(SafetyGate {
@@ -678,6 +689,48 @@ pub fn schedule_mission_pass(
         decision,
         assignments,
     })
+}
+
+fn apply_schedule_conflicts(
+    request: &MissionScheduleRequest,
+    nodes: &HashMap<&str, usize>,
+    solver: &mut SolverConfig,
+) -> Result<(), MissionScheduleError> {
+    use crate::beads_types::BeadStatus;
+
+    let occupied = |issue: &BeadIssueDetail| {
+        issue.status == BeadStatus::InProgress
+            || (issue.status != BeadStatus::Closed
+                && issue
+                    .assignee
+                    .as_deref()
+                    .is_some_and(|owner| !owner.trim().is_empty()))
+    };
+    let mut seen = HashSet::new();
+    let mut excluded = std::collections::BTreeSet::new();
+    for pair in &request.conflicts {
+        let (&a, &b) = nodes
+            .get(pair.bead_a.as_str())
+            .zip(nodes.get(pair.bead_b.as_str()))
+            .ok_or(MissionScheduleError::InvalidConflict)?;
+        if a == b || !seen.insert((a.min(b), a.max(b))) {
+            return Err(MissionScheduleError::InvalidConflict);
+        }
+        if occupied(&request.issues[a]) {
+            excluded.insert(pair.bead_b.clone());
+        }
+        if occupied(&request.issues[b]) {
+            excluded.insert(pair.bead_a.clone());
+        }
+    }
+    if !excluded.is_empty() {
+        solver.safety_gates.push(SafetyGate {
+            name: "mission.schedule.conflict_with_occupied_bead".to_string(),
+            denied_bead_ids: excluded.into_iter().collect(),
+        });
+    }
+    solver.conflicts.clone_from(&request.conflicts);
+    Ok(())
 }
 
 fn rerank_scorer_report(report: &mut ScorerReport, tie_break_epsilon: f64) {
@@ -3360,6 +3413,7 @@ mod tests {
         MissionScheduleRequest {
             schema_version: 1,
             observed_at_ms: 1_000,
+            conflicts: Vec::new(),
             issues: vec![
                 sample_detail("bead-a", BeadStatus::Open, 0, &[]),
                 sample_detail("bead-b", BeadStatus::Open, 1, &[]),
@@ -3442,6 +3496,69 @@ mod tests {
                         if gate_name == "mission.schedule.no_literal_action")
                 })
         }));
+    }
+
+    #[test]
+    fn schedule_pass_keeps_conflicting_beads_apart_and_fills_remaining_capacity() {
+        let mut request = schedule_fixture();
+        // Existing snapshots have no conflict field.
+        let old = serde_json::to_value(&request).unwrap();
+        assert!(old.get("conflicts").is_none());
+        let legacy: MissionScheduleRequest = serde_json::from_value(old).unwrap();
+        assert!(legacy.conflicts.is_empty());
+        request
+            .issues
+            .push(sample_detail("bead-c", BeadStatus::Open, 2, &[]));
+        request.actions.push(MissionScheduleAction {
+            bead_id: "bead-c".into(),
+            text: "independent action".into(),
+        });
+        request.conflicts = vec![ConflictPair {
+            bead_a: "bead-b".into(),
+            bead_b: "bead-a".into(),
+        }];
+        let selected = |request: &MissionScheduleRequest| {
+            schedule_mission_pass(request, 2, 1_100)
+                .unwrap()
+                .assignments
+                .into_iter()
+                .map(|action| action.bead_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&request), ["bead-a", "bead-c"]);
+
+        request.issues[1].status = BeadStatus::InProgress;
+        assert_eq!(selected(&request), ["bead-c"]);
+        request.issues[1].status = BeadStatus::Open;
+        request.issues[1].assignee = Some("another-agent".into());
+        assert_eq!(selected(&request), ["bead-c"]);
+        request.issues[1].status = BeadStatus::Closed;
+        assert_eq!(selected(&request), ["bead-a", "bead-c"]);
+    }
+
+    #[test]
+    fn schedule_pass_rejects_unknown_self_and_duplicate_conflicts() {
+        for (a, b) in [
+            ("bead-a", "unknown"),
+            ("bead-b", "bead-b"),
+            ("bead-b", "bead-a"),
+        ] {
+            let mut request = schedule_fixture();
+            request.conflicts = vec![
+                ConflictPair {
+                    bead_a: "bead-a".into(),
+                    bead_b: "bead-b".into(),
+                },
+                ConflictPair {
+                    bead_a: a.into(),
+                    bead_b: b.into(),
+                },
+            ];
+            assert_eq!(
+                schedule_mission_pass(&request, 2, 1_100).unwrap_err(),
+                MissionScheduleError::InvalidConflict
+            );
+        }
     }
 
     #[test]
