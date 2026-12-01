@@ -532,14 +532,15 @@ pub fn schedule_mission_pass(
     }
     let mut successors = vec![Vec::new(); request.issues.len()];
     let mut incoming = vec![0usize; request.issues.len()];
-    // The solver scans declared pairs for each candidate. Include them in
-    // both the edge ceiling and the existing graph-work bound.
-    let mut edges = request.conflicts.len();
+    // Conflict pairs share the edge ceiling, but only dependencies are
+    // traversed by the per-node graph analysis below.
+    let dependency_edge_limit = BEAD_WORK_GRAPH_MAX_EDGES - request.conflicts.len();
+    let mut edges = 0usize;
     for (index, issue) in request.issues.iter().enumerate() {
         let mut seen = HashSet::new();
         for dependency in &issue.dependencies {
             edges = edges.saturating_add(1);
-            if edges > BEAD_WORK_GRAPH_MAX_EDGES {
+            if edges > dependency_edge_limit {
                 return Err(MissionScheduleError::BudgetExceeded);
             }
             let target = *nodes

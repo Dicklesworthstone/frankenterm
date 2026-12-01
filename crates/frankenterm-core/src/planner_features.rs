@@ -879,6 +879,20 @@ pub fn solve_assignments(
             acc
         });
 
+    // Keep neighbors in declaration order so operator-facing rejection reasons
+    // remain deterministic even for legacy callers that repeat a pair.
+    let mut conflicts_by_bead: HashMap<&str, Vec<&str>> = HashMap::new();
+    for pair in &config.conflicts {
+        conflicts_by_bead
+            .entry(pair.bead_a.as_str())
+            .or_default()
+            .push(pair.bead_b.as_str());
+        conflicts_by_bead
+            .entry(pair.bead_b.as_str())
+            .or_default()
+            .push(pair.bead_a.as_str());
+    }
+
     let mut assignments: Vec<Assignment> = Vec::new();
     let mut rejected: Vec<RejectedCandidate> = Vec::new();
     let mut assigned_bead_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -927,19 +941,13 @@ pub fn solve_assignments(
             }
         }
 
-        // Check conflicts with already-assigned beads.
-        for conflict in &config.conflicts {
-            if conflict.bead_a == candidate.bead_id && assigned_bead_ids.contains(&conflict.bead_b)
-            {
-                reasons.push(RejectionReason::ConflictWithAssigned {
-                    conflicting_bead_id: conflict.bead_b.clone(),
-                });
-            }
-            if conflict.bead_b == candidate.bead_id && assigned_bead_ids.contains(&conflict.bead_a)
-            {
-                reasons.push(RejectionReason::ConflictWithAssigned {
-                    conflicting_bead_id: conflict.bead_a.clone(),
-                });
+        if let Some(peers) = conflicts_by_bead.get(candidate.bead_id.as_str()) {
+            for &peer in peers {
+                if assigned_bead_ids.contains(peer) {
+                    reasons.push(RejectionReason::ConflictWithAssigned {
+                        conflicting_bead_id: peer.to_string(),
+                    });
+                }
             }
         }
 
@@ -3503,6 +3511,30 @@ mod tests {
             &rej.reasons[0],
             RejectionReason::ConflictWithAssigned { conflicting_bead_id } if conflicting_bead_id == "x"
         ));
+    }
+
+    #[test]
+    fn solver_preserves_declared_conflict_reason_order_and_multiplicity() {
+        let scored = scored_report(&[("x", 0.9), ("y", 0.8), ("z", 0.7)]);
+        let config = SolverConfig {
+            conflicts: [("z", "y"), ("x", "z"), ("y", "z")]
+                .into_iter()
+                .map(|(a, b)| ConflictPair {
+                    bead_a: a.to_owned(),
+                    bead_b: b.to_owned(),
+                })
+                .collect(),
+            ..SolverConfig::default()
+        };
+        let result = solve_assignments(&scored, &[ready_agent("worker")], &config);
+        assert_eq!(result.assignment_count(), 2);
+        let expected = ["y", "x", "y"].map(|peer| RejectionReason::ConflictWithAssigned {
+            conflicting_bead_id: peer.to_owned(),
+        });
+        assert_eq!(
+            result.get_rejection("z").unwrap().reasons.as_slice(),
+            expected.as_slice()
+        );
     }
 
     #[test]
