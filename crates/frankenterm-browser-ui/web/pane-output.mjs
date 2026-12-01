@@ -719,7 +719,7 @@ function makePaneOutput(options, initial = null) {
   return {
     // Copy one synchronous admission boundary. The pin owns its own stream,
     // timers and buffer, and immediately applies its smaller retention limits.
-    forkLive(limits) {
+    forkLive(limits = {}) {
       if (pane === null || capture !== null || suspended) throw new Error("no active pane output to pin");
       return makePaneOutput({ ...options, maxChars: limits.maxChars, maxChunks: limits.maxChunks },
         { ...snapshot(), chunks });
@@ -857,6 +857,12 @@ function makePaneOutput(options, initial = null) {
       return snapshot();
     },
   };
+}
+
+function captureTarget(state) {
+  return state.capture && state.paneUuid
+    ? { ...state.capture, paneUuid: state.paneUuid }
+    : state.capture;
 }
 
 function outputNotices(state, holdingSelection) {
@@ -1044,6 +1050,18 @@ export function mountPaneOutput({
     presentSelection("Output stays on this pane until you explicitly open another.", true);
   }
 
+  function openPinned(source) {
+    const state = source.snapshot();
+    if (state.paneId === null || state.suspended) return false;
+    if (state.capture !== null) return openCapture(captureTarget(state));
+    // Retire the old inspector before opening the replacement. Three tiles,
+    // the inspector and the fleet feed still use at most five subscriptions.
+    output.close();
+    output = source.forkLive();
+    presentSelection("Inspecting the pinned pane at its saved replay position.", !state.paused && !state.terminal);
+    return true;
+  }
+
   function fillPaneForm(paneId, paneUuid = null) {
     paneInput.value = paneId;
     formPaneUuid = paneUuid;
@@ -1173,7 +1191,7 @@ export function mountPaneOutput({
     const state = output.snapshot();
     if (state.paneId === null || state.suspended || (state.capture !== null
         && (state.status !== "historical" || state.context?.pageLoaded))) return;
-    onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: state.capture,
+    onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: captureTarget(state),
       forkLive: state.capture === null ? output.forkLive : null });
   });
   follow.addEventListener("change", () => {
@@ -1205,7 +1223,7 @@ export function mountPaneOutput({
   });
   render();
   return {
-    render, openSelected, openCapture, fillPaneForm, close,
+    render, openSelected, openCapture, openPinned, fillPaneForm, close,
     suspend() { output.suspend(); render(); },
     restore() { output.restore(); render(); },
   };
@@ -1224,6 +1242,7 @@ export function mountPinnedOutputs({
   document: doc = globalThis.document,
   apiRoot,
   createOutput = () => createPaneOutput({ apiRoot, maxChars: 128 * 1024, maxChunks: 1024 }),
+  onInspect = null,
 } = {}) {
   const workspace = doc.getElementById("workspace");
   const board = doc.getElementById("pinned-output");
@@ -1358,6 +1377,8 @@ export function mountPinnedOutputs({
     const removeButton = make("button", "", "Remove");
     removeButton.setAttribute("aria-label", `Remove pinned output for pane ${pane}`);
     controls.append(heading, focus, removeButton);
+    const inspect = make("button", "", capture === null ? "Open in inspector" : "Inspect original segment");
+    if (onInspect) controls.append(inspect);
     const actions = make("div", "output-toolbar");
     const pause = make("button", "", "Pause");
     const history = make("button", "", "Load retained history");
@@ -1423,7 +1444,7 @@ export function mountPinnedOutputs({
       contextCancel.disabled = contextCancel.hidden || suspended;
       anchor.hidden = !historical || state.context === null;
       anchor.disabled = anchor.hidden || suspended;
-      focus.disabled = removeButton.disabled = suspended;
+      focus.disabled = removeButton.disabled = inspect.disabled = suspended;
       const notices = outputNotices(state, holdingSelection);
       text(warnings, notices.join(" "));
       warnings.hidden = notices.length === 0;
@@ -1434,6 +1455,9 @@ export function mountPinnedOutputs({
         else transcript.scrollTop = scrollTop;
       }
     }
+    inspect.addEventListener("click", () => {
+      if (current() && !suspended) onInspect?.(output);
+    });
     cards.set(key, { output, panel, transcript, focus, render });
     grid.append(panel);
     focused = null;

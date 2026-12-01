@@ -1090,7 +1090,7 @@ function pinnedTile(f, index = 0) {
   const panel = f.get("pinned-output-grid").children[index];
   const [controls, state, actions, warnings, transcript] = panel.children;
   return { panel, state, warnings, transcript,
-    focus: controls.children[1], remove: controls.children[2],
+    focus: controls.children[1], remove: controls.children[2], inspect: controls.children[3],
     pause: actions.children[0], recent: actions.children[1], history: actions.children[2], follow: actions.children[3].children[0],
     earlier: actions.children[4], later: actions.children[5], contextCancel: actions.children[6], anchor: actions.children[7] };
 }
@@ -1132,6 +1132,46 @@ test("pinning keeps the displayed transcript and resumes after its admitted segm
   f.frame();
   assert.equal(pinnedTile(f).transcript.value, "idle pane resumed");
   assert.equal(f.get("pane-output-text").value, "");
+});
+
+test("opening a paused pin in the inspector preserves its text, identity and replay boundary", async (t) => {
+  const f = fixture(t);
+  await f.app.ready; await flush();
+  const uuid = "a".repeat(32);
+  f.get("pane-output-open").emit("click");
+  const initial = f.sources.at(-1);
+  readyPinned(initial);
+  pinnedDelta(initial, "9007199254740993", "capture A", "7", uuid);
+  f.get("pane-output-pin").emit("click");
+  const pin = f.sources.at(-1);
+  readyPinned(pin, "9007199254740993");
+  pinnedDelta(pin, "9007199254740994", " updated", "8", uuid);
+  f.frame();
+  const tile = pinnedTile(f);
+  tile.pause.emit("click");
+  f.get("pane-output-id").emit("input");
+  f.openPane("8");
+  const retired = f.sources.at(-1);
+  assert.equal(retired.closed, false);
+  tile.focus.emit("click");
+  const count = f.sources.length;
+  tile.inspect.emit("click");
+  assert.equal(retired.closed, true);
+  assert.equal(f.sources.length, count, "opening a paused inspection must not start a connection");
+  assert.equal(f.get("workspace").dataset.pinnedFocus, "false");
+  assert.equal(f.get("pane-output-id").value, "7");
+  assert.equal(f.get("pane-output-text").value, "capture A updated");
+  assert.equal(f.get("pane-output-pause").textContent, "Resume");
+  f.get("pane-output-pause").emit("click");
+  const resumed = f.sources.at(-1);
+  assert.equal(resumed.url.searchParams.get("cursor"), deltaCursor("9007199254740994", "7", uuid));
+  assert.equal(resumed.url.searchParams.get("pane_uuid"), uuid);
+  readyPinned(resumed, "9007199254740994");
+  pinnedDelta(resumed, "9007199254740995", " inspected", "9", uuid);
+  f.frame();
+  assert.equal(f.get("pane-output-text").value, "capture A updated inspected");
+  assert.equal(tile.transcript.value, "capture A updated");
+  assert.equal(tile.pause.textContent, "Resume");
 });
 
 test("three pins compare exact independent panes while reserving an HTTP connection for session checks", async (t) => {
@@ -1355,6 +1395,13 @@ test("historical pins read the exact capture once and cannot turn into live pane
   assert.equal(tile.transcript.value, "needle");
   f.openPane("8"); f.get("pane-output-close").emit("click");
   assert.equal(tile.transcript.value, "needle");
+  tile.inspect.emit("click");
+  const reopened = f.sources.at(-1);
+  assert.equal(reopened.url.searchParams.get("pane_id"), "7");
+  assert.equal(reopened.url.searchParams.get("cursor"), deltaCursor("2"));
+  readyPinned(reopened, "2"); reopened.message("delta", frame, deltaCursor("3")); f.frame();
+  assert.equal(f.get("pane-output-text").value, "needle");
+  assert.equal(reopened.closed, true, "the inspector also stops after the exact segment");
   f.visibility("hidden"); f.visibility("visible");
   assert.equal(f.sources.filter((source) => !source.closed && source.url.pathname.endsWith("/stream/deltas")).length, 0);
 });
@@ -1374,7 +1421,8 @@ test("pinned historical context uses the existing bounded reader and retires wit
   readyPinned(original, "2"); original.message("delta", capture, deltaCursor("3")); f.frame();
   f.get("pane-output-pin").emit("click");
   const source = f.sources.at(-1);
-  readyPinned(source, "2"); source.message("delta", capture, deltaCursor("3")); f.frame();
+  assert.equal(source.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  readyPinned(source, "2"); source.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
   const tile = pinnedTile(f);
   assert.equal(tile.earlier.disabled, false);
   tile.earlier.emit("click"); await flush();
