@@ -110,6 +110,11 @@ pub trait MasterPty: Downcast + Send {
     fn resize(&self, size: PtySize) -> Result<(), Error>;
     /// Retrieves the size of the pty as known by the kernel
     fn get_size(&self) -> Result<PtySize, Error>;
+    /// A native PTY owned by this mux. Delegated backends must not use a
+    /// cached remote size as authority for a checked grid change.
+    fn owns_local_grid(&self) -> bool {
+        false
+    }
     /// Obtain a readable handle; output from the slave(s) is readable
     /// via this stream.
     fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error>;

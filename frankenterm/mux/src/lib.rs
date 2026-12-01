@@ -5132,6 +5132,10 @@ mod pane_registration_handle {
                 .any(|candidate| Arc::ptr_eq(&candidate.pane, self.pane))
         }
 
+        pub(crate) fn belongs_to_tab(&self, tab_id: TabId) -> bool {
+            self.exact_tab(tab_id).is_ok()
+        }
+
         fn exact_tab(&self, tab_id: TabId) -> anyhow::Result<Arc<Tab>> {
             let tab = self
                 .owner
@@ -5228,6 +5232,23 @@ mod pane_registration_handle {
             self.containing_exact_tab()?
                 .activate_pane_direction(direction);
             Ok(())
+        }
+
+        pub fn resize_if_grid_in_tab(
+            &self,
+            tab_id: TabId,
+            size: TerminalSize,
+            rows: usize,
+            cols: usize,
+            durable_id: [u8; 16],
+        ) -> anyhow::Result<crate::pane::GridResizeAdmission> {
+            if self.exact_tab(tab_id).is_err() {
+                return Ok(crate::pane::GridResizeAdmission::Unavailable);
+            }
+            self.pane.resize_if_grid(size, crate::pane::ExpectedPaneGrid {
+                rows, cols, tab_id, durable_id,
+                registration: self.registration.wire_identity(),
+            })
         }
 
         pub fn resize_in_tab(&self, tab_id: TabId, size: TerminalSize) -> anyhow::Result<()> {

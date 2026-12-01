@@ -88,6 +88,10 @@ pub struct ConPtySlavePty {
 }
 
 impl MasterPty for ConPtyMasterPty {
+    fn owns_local_grid(&self) -> bool {
+        true
+    }
+
     fn resize(&self, size: PtySize) -> anyhow::Result<()> {
         let mut inner = lock_inner(&self.inner);
         inner.resize(size.rows, size.cols, size.pixel_width, size.pixel_height)

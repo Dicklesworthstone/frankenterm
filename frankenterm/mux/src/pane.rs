@@ -35,6 +35,24 @@ pub(crate) fn reserve_recovered_pane_ids(maximum: usize) -> anyhow::Result<()> {
 }
 pub type PaneId = usize;
 
+/// Preconditions for restoring a shared pane to a saved size. Checked again
+/// by the native worker that owns the terminal and PTY resize operation.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedPaneGrid {
+    pub rows: usize,
+    pub cols: usize,
+    pub tab_id: crate::tab::TabId,
+    pub registration: [u8; 16],
+    pub durable_id: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GridResizeAdmission {
+    Enqueued,
+    GridMismatch,
+    Unavailable,
+}
+
 /// No snapshot was captured because a producer or model reader owns the source.
 /// Callers may retry after yielding without blocking the main thread.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
@@ -1310,6 +1328,16 @@ pub trait Pane: Downcast + Send + Sync {
     fn resize_from_remote(&self, size: TerminalSize) -> anyhow::Result<()> {
         self.resize(size)
     }
+    /// A delegated or unsupported pane cannot turn a remote observation into
+    /// a local compare-and-resize operation.
+    fn resize_if_grid(
+        &self,
+        _size: TerminalSize,
+        _expected: ExpectedPaneGrid,
+    ) -> anyhow::Result<GridResizeAdmission> {
+        Ok(GridResizeAdmission::Unavailable)
+    }
+
     /// Called as a hint that the pane is being resized as part of
     /// a zoom-to-fill-all-the-tab-space operation.
     fn set_zoomed(&self, _zoomed: bool) {}

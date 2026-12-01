@@ -477,6 +477,10 @@ impl SlavePty for UnixSlavePty {
 }
 
 impl MasterPty for UnixMasterPty {
+    fn owns_local_grid(&self) -> bool {
+        true
+    }
+
     fn resize(&self, size: PtySize) -> Result<(), Error> {
         self.fd.resize(size)
     }
