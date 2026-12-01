@@ -272,6 +272,27 @@ Memory warnings release idle worker-owned GPU caches and reconstructible accessi
 
 Four portable policy/resource-lifetime regressions and two hosted Rust-to-Metal regressions accompany this implementation. They still require execution with the Swift and Apple toolchains; source review and whitespace checks alone do not establish device behavior. The native-app and device-qualification beads remain open.
 
+## Recover an encrypted workspace from saved QR recordings
+
+From the repository root, the portable Node command accepts saved Mac or iPhone
+checkpoints, decoded scanner text, screenshots, animated PNGs and local movies.
+Select inputs from the same transfer. Each decoded text line must contain one
+FTQR1 ciphertext symbol. Use `--frames -` to read a scanner on standard input.
+For image input, install Pillow and zxing-cpp in your Python environment. MP4,
+MOV and M4V input also uses PyAV (the `av` package). The reader runs locally.
+
+```sh
+node scripts/recover-qr-checkpoints.mjs --save-progress combined.ftqrprogress \
+  --recording first.apng --recording second.mp4
+node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap \
+  combined.ftqrprogress --frames final-scan.txt
+```
+
+Use a new output filename each time. Open a partial `.ftqrprogress` in the
+iPhone restore picker or the Mac exporter's saved recovery picker to continue.
+Open a recovered `.ftairgap` with its original transfer code or the matching
+recipient key to authenticate and review the workspace.
+
 ## Restored workspaces stay offline
 
 **Done**, closing or cancelling Offline Restore, and relaunching the app keep restored and deliberately disconnected workspaces offline. The catalog's `connectLater` gate now controls native scene admission and remembered-terminal reopening. A fresh **Connect** action durably approves the exact saved workspace revision before its terminal opens or its group prepares connections. Imported auto-connect settings and phone-local preferences remain intact; they cannot approve themselves. Identical recordings and changed exports both re-arm the gate without duplicating identities or weakening host policy.

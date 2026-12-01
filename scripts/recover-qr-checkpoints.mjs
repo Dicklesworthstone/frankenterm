@@ -2,11 +2,12 @@
 // Run: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap scan1.ftqrprogress scan2.ftqrprogress
 // Format owners: FrankenTermKit/OpticalTransfer.swift (FTDC v1) and AirGap.swift (FTAG v1).
 // The result is encrypted. Source review, authentication and import still take place in FrankenTerm.
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { link, mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { Reader, crc32, requireValue } from "./optical-wire.mjs";
 import { MAX_ENVELOPE, MAX_QR_TEXT, PAGE_BYTES, parseOpticalSymbol } from "./optical-symbol.mjs";
@@ -368,7 +369,7 @@ async function readFrameLines(stream, state, budget) {
         }
     }
     if (length) finishLine();
-    requireValue(seen, "QR capture contained no symbols");
+    return seen;
 }
 
 async function readFrameFile(path, state, budget) {
@@ -376,10 +377,37 @@ async function readFrameFile(path, state, budget) {
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
         requireValue((await file.stat()).isFile(), "Expected a regular QR capture file");
-        await readFrameLines(file.createReadStream({ autoClose: false }), state, budget);
+        return await readFrameLines(file.createReadStream({ autoClose: false }), state, budget);
     } finally {
         await file.close();
     }
+}
+
+async function readRecording(path, state, budget) {
+    const python = process.platform === "win32" ? "python" : "python3";
+    const worker = fileURLToPath(new URL("./read-optical-recording.py", import.meta.url));
+    const child = spawn(python, [worker, path], {
+        stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 600_000, killSignal: "SIGKILL",
+    });
+    const settled = new Promise(resolve => {
+        child.once("error", error => resolve({ error }));
+        child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    let diagnostic = "";
+    child.stderr.on("data", bytes => { diagnostic = (diagnostic + bytes.toString()).slice(-1024); });
+    let seen;
+    try {
+        seen = await readFrameLines(child.stdout, state, budget);
+    } catch (error) {
+        child.kill("SIGKILL");
+        await settled;
+        throw error;
+    }
+    const { code, signal, error } = await settled;
+    if (error) throw new Error("Cannot start the local Python recording reader: " + error.message);
+    requireValue(code === 0, signal ? "Recording reader was interrupted or timed out" :
+        (diagnostic.trim() || "Recording reader failed"));
+    return seen;
 }
 
 async function publish(output, data) {
@@ -412,7 +440,8 @@ async function publish(output, data) {
 
 const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap INPUT...
    or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress INPUT...
-Each input is a saved Mac/iPhone .ftqrprogress file or --frames FILE (use --frames - for stdin).
+Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.
+Recordings: PNG, APNG, JPEG, MP4, MOV and M4V. Install Python packages Pillow and zxing-cpp, plus av for movies.
 A frame stream contains one decoded FTQR1 ciphertext symbol per line, from the same transfer.
 Combine checkpoints and captures in any order. Use --save-progress to resume a partial scan.
 Open the recovered encrypted FTAG in FrankenTerm with its original code or recipient key.
@@ -428,20 +457,25 @@ async function main(args) {
     const inputs = [];
     let usesStdin = false;
     for (let i = 2; i < args.length; i++) {
-        const frames = args[i] === "--frames";
-        const path = frames ? args[++i] : args[i];
+        const kind = ["--frames", "--recording"].includes(args[i]) ? args[i] : "checkpoint";
+        const path = kind === "checkpoint" ? args[i] : args[++i];
         requireValue(path && inputs.length < MAX_INPUTS, usage);
-        if (frames && path === "-") {
+        if (kind === "--frames" && path === "-") {
             requireValue(!usesStdin, "Standard input can be read only once");
             usesStdin = true;
         }
-        inputs.push({ path, frames });
+        inputs.push({ path, kind });
     }
     const state = {}, budget = { bytes: 0, lines: 0 };
-    for (const { path, frames } of inputs) {
+    for (const { path, kind } of inputs) {
         try {
-            if (frames) await readFrameFile(path, state, budget);
-            else absorb(state, await readCheckpoint(path));
+            if (kind === "--recording") {
+                requireValue(await readRecording(path, state, budget), "Recording contained no FTQR1 ciphertext symbols");
+            } else if (kind === "--frames") {
+                requireValue(await readFrameFile(path, state, budget), "QR capture contained no symbols");
+            } else {
+                absorb(state, await readCheckpoint(path));
+            }
         } catch (error) {
             throw new Error(path + ": " + error.message);
         }

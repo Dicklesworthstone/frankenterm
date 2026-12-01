@@ -1,0 +1,140 @@
+"""Emit FTQR1 ciphertext symbols from one explicitly selected local recording."""
+import os
+from pathlib import Path
+import stat
+import sys
+
+MAX_BYTES = 256 * 1024 * 1024
+MAX_SIDE = 4096
+MAX_PIXELS = 8_388_608
+MAX_SECONDS = 300
+
+
+class RecordingView:
+    """Give lazy image/video decoders a seekable view capped at the admitted extent."""
+
+    def __init__(self, source, size):
+        self.source = source
+        self.size = size
+
+    def read(self, count=-1):
+        remaining = self.size - self.tell()
+        return self.source.read(remaining if count < 0 else min(remaining, count))
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            offset += self.size
+        elif whence == os.SEEK_CUR:
+            offset += self.tell()
+        elif whence != os.SEEK_SET:
+            raise ValueError("Invalid recording seek")
+        if not 0 <= offset <= self.size:
+            raise ValueError("Recording seek outside the selected file")
+        return self.source.seek(offset)
+
+    def seekable(self):
+        return True
+
+
+def dimensions(width, height):
+    if not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE and width * height <= MAX_PIXELS):
+        raise ValueError("QR recording exceeds the permitted image dimensions")
+
+
+def image_frames(source, extension):
+    from PIL import Image
+
+    formats = ["JPEG"] if extension in (".jpeg", ".jpg") else ["PNG"]
+    with Image.open(source, formats=formats) as image:
+        dimensions(*image.size)
+        count = getattr(image, "n_frames", 1)
+        if not 1 <= count <= 4096:
+            raise ValueError("QR animation exceeds the frame limit")
+        for index in range(count):
+            image.seek(index)
+            dimensions(*image.size)
+            yield image.convert("L")
+
+
+def video_frames(source):
+    import av
+
+    def reject_external(*_args):
+        raise ValueError("External media references are disabled")
+
+    # Supply our open file as custom IO. Force the self-contained container
+    # family and disallow both external URLs and local sidecars.
+    with av.open(source, mode="r", format="mov", io_open=reject_external,
+                 options={"enable_drefs": "0", "use_absolute_path": "0",
+                          "protocol_whitelist": "pipe"}) as movie:
+        if len(movie.streams) > 8 or len(movie.streams.video) != 1:
+            raise ValueError("Expected one video track in the selected movie")
+        if movie.duration is None or not 0 < movie.duration <= MAX_SECONDS * av.time_base:
+            raise ValueError("Invalid or excessive QR recording duration")
+        video = movie.streams.video[0]
+        codec = video.codec_context
+        dimensions(codec.width, codec.height)
+        if video.frames > 9000:
+            raise ValueError("QR recording exceeds the frame limit")
+        codec.options = {**codec.options, "max_pixels": str(MAX_PIXELS), "threads": "1"}
+        first_time = None
+        for index, frame in enumerate(movie.decode(video)):
+            if index >= 9000:
+                raise ValueError("QR recording exceeds the frame limit")
+            dimensions(frame.width, frame.height)
+            if frame.pts is None or frame.time_base is None:
+                raise ValueError("Frame lacks a presentation timestamp")
+            current = frame.pts * frame.time_base
+            if first_time is None:
+                first_time = current
+            if not 0 <= current - first_time <= MAX_SECONDS:
+                raise ValueError("QR recording exceeds the permitted duration")
+            yield frame.to_image().convert("L")
+
+
+def scan(path):
+    import zxingcpp
+
+    extension = Path(path).suffix.lower()
+    if extension not in (".mp4", ".mov", ".m4v", ".apng", ".png", ".jpg", ".jpeg"):
+        raise ValueError("Choose a PNG, APNG, JPEG, MP4, MOV or M4V recording")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_BYTES:
+            raise ValueError("Choose a regular, nonempty recording of at most 256 MiB")
+        view = RecordingView(source, before.st_size)
+        frames = (video_frames(view) if extension in (".mp4", ".mov", ".m4v")
+                  else image_frames(view, extension))
+        previous = ()
+        for frame in frames:
+            codes = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
+            if len(codes) > 8:
+                raise ValueError("Too many QR codes in a single frame")
+            symbols = tuple(code.bytes for code in codes if code.bytes.startswith(b"FTQR1/"))
+            if symbols != previous:
+                for symbol in symbols:
+                    if len(symbol) > 2048 or any(byte < 33 or byte > 126 for byte in symbol):
+                        raise ValueError("Invalid FTQR1 text in recording")
+                    sys.stdout.buffer.write(symbol + b"\n")
+                sys.stdout.buffer.flush()
+            previous = symbols
+        after = os.fstat(source.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("Selected recording changed while being scanned")
+
+
+if __name__ == "__main__":
+    try:
+        scan(sys.argv[1])
+    except BrokenPipeError:
+        sys.exit(1)
+    except ImportError:
+        sys.exit("Recording input needs Python packages Pillow and zxing-cpp, plus av for movies.")
+    except ValueError as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("Unable to read the selected local recording.")
