@@ -1005,9 +1005,24 @@ pub(crate) fn replicate_backup(
     builder.create(&archive)?;
     let db_path = archive.join(member);
     let mut db = fs::File::create_new(&db_path)?;
+    let source_member = open_member(&source_dir, member)?;
     let original = match existing {
-        Some(file) => file,
-        None => open_member(&source_dir, member)?,
+        Some(replica) => {
+            // Both ends must still match the same uncompressed image. The
+            // replica below receives the SQLite integrity check, so verifying
+            // the source stream against its digest needs no second disk copy.
+            let mut source_image = backup_image_reader(source_member, compressed)?;
+            let mut bounded = source_image.by_ref().take(manifest.db_size_bytes);
+            let checksum = sha256_reader(&mut bounded)?;
+            if bounded.limit() != 0
+                || source_image.read(&mut [0; 1])? != 0
+                || checksum != manifest.db_checksum
+            {
+                return Err(invalid("source snapshot differs from its manifest").into());
+            }
+            replica
+        }
+        None => source_member,
     };
     let expected_len = original.metadata()?.len();
     if !compressed && expected_len != manifest.db_size_bytes {
@@ -1130,6 +1145,14 @@ pub fn prune_backups(
     Ok(PruneSummary { removed, kept })
 }
 
+fn backup_image_reader(file: fs::File, compressed: bool) -> Result<Box<dyn Read>> {
+    if compressed {
+        Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+    } else {
+        Ok(Box::new(file))
+    }
+}
+
 /// Copy the manifest's exact image into private storage before SQLite opens it.
 /// An archive can be moved or have SQLite sidecars beside it during restore.
 /// Neither later path lookups nor sidecars may change the image we verified.
@@ -1147,12 +1170,13 @@ fn stage_verified_database(
     let scratch = stage.tempdir()?;
     let image = scratch.path().join("database.db");
     let mut output = fs::File::create_new(&image)?;
-    let mut input: Box<dyn Read> = if manifest.compressed {
-        let file = fs::File::open(backup_dir.join("database.db.zst"))?;
-        Box::new(zstd::stream::read::Decoder::new(file)?)
+    let member = if manifest.compressed {
+        "database.db.zst"
     } else {
-        Box::new(fs::File::open(backup_dir.join("database.db"))?)
+        "database.db"
     };
+    let mut input =
+        backup_image_reader(fs::File::open(backup_dir.join(member))?, manifest.compressed)?;
     // Bound disk usage by the declared size, including for compressed streams.
     let written = std::io::copy(
         &mut input.by_ref().take(manifest.db_size_bytes),
@@ -1982,11 +2006,14 @@ fn gather_stats(db_path: &Path) -> Result<BackupStats> {
 
 /// Compute SHA-256 of a file.
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
+    sha256_reader(fs::File::open(path)?)
+}
+
+fn sha256_reader(mut input: impl Read) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = input.read(&mut buffer)?;
         if count == 0 {
             break;
         }
@@ -3129,6 +3156,19 @@ mod tests {
         assert!(!conflicts.join("plain").exists());
 
         fs::write(local.join("compressed/database.db.zst"), b"corrupt frame").unwrap();
+        // A healthy existing replica must not hide source corruption on retry.
+        config.sync.targets[0].root = remote.display().to_string();
+        let retry = plan(&config, Some(SyncDirection::Push));
+        let entries = preview(&config, &retry).unwrap();
+        assert!(matches!(
+            &entries[0].decision,
+            SnapshotDecision::Rejected { .. }
+        ));
+        assert_eq!(entries[1].decision, SnapshotDecision::AlreadyPresent);
+        assert!(apply_snapshot_sync(&config, &retry).is_err());
+        let replica = copies.join("compressed");
+        verify_backup(&replica, &load_backup_manifest(&replica).unwrap()).unwrap();
+
         config.sync.targets[0].root = tmp.path().join("new-target").display().to_string();
         let corrupt = plan(&config, Some(SyncDirection::Push));
         let entries = preview(&config, &corrupt).unwrap();
