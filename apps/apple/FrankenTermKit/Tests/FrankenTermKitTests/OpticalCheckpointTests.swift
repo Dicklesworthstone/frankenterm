@@ -88,6 +88,109 @@ final class OpticalCheckpointTests: XCTestCase {
         return decoder
     }
 
+    private func merge(_ files: [Data]) throws -> Data {
+        try OpticalReceiver.mergedDecoderCheckpoint(fileCount: files.count, using: crypto) { files[$0] }
+    }
+
+    func testMergeSolvesCrossWordEquationInEitherOrderAndKeepsVerifiedTail() throws {
+        let bytes = try envelope(blocks: 8), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        XCTAssertEqual(count, 129)
+        var left = OpticalReceiver(selecting: try frame(sender))
+        for sequence in 1...count where sequence != 65 {
+            try left.receive(frame(sender, 0, UInt32(sequence)), using: crypto)
+        }
+        try left.receive(frame(sender, 1), using: crypto)
+        let leftFile = try left.decoderCheckpoint(using: crypto)
+        let a = try frame(sender, 0, 64), b = try frame(sender, 0, 65)
+        guard case let .multipart(x) = a.payload, case let .multipart(y) = b.payload else {
+            return XCTFail("expected two systematic fragments")
+        }
+        // Neither input has a singleton at column 64. The boundary row joins
+        // bit 63 of mask word zero to bit zero of word one (big-endian words).
+        var mask = Data()
+        for word in [UInt64(1) << 63, 1, 0] { mask.appendBE(word, bytes: 8) }
+        var value = x.payload
+        for i in value.indices { value[i] ^= y.payload[i] }
+        let equation = CBORWriter.array(3) + CBORWriter.uint(63) + CBORWriter.bytes(mask) + CBORWriter.bytes(value)
+        let rhs = partial([equation], count: UInt64(count), length: UInt64(x.messageLength), checksum: UInt64(x.checksum))
+        let rightFile = wrapper(identity: sender.identity, entries: [entry(index: 0, digest: a.pageDigest, kind: 1, payload: rhs)])
+        for files in [[leftFile, rightFile], [rightFile, leftFile], [leftFile, leftFile, rightFile, rightFile]] {
+            let result = try OpticalReceiver(decoderCheckpoint: merge(files), using: crypto)
+            XCTAssertTrue(result.isComplete)
+            XCTAssertEqual(try result.envelope(using: crypto), bytes)
+        }
+    }
+
+    func testMergedPartialCheckpointCanResumeWithNativeFrames() throws {
+        let bytes = try envelope(), sender = try OpticalSender(envelope: bytes, using: crypto)
+        var first = OpticalReceiver(selecting: try frame(sender)), second = first
+        for sequence in [UInt32(1), 3] { try first.receive(frame(sender, 0, sequence), using: crypto) }
+        for sequence in [UInt32(2), 3] { try second.receive(frame(sender, 0, sequence), using: crypto) }
+        let a = try first.decoderCheckpoint(using: crypto), b = try second.decoderCheckpoint(using: crypto)
+        var receiver = try OpticalReceiver(decoderCheckpoint: merge([b, a, b]), using: crypto)
+        XCTAssertFalse(receiver.isComplete)
+        XCTAssertEqual(receiver.independentParts, 3)
+        for sequence in 4...(try sender.sourcePartCount(page: 0)) {
+            try receiver.receive(frame(sender, 0, UInt32(sequence)), using: crypto)
+        }
+        XCTAssertEqual(try receiver.envelope(using: crypto), bytes)
+    }
+
+    func testMergeRejectsIntactButContradictoryEquationsBeforeAndAfterVerifiedPage() throws {
+        let bytes = try envelope(), sender = try OpticalSender(envelope: bytes, using: crypto)
+        let first = try frame(sender)
+        var receiver = OpticalReceiver(selecting: first)
+        try receiver.receive(first, using: crypto)
+        let valid = try receiver.decoderCheckpoint(using: crypto)
+        var body = Data(valid.dropLast(32))
+        body[body.count - 1] ^= 1 // Last payload byte, before the outer checksum.
+        let corrupt = sealed(body)
+        XCTAssertNoThrow(try OpticalReceiver(decoderCheckpoint: corrupt, using: crypto))
+        try finish(&receiver, sender)
+        let complete = try receiver.decoderCheckpoint(using: crypto)
+
+        guard case let .multipart(part) = first.payload else { return XCTFail("expected multipart page") }
+        var mask = Data()
+        mask.appendBE(1, bytes: 8)
+        let eq = CBORWriter.array(3) + CBORWriter.uint(0) + CBORWriter.bytes(mask) + CBORWriter.bytes(part.payload)
+        let rhs = partial([eq], count: UInt64(part.count), length: UInt64(part.messageLength), checksum: UInt64(part.checksum ^ 1))
+        let badCRC = wrapper(identity: sender.identity, entries: [entry(index: 0, digest: first.pageDigest, kind: 1, payload: rhs)])
+        for bad in [corrupt, badCRC] {
+            for files in [[bad, complete], [complete, bad], [valid, complete, bad], [valid, bad]] {
+                XCTAssertThrowsError(try merge(files))
+            }
+        }
+        let other = try OpticalSender(envelope: envelope(tag: 24), using: crypto)
+        var foreign = OpticalReceiver(selecting: try frame(other))
+        try foreign.receive(frame(other), using: crypto)
+        XCTAssertThrowsError(try merge([complete, foreign.decoderCheckpoint(using: crypto)])) {
+            XCTAssertEqual($0 as? OpticalRecordingRecoveryError, .differentTransfer)
+        }
+        let healthy = try OpticalReceiver(decoderCheckpoint: merge([valid, complete, valid]), using: crypto)
+        XCTAssertEqual(try healthy.envelope(using: crypto), bytes)
+    }
+
+    func testMergeRejectsEmptyProgressAndInvalidFileCountBeforeReading() throws {
+        let sender = try OpticalSender(envelope: envelope(), using: crypto)
+        let empty = OpticalReceiver(selecting: try frame(sender))
+        let checkpoint = try empty.decoderCheckpoint(using: crypto)
+        XCTAssertThrowsError(try merge([checkpoint, checkpoint])) {
+            XCTAssertEqual($0 as? FTError, .malformed("scan.empty"))
+        }
+
+        for count in [-1, 0, 129, Int.max] {
+            var reads = 0
+            XCTAssertThrowsError(try OpticalReceiver.mergedDecoderCheckpoint(fileCount: count, using: crypto) { _ in
+                reads += 1
+                return Data()
+            }) {
+                XCTAssertEqual($0 as? FTError, .limit("scan.file_count"))
+            }
+            XCTAssertEqual(reads, 0)
+        }
+    }
+
     func testSHA256OracleControl() {
         XCTAssertEqual(crypto.sha256(Data("abc".utf8)).ftHex,
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
