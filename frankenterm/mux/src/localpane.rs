@@ -8644,8 +8644,9 @@ impl LocalPane {
 
     /// The caller holds the terminal and the live registration. The PTY
     /// mutex serializes the native size read and ioctl, and the queue barrier
-    /// excludes superseding mux intents until the terminal commit. A busy PTY
-    /// becomes a refusal instead of a new terminal-to-PTY blocking lock edge.
+    /// excludes superseding mux intents through the kernel resize. The sole
+    /// worker retains the terminal lock through reflow. A busy PTY becomes a
+    /// refusal instead of a new terminal-to-PTY blocking lock edge.
     fn commit_grid_resize(
         terminal: &mut Terminal,
         pty: &Mutex<Box<dyn MasterPty>>,
@@ -8671,6 +8672,9 @@ impl LocalPane {
             pty.resize(pending.pty_size)?;
         }
         queue.last_proven_pty_size = Some(pending.pty_size);
+        // Later intents can queue during reflow. The single resize worker
+        // applies them after this terminal commit and fences stale completions.
+        drop(queue);
         drop(pty);
         if current != pending.size {
             terminal.resize(pending.size);
