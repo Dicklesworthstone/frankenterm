@@ -132,9 +132,16 @@ public struct OpticalAnimationPlan: Sendable {
         return best
     }
 
-    public init(sender: OpticalSender, maximumFrames: Int = 4096) throws {
+    public init(sender: OpticalSender, maximumFrames: Int = 4096, repairPage: Int? = nil) throws {
         guard maximumFrames > 0, maximumFrames <= 4096 else { throw FTError.limit("animation.frames") }
-        let sources = try (0..<sender.identity.pageCount).map { try sender.sourcePartCount(page: $0) }
+        let pages: Range<Int>
+        if let repairPage {
+            guard (0..<sender.identity.pageCount).contains(repairPage) else { throw FTError.malformed("qr.page") }
+            pages = repairPage..<(repairPage + 1)
+        } else {
+            pages = 0..<sender.identity.pageCount
+        }
+        let sources = try pages.map { try sender.sourcePartCount(page: $0) }
         let counts = sources.map { n in n == 1 ? 1 : n + (n + 1) / 2 + 16 }
         let total = counts.reduce(0, +)
         guard total <= maximumFrames else { throw FTError.limit("animation.use_live_transfer") }
@@ -170,7 +177,7 @@ public struct OpticalAnimationPlan: Sendable {
                 for page in limits.indices {
                     for _ in 0..<min(8, limits[page] - positions[page]) {
                         positions[page] += 1
-                        result.append(.init(page: page, sequence: UInt32(positions[page])))
+                        result.append(.init(page: pages.lowerBound + page, sequence: UInt32(positions[page])))
                     }
                 }
             }
@@ -180,13 +187,13 @@ public struct OpticalAnimationPlan: Sendable {
             // The first replay immediately follows the lossless source prefix.
             for replay in (0..<replays).reversed() {
                 let offset = sourceTotal + replay * repairCount / replays
-                result.insert(.init(page: singleton, sequence: 1), at: offset)
+                result.insert(.init(page: pages.lowerBound + singleton, sequence: 1), at: offset)
             }
         }
         for extra in 0..<(paddedTotal - total - replays) {
             let page = repairPages[extra % repairPages.count]
             positions[page] += 1
-            result.append(.init(page: page, sequence: UInt32(positions[page])))
+            result.append(.init(page: pages.lowerBound + page, sequence: UInt32(positions[page])))
         }
         addresses = result
     }

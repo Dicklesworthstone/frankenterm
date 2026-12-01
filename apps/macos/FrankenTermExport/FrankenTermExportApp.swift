@@ -1809,14 +1809,20 @@ private final class MacExportModel {
                 + (recipientOnly ? "The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : "Keep its transfer code separate.")
         }
     }
-    func saveVideo() {
+    func saveVideo(repairPage: Int? = nil) {
         guard !busy, let prepared else { return }
         let resume = playing, exportID = prepared.id
         pause()
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "FrankenTerm-QR.mp4"
+        if let repairPage, !(0..<prepared.pages).contains(repairPage) {
+            if resume { play() }; return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = repairPage.map { "FrankenTerm-QR-page-\($0 + 1)-of-\(prepared.pages).mp4" } ?? "FrankenTerm-QR.mp4"
         panel.allowedContentTypes = [.mpeg4Movie]
         let recipientOnly = prepared.protection == .recipient
-        panel.message = "Save an encrypted QR video. Every decoded frame and the reconstructed package must pass verification before the new file is published."
+        let description = repairPage.map { "Save page \($0 + 1) of \(prepared.pages) for a partial scan of this transfer. A complete restore requires every page." }
+            ?? "Save an encrypted QR video. Every decoded frame and the reconstructed package must pass verification before the new file is published."
+        panel.message = description
             + (recipientOnly ? " The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : " Keep its transfer code separate.")
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
@@ -1826,10 +1832,11 @@ private final class MacExportModel {
             let bytes = try await engine.encryptedEnvelope(exportID: exportID)
             try requireCurrentWork(operation)
             let source = try OpticalVideoSource(envelope: bytes)
-            let receipt = try await videoRenderer.save(source: source, to: url, symbolsPerSecond: speed)
+            let receipt = try await videoRenderer.save(source: source, to: url, symbolsPerSecond: speed, repairPage: repairPage)
             try requireCurrentWork(operation)
             let duration = String(format: "%.1f", receipt.durationSeconds)
-            message = "Saved and verified \(receipt.symbolCount) encrypted QR symbols in a \(duration)-second MP4 (\(receipt.frameCount) frames). "
+            let subject = repairPage.map { "page \($0 + 1) of \(prepared.pages) with " } ?? ""
+            message = "Saved and verified \(subject)\(receipt.symbolCount) encrypted QR symbols in a \(duration)-second MP4 (\(receipt.frameCount) frames). "
                 + (recipientOnly ? "The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : "Keep its transfer code separate.")
         }
     }
@@ -1933,7 +1940,7 @@ private final class MacExportModel {
             } else if error == .malformed("export.machine_selection") {
                 message = "Keep at least one machine selected from the chosen groups. Select a group first to include one of its machines."
             } else if error == .limit("video.use_live_transfer") {
-                message = "This package exceeds the bounded video duration or symbol count. Select fewer machines, groups or identities, use live playback, or save the encrypted .ftairgap file. The package was not truncated."
+                message = "This package exceeds the bounded video duration or symbol count. Choose each page in the Repair page picker and save its MP4, continue live playback, or save the encrypted .ftairgap file."
             } else if error == .unsupported("video.published_durability_unconfirmed") {
                 message = "The MP4 was verified and saved. The filesystem could not confirm that the directory change would survive a sudden system failure. The completed movie is retained at the selected destination."
             } else if error == .unsupported("ssh.no_concrete_hosts") {
@@ -2229,6 +2236,9 @@ private struct MacExportView: View {
                             Text("All pages").tag(-1)
                             ForEach(0..<prepared.pages, id: \.self) { page in Text("Page \(page + 1)").tag(page) }
                         }.frame(maxWidth: 220)
+                        if model.repairPage >= 0 && prepared.pages > 1 {
+                            Button("Save Page MP4…") { model.saveVideo(repairPage: model.repairPage) }
+                        }
                         Spacer(minLength: 0)
                     }.disabled(model.busy)
                     VStack(spacing: 4) {

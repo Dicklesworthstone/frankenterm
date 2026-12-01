@@ -130,6 +130,50 @@ final class OpticalVideoTests: XCTestCase {
         }
     }
 
+    func testRepairMoviesReconstructTheOriginalTransferAcrossRecordings() throws {
+        let input = try source(bytes: 40000)
+        let sender = try OpticalSender(envelope: input.envelope, using: crypto)
+        let pages = sender.identity.pageCount
+        XCTAssertGreaterThan(pages, 1)
+        var recovery = OpticalRecordingRecovery()
+        for page in (0..<pages).reversed() {
+            var verifier = try OpticalVideoVerifier(source: input, symbolsPerSecond: 10, repairPage: page, using: crypto)
+            XCTAssertTrue(verifier.plan.addresses.allSatisfy { $0.page == page })
+            let count = try sender.sourcePartCount(page: page)
+            XCTAssertEqual(verifier.plan.addresses.prefix(count).map(\.sequence), (1...count).map { UInt32($0) })
+            let lease = try recovery.beginRecording()
+            for frame in 0..<verifier.plan.frameCount {
+                let text = verifier.expectedTexts[frame / verifier.plan.framesPerSymbol]
+                try verifier.receive(decodedText: text, presentationFrame: frame, durationFrames: 1, using: crypto)
+                if frame.isMultiple(of: verifier.plan.framesPerSymbol) {
+                    try recovery.observe([text], recording: lease, using: crypto)
+                }
+            }
+            try verifier.finish(using: crypto)
+            recovery.endRecording(lease)
+            if page > 0 {
+                XCTAssertFalse(recovery.progress.isComplete)
+                XCTAssertThrowsError(try recovery.envelope(using: crypto))
+            }
+        }
+        XCTAssertEqual(try recovery.envelope(using: crypto), input.envelope)
+    }
+
+    func testLargeTransferCanExportAnySinglePageWithinMovieLimits() throws {
+        let input = try source(bytes: 200000)
+        let sender = try OpticalSender(envelope: input.envelope, using: crypto)
+        XCTAssertThrowsError(try OpticalVideoPlan(sender: sender, symbolsPerSecond: 3))
+        for page in 0..<sender.identity.pageCount {
+            let plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: 3, repairPage: page)
+            XCTAssertFalse(plan.addresses.isEmpty)
+            XCTAssertTrue(plan.addresses.allSatisfy { $0.page == page })
+            XCTAssertLessThanOrEqual(plan.frameCount, OpticalVideoPlan.maximumVideoFrames)
+        }
+        for badPage in [-1, sender.identity.pageCount, Int.max] {
+            XCTAssertThrowsError(try OpticalVideoPlan(sender: sender, repairPage: badPage))
+        }
+    }
+
     func testRecordingLimitsRejectInsteadOfDroppingSourceOrRepairSymbols() throws {
         let sender = try OpticalSender(envelope: source(bytes: 150000).envelope, using: crypto)
         let normal = try OpticalVideoPlan(sender: sender, symbolsPerSecond: 5)

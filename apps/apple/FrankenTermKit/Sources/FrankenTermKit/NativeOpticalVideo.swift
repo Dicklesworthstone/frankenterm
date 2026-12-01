@@ -29,7 +29,7 @@ public struct OpticalVideoPlan: Sendable {
     public var frameCount: Int { symbolCount * framesPerSymbol }
     public var durationSeconds: Double { Double(frameCount) / Double(Self.framesPerSecond) }
 
-    public init(sender: OpticalSender, symbolsPerSecond: Int = 5) throws {
+    public init(sender: OpticalSender, symbolsPerSecond: Int = 5, repairPage: Int? = nil) throws {
         guard [3, 5, 10].contains(symbolsPerSecond) else { throw FTError.malformed("video.symbol_rate") }
         let hold = Self.framesPerSecond / symbolsPerSecond
         // Optional cadence padding must respect the duration budget too. A
@@ -37,7 +37,7 @@ public struct OpticalVideoPlan: Sendable {
         let animation: OpticalAnimationPlan
         do {
             animation = try OpticalAnimationPlan(sender: sender,
-                maximumFrames: min(Self.maximumSymbols, Self.maximumVideoFrames / hold))
+                maximumFrames: min(Self.maximumSymbols, Self.maximumVideoFrames / hold), repairPage: repairPage)
         } catch FTError.limit("animation.use_live_transfer") {
             throw FTError.limit("video.use_live_transfer")
         }
@@ -64,13 +64,15 @@ struct OpticalVideoVerifier: Sendable {
     let source: OpticalVideoSource
     let plan: OpticalVideoPlan
     let expectedTexts: [String]
+    let repairPage: Int?
     private(set) var receivedFrameCount = 0
     private var receiver: OpticalReceiver?
 
-    init<C: AirGapCryptography>(source: OpticalVideoSource, symbolsPerSecond: Int, using crypto: C) throws {
+    init<C: AirGapCryptography>(source: OpticalVideoSource, symbolsPerSecond: Int, repairPage: Int? = nil, using crypto: C) throws {
         let sender = try OpticalSender(envelope: source.envelope, using: crypto)
         self.source = source
-        plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: symbolsPerSecond)
+        self.repairPage = repairPage
+        plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: symbolsPerSecond, repairPage: repairPage)
         expectedTexts = try plan.addresses.map { address in
             try Task.checkCancellation()
             return try sender.frame(page: address.page, sequence: address.sequence, using: crypto)
@@ -94,7 +96,8 @@ struct OpticalVideoVerifier: Sendable {
 
     func finish<C: AirGapCryptography>(using crypto: C) throws {
         guard receivedFrameCount == plan.frameCount else { throw FTError.malformed("video.frame_count") }
-        guard try receiver?.envelope(using: crypto) == source.envelope else { throw FTError.checksum }
+        guard let receiver else { throw FTError.checksum }
+        try receiver.verifyRecording(source: source.envelope, repairPage: repairPage, using: crypto)
     }
 }
 
@@ -124,7 +127,8 @@ public actor NativeOpticalVideo {
 
     public init() {}
 
-    public func save(source: OpticalVideoSource, to destination: URL, symbolsPerSecond: Int = 5) async throws -> OpticalVideoReceipt {
+    public func save(source: OpticalVideoSource, to destination: URL, symbolsPerSecond: Int = 5,
+                     repairPage: Int? = nil) async throws -> OpticalVideoReceipt {
         try Task.checkCancellation()
         guard operationID == nil else { throw FTError.unsupported("video.export_in_progress") }
         guard destination.isFileURL, destination.pathExtension.lowercased() == "mp4" else { throw FTError.malformed("video.destination") }
@@ -144,7 +148,8 @@ public actor NativeOpticalVideo {
         }
         do {
             return try await withTaskCancellationHandler {
-                try await produce(source: source, destination: destination, symbolsPerSecond: symbolsPerSecond, deadline: deadline)
+                try await produce(source: source, destination: destination, symbolsPerSecond: symbolsPerSecond,
+                                  repairPage: repairPage, deadline: deadline)
             } onCancel: {
                 Task { await self.cancel(id) }
             }
@@ -182,8 +187,9 @@ public actor NativeOpticalVideo {
     }
 
     private func produce(source: OpticalVideoSource, destination: URL, symbolsPerSecond: Int,
-                         deadline: ContinuousClock.Instant) async throws -> OpticalVideoReceipt {
-        var verifier = try OpticalVideoVerifier(source: source, symbolsPerSecond: symbolsPerSecond, using: crypto)
+                         repairPage: Int?, deadline: ContinuousClock.Instant) async throws -> OpticalVideoReceipt {
+        var verifier = try OpticalVideoVerifier(source: source, symbolsPerSecond: symbolsPerSecond,
+                                                repairPage: repairPage, using: crypto)
         let plan = verifier.plan
         for text in verifier.expectedTexts {
             try checkpoint(deadline)

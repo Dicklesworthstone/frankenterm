@@ -734,6 +734,22 @@ public struct OpticalReceiver: Sendable {
             verified[frame.pageIndex] = page; decoders[frame.pageIndex] = nil
         } catch { resetIncompletePage(frame.pageIndex); throw error }
     }
+    /// Validate what the recording promised before publishing its file. A
+    /// page-only recording must recover the original ciphertext at that offset.
+    func verifyRecording<C: AirGapCryptography>(source: Data, repairPage: Int?, using crypto: C) throws {
+        guard let repairPage else {
+            guard try envelope(using: crypto) == source else { throw FTError.checksum }
+            return
+        }
+        guard source.count == identity.envelopeLength,
+              crypto.sha256(source) == identity.envelopeDigest,
+              try FTAGHeader(envelope: source).transferID == identity.transferID,
+              (0..<identity.pageCount).contains(repairPage),
+              let page = verified[repairPage] else { throw FTError.checksum }
+        let start = repairPage * FTLimit.page
+        guard page.elementsEqual(source.dropFirst(start).prefix(FTLimit.page)) else { throw FTError.checksum }
+    }
+
     public func envelope<C: AirGapCryptography>(using crypto: C) throws -> Data {
         guard isComplete else { throw FTError.malformed("qr.incomplete") }
         var result = Data(); result.reserveCapacity(identity.envelopeLength)
