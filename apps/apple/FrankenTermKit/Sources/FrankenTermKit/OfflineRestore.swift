@@ -405,6 +405,12 @@ public actor OfflineRestore<C: AirGapCryptography> {
         return try await prepareReview(decoded, generation: token)
     }
 
+    public func repairRequest(page: Int, generation token: UUID) throws -> OpticalRepairRequest {
+        try check(token)
+        guard phase == .collecting, source == .optical, let receiver else { throw FTError.stale }
+        return try receiver.repairRequest(page: page)
+    }
+
     /// Repair is deliberate and page-local. Verified pages survive, while queued
     /// callbacks from before the reset cannot immediately poison the new decoder.
     @discardableResult

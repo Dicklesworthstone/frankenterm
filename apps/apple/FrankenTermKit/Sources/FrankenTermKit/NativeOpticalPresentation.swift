@@ -328,6 +328,10 @@ public actor NativeOpticalPresentation {
         let request = try RecipientRequest(text: text)
         return try symbol(image: Self.image(raster: FixedQRCode(recipientRequest: request).raster()))
     }
+    public func repairSymbol(_ request: OpticalRepairRequest) throws -> QRCodeSymbol {
+        try symbol(image: Self.image(raster: FixedQRCode(repairRequest: request).raster()))
+    }
+
     /// The unlock code frame (see TransferCodeFrame), in the transfer's geometry.
     public func codeSymbol(text: String) throws -> QRCodeSymbol {
         try symbol(image: Self.image(raster: FixedQRCode(transferCodeFrame: text).raster()))

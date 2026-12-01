@@ -10,6 +10,7 @@ import CQRCodeGen
 /// has a tighter 763-character maximum because its nominal parts are <=255.
 /// Version 22 is the smallest version that holds either bound at level Q.
 public struct FixedQRCodeProfile: Sendable, Equatable {
+    static let repair = Self(version: 10, maximumTextBytes: 180)
     public static let ftqr1 = Self(version: 22, maximumTextBytes: 767)
 
     public let version: Int
@@ -44,6 +45,10 @@ public struct FixedQRCode: Sendable {
     /// Keeping this input typed does not permit arbitrary plaintext QR content.
     public init(recipientRequest: RecipientRequest) throws {
         try self.init(alphanumericText: recipientRequest.text, profile: .ftqr1)
+    }
+
+    public init(repairRequest: OpticalRepairRequest) throws {
+        try self.init(alphanumericText: repairRequest.text, profile: .repair)
     }
 
     /// The unlock code frame a code-protected animation interleaves, in the

@@ -23,6 +23,41 @@ final class OpticalTests: XCTestCase {
         let example = URPart(sequence: 12, count: 8, messageLength: 100, checksum: 0x12345678, payload: Data([1,5,3,3,5]))
         XCTAssertEqual(example.encoded().ftHex, "850C0818641A12345678450105030305")
     }
+    func testPortableRepairRequestAndNativeMissingPivots() throws {
+        let wire = "FTREPAIR1/LNADGDDYEHEYEOEEECENEMETESFTFRFNFSFMFHHDCXIOFLNTGEYAWFWYCPBWAEWMCMPMSKPMDKFWWDTNWPSFHFCXAASTEOSWDKJOJPZCEECFBEGEAEFXETTEADJTKKFEPY"
+        let parsed = try OpticalRepairRequest(text: wire)
+        XCTAssertEqual(parsed.text, wire)
+        XCTAssertEqual(parsed.identity.envelopeLength, 4170)
+        XCTAssertEqual(parsed.pageIndex, 0)
+        XCTAssertEqual(parsed.sequences, [4, 5, 6, 9, 10, 13, 15, 16, 17])
+        XCTAssertEqual(try FixedQRCode(repairRequest: parsed).version, 10)
+        for malformed in [wire.lowercased(), wire + "AE", "FTCODE1:other", String(wire.dropLast(2)) + "AE"] {
+            XCTAssertThrowsError(try OpticalRepairRequest(text: malformed))
+        }
+
+        let envelope = try makeEnvelope(size: 40000)
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 190, using: crypto))
+        var receiver = OpticalReceiver(selecting: first)
+        for sequence in 190..<220 {
+            try receiver.receive(OpticalFrame(text: sender.frame(page: 0, sequence: UInt32(sequence), using: crypto)), using: crypto)
+        }
+        let initialRank = receiver.independentParts
+        XCTAssertGreaterThan(initialRank, 0)
+        for page in receiver.incompletePageIndices {
+            let request = try receiver.repairRequest(page: page)
+            let decoded = try OpticalRepairRequest(text: request.text)
+            XCTAssertEqual(decoded, request)
+            let count = try sender.sourcePartCount(page: page)
+            XCTAssertEqual(request.sequences.count, count - (page == 0 ? initialRank : 0))
+            for sequence in decoded.sequences {
+                try receiver.receive(OpticalFrame(text: sender.frame(page: page, sequence: sequence, using: crypto)), using: crypto)
+            }
+            XCTAssertThrowsError(try receiver.repairRequest(page: page))
+        }
+        XCTAssertEqual(try receiver.envelope(using: crypto), envelope)
+    }
+
     func testBytewordsIntegrityAndBounds() throws {
         for text in ["", "AAAA", "FDIHJZJZJLBKEHMTECCC", "FDIHJZJZJLBKEHMTECC", "!!!!!!!!!!!!!!!!!!!!", String(repeating: "AA", count: 1025)] {
             XCTAssertThrowsError(try Bytewords.decode(Substring(text)))

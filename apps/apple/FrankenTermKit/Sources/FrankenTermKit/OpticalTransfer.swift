@@ -175,6 +175,7 @@ struct URPageDecoder: Sendable {
     let count: Int, messageLength: Int, checksum: UInt32, fragmentLength: Int
     private var rows: [Row?]
     private(set) var rank = 0
+    var missingPivots: [Int] { rows.indices.filter { rows[$0] == nil } }
     init(part: URPart) {
         count = part.count; messageLength = part.messageLength; checksum = part.checksum; fragmentLength = part.payload.count
         rows = Array(repeating: nil, count: part.count)
@@ -388,6 +389,61 @@ public struct OpticalFrame: Sendable {
         guard !value.isEmpty, value.utf8.count <= 10, (value == "0" || value.first != "0"),
               value.utf8.allSatisfy({ (48...57).contains($0) }), let result = Int(value), result <= maximum else { throw FTError.malformed("qr.integer") }
         return result
+    }
+}
+
+/// Bounded, public feedback for a single encrypted page. Each sequence is a
+/// systematic source symbol whose unit vector fills a missing decoder pivot.
+/// The Bytewords CRC protects the transport; the full identity selects the
+/// already prepared envelope. Possessing this request never unlocks it.
+public struct OpticalRepairRequest: Equatable, Sendable {
+    public let identity: OpticalFrame.Identity
+    public let pageIndex: Int
+    public let sequences: [UInt32]
+    private static let prefix = "FTREPAIR1/"
+
+    fileprivate init(identity: OpticalFrame.Identity, pageIndex: Int, missing: [Int]) {
+        self.identity = identity
+        self.pageIndex = pageIndex
+        sequences = missing.map { UInt32($0 + 1) }
+    }
+
+    public var text: String {
+        let count = identity.sourcePartCount(page: pageIndex)
+        var bits = Data(repeating: 0, count: (count + 7) / 8)
+        for sequence in sequences {
+            let column = Int(sequence) - 1
+            bits[column / 8] |= UInt8(1) << (column % 8)
+        }
+        var body = CBORWriter.array(6) + CBORWriter.uint(1)
+        body += CBORWriter.bytes(identity.transferID) + CBORWriter.bytes(identity.envelopeDigest)
+        body += CBORWriter.uint(UInt64(identity.envelopeLength)) + CBORWriter.uint(UInt64(pageIndex))
+        return Self.prefix + Bytewords.encode(body + CBORWriter.bytes(bits))
+    }
+
+    public init(text: String) throws {
+        guard text.utf8.count <= 180, text.hasPrefix(Self.prefix) else { throw FTError.malformed("repair.wrapper") }
+        var reader = CBORReader(try Bytewords.decode(text.dropFirst(Self.prefix.count)))
+        try reader.tuple(6)
+        guard try reader.head(major: 0) == 1 else { throw FTError.unsupported("repair.version") }
+        let id = try reader.bytes(cap: 16), digest = try reader.bytes(cap: 32)
+        let length = try reader.head(major: 0), page = try reader.head(major: 0)
+        guard id.count == 16, digest.count == 32, length >= 4170, length <= UInt64(FTLimit.envelope) else {
+            throw FTError.malformed("repair.identity")
+        }
+        let identity = OpticalFrame.Identity(transferID: id, envelopeDigest: digest, envelopeLength: Int(length))
+        guard page < UInt64(identity.pageCount) else { throw FTError.malformed("repair.page") }
+        let count = identity.sourcePartCount(page: Int(page))
+        let bits = try reader.bytes(cap: (count + 7) / 8)
+        try reader.finish()
+        guard bits.count == (count + 7) / 8 else { throw FTError.malformed("repair.mask_length") }
+        var missing: [Int] = []
+        for column in 0..<(8 * bits.count) where bits[column / 8] & (UInt8(1) << (column % 8)) != 0 {
+            guard column < count else { throw FTError.malformed("repair.column") }
+            missing.append(column)
+        }
+        guard !missing.isEmpty else { throw FTError.malformed("repair.empty") }
+        self.init(identity: identity, pageIndex: Int(page), missing: missing)
     }
 }
 
@@ -647,6 +703,16 @@ public struct OpticalReceiver: Sendable {
             total + (verified[page] != nil ? identity.sourcePartCount(page: page) : decoders[page]?.rank ?? 0)
         }
     }
+    /// Snapshot one incomplete page. Later observations may reduce the number
+    /// of pieces needed, but a reply for this same envelope remains safe to scan.
+    public func repairRequest(page: Int) throws -> OpticalRepairRequest {
+        guard (0..<identity.pageCount).contains(page), verified[page] == nil else {
+            throw FTError.malformed("repair.incomplete_page")
+        }
+        let missing = decoders[page]?.missingPivots ?? Array(0..<identity.sourcePartCount(page: page))
+        return OpticalRepairRequest(identity: identity, pageIndex: page, missing: missing)
+    }
+
     public init(selecting frame: OpticalFrame) { identity = frame.identity }
 
     /// Reconstitute only page-hash-verified ciphertext. Partial equations are

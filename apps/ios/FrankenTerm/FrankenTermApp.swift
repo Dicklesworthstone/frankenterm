@@ -1212,6 +1212,19 @@ final class MobileWorkspaceModel {
         return bytes
     }
 
+    func repairRequestImage(page: Int, generation: UUID) async throws -> UIImage {
+        guard active, showRestore, !offlineModeBlocked, let restore,
+              state?.generation == generation, state?.isSuspended == false else { throw FTError.stale }
+        let ticket = epoch
+        let request = try await restore.repairRequest(page: page, generation: generation)
+        let symbol = try await NativeOpticalPresentation().repairSymbol(request)
+        try Task.checkCancellation()
+        guard active, showRestore, epoch == ticket, state?.generation == generation,
+              state?.isSuspended == false, state?.incompletePageIndices.contains(page) == true else { throw FTError.stale }
+        guard let image = UIImage(data: symbol.png) else { throw FTError.storage }
+        return image
+    }
+
     func saveScanProgress(generation: UUID, identity: OpticalFrame.Identity,
                           replacing reviewed: OpticalDecoderRecoveryReview?) {
         scanOperation { [weak self] restore, recovery, ticket in
@@ -3315,6 +3328,7 @@ struct OfflineRestoreSheet: View {
     @State private var code = ""
     @State private var repairPage = 0
     @State private var showPageRepair = false
+    @State private var showRepairRequest = false
     @State private var chooseFile = false
     @State private var progressExportRequest: UUID?
     @State private var progressFile: PortableScanFile?
@@ -3521,7 +3535,7 @@ struct OfflineRestoreSheet: View {
             if !active {
                 code = ""
                 restoreDecision = nil
-                progressExportRequest = nil
+                progressExportRequest = nil; showRepairRequest = false
             }
         }
         .onDisappear {
@@ -3729,16 +3743,24 @@ struct OfflineRestoreSheet: View {
         }
         Button("Read More QR Recordings") { chooseFile = true }
         if !state.incompletePageIndices.isEmpty {
+            let page = state.incompletePageIndices.contains(repairPage) ? repairPage : state.incompletePageIndices[0]
             DisclosureGroup("Repair a page", isExpanded: $showPageRepair) {
                 Text("Select the same page in Repair Page on your Mac to send fresh pieces. Keep scanning first; reset this unfinished page only if it still cannot recover. Verified pages are kept.")
                     .font(.caption).foregroundStyle(.secondary)
-                Picker("Page", selection: $repairPage) {
+                Picker("Page", selection: Binding(get: { page }, set: { repairPage = $0; showRepairRequest = false })) {
                     ForEach(state.incompletePageIndices, id: \.self) { index in
                         Text("Page \(index + 1)").tag(index)
                     }
                 }
+                Button(showRepairRequest ? "Hide Repair QR" : "Show Repair QR for Page \(page + 1)") {
+                    showRepairRequest.toggle()
+                }
+                if showPageRepair, showRepairRequest, model.active, !state.isSuspended {
+                    OpticalRepairCard(model: model, page: page, generation: state.generation)
+                        .id("\(state.generation)-\(page)")
+                }
                 Button("Reset This Unfinished Page") {
-                    let page = state.incompletePageIndices.contains(repairPage) ? repairPage : (state.incompletePageIndices.first ?? 0)
+                    showRepairRequest = false
                     model.run { restore, state in try await restore.resetIncompletePage(page, generation: state.generation) }
                 }
             }
@@ -3892,6 +3914,34 @@ struct OfflineRestoreSheet: View {
         case .committing: "Saving"
         case .complete: "All set"
         case .recoveryRequired: "Check the save result"
+        }
+    }
+}
+
+@MainActor
+private struct OpticalRepairCard: View {
+    let model: MobileWorkspaceModel
+    let page: Int, generation: UUID
+    @State private var image: UIImage?
+    @State private var failed = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let image {
+                Image(uiImage: image).resizable().interpolation(.none).aspectRatio(1, contentMode: .fit)
+                    .frame(maxWidth: 325).background(.white)
+                    .accessibilityLabel("Repair request for page \(page + 1)")
+                Text("Show this QR to the sender to request the missing pieces. Then scan the reply with this phone.")
+                    .font(.callout)
+            } else if failed {
+                Text("The scan changed before the request was ready. Hide the QR and open it again.")
+            } else {
+                ProgressView("Preparing repair request…")
+            }
+        }
+        .task {
+            do { image = try await model.repairRequestImage(page: page, generation: generation) }
+            catch is CancellationError { }
+            catch { failed = true }
         }
     }
 }
