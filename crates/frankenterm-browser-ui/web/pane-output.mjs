@@ -143,18 +143,23 @@ function decodeCaptureContext(body, capture, paneUuid, anchorSequence, direction
     retainedPrefixMissing: data.retained_prefix_missing };
 }
 
-export function createPaneOutput({
-  apiRoot,
-  EventSourceImpl = globalThis.EventSource,
-  setTimer = globalThis.setTimeout,
-  clearTimer = globalThis.clearTimeout,
-  maxChars = 256 * 1024,
-  maxChunks = 2048,
-  maxFrameChars = 1024 * 1024,
-  captureTimeoutMs = 10_000,
-  readyTimeoutMs = 10_000,
-  readBody = null,
-} = {}) {
+export function createPaneOutput(options = {}) {
+  return makePaneOutput(options);
+}
+
+function makePaneOutput(options, initial = null) {
+  const {
+    apiRoot,
+    EventSourceImpl = globalThis.EventSource,
+    setTimer = globalThis.setTimeout,
+    clearTimer = globalThis.clearTimeout,
+    maxChars = 256 * 1024,
+    maxChunks = 2048,
+    maxFrameChars = 1024 * 1024,
+    captureTimeoutMs = 10_000,
+    readyTimeoutMs = 10_000,
+    readBody = null,
+  } = options;
   for (const [limit, cap] of [[maxChars, 8 * 1024 * 1024], [maxChunks, 32768], [maxFrameChars, 8 * 1024 * 1024], [captureTimeoutMs, 60_000], [readyTimeoutMs, 60_000]]) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > cap) {
       throw new Error("invalid transcript limit");
@@ -685,7 +690,40 @@ export function createPaneOutput({
     }
   }
 
+  if (initial !== null) {
+    pane = initial.paneId;
+    history = initial.history;
+    recent = initial.recent;
+    captureProvenance = initial.paneUuid;
+    received = initial.cursor;
+    receivedCursor = cursorFor(initial.resumeCursor, pane, true);
+    receivedSequence = initial.sequence;
+    followFromSegment = initial.followFromSegment;
+    gaps = initial.gapNotifications;
+    gapScope = initial.gapScope;
+    sequenceDiscontinuities = initial.sequenceDiscontinuities;
+    sequenceRestarted = initial.sequenceRestarted;
+    retainedPrefixMissing = initial.retainedPrefixMissing;
+    discardedChars = initial.discardedChars;
+    unanchored = initial.unanchored || (receivedCursor === null && !history && !recent);
+    paused = initial.paused;
+    terminal = initial.terminal;
+    if (terminal) {
+      status = initial.status;
+      error = initial.error;
+    } else if (paused) status = "paused";
+    for (const chunk of initial.chunks) append(chunk);
+    initial = null;
+    open();
+  }
   return {
+    // Copy one synchronous admission boundary. The pin owns its own stream,
+    // timers and buffer, and immediately applies its smaller retention limits.
+    forkLive(limits) {
+      if (pane === null || capture !== null || suspended) throw new Error("no active pane output to pin");
+      return makePaneOutput({ ...options, maxChars: limits.maxChars, maxChunks: limits.maxChunks },
+        { ...snapshot(), chunks });
+    },
     // A new explicit selection is a new identity boundary, even for the same
     // numeric pane. Navigation elsewhere must not silently call this method.
     select(paneId, { retainedHistory = false, recentHistory = false, paneUuid = null } = {}) {
@@ -1135,7 +1173,8 @@ export function mountPaneOutput({
     const state = output.snapshot();
     if (state.paneId === null || state.suspended || (state.capture !== null
         && (state.status !== "historical" || state.context?.pageLoaded))) return;
-    onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: state.capture });
+    onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: state.capture,
+      forkLive: state.capture === null ? output.forkLive : null });
   });
   follow.addEventListener("change", () => {
     if (follow.checked) {
@@ -1262,7 +1301,7 @@ export function mountPinnedOutputs({
     restoreControlFocus();
   });
 
-  function pin({ paneId, paneUuid = null, capture = null } = {}) {
+  function pin({ paneId, paneUuid = null, capture = null, forkLive = null } = {}) {
     if (suspended || disposed) return false;
     const pane = unsigned(paneId, U64_MAX);
     if (pane === null || (capture !== null && capture?.paneId !== pane)) {
@@ -1296,12 +1335,17 @@ export function mountPinnedOutputs({
       clear.focus();
       return false;
     }
-    const output = createOutput();
+    let output;
     try {
-      if (capture === null) output.select(pane, { paneUuid });
-      else output.selectCapture(capture);
+      if (capture === null && forkLive) {
+        output = forkLive({ maxChars: 128 * 1024, maxChunks: 1024 });
+      } else {
+        output = createOutput();
+        if (capture === null) output.select(pane, { paneUuid });
+        else output.selectCapture(capture);
+      }
     } catch (_) {
-      output.close();
+      output?.close();
       text(status, "The capture could not be pinned. Open the pane or search for that capture again.");
       return false;
     }
@@ -1358,8 +1402,9 @@ export function mountPinnedOutputs({
       text(stateLine, historical ? state.context?.pageLoaded
         ? `Captured segments ${state.context.firstId}–${state.context.lastId} · selected segment ${state.capture.segmentId} · retained boundary ${state.context.horizonId} · read-only`
         : `${state.status} · one historical capture · read-only`
-        : `${state.status} · read-only · ${state.history ? "following retained history" : state.recent
-          ? `latest ${RECENT_SEGMENTS} retained segments and new output` : "new output since pinning"}`);
+        : `${state.status} · read-only · ${state.followFromSegment !== null ? `from captured segment ${state.followFromSegment}`
+          : state.history ? "following retained history" : state.recent
+          ? `latest ${RECENT_SEGMENTS} retained segments and new output` : "captured output"}`);
       text(pause, state.paused ? "Resume" : "Pause");
       pause.setAttribute("aria-pressed", String(state.paused));
       pause.disabled = historical || state.terminal || suspended;
@@ -1467,7 +1512,7 @@ export function mountPinnedOutputs({
     layout();
     render();
     text(status, capture === null
-      ? "Pinned a separate view of new captured output. Load retained history on a tile to include earlier capture."
+      ? "Pinned the pane. Its transcript and replay position are independent of the inspector."
       : "Pinned the exact historical capture. This tile does not follow a current pane.");
     transcript.focus();
     return true;

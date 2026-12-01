@@ -1113,6 +1113,27 @@ function pinnedDelta(source, id, content, sequence = id, paneUuid = null) {
   });
 }
 
+test("pinning keeps the displayed transcript and resumes after its admitted segment", async (t) => {
+  const f = fixture(t);
+  await f.app.ready; await flush();
+  f.openPane("7");
+  const inspector = f.sources.at(-1);
+  readyPinned(inspector);
+  pinnedDelta(inspector, "9007199254740993", "idle pane", "4");
+  f.frame();
+  f.get("pane-output-pin").emit("click");
+  const pin = f.sources.at(-1);
+  assert.notEqual(pin, inspector);
+  assert.equal(pin.url.searchParams.get("cursor"), deltaCursor("9007199254740993"));
+  assert.equal(pinnedTile(f).transcript.value, "idle pane");
+  f.openPane("8");
+  readyPinned(pin, "9007199254740993");
+  pinnedDelta(pin, "9007199254740994", " resumed", "5");
+  f.frame();
+  assert.equal(pinnedTile(f).transcript.value, "idle pane resumed");
+  assert.equal(f.get("pane-output-text").value, "");
+});
+
 test("three pins compare exact independent panes while reserving an HTTP connection for session checks", async (t) => {
   const f = fixture(t);
   await f.app.ready; await flush();

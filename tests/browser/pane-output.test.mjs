@@ -148,6 +148,47 @@ test("fresh ready checkpoints survive quiet reconnect, pause and suspension with
   }
 });
 
+test("a pin resumes the exact capture and preserves retention and loss evidence", () => {
+  const uuid = OTHER_OUTPUT_EPOCH;
+  const f = fixture({ defaultPaneUuid: uuid });
+  f.output.select("7", { paneUuid: uuid });
+  const live = f.latest();
+  delta(live, "9007199254740992", "first", "7", { sequence: "1" });
+  delta(live, "9007199254740993", "A😀BC", "7", { sequence: "3" });
+  const pin = f.output.forkLive({ maxChars: 5, maxChunks: 1 });
+  const resumed = f.latest();
+  assert.notEqual(resumed, live);
+  assertResume(resumed, "9007199254740993", "7", uuid);
+  assert.equal(pin.snapshot().text, "A😀BC");
+  assert.equal(pin.snapshot().discardedChars, 5);
+  assert.equal(pin.snapshot().sequenceDiscontinuities, 1);
+  delta(resumed, "9007199254740993", "overlap", "7", { sequence: "3" });
+  assert.equal(pin.snapshot().text, "A😀BC");
+  f.output.close();
+  delta(resumed, "9007199254740994", "next", "7", { sequence: "4" });
+  assert.equal(pin.snapshot().text, "next");
+  assert.equal(pin.snapshot().sequenceDiscontinuities, 1);
+  assert.equal(pin.snapshot().discardedChars, 10);
+  assert.equal(f.output.snapshot().text, "");
+});
+
+test("a paused pin keeps the last accepted position even for an idle pane", () => {
+  const f = fixture();
+  f.output.select("7");
+  const live = f.latest();
+  live.emit("ready", readyPayload("7", "9007199254740993"));
+  f.output.pause();
+  const pin = f.output.forkLive({ maxChars: 1024, maxChunks: 2 });
+  assert.equal(f.sources.length, 1);
+  assert.equal(pin.snapshot().status, "paused");
+  assert.equal(pin.snapshot().text, "");
+  pin.resume();
+  assertResume(f.latest(), "9007199254740993");
+  delta(f.latest(), "9007199254740994", "first visible output");
+  assert.equal(pin.snapshot().text, "first visible output");
+  assert.equal(f.output.snapshot().status, "paused");
+});
+
 test("capture-bound output keeps its UUID and exact v3 checkpoint across every reconnect path", () => {
   const pane = "18446744073709551615", baseline = "9223372036854775806";
   for (const action of ["native", "replacement", "pause", "suspend"]) {
