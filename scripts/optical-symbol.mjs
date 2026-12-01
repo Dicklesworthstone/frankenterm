@@ -49,6 +49,50 @@ function encodeBytewords(data) {
     }).join("").toUpperCase();
 }
 
+// A one-page receiver-to-sender QR. Its Bytewords CRC covers a canonical CBOR
+// tuple [1, transferID, envelopeDigest, envelopeLength, pageIndex, missingBits].
+// Bit 0 in each byte names the lowest numbered column in that group of eight.
+const REPAIR_PREFIX = "FTREPAIR1/";
+export function repairPartCount(length, index) {
+    requireValue(Number.isInteger(length) && length >= 4170 && length <= MAX_ENVELOPE &&
+        Number.isInteger(index) && index >= 0 && index < Math.ceil(length / PAGE_BYTES), "Invalid repair request page");
+    const size = Math.min(PAGE_BYTES, length - index * PAGE_BYTES);
+    return Math.ceil((size + cborHead(2, size).length) / 256);
+}
+
+export function encodeRepairRequest(identity, index, missing) {
+    const count = repairPartCount(identity.length, index);
+    const bits = Buffer.alloc(Math.ceil(count / 8));
+    requireValue(missing.length > 0 && identity.id.length === 16 && identity.hash.length === 32,
+        "Expected an incomplete page and transfer identity");
+    for (const column of missing) {
+        requireValue(Number.isInteger(column) && column >= 0 && column < count, "Invalid repair column");
+        bits[column >> 3] |= 1 << (column & 7);
+    }
+    const body = Buffer.concat([cborHead(4, 6), cborHead(0, 1), cborHead(2, 16), identity.id,
+        cborHead(2, 32), identity.hash, cborHead(0, identity.length), cborHead(0, index), cborHead(2, bits.length), bits]);
+    return REPAIR_PREFIX + encodeBytewords(body);
+}
+
+export function parseRepairRequest(text) {
+    requireValue(text.length <= 180 && text.startsWith(REPAIR_PREFIX), "Expected one FTREPAIR1 request");
+    const reader = new Reader(decodeBytewords(text.slice(REPAIR_PREFIX.length)));
+    reader.tuple(6);
+    requireValue(reader.head(0) === 1, "Unsupported repair request version");
+    const id = reader.bytesOf(16), hash = reader.bytesOf(32), length = reader.head(0), index = reader.head(0);
+    const count = repairPartCount(length, index);
+    const bits = reader.bytesOf(Math.ceil(count / 8));
+    reader.finish();
+    const columns = [];
+    for (let i = 0; i < bits.length * 8; i++) {
+        if (!(bits[i >> 3] & (1 << (i & 7)))) continue;
+        requireValue(i < count, "Repair request contains a nonexistent column");
+        columns.push(i);
+    }
+    requireValue(columns.length > 0, "Empty repair request");
+    return { id, hash, length, index, columns };
+}
+
 // Systematic UR symbols use sequence = source column + 1. Sending a unit
 // vector for each missing pivot complements the receiver's existing basis.
 export function encodeSystematicSymbol(prefix, message, checksum, column) {

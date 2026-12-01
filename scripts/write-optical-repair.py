@@ -39,6 +39,22 @@ def read_symbols(source):
     return symbols
 
 
+def write_request(source, output):
+    import zxingcpp
+    from PIL import Image
+
+    # Requests are short public metadata. Use larger modules for a phone-sized
+    # display and reject extra input before creating a still image.
+    wire = source.read(183)
+    if not re.fullmatch(rb"FTREPAIR1/(?:[A-Z]{2}){1,85}\r?\n?", wire):
+        raise ValueError("Expected a single compact repair request.")
+    code = zxingcpp.create_barcode(wire.rstrip().decode("ascii"), zxingcpp.BarcodeFormat.QRCode, ec_level="Q")
+    raster = zxingcpp.write_barcode_to_image(code, scale=10, add_quiet_zones=True)
+    pixels = memoryview(raster)
+    height, width = pixels.shape
+    Image.frombytes("L", (width, height), pixels.tobytes()).save(output, format="PNG")
+
+
 def qr_matrix(symbol):
     import zxingcpp
 
@@ -97,7 +113,12 @@ def write_animation(symbols, output):
 
 if __name__ == "__main__":
     try:
-        write_animation(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
+        if sys.argv[1:] == ["--request-image"]:
+            write_request(sys.stdin.buffer, sys.stdout.buffer)
+        elif not sys.argv[1:]:
+            write_animation(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
+        else:
+            raise ValueError("Unknown output mode.")
     except BrokenPipeError:
         sys.exit(1)
     except ImportError:

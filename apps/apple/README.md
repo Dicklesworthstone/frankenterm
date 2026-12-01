@@ -308,6 +308,24 @@ The APNG holds up to 256 symbols. Use `--repair-frames repair.txt` for all pages
 as raw scanner text. Omitting the checkpoint replays the full selected page or
 transfer.
 
+Across an air gap, display a single repair request on the receiver and photograph
+it on the sender. The QR identifies the encrypted transfer, one page and the
+missing independent pieces. The checkpoint and its ciphertext stay on the receiver.
+
+```sh
+# Receiver. The default is the first incomplete page.
+node scripts/recover-qr-checkpoints.mjs --request-qr request.png combined.ftqrprogress
+# Sender. Use a still PNG or JPEG photo of that QR.
+node scripts/recover-qr-checkpoints.mjs --repair-apng reply.apng \
+  --source original.ftairgap --request-image request-photo.jpg
+```
+
+Scan the reply into the original receiver session. Repeat for another incomplete
+page if needed. A scanner that outputs text can use `--request-text` on the receiver
+and `--request-file` on the sender. The source must match the request's full
+envelope digest, transfer ID and length. Unlock and workspace review still take
+place on the receiver.
+
 ## Restored workspaces stay offline
 
 **Done**, closing or cancelling Offline Restore, and relaunching the app keep restored and deliberately disconnected workspaces offline. The catalog's `connectLater` gate now controls native scene admission and remembered-terminal reopening. A fresh **Connect** action durably approves the exact saved workspace revision before its terminal opens or its group prepares connections. Imported auto-connect settings and phone-local preferences remain intact; they cannot approve themselves. Identical recordings and changed exports both re-arm the gate without duplicating identities or weakening host policy.

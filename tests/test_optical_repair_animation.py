@@ -34,6 +34,28 @@ class RepairAnimationTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertNotIn(b"never-print-this", result.stderr)
 
+    @unittest.skipUnless(zxingcpp, "optical round trip needs Pillow and zxing-cpp")
+    def test_two_way_repair_with_only_a_request_photo_crossing_back_to_sender(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def run(*args, payload=None, success=True):
+                result = subprocess.run(["node", ROOT / "scripts" / "recover-qr-checkpoints.mjs", *args],
+                                        input=payload, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+            source, partial = root / "sender.ftairgap", root / "receiver.ftqrprogress"
+            request, answer = root / "request.png", root / "answer.apng"
+            result = root / "received.ftairgap"
+            run("--output", source, "--frames", "-", payload=b"\n".join(SYMBOLS))
+            run("--save-progress", partial, "--frames", "-", payload=b"\n".join(SYMBOLS[:8]))
+            run("--request-qr", request, partial)
+            run("--repair-apng", answer, "--source", source, "--request-image", request)
+            with Image.open(answer) as animation:
+                self.assertEqual(animation.n_frames, 9)
+            run("--output", result, partial, "--recording", answer)
+            self.assertEqual(result.read_bytes(), source.read_bytes())
+            run("--save-progress", root / "bad.ftqrprogress", "--recording", request, success=False)
+            run("--repair-apng", root / "bad.apng", "--source", source, "--request-image", answer, success=False)
+
     @unittest.skipUnless(zxingcpp, "render and decode need Pillow and zxing-cpp")
     def test_still_and_looping_animation_recover_each_original_wire_symbol(self):
         for count in (1, len(SYMBOLS)):

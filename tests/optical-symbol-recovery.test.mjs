@@ -194,3 +194,44 @@ test("one-based page repair emits the short final page and checks its source", t
   reject(["--repair-frames", refused, "--source", original, "--frames", capture], undefined, /different transfers/i);
   assert.equal(existsSync(refused), false);
 });
+
+test("one receiver request repairs a partial page without giving the sender the checkpoint", t => {
+  const dir = workspace(t);
+  const request = join(dir, "request.txt"), original = join(dir, "original.ftairgap");
+  const answer = join(dir, "answer.txt"), output = join(dir, "received.ftairgap");
+  const partial = symbols.slice(0, 8).join("\n");
+  succeed(["--request-text", request, "--frames", "-"], partial);
+  const wire = readFileSync(request, "ascii");
+  assert.equal(wire.trimEnd(), "FTREPAIR1/LNADGDDYEHEYEOEEECENEMETESFTFRFNFSFMFHHDCXIOFLNTGEYAWFWYCPBWAEWMCMPMSKPMDKFWWDTNWPSFHFCXAASTEOSWDKJOJPZCEECFBEGEAEFXETTEADJTKKFEPY");
+  succeed(["--output", original, "--frames", capture]);
+  succeed(["--repair-frames", answer, "--source", original, "--request-file", request]);
+  assert.equal(readFileSync(answer, "ascii").trimEnd().split("\n").length, 9);
+  succeed(["--output", output, "--frames", "-", "--frames", answer], partial);
+  verifyEnvelope(output);
+
+  const bad = join(dir, "refused.txt"), other = join(dir, "other.ftairgap");
+  const bytes = readFileSync(original);
+  bytes[bytes.length - 1] ^= 1;
+  writeFileSync(other, bytes);
+  reject(["--repair-frames", bad, "--source", other, "--request-file", request], undefined, /different transfers/);
+  reject(["--repair-frames", bad, "--source", original, "--page", "1", "--request-file", request], undefined, /own page/);
+  writeFileSync(request, wire.trimEnd().slice(0, -2) + "AE\n");
+  reject(["--repair-frames", bad, "--source", original, "--request-file", request], undefined, /checksum mismatch/);
+  assert.equal(existsSync(bad), false);
+});
+
+test("repair requests cover every bit of a 129-part page and a single-part tail", async () => {
+  const { encodeRepairRequest, parseRepairRequest } = await import("../scripts/optical-symbol.mjs");
+  const identity = { id: Buffer.alloc(16), hash: Buffer.alloc(32), length: 32842 };
+  for (const [index, columns] of [[0, [0, 7, 8, 63, 64, 127, 128]], [1, [0]]]) {
+    const wire = encodeRepairRequest(identity, index, columns);
+    const parsed = parseRepairRequest(wire);
+    assert.deepEqual(parsed, { ...identity, index, columns });
+    for (const bad of [wire + "AE", wire.toLowerCase(), "FTCODE1:wrong", wire.repeat(2)]) {
+      assert.throws(() => parseRepairRequest(bad));
+    }
+  }
+  for (const [index, columns] of [[1, [1]], [0, [129]], [2, [0]], [0, []]]) {
+    assert.throws(() => encodeRepairRequest(identity, index, columns));
+  }
+});
