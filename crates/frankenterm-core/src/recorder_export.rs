@@ -551,7 +551,10 @@ fn format_transcript(
 // =============================================================================
 
 #[cfg(feature = "session-resume")]
-pub use casr_export::{CasrExportError, CasrExportRequest, CasrExportResult, export_casr_with_cx};
+pub use casr_export::{
+    CasrExportError, CasrExportRequest, CasrExportResult, export_casr_with_cx,
+    export_casr_with_redactor,
+};
 
 #[cfg(feature = "session-resume")]
 mod casr_export {
@@ -701,13 +704,29 @@ mod casr_export {
         audit_log: &AuditLog,
         now_ms: u64,
     ) -> Result<CasrExportResult, CasrExportError> {
+        export_casr_with_redactor(
+            cx, reader, actor, request, audit_log, now_ms, &Redactor::new(),
+        )
+    }
+
+    /// Export using the caller's compiled workspace policy. Fixed artifact
+    /// markers hide whole affected events, including matches across frames.
+    pub fn export_casr_with_redactor<R: RecorderEventReader + ?Sized>(
+        cx: &Cx,
+        reader: &R,
+        actor: &ActorIdentity,
+        request: &CasrExportRequest,
+        audit_log: &AuditLog,
+        now_ms: u64,
+        redactor: &Redactor,
+    ) -> Result<CasrExportResult, CasrExportError> {
         let decision = check_authorization(actor.kind, AccessTier::A1RedactedQuery);
         let result = request.validate().and_then(|()| {
             checkpoint(cx)?;
             if decision != AuthzDecision::Allow {
                 return Err(CasrExportError::AccessDenied);
             }
-            convert_snapshot(cx, reader, actor, request, now_ms)
+            convert_snapshot(cx, reader, actor, request, now_ms, redactor)
         });
         let (count, details) = match &result {
             Ok(export) => (
@@ -987,13 +1006,16 @@ mod casr_export {
             mut self,
             cx: &Cx,
             redactor: &Redactor,
+            max_bytes: usize,
         ) -> Result<(CanonicalSession, usize), CasrExportError> {
             for stream in &self.streams {
                 checkpoint(cx)?;
-                let mut trace = redactor.redact_with_replacement_spans(&stream.text);
-                trace
-                    .replacements
-                    .sort_unstable_by_key(|(_, start, end)| (*start, *end));
+                // Dense and zero-width patterns can produce millions of matches.
+                // Keep source mapping bounded and conceal the stream on overflow.
+                let spans = redactor.bounded_replacement_spans(&stream.text, max_bytes, 65_536);
+                let unmapped = spans.is_none();
+                let mut spans = spans.unwrap_or_default();
+                spans.sort_unstable_by_key(|(_, start, end)| (*start, *end));
 
                 // Escape sequences may hide a credential from the raw pattern
                 // matcher. Inspect the whole stream after ANSI removal too.
@@ -1005,15 +1027,15 @@ mod casr_export {
                     .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
                     .collect::<String>();
                 let mask_stream =
-                    normalized != stream.text && redactor.redact(&normalized) != normalized;
+                    unmapped || (normalized != stream.text && redactor.contains_secrets(&normalized));
                 let mut span_index = 0;
                 for &(idx, start, end) in &stream.chunks {
-                    while span_index < trace.replacements.len()
-                        && trace.replacements[span_index].2 <= start
+                    while span_index < spans.len()
+                        && spans[span_index].2 <= start
                     {
                         span_index += 1;
                     }
-                    let touched = trace.replacements[span_index..]
+                    let touched = spans[span_index..]
                         .iter()
                         .take_while(|(_, secret_start, _)| *secret_start < end)
                         .any(|(_, secret_start, secret_end)| {
@@ -1093,9 +1115,10 @@ mod casr_export {
         redacted_events: &mut usize,
         cx: &Cx,
         redactor: &Redactor,
+        max_bytes: usize,
     ) -> Result<(), CasrExportError> {
         if let Some(session) = current.take() {
-            let (session, redacted) = session.finish(cx, redactor)?;
+            let (session, redacted) = session.finish(cx, redactor, max_bytes)?;
             *redacted_events += redacted;
             sessions.push(session);
         }
@@ -1108,6 +1131,7 @@ mod casr_export {
         actor: &ActorIdentity,
         request: &CasrExportRequest,
         now_ms: u64,
+        redactor: &Redactor,
     ) -> Result<CasrExportResult, CasrExportError> {
         let head = reader
             .head_offset()
@@ -1128,7 +1152,6 @@ mod casr_export {
         let mut sessions = Vec::new();
         let mut current: Option<SessionBuilder> = None;
         let actor_tier = AccessTier::default_for_actor(actor.kind);
-        let redactor = Redactor::new();
         loop {
             checkpoint(cx)?;
             // A short batch is not EOF. Reading one at a time also avoids
@@ -1210,7 +1233,8 @@ mod casr_export {
                     &mut sessions,
                     &mut redacted_events,
                     cx,
-                    &redactor,
+                    redactor,
+                    request.max_output_bytes,
                 )?;
             }
             let session = current.get_or_insert_with(|| {
@@ -1226,7 +1250,8 @@ mod casr_export {
                     &mut sessions,
                     &mut redacted_events,
                     cx,
-                    &redactor,
+                    redactor,
+                    request.max_output_bytes,
                 )?;
             }
         }
@@ -1246,7 +1271,8 @@ mod casr_export {
             &mut sessions,
             &mut redacted_events,
             cx,
-            &redactor,
+            redactor,
+            request.max_output_bytes,
         )?;
         checkpoint(cx)?;
         let source_prefix_missing = source_start_ordinal != 0;
@@ -1267,8 +1293,8 @@ mod casr_export {
                 "complete_retained_snapshot": true,
                 "complete_original_conversation": false,
                 "semantic_roles_verified": false,
-                "redaction": "catalog_and_access_tier",
-                "redaction_unit": "affected_event_or_ansi_obscured_stream",
+                "redaction": "configured_policy_and_access_tier",
+                "redaction_unit": "affected_event_or_unmapped_stream",
                 "source_framed_bytes_scanned": source_bytes_scanned,
                 "audit_persistence": "caller_owned",
             }),
@@ -1525,6 +1551,32 @@ mod casr_export {
                 assert_eq!(message["tool_calls"], json!([]));
                 assert_eq!(message["tool_results"], json!([]));
             }
+        }
+
+        #[test]
+        fn workspace_matches_hidden_by_ansi_or_over_budget_conceal_the_stream() {
+            let run = |events, policy: &Redactor| {
+                let source = Snapshot::new(events);
+                let export = export_casr_with_redactor(
+                    &Cx::for_testing(), &source,
+                    &ActorIdentity::new(ActorKind::Human, "export-test"), &request(),
+                    &AuditLog::new(AuditLogConfig::default()), 2_000, policy,
+                ).unwrap();
+                assert_eq!(export.redacted_events, 2);
+                let json = bundle(&export);
+                for message in json["sessions"][0]["messages"].as_array().unwrap() {
+                    assert_eq!(message["content"], REDACTED_MARKER);
+                }
+            };
+            let local = Redactor::with_custom_patterns_and_placeholder(
+                &["FTLOCAL-[a-z]+".into()], Some("FTLOCAL-fuchsia"),
+            ).unwrap();
+            run(vec![output("FTLO\x1b[31m", 7), output("CAL-fuchsia", 7)], &local);
+
+            let dense = Redactor::with_custom_patterns_and_placeholder(
+                &[".".into()], Some("*"),
+            ).unwrap();
+            run(vec![output(&"x".repeat(65_536), 7), output("y", 7)], &dense);
         }
 
         #[test]

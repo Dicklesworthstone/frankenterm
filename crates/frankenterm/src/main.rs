@@ -44758,12 +44758,13 @@ fn recorder_rusqlite_storage_config(
 fn export_record_casr_snapshot(
     cx: &frankenterm_core::cx::Cx,
     backend: frankenterm_core::recorder_storage::RecorderBackendKind,
+    redaction: &frankenterm_core::config::RedactionConfig,
     recorder_dir: &Path,
     request: &frankenterm_core::recorder_export::CasrExportRequest,
 ) -> anyhow::Result<frankenterm_core::recorder_export::CasrExportResult> {
     use frankenterm_core::policy::ActorKind;
     use frankenterm_core::recorder_audit::{ActorIdentity, AuditLog};
-    use frankenterm_core::recorder_export::export_casr_with_cx;
+    use frankenterm_core::recorder_export::export_casr_with_redactor;
     use frankenterm_core::recorder_storage::{
         AppendLogEventReader, AppendLogReadLimits, RecorderBackendSelection, RecorderEventReader,
         RusqliteEventReader, select_recorder_backend,
@@ -44771,6 +44772,7 @@ fn export_record_casr_snapshot(
 
     // Refuse invalid limits and unsupported backends before touching the source.
     request.validate()?;
+    let redactor = redaction.build_redactor()?;
     let selected = select_recorder_backend(backend)?;
     anyhow::ensure!(cx.checkpoint().is_ok(), "recorder.casr_export.cancelled");
     let read_limits = AppendLogReadLimits {
@@ -44792,13 +44794,14 @@ fn export_record_casr_snapshot(
     };
     let actor = ActorIdentity::new(ActorKind::Human, "cli.record.export_casr");
     let audit_log = AuditLog::new(Default::default());
-    Ok(export_casr_with_cx(
+    Ok(export_casr_with_redactor(
         cx,
         reader.as_ref(),
         &actor,
         request,
         &audit_log,
         now_ms(),
+        &redactor,
     )?)
 }
 
@@ -44818,11 +44821,12 @@ async fn handle_record_export_casr(
     };
     request.validate()?;
     let backend = config.storage.recorder_backend;
+    let redaction = config.safety.redaction.clone();
     let recorder_dir = layout.ft_dir.join("recorder-log");
     let read_cx = cx.clone();
     // Snapshot admission, scanning and conversion all stay off the async worker.
     let export = run_cli_blocking_with_cx(cx, "recorder CASR export", move || {
-        export_record_casr_snapshot(&read_cx, backend, &recorder_dir, &request)
+        export_record_casr_snapshot(&read_cx, backend, &redaction, &recorder_dir, &request)
     })
     .await?;
 
@@ -149447,14 +149451,21 @@ A  docs/new-proof.md\n";
         let log_path = directory.path().join("events.log");
         let state_path = directory.path().join("state.json");
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let redaction = frankenterm_core::config::RedactionConfig {
+            patterns: vec![r"FTLOCAL-[a-z]+".to_string()],
+            ..Default::default()
+        };
         let mut source = Vec::new();
-        for (pane_id, text) in [
+        for (ordinal, (pane_id, text)) in [
             (7, format!("visible terminal output token={secret}")),
+            (7, " prefix FTLO".to_string()),
             (8, "foreign-pane-private-content".to_string()),
-        ] {
+            (7, "CAL-fuchsia suffix".to_string()),
+            (7, " ordinary output".to_string()),
+        ].into_iter().enumerate() {
             let event = RecorderEvent {
                 schema_version: RECORDER_EVENT_SCHEMA_VERSION_V1.to_string(),
-                event_id: format!("cli-export-{pane_id}"),
+                event_id: format!("cli-export-{ordinal}"),
                 pane_id,
                 session_id: None,
                 workflow_id: None,
@@ -149462,7 +149473,7 @@ A  docs/new-proof.md\n";
                 source: RecorderEventSource::RobotMode,
                 occurred_at_ms: 1_700_000_000_000 + pane_id,
                 recorded_at_ms: 1_700_000_000_001 + pane_id,
-                sequence: pane_id,
+                sequence: ordinal as u64,
                 causality: RecorderEventCausality::default(),
                 payload: RecorderEventPayload::EgressOutput {
                     text,
@@ -149486,16 +149497,20 @@ A  docs/new-proof.md\n";
         let export = export_record_casr_snapshot(
             &cx,
             RecorderBackendKind::AppendLog,
+            &redaction,
             directory.path(),
             &request,
         )
         .unwrap();
-        assert_eq!(export.events_exported, 1);
-        assert_eq!(export.events_scanned, 2);
+        assert_eq!(export.events_exported, 4);
+        assert_eq!(export.redacted_events, 3);
+        assert_eq!(export.events_scanned, 5);
         serde_json::from_slice::<serde_json::Value>(&export.data).unwrap();
         let json = String::from_utf8(export.data).unwrap();
         assert!(json.contains(frankenterm_core::redactor::REDACTED_MARKER));
         assert!(!json.contains(secret));
+        assert!(!json.contains("prefix FTLO") && !json.contains("CAL-fuchsia suffix"));
+        assert!(json.contains(" ordinary output"));
         assert!(!json.contains("foreign-pane-private-content"));
         assert_eq!(std::fs::read(&log_path).unwrap(), source);
         assert_eq!(
@@ -149508,6 +149523,7 @@ A  docs/new-proof.md\n";
             export_record_casr_snapshot(
                 &cx,
                 RecorderBackendKind::Rusqlite,
+                &redaction,
                 directory.path(),
                 &request,
             )
@@ -149535,6 +149551,7 @@ A  docs/new-proof.md\n";
         let error = export_record_casr_snapshot(
             &cx,
             RecorderBackendKind::AppendLog,
+            &Default::default(),
             directory.path(),
             &request,
         )
@@ -149543,6 +149560,7 @@ A  docs/new-proof.md\n";
         let error = export_record_casr_snapshot(
             &cx,
             RecorderBackendKind::FrankenSqlite,
+            &Default::default(),
             directory.path(),
             &CasrExportRequest::default(),
         )

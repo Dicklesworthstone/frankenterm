@@ -874,15 +874,16 @@ fn replace_all_bounded_literal(
     input: String,
     replacement: &str,
     max_bytes: usize,
+    observe: impl FnOnce(&str, usize) -> Option<()>,
 ) -> Option<String> {
     if input.len() > max_bytes {
         return None;
     }
     let mut output_len = 0usize;
     let mut cursor = 0usize;
-    let mut matched = false;
+    let mut matches = 0usize;
     for found in regex.find_iter(&input) {
-        matched = true;
+        matches += 1;
         output_len = output_len
             .checked_add(found.start().checked_sub(cursor)?)?
             .checked_add(replacement.len())?;
@@ -891,7 +892,7 @@ fn replace_all_bounded_literal(
         }
         cursor = found.end();
     }
-    if !matched {
+    if matches == 0 {
         return Some(input);
     }
     output_len = output_len.checked_add(input.len().checked_sub(cursor)?)?;
@@ -899,6 +900,7 @@ fn replace_all_bounded_literal(
         return None;
     }
 
+    observe(&input, matches)?;
     let mut output = String::new();
     output.try_reserve_exact(output_len).ok()?;
     cursor = 0;
@@ -1021,6 +1023,35 @@ impl Redactor {
     /// is identical to redact; allocation failure also returns None.
     #[must_use]
     pub fn redact_bounded(&self, text: &str, max_bytes: usize) -> Option<String> {
+        self.redact_bounded_observed(text, max_bytes, |_, _, _, _, _| Some(()))
+    }
+
+    /// Source-byte ranges from the sequential policy, with a ceiling on every
+    /// intermediate string and on the number of tracked matches. A caller
+    /// can conceal the entire source if the mapping exceeds its budget.
+    #[allow(dead_code, reason = "shared file also compiled without the recorder")]
+    pub(crate) fn bounded_replacement_spans(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        max_matches: usize,
+    ) -> Option<Vec<(&'static str, usize, usize)>> {
+        let mut provenance = RedactionProvenance::new(text.len());
+        let mut remaining = max_matches;
+        self.redact_bounded_observed(text, max_bytes, |name, regex, input, marker_len, matches| {
+            remaining = remaining.checked_sub(matches)?;
+            provenance.record_pass(name, regex, input, marker_len);
+            Some(())
+        })?;
+        Some(provenance.replacements)
+    }
+
+    fn redact_bounded_observed(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        mut observe: impl FnMut(&'static str, &Regex, &str, usize, usize) -> Option<()>,
+    ) -> Option<String> {
         if text.len() > max_bytes {
             return None;
         }
@@ -1050,6 +1081,9 @@ impl Redactor {
                     result,
                     replacement.as_ref(),
                     max_bytes,
+                    |input, matches| {
+                        observe(pattern.name, pattern.regex, input, replacement.len(), matches)
+                    },
                 )?;
             }
         }
@@ -1062,7 +1096,10 @@ impl Redactor {
             } else {
                 default_marker
             };
-            result = replace_all_bounded_literal(custom, result, replacement, max_bytes)?;
+            result = replace_all_bounded_literal(
+                custom, result, replacement, max_bytes,
+                |input, matches| observe("custom_pattern", custom, input, replacement.len(), matches),
+            )?;
         }
         Some(result)
     }
@@ -2690,6 +2727,22 @@ mod tests {
 
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn bounded_source_mapping_observes_sequential_matches_and_expansion_limits() {
+        let policy = Redactor::with_custom_patterns_and_placeholder(
+            &["LEFT".into(), "Xright".into()],
+            Some("X"),
+        ).unwrap();
+        let text = "a LEFTright z";
+        let expected = policy.redact_with_replacement_spans(text);
+        assert_eq!(policy.bounded_replacement_spans(text, 128, 2), Some(expected.replacements));
+        assert!(policy.bounded_replacement_spans(text, 128, 1).is_none());
+        let expanding = Redactor::with_custom_patterns_and_placeholder(
+            &[".".into()], Some("oversized"),
+        ).unwrap();
+        assert!(expanding.bounded_replacement_spans("abcd", 16, 10).is_none());
+    }
 
     #[test]
     fn bounded_redaction_matches_catalog_and_debug_markers() {
