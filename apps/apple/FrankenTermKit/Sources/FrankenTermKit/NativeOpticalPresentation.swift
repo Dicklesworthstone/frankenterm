@@ -34,6 +34,8 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
     private let code: TransferCode?
     private var sender: OpticalSender
     private var playback: Playback?
+    private var requestedPieces: OpticalRepairRequest?
+    private var requestOffset = 0
 
     /// A newly sealed code-protected transfer retains its generated code only
     /// in memory. `FTAG.Export` is minted by the actual envelope sealer.
@@ -59,23 +61,31 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
 
     /// Starting, changing speed or selecting a repair page changes presentation
     /// only. Previous callbacks cannot emit or pause a newer playback lease.
-    public mutating func beginPlayback(symbolsPerSecond rate: Int = 5, repairPage page: Int? = nil) throws -> Playback {
+    public mutating func beginPlayback(symbolsPerSecond rate: Int = 5, repairPage page: Int? = nil,
+                                       repairRequest request: OpticalRepairRequest? = nil) throws -> Playback {
         try Task.checkCancellation()
-        try configure(rate: rate, page: page)
+        try configure(rate: rate, page: page, request: request)
         let lease = Playback()
         playback = lease; state = .playing
         return lease
     }
 
-    public mutating func updatePlayback(_ lease: Playback, symbolsPerSecond rate: Int, repairPage page: Int?) throws {
+    public mutating func updatePlayback(_ lease: Playback, symbolsPerSecond rate: Int, repairPage page: Int?,
+                                        repairRequest request: OpticalRepairRequest? = nil) throws {
         try Task.checkCancellation()
         guard state == .playing, playback == lease else { throw FTError.stale }
-        try configure(rate: rate, page: page)
+        try configure(rate: rate, page: page, request: request)
     }
 
-    private mutating func configure(rate: Int, page: Int?) throws {
+    private mutating func configure(rate: Int, page: Int?, request: OpticalRepairRequest?) throws {
         guard [3, 5, 10].contains(rate) else { throw FTError.malformed("export.symbol_rate") }
         if let page, !(0..<identity.pageCount).contains(page) { throw FTError.malformed("qr.page") }
+        guard page == nil || request == nil else { throw FTError.malformed("qr.repair_mode") }
+        if let request, request.identity != identity { throw FTError.malformed("qr.repair_transfer") }
+        if request != requestedPieces {
+            requestedPieces = request
+            requestOffset = 0
+        }
         symbolsPerSecond = rate; repairPage = page
     }
 
@@ -97,7 +107,14 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         try Task.checkCancellation()
         guard state == .playing, playback == lease else { throw FTError.stale }
         guard emittedSymbolCount < Int.max else { throw FTError.limit("qr.sequence") }
-        let text = try sender.next(repairPage: repairPage, using: crypto)
+        let text: String
+        if let request = requestedPieces {
+            // A parsed request contains at least one systematic sequence.
+            text = try sender.frame(page: request.pageIndex, sequence: request.sequences[requestOffset], using: crypto)
+            requestOffset = (requestOffset + 1) % request.sequences.count
+        } else {
+            text = try sender.next(repairPage: repairPage, using: crypto)
+        }
         emittedSymbolCount += 1
         return .init(text: text, emittedSymbolCount: emittedSymbolCount, symbolsPerSecond: symbolsPerSecond)
     }

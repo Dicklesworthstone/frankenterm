@@ -320,6 +320,12 @@ node scripts/recover-qr-checkpoints.mjs --repair-apng reply.apng \
   --source original.ftairgap --request-image request-photo.jpg
 ```
 
+On the iPhone, open **Repair a page**, pick an incomplete page, then choose
+**Show Repair QR**. With the original export open in FrankenTerm Export on the
+Mac, choose **Load Repair QR Photo…** and select a still image of the iPhone QR.
+Choose **Resume Playback** to cycle through the requested pieces, or **Use All
+Pages** to return to normal playback.
+
 Scan the reply into the original receiver session. Repeat for another incomplete
 page if needed. A scanner that outputs text can use `--request-text` on the receiver
 and `--request-file` on the sender. The source must match the request's full

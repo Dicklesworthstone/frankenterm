@@ -405,6 +405,15 @@ private actor MacExportEngine {
     }
     func scanRecipientImage(_ url: URL) throws -> RecipientRequest {
         invalidateExport()
+        return try RecipientRequest(text: readRequestText(url, prefix: "FTREQ1:"))
+    }
+    func scanRepairImage(_ url: URL, exportID: UUID) throws -> OpticalRepairRequest {
+        guard let active = transfer, active.id == exportID else { throw FTError.stale }
+        let request = try OpticalRepairRequest(text: readRequestText(url, prefix: "FTREPAIR1/"))
+        guard request.identity == active.identity else { throw FTError.malformed("qr.repair_transfer") }
+        return request
+    }
+    private func readRequestText(_ url: URL, prefix: String) throws -> String {
         let bytes = try SelectedLocalFile.read(url, limit: 8 * 1024 * 1024)
         return try autoreleasepool {
             guard let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache as String: false] as CFDictionary),
@@ -429,11 +438,11 @@ private actor MacExportEngine {
             try VNImageRequestHandler(cgImage: image, options: [:]).perform([scan])
             guard let observations = scan.results, observations.count == 1,
                   let text = observations[0].payloadStringValue,
-                  text.hasPrefix("FTREQ1:"), text.utf8.count <= FTLimit.text else {
+                  text.hasPrefix(prefix), text.utf8.count <= FTLimit.text else {
                 throw FTError.malformed("recipient.image_qr")
             }
             try Task.checkCancellation()
-            return try RecipientRequest(text: text)
+            return text
         }
     }
     func prepare(protection: ExportProtection, recipient: RecipientRequest?, confirmedRequestDigest: Data?) throws -> Prepared {
@@ -538,15 +547,15 @@ private actor MacExportEngine {
               bytes: value.envelope.count, protection: value.mode == .code ? .code : .recipient,
               recipientComparison: recipientComparison, hasTransferCode: value.hasTransferCode, isReplay: isReplay)
     }
-    func beginPlayback(exportID: UUID, rate: Int, repairPage: Int?) throws -> OpticalExportSession.Playback {
+    func beginPlayback(exportID: UUID, rate: Int, repairPage: Int?, repairRequest: OpticalRepairRequest?) throws -> OpticalExportSession.Playback {
         guard var active = transfer, active.id == exportID else { throw FTError.stale }
-        let lease = try active.beginPlayback(symbolsPerSecond: rate, repairPage: repairPage)
+        let lease = try active.beginPlayback(symbolsPerSecond: rate, repairPage: repairPage, repairRequest: repairRequest)
         transfer = active
         return lease
     }
-    func next(exportID: UUID, playback: OpticalExportSession.Playback, rate: Int, repairPage: Int?) throws -> OpticalExportSession.Frame {
+    func next(exportID: UUID, playback: OpticalExportSession.Playback, rate: Int, repairPage: Int?, repairRequest: OpticalRepairRequest?) throws -> OpticalExportSession.Frame {
         guard var active = transfer, active.id == exportID else { throw FTError.stale }
-        try active.updatePlayback(playback, symbolsPerSecond: rate, repairPage: repairPage)
+        try active.updatePlayback(playback, symbolsPerSecond: rate, repairPage: repairPage, repairRequest: repairRequest)
         let frame = try active.next(playback, using: crypto)
         transfer = active
         return frame
@@ -1021,6 +1030,7 @@ private final class MacExportModel {
     var emitted = 0
     private(set) var rate = 5
     private(set) var repairPage = -1
+    private(set) var repairRequest: OpticalRepairRequest?
     var approveSelectedKeys = false
     private(set) var protection = ExportProtection.code
     private(set) var recipientRequest: RecipientRequest?
@@ -1079,10 +1089,10 @@ private final class MacExportModel {
         document = result.source; selection = result.selection; identityDecisions = result.decisions
         includedFingerprints = result.loadedFingerprints; exportReview = result.review
         identityReferences = result.identityReferences
-        prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1
+        prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1; repairRequest = nil
     }
     private func invalidatePrepared() {
-        pause(); prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1
+        pause(); prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1; repairRequest = nil
         playWhenPrepared = false
     }
     private func retireSourceKeyPrompt() {
@@ -1607,7 +1617,7 @@ private final class MacExportModel {
         let recipient = mode == .recipient ? recipientRequest : nil
         let digest = mode == .recipient ? confirmedRecipientDigest : nil
         retireSourceKeyPrompt()
-        pause(); prepared = nil; emitted = 0; repairPage = -1
+        pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
         let token = generation
         perform { [self] operation in
             do {
@@ -1615,7 +1625,7 @@ private final class MacExportModel {
                 guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
                     await engine.invalidateExport(); throw CancellationError()
                 }
-                prepared = result; emitted = 0; repairPage = -1
+                prepared = result; emitted = 0; repairPage = -1; repairRequest = nil
                 if playWhenPrepared {
                     playWhenPrepared = false
                     // After this work settles (busy clears), not inside it.
@@ -1661,9 +1671,29 @@ private final class MacExportModel {
         guard !busy, [3, 5, 10].contains(value), value != rate else { return }
         rate = value; playbackSettings = UUID()
     }
+    func scanRepairImage() {
+        guard !busy, foreground, windowOpen, sourceSheet == nil, sourceKeyOperation == nil, let prepared else { return }
+        let exportID = prepared.id, resume = playing
+        pause()
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .heic]
+        panel.message = "Choose a photo of the repair QR displayed on the receiving device."
+        guard panel.runModal() == .OK, let url = panel.url else {
+            if resume, foreground, self.prepared?.id == exportID { play() }
+            return
+        }
+        guard foreground, windowOpen, !busy, self.prepared?.id == exportID else { return }
+        perform { [self] operation in
+            let request = try await engine.scanRepairImage(url, exportID: exportID)
+            try requireCurrentWork(operation)
+            guard foreground, windowOpen, self.prepared?.id == exportID else { return }
+            repairPage = -1; repairRequest = request; playbackSettings = UUID()
+        }
+    }
     func selectRepairPage(_ value: Int) {
-        guard !busy, let prepared, value == -1 || (0..<prepared.pages).contains(value), value != repairPage else { return }
-        repairPage = value; playbackSettings = UUID()
+        guard !busy, let prepared, value == -1 || (0..<prepared.pages).contains(value), (value != repairPage || repairRequest != nil) else { return }
+        repairRequest = nil; repairPage = value; playbackSettings = UUID()
     }
     func revealTransferCode() {
         guard !busy, foreground, let prepared, prepared.hasTransferCode else { return }
@@ -1696,14 +1726,14 @@ private final class MacExportModel {
                   self.windowOpen, self.prepared?.id == exportID else { return }
             do {
                 let lease = try await engine.beginPlayback(exportID: exportID, rate: self.rate,
-                    repairPage: self.repairPage < 0 ? nil : self.repairPage)
+                    repairPage: self.repairPage < 0 ? nil : self.repairPage, repairRequest: self.repairRequest)
                 do {
                     while !Task.isCancelled {
                         guard self.playing, self.generation == token, self.windowOpen,
                               self.prepared?.id == exportID else { break }
                         let settings = self.playbackSettings
                         let frame = try await engine.next(exportID: exportID, playback: lease, rate: self.rate,
-                            repairPage: self.repairPage < 0 ? nil : self.repairPage)
+                            repairPage: self.repairPage < 0 ? nil : self.repairPage, repairRequest: self.repairRequest)
                         let image = try await self.renderer.symbol(text: frame.text)
                         guard !Task.isCancelled, self.playing, self.generation == token, self.windowOpen,
                               self.prepared?.id == exportID else { break }
@@ -1904,7 +1934,7 @@ private final class MacExportModel {
     private func clearVisibleMaterial() {
         retireSourceKeyPrompt(); retireSSHSelection(); resetRecipient(); protection = .code
         document = nil; selection = nil; identityDecisions = [:]; exportReview = nil
-        includedFingerprints = []; prepared = nil; approveSelectedKeys = false; repairPage = -1
+        includedFingerprints = []; prepared = nil; approveSelectedKeys = false; repairPage = -1; repairRequest = nil
         identityReferences = [:]; message = nil
         isReadingRecording = false; recordingRecovery = nil; recordingReadProgress = nil
     }
@@ -2283,11 +2313,19 @@ private struct MacExportView: View {
                         Picker("Repair page", selection: Binding(get: { model.repairPage }, set: { model.selectRepairPage($0) })) {
                             Text("All pages").tag(-1)
                             ForEach(0..<prepared.pages, id: \.self) { page in Text("Page \(page + 1)").tag(page) }
-                        }.frame(maxWidth: 220)
+                        }.frame(maxWidth: 220).disabled(model.repairRequest != nil)
                         if model.repairPage >= 0 && prepared.pages > 1 {
                             Button("Save Page MP4…") { model.saveVideo(repairPage: model.repairPage) }
                         }
                         Spacer(minLength: 0)
+                    }.disabled(model.busy)
+                    HStack {
+                        Button("Load Repair QR Photo…") { model.scanRepairImage() }
+                        if let request = model.repairRequest {
+                            Text("Playback cycles through \(request.sequences.count) requested pieces on page \(request.pageIndex + 1).")
+                                .font(.caption)
+                            Button("Use All Pages") { model.selectRepairPage(-1) }
+                        }
                     }.disabled(model.busy)
                     VStack(spacing: 4) {
                         Text("In FrankenTerm on the iPhone, choose Scan My Mac. Keep scanning until the phone has the complete transfer.")

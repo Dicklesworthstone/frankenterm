@@ -58,6 +58,43 @@ final class OpticalTests: XCTestCase {
         XCTAssertEqual(try receiver.envelope(using: crypto), envelope)
     }
 
+    func testRepairPlaybackLoopsOnlyTheRequestedSources() throws {
+        let envelope = try makeEnvelope(size: 100)
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        let count = try sender.sourcePartCount(page: 0)
+        XCTAssertGreaterThan(count, 2)
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 1, using: crypto))
+        var receiver = OpticalReceiver(selecting: first)
+        for sequence in 1...(count - 2) {
+            let frame = try OpticalFrame(text: sender.frame(page: 0, sequence: UInt32(sequence), using: crypto))
+            try receiver.receive(frame, using: crypto)
+        }
+        let request = try receiver.repairRequest(page: 0)
+        XCTAssertEqual(request.sequences, [UInt32(count - 1), UInt32(count)])
+        var session = try OpticalExportSession(envelope: envelope, using: crypto)
+        let ordinary = try session.beginPlayback()
+        let lease = try session.beginPlayback(repairRequest: request)
+        XCTAssertThrowsError(try session.next(ordinary, using: crypto))
+        for (index, sequence) in (request.sequences + request.sequences).enumerated() {
+            try session.updatePlayback(lease, symbolsPerSecond: index.isMultiple(of: 2) ? 3 : 10,
+                                       repairPage: nil, repairRequest: request)
+            let frame = try session.next(lease, using: crypto)
+            XCTAssertEqual(frame.text, try sender.frame(page: 0, sequence: sequence, using: crypto))
+            if index < request.sequences.count {
+                try receiver.receive(OpticalFrame(text: frame.text), using: crypto)
+            }
+        }
+        XCTAssertEqual(try receiver.envelope(using: crypto), envelope)
+        XCTAssertThrowsError(try session.beginPlayback(repairPage: 0, repairRequest: request))
+        XCTAssertEqual(try session.next(lease, using: crypto).text,
+                       try sender.frame(page: 0, sequence: request.sequences[0], using: crypto))
+        var other = try OpticalExportSession(envelope: makeEnvelope(size: 5000), using: crypto)
+        XCTAssertThrowsError(try other.beginPlayback(repairRequest: request))
+        let normal = try session.beginPlayback()
+        XCTAssertThrowsError(try session.next(lease, using: crypto))
+        XCTAssertEqual(try session.next(normal, using: crypto).text, try sender.frame(page: 0, sequence: 1, using: crypto))
+    }
+
     func testBytewordsIntegrityAndBounds() throws {
         for text in ["", "AAAA", "FDIHJZJZJLBKEHMTECCC", "FDIHJZJZJLBKEHMTECC", "!!!!!!!!!!!!!!!!!!!!", String(repeating: "AA", count: 1025)] {
             XCTAssertThrowsError(try Bytewords.decode(Substring(text)))
