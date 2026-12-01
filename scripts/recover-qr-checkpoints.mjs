@@ -9,8 +9,8 @@ import { link, mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { Reader, crc32, requireValue } from "./optical-wire.mjs";
-import { MAX_ENVELOPE, MAX_QR_TEXT, PAGE_BYTES, parseOpticalSymbol } from "./optical-symbol.mjs";
+import { Reader, cborHead, crc32, requireValue } from "./optical-wire.mjs";
+import { MAX_ENVELOPE, MAX_QR_TEXT, PAGE_BYTES, encodeSystematicSymbol, parseOpticalSymbol } from "./optical-symbol.mjs";
 
 const MAX_CHECKPOINT = 6 * 1024 * 1024;
 const MAX_INPUTS = 128;
@@ -29,15 +29,7 @@ function xorInto(target, source) {
 }
 
 function encodedPage(bytes) {
-    const n = bytes.length;
-    let prefix;
-    if (n < 24) prefix = [0x40 + n];
-    else if (n <= 255) prefix = [0x58, n];
-    else prefix = [0x59, n >>> 8, n & 255];
-    const message = new Uint8Array(prefix.length + n);
-    message.set(prefix);
-    message.set(bytes, prefix.length);
-    return message;
+    return Buffer.concat([cborHead(2, bytes.length), bytes]);
 }
 
 function verifyEquation(message, width, mask, payload) {
@@ -227,14 +219,52 @@ function finish(state) {
     const output = new Uint8Array(state.identity.length);
     for (const [i, page] of state.pages.entries()) output.set(page.bytes, i * PAGE_BYTES);
     requireValue(equal(digest(output), state.identity.hash), "Whole-envelope checksum mismatch");
-    const header = new DataView(output.buffer);
+    checkEnvelopeHeader(output, state.identity.id);
+    return output;
+}
+
+function checkEnvelopeHeader(output, id) {
+    const header = new DataView(output.buffer, output.byteOffset, output.byteLength);
     const mode = output[5], modeLength = header.getUint16(28), cipherLength = header.getUint32(24);
     requireValue(equal(output.subarray(0, 5), [70, 84, 65, 71, 1]) && header.getUint16(6) === 0 &&
-        equal(output.subarray(8, 24), state.identity.id) &&
+        equal(output.subarray(8, 24), id) &&
         ((mode === 1 && modeLength === 28) || (mode === 2 && modeLength === 80)) &&
         cipherLength >= 4112 && (cipherLength - 16) % 4096 === 0 &&
         30 + modeLength + cipherLength === output.length, "Invalid FTAG envelope header");
-    return output;
+}
+
+// The original encrypted file is the sender's reference. Every supplied
+// equation, including ones for unselected pages, must agree with that file.
+function repairSymbols(state, envelope, pageNumber, limit) {
+    const id = envelope.subarray(8, 24), hash = digest(envelope);
+    checkEnvelopeHeader(envelope, id);
+    selectTransfer(state, id, hash, envelope.length);
+    requireValue(pageNumber === null || pageNumber <= state.pages.length, "Page number exceeds transfer length");
+    const fields = ["FTQR1", Buffer.from(id).toString("hex").toUpperCase(), envelope.length];
+    const globalHash = hash.toString("hex").toUpperCase();
+    let missing = 0;
+    const selected = [];
+    for (let i = 0; i < state.pages.length; i++) {
+        const bytes = envelope.subarray(i * PAGE_BYTES, (i + 1) * PAGE_BYTES);
+        const pageHash = digest(bytes);
+        const page = selectPage(state, i, pageHash);
+        const existing = page.basis, complete = Boolean(page.bytes);
+        checkPage(page, bytes);
+        if (complete || (pageNumber !== null && pageNumber !== i + 1)) continue;
+        const count = Math.ceil(page.message.length / 256);
+        const columns = [];
+        for (let column = 0; column < count; column++) {
+            if (!existing?.rows[column]) columns.push(column);
+        }
+        missing += columns.length;
+        const prefix = [...fields, i + "-" + state.pages.length, globalHash,
+            pageHash.toString("hex").toUpperCase(), "UR:BYTES", ""].join("/");
+        selected.push({ page, columns, prefix });
+    }
+    requireValue(missing > 0, "No missing QR symbols for the selected transfer or page");
+    requireValue(missing <= limit, missing + " symbols exceed this recording's limit; choose a single --page");
+    return selected.flatMap(({ page, columns, prefix }) => columns.map(column =>
+        encodeSystematicSymbol(prefix, page.message, page.checksum, column)));
 }
 
 // Re-emit the same bounded FTDC format used by OpticalReceiver. Rows are
@@ -253,11 +283,7 @@ function savedCheckpoint(state) {
         chunks.push(bytes);
     }
     function head(major, value) {
-        const tag = major << 5;
-        if (value < 24) append([tag | value]);
-        else if (value <= 255) append([tag | 24, value]);
-        else if (value <= 65535) append([tag | 25, value >>> 8, value & 255]);
-        else append([tag | 26, value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255]);
+        append(cborHead(major, value));
     }
     function byteString(bytes) {
         head(2, bytes.length);
@@ -314,20 +340,20 @@ export function mergeCheckpoints(checkpoints) {
     return savedCheckpoint(readInputs(checkpoints));
 }
 
-async function readCheckpoint(path) {
+async function readBoundedFile(path, minimum, maximum) {
     const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
     try {
         const stat = await file.stat();
-        requireValue(stat.isFile() && stat.size >= 92 && stat.size <= MAX_CHECKPOINT, "Invalid checkpoint file size or type");
+        requireValue(stat.isFile() && stat.size >= minimum && stat.size <= maximum, "Invalid input file size or type");
         const data = new Uint8Array(stat.size);
         let offset = 0;
         while (offset < data.length) {
             const { bytesRead } = await file.read(data, offset, data.length - offset, null);
-            requireValue(bytesRead > 0, "Checkpoint was truncated while reading");
+            requireValue(bytesRead > 0, "Input was truncated while reading");
             offset += bytesRead;
         }
         requireValue((await file.read(new Uint8Array(1), 0, 1, null)).bytesRead === 0,
-            "Checkpoint grew while reading");
+            "Input grew while reading");
         return data;
     } finally {
         await file.close();
@@ -440,6 +466,8 @@ async function publish(output, data) {
 
 const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap INPUT...
    or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress INPUT...
+   or: node scripts/recover-qr-checkpoints.mjs --repair-frames repair.txt --source original.ftairgap [--page N] [INPUT...]
+Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
 Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.
 Recordings: PNG, APNG, JPEG, MP4, MOV and M4V. Install Python packages Pillow and zxing-cpp, plus av for movies.
 A frame stream contains one decoded FTQR1 ciphertext symbol per line, from the same transfer.
@@ -453,10 +481,24 @@ async function main(args) {
         return;
     }
     const progress = args[0] === "--save-progress";
-    requireValue((args[0] === "--output" || progress) && args[1] && args.length >= 3, usage);
+    const repair = args[0] === "--repair-frames";
+    requireValue((args[0] === "--output" || progress || repair) && args[1] && args.length >= 3, usage);
+    let source = null, pageNumber = null;
     const inputs = [];
     let usesStdin = false;
     for (let i = 2; i < args.length; i++) {
+        if (repair && args[i] === "--source") {
+            requireValue(source === null && args[i + 1], usage);
+            source = args[++i];
+            continue;
+        }
+        if (repair && args[i] === "--page") {
+            const page = args[++i];
+            requireValue(pageNumber === null && /^[1-9][0-9]{0,2}$/.test(page) && Number(page) <= 128,
+                "Choose a page number from 1 to 128");
+            pageNumber = Number(page);
+            continue;
+        }
         const kind = ["--frames", "--recording"].includes(args[i]) ? args[i] : "checkpoint";
         const path = kind === "checkpoint" ? args[i] : args[++i];
         requireValue(path && inputs.length < MAX_INPUTS, usage);
@@ -466,6 +508,7 @@ async function main(args) {
         }
         inputs.push({ path, kind });
     }
+    requireValue(!repair || source !== null, usage);
     const state = {}, budget = { bytes: 0, lines: 0 };
     for (const { path, kind } of inputs) {
         try {
@@ -474,11 +517,18 @@ async function main(args) {
             } else if (kind === "--frames") {
                 requireValue(await readFrameFile(path, state, budget), "QR capture contained no symbols");
             } else {
-                absorb(state, await readCheckpoint(path));
+                absorb(state, await readBoundedFile(path, 92, MAX_CHECKPOINT));
             }
         } catch (error) {
             throw new Error(path + ": " + error.message);
         }
+    }
+    if (repair) {
+        const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
+        const symbols = repairSymbols(state, original, pageNumber, Infinity);
+        await publish(args[1], Buffer.from(symbols.join("\n") + "\n", "ascii"));
+        console.log("Saved " + symbols.length + " QR repair symbols in " + args[1]);
+        return;
     }
     const output = progress ? savedCheckpoint(state) : finish(state);
     await publish(args[1], output);

@@ -3,7 +3,7 @@
 // Copyright © 2020 Blockchain Commons, LLC. SPDX-License-Identifier: BSD-2-Clause-Patent.
 // See apps/apple/FrankenTermKit/THIRD_PARTY_NOTICES.md for the license and revision.
 import { createHash } from "node:crypto";
-import { Reader, crc32, requireValue } from "./optical-wire.mjs";
+import { Reader, cborHead, crc32, requireValue } from "./optical-wire.mjs";
 
 export const MAX_QR_TEXT = 2048;
 export const PAGE_BYTES = 32768;
@@ -38,6 +38,29 @@ function decodeBytewords(text) {
     const payload = bytes.subarray(0, -4);
     requireValue(crc32(payload) === bytes.readUInt32BE(bytes.length - 4), "Bytewords checksum mismatch");
     return payload;
+}
+
+function encodeBytewords(data) {
+    const trailer = Buffer.alloc(4);
+    trailer.writeUInt32BE(crc32(data));
+    return Array.from(Buffer.concat([data, trailer]), byte => {
+        const word = words[byte];
+        return word[0] + word[3];
+    }).join("").toUpperCase();
+}
+
+// Systematic UR symbols use sequence = source column + 1. Sending a unit
+// vector for each missing pivot complements the receiver's existing basis.
+export function encodeSystematicSymbol(prefix, message, checksum, column) {
+    if (message.length <= 256) return prefix + encodeBytewords(message);
+    const count = Math.ceil(message.length / 256);
+    const width = Math.ceil(message.length / count);
+    const payload = Buffer.alloc(width);
+    payload.set(message.subarray(column * width, (column + 1) * width));
+    const sequence = column + 1;
+    const part = Buffer.concat([cborHead(4, 5), cborHead(0, sequence), cborHead(0, count),
+        cborHead(0, message.length), cborHead(0, checksum), cborHead(2, width), payload]);
+    return prefix + sequence + "-" + count + "/" + encodeBytewords(part);
 }
 
 function decimal(text, maximum) {

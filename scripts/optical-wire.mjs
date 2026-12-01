@@ -55,3 +55,11 @@ export function crc32(data) {
     for (const byte of data) value = CRC_TABLE[(value ^ byte) & 255] ^ (value >>> 8);
     return (value ^ 0xffffffff) >>> 0;
 }
+
+export function cborHead(major, value) {
+    const tag = major << 5;
+    if (value < 24) return Buffer.from([tag | value]);
+    if (value <= 255) return Buffer.from([tag | 24, value]);
+    if (value <= 65535) return Buffer.from([tag | 25, value >>> 8, value & 255]);
+    return Buffer.from([tag | 26, value >>> 24, value >>> 16 & 255, value >>> 8 & 255, value & 255]);
+}

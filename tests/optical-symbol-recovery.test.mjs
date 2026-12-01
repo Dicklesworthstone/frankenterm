@@ -146,3 +146,51 @@ test("bounded line input and exclusive publication preserve an existing destinat
   reject(["--output", output, "--frames", capture], undefined, /EEXIST/i);
   assert.equal(readFileSync(output, "utf8"), "prior file");
 });
+
+test("sender repairs exactly the missing rank of a partially recovered encrypted workspace", t => {
+  const dir = workspace(t);
+  const original = join(dir, "original.ftairgap");
+  const partial = join(dir, "scan.ftqrprogress");
+  const repaired = join(dir, "recovered.ftairgap");
+  const repair = join(dir, "repair.txt");
+  succeed(["--output", original, "--frames", capture]);
+  succeed(["--save-progress", partial, "--frames", "-"], symbols.slice(0, 8).join("\n"));
+  succeed(["--repair-frames", repair, "--source", original, partial]);
+  const lines = readFileSync(repair, "ascii").trimEnd().split("\n");
+  assert.equal(lines.length, 17 - 8);
+  const masks = lines.map(line => parseOpticalSymbol(line).mask);
+  assert.equal(new Set(masks).size, masks.length);
+  assert.ok(masks.every(mask => mask > 0n && (mask & (mask - 1n)) === 0n));
+  reject(["--output", repaired, partial, "--frames", "-"], lines.slice(1).join("\n"), /independent pieces/);
+  succeed(["--output", repaired, partial, "--frames", repair]);
+  verifyEnvelope(repaired);
+  reject(["--repair-frames", join(dir, "redundant.txt"), "--source", original, partial,
+    "--frames", repair], undefined, /no missing/i);
+
+  // This intact-CRC observation is independent by itself. The original
+  // encrypted envelope is the oracle that rejects its incorrect payload.
+  const poisoned = symbols[0].slice(0, -10) + "PDGMPTOTHY";
+  const refused = join(dir, "bad.txt");
+  reject(["--repair-frames", refused, "--source", original, "--frames", "-"], poisoned, /contradictory/i);
+  assert.equal(existsSync(refused), false);
+});
+
+test("one-based page repair emits the short final page and checks its source", t => {
+  const dir = workspace(t);
+  const source = Buffer.alloc(32842, 0xa5);
+  source.write("FTAG");
+  source[4] = 1; source[5] = 1; source.writeUInt16BE(0, 6);
+  source.writeUInt32BE(8 * 4096 + 16, 24);
+  source.writeUInt16BE(28, 28);
+  const original = join(dir, "large.ftairgap");
+  const repair = join(dir, "tail.txt");
+  writeFileSync(original, source);
+  succeed(["--repair-frames", repair, "--source", original, "--page", "2"]);
+  const tail = parseOpticalSymbol(readFileSync(repair, "ascii").trimEnd());
+  assert.equal(tail.index, 1);
+  assert.deepEqual(Buffer.from(tail.page), source.subarray(32768));
+  const refused = join(dir, "wrong.txt");
+  reject(["--repair-frames", refused, "--source", original, "--page", "3"], undefined, /page number/i);
+  reject(["--repair-frames", refused, "--source", original, "--frames", capture], undefined, /different transfers/i);
+  assert.equal(existsSync(refused), false);
+});
