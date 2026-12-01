@@ -495,8 +495,19 @@ private actor MacExportEngine {
     func repairRecordingPage(_ page: Int, identity: OpticalFrame.Identity) throws -> OpticalRecordingRecovery.Progress {
         try recordingRecovery.resetIncompletePage(page, identity: identity)
     }
-    func openRecordingCheckpoint(_ url: URL) throws -> Reopened {
-        let bytes = try SelectedLocalFile.read(url, limit: OpticalReceiver.decoderCheckpointByteLimit)
+    func openRecordingCheckpoints(_ urls: [URL]) throws -> Reopened {
+        try Task.checkCancellation()
+        guard let first = urls.first else { throw FTError.malformed("checkpoint.no_file") }
+        let bytes: Data
+        if urls.count == 1 {
+            bytes = try SelectedLocalFile.read(first, limit: OpticalReceiver.decoderCheckpointByteLimit)
+        } else {
+            guard recordingRecovery.progress.identity == nil else { throw WorkspaceStoreError.busy }
+            bytes = try OpticalReceiver.mergedDecoderCheckpoint(fileCount: urls.count, using: crypto) { index in
+                try Task.checkCancellation()
+                return try SelectedLocalFile.read(urls[index], limit: OpticalReceiver.decoderCheckpointByteLimit)
+            }
+        }
         try recordingRecovery.resumeCheckpoint(bytes, using: crypto)
         guard recordingRecovery.progress.isComplete else {
             return .partial(recordingRecovery.progress)
@@ -1272,21 +1283,28 @@ private final class MacExportModel {
     func chooseRecordingCheckpoint() {
         guard !busy, sourceSheet == nil else { return }
         cancelRecipientScan()
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.data]
-        panel.message = "Open saved .ftqrprogress recovery to continue reading recordings of the same transfer. Saved progress contains encrypted pieces only; its original code or matching iPhone request key is still required. Discard any current recovery before opening a saved one."
-        guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else { return }
+        panel.message = "Select one .ftqrprogress file to resume, or select saved files from the same transfer to combine their encrypted pieces. The original code or matching iPhone request key is still required."
+        guard panel.runModal() == .OK, windowOpen, foreground, !busy else { return }
+        let urls = panel.urls
+        guard !urls.isEmpty else { return }
+        if urls.count > 1, recordingRecovery?.identity != nil {
+            message = "Finish or discard the current recovery before combining saved progress files."
+            return
+        }
         retireSourceKeyPrompt(); retireSSHSelection(); pause()
         perform { [self] operation in
             do {
-                let result = try await engine.openRecordingCheckpoint(url)
+                let result = try await engine.openRecordingCheckpoints(urls)
                 try requireCurrentWork(operation)
                 switch result {
                 case let .ready(candidate):
                     try await adoptReopenedTransfer(candidate, operation: operation)
                 case let .partial(progress):
                     recordingRecovery = progress; recordingReadProgress = nil
-                    message = "Saved encrypted progress opened. Read another recording of this transfer to continue reconstruction. Save Recovery Progress again to keep newly accepted pieces before closing this window."
+                    let opened = urls.count == 1 ? "Saved encrypted progress opened." : "Combined \(urls.count) saved progress files."
+                    message = opened + " Read another recording of this transfer to continue reconstruction. Choose Save Recovery Progress to keep these pieces before closing this window."
                 }
             } catch {
                 // A cancellation can arrive after the actor has accepted the
