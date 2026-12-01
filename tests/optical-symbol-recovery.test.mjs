@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { fountainMask, parseOpticalSymbol } from "../scripts/optical-symbol.mjs";
+import { crc32 } from "../scripts/optical-wire.mjs";
+
+const script = fileURLToPath(new URL("../scripts/recover-qr-checkpoints.mjs", import.meta.url));
+const fixtureDir = new URL("../fixtures/ios-airgap/", import.meta.url);
+const vector = JSON.parse(readFileSync(new URL("ftag-v1-code-vectors.json", fixtureDir))).vectors
+  .find(entry => entry.name === "code-v1-codec-0");
+
+// Independently sealed the existing FTAG vector with Node's ChaCha20-Poly1305,
+// then sampled the first full-rank set of repair parts from @ngraveio/bc-ur 1.1.13
+// UREncoder(UR.fromBuffer(envelope), 256, 17). No systematic parts are present.
+const capture = fileURLToPath(new URL("ftqr1-repair-symbols.txt", fixtureDir));
+const symbols = readFileSync(capture, "ascii").trimEnd().split("\n");
+
+function workspace(t) {
+  const dir = mkdtempSync(join(tmpdir(), "ftqr-symbol-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function run(args, input) {
+  const result = spawnSync(process.execPath, [script, ...args], { input, encoding: "utf8", timeout: 10000 });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+function succeed(args, input) {
+  const result = run(args, input);
+  assert.equal(result.status, 0, result.stderr);
+}
+
+function reject(args, input, reason) {
+  const result = run(args, input);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, reason);
+}
+
+function verifyEnvelope(path) {
+  const bytes = readFileSync(path);
+  assert.equal(bytes.length, vector.envelope_length);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), vector.envelope_sha256);
+  assert.equal(bytes.subarray(-16).toString("hex"), vector.tag_hex);
+}
+
+test("matches published CRC and fountain choices used in the native Swift consensus vectors", () => {
+  assert.equal(crc32(Buffer.from("Wolf")), 0x598c84dc);
+  // CRC-32 of 1024 bytes produced by the reference Xoshiro256 seeded with "Wolf".
+  const checksum = 0x2f19f3bb;
+  const columns = [
+    [9], [2, 5, 6, 8, 9, 10], [8], [1, 5], [1],
+    [0, 2, 4, 5, 8, 10], [5], [2], [2], [0, 1, 3, 4, 5, 7, 9, 10],
+  ];
+  for (const [offset, selected] of columns.entries()) {
+    const expected = selected.reduce((mask, i) => mask | (1n << BigInt(i)), 0n);
+    assert.equal(fountainMask(12 + offset, 11, checksum), expected);
+  }
+  // Independent BC-UR chooseFragments vectors crossing 64-bit mask words.
+  assert.equal(fountainMask(129, 129, 0x12345678), 1n << 128n);
+  assert.equal(fountainMask(0xf1234567, 129, 0x12345678), 0x17edfddf5ffffafb9effeaeff97fbecf7n);
+});
+
+test("reads a BC-UR single-part tail page and rejects damaged or noncanonical symbols", () => {
+  const page = Buffer.alloc(74, 0xa5);
+  const digest = createHash("sha256").update(page).digest("hex").toUpperCase();
+  // BC-UR single-part encoding of a 74-byte CBOR byte string filled with 0xa5.
+  const uri = "UR:BYTES/HDGE" + "ON".repeat(74) + "FRKTVDTE";
+  const symbol = ["FTQR1", "A3".repeat(16), "32842", "1-2", "0F".repeat(32), digest, uri].join("/");
+  const parsed = parseOpticalSymbol(symbol);
+  assert.equal(parsed.index, 1);
+  assert.equal(parsed.length, 32842);
+  assert.deepEqual(Buffer.from(parsed.page), page);
+  const bad = [
+    symbol.slice(0, -2) + "ON", symbol + " ", symbol.toLowerCase(),
+    symbol.replace("/1-2/", "/2-2/"), symbol.replace("/32842/", "/032842/"),
+    symbols[0].replace("/18-17/", "/19-17/"),
+  ];
+  for (const malformed of bad) assert.throws(() => parseOpticalSymbol(malformed));
+});
+
+test("recovers the golden FTAG using only repair symbols from an independent encoder", t => {
+  assert.deepEqual(symbols.map(s => s.split("/")[7]), [
+    "18-17", "19-17", "20-17", "21-17", "22-17", "23-17", "24-17", "25-17",
+    "26-17", "29-17", "30-17", "31-17", "32-17", "33-17", "34-17", "35-17", "40-17",
+  ]);
+  const dir = workspace(t);
+  const output = join(dir, "archive.ftairgap");
+  succeed(["--output", output, "--frames", capture]);
+  verifyEnvelope(output);
+  const reversed = join(dir, "reordered.ftairgap");
+  // Multiple duplicates, blank lines, CRLF and a final unterminated line.
+  const stream = ["", ...symbols.slice().reverse(), "", symbols[0], symbols[0]].join("\r\n");
+  succeed(["--output", reversed, "--frames", "-"], stream);
+  assert.deepEqual(readFileSync(reversed), readFileSync(output));
+});
+
+test("checkpoints an interrupted QR capture and resumes with complementary frames in either order", t => {
+  const dir = workspace(t);
+  const progress = join(dir, "camera.ftqrprogress");
+  const output = join(dir, "archive.ftairgap");
+  const first = symbols.slice(0, 8).join("\n");
+  const rest = symbols.slice(8).join("\n");
+  succeed(["--save-progress", progress, "--frames", "-"], first);
+  assert.equal(readFileSync(progress).subarray(0, 4).toString("ascii"), "FTDC");
+  reject(["--output", output, progress], undefined, /independent pieces needed/i);
+  assert.equal(existsSync(output), false);
+  succeed(["--output", output, progress, "--frames", "-"], rest);
+  verifyEnvelope(output);
+  const reversed = join(dir, "frames-first.ftairgap");
+  succeed(["--output", reversed, "--frames", "-", progress], rest);
+  verifyEnvelope(reversed);
+});
+
+test("foreign or contradictory frames still fail after a full-rank capture", t => {
+  const dir = workspace(t);
+  const output = join(dir, "archive.ftairgap");
+  const fields = symbols[0].split("/");
+  fields[1] = "00".repeat(16);
+  reject(["--output", output, "--frames", capture, "--frames", "-"], fields.join("/"), /different transfers/i);
+  assert.equal(existsSync(output), false);
+
+  // BC-UR independently re-encoded the first part after flipping one payload bit.
+  // The outer Bytewords CRC is valid. The equation contradicts both partial and verified state.
+  assert.equal(symbols[0].slice(-10), "PTDAPLMUSP");
+  const contradiction = symbols[0].slice(0, -10) + "PDGMPTOTHY";
+  for (const prefix of [[symbols[0]], symbols]) {
+    reject(["--save-progress", output, "--frames", "-"], [...prefix, contradiction].join("\n"),
+      /contradictory.*equation/i);
+    assert.equal(existsSync(output), false);
+  }
+});
+
+test("bounded line input and exclusive publication preserve an existing destination", t => {
+  const dir = workspace(t);
+  const output = join(dir, "existing.ftairgap");
+  writeFileSync(output, "prior file");
+  reject(["--output", output, "--frames", "-"], "A".repeat(2049) + "\r\n", /line too long/i);
+  reject(["--output", output, "--frames", capture], undefined, /EEXIST/i);
+  assert.equal(readFileSync(output, "utf8"), "prior file");
+});
