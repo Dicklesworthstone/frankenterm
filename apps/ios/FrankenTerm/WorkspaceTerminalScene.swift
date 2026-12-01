@@ -891,10 +891,15 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         case .ready: return .ready
         case .live: return .live
         case .ended, .failed, .couldNotConnect:
-            return session.terminalSessionID == nil && autoConnect && session.dropped && connectionIntent.permitsReconnect(machineID)
-                && reconnectPolicies[machineID, default: .init()].nextDelay != nil
-                ? .connecting : .attention
+            return willReconnect(session) ? .connecting : .attention
         }
+    }
+
+    private func willReconnect(_ controller: TerminalSessionController) -> Bool {
+        let machineID = controller.target.machineID
+        return controller.terminalSessionID == nil && autoConnect && controller.dropped
+            && connectionIntent.permitsReconnect(machineID)
+            && reconnectPolicies[machineID, default: .init()].nextDelay != nil
     }
 
     /// A live machine off screen with output the phone has not shown since.
@@ -915,9 +920,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
             connectionNeedsAttention: status(of: machineID) == .attention || status(of: machineID) == .unavailable,
             newOutput: hasUnseenOutput(machineID))
         for controller in terminalControllers(machineID) {
-            reasons.formUnion(TerminalAttentionReason.observed(
-                keyboardNeedsDecision: controller.localInputNeedsDecision,
-                connectionNeedsAttention: false, newOutput: false))
+            reasons.formUnion(actionableReasons(controller))
         }
         return reasons
     }
@@ -1287,56 +1290,50 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         visitFleetSource(target)
     }
 
-    /// Next Attention includes connection/key requirements and unresolved
-    /// input as well as unread output. It never changes either ring's order,
-    /// dismisses a notice, resends input, or runs merely because state changed.
-    var hasAttentionElsewhere: Bool { nextAttention() != nil }
-    var hasActionableAttentionElsewhere: Bool {
-        navigationMachineIDs.contains { $0 != selectedMachineID && !attentionReasons($0).subtracting([.newOutput]).isEmpty }
-    }
+    /// A keyboard decision or connection that needs help takes precedence over
+    /// unread output. Only an explicit visit changes focus.
+    var hasAttentionElsewhere: Bool { hasActionableAttentionElsewhere || hasUnseenOutputElsewhere }
+    var hasActionableAttentionElsewhere: Bool { nextActionableAttention() != nil }
 
     func showNextAttention() {
         guard !closed, foreground, onScreen, !overviewBlocksInput, !groupAppearanceBlocksInput,
               selectedSession?.clipboardIsPresenting != true, selectedSession?.paneNavigationBusy != true,
-              let target = nextAttention() else { return }
+              let target = nextActionableAttention() ?? nextUnseenOutput() else { return }
         visitFleetSource(target)
     }
 
-    private func nextAttention() -> TerminalUnseenOutput.Source? {
+    /// Connection and local keyboard problems belong to one terminal slot.
+    /// An off-screen sibling may need a decision while this machine's selected
+    /// terminal is healthy.
+    private func actionableReasons(_ controller: TerminalSessionController) -> Set<TerminalAttentionReason> {
+        let needsConnection: Bool
+        switch controller.phase {
+        case .failed, .couldNotConnect: needsConnection = true
+        case .ended: needsConnection = controller.dropped
+        case .idle, .connecting, .ready, .live: needsConnection = false
+        }
+        return TerminalAttentionReason.observed(
+            keyboardNeedsDecision: controller.localInputNeedsDecision,
+            connectionNeedsAttention: needsConnection && !disconnected.contains(controller.target.machineID)
+                && !willReconnect(controller))
+    }
+
+    private func nextActionableAttention() -> TerminalUnseenOutput.Source? {
         var ring: [TerminalUnseenOutput.Source] = [], attention: Set<TerminalUnseenOutput.Source> = []
-        var current = selectedMachineID.map {
+        let current = selectedMachineID.map {
             TerminalUnseenOutput.Source(machineID: $0, terminalSessionID: selectedSession?.terminalSessionID)
         }
-        for id in navigationMachineIDs {
-            let controllers = terminalControllers(id)
+        for machineID in navigationMachineIDs {
+            let controllers = terminalControllers(machineID)
             if controllers.isEmpty {
-                let source = TerminalUnseenOutput.Source(machineID: id)
+                let source = TerminalUnseenOutput.Source(machineID: machineID)
                 ring.append(source)
-                if id != selectedMachineID, !attentionReasons(id).isEmpty { attention.insert(source) }
+                if status(of: machineID) == .unavailable { attention.insert(source) }
             }
             for controller in controllers {
-                let source = TerminalUnseenOutput.Source(machineID: id, terminalSessionID: controller.terminalSessionID)
+                let source = TerminalUnseenOutput.Source(machineID: machineID, terminalSessionID: controller.terminalSessionID)
                 ring.append(source)
-                let selected = selectedSession === controller
-                let needsConnection: Bool
-                switch controller.phase {
-                case .failed, .couldNotConnect: needsConnection = true
-                case .ended: needsConnection = controller.dropped
-                case .idle, .connecting, .ready, .live: needsConnection = false
-                }
-                let reasons = TerminalAttentionReason.observed(
-                    keyboardNeedsDecision: controller.localInputNeedsDecision,
-                    connectionNeedsAttention: needsConnection,
-                    newOutput: controller.phase == .live && controller.hasUnseenOutput)
-                if !selected, !reasons.isEmpty { attention.insert(source) }
-                if controller.phase == .live, let state = controller.muxControl?.current {
-                    for pane in state.panes {
-                        let paneSource = TerminalUnseenOutput.Source(machineID: id, paneID: pane.paneId)
-                        ring.append(paneSource)
-                        if selected, pane.paneId == state.shown { current = paneSource }
-                        else if state.unread.contains(pane.paneId) { attention.insert(paneSource) }
-                    }
-                }
+                if controller !== selectedSession, !actionableReasons(controller).isEmpty { attention.insert(source) }
             }
         }
         return TerminalUnseenOutput.next(after: current, ring: ring, unseen: attention)

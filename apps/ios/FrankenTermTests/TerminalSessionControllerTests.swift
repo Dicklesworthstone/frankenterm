@@ -2538,6 +2538,60 @@ final class TerminalSessionControllerTests: XCTestCase {
         await assertReleased(refused, connections: only.connections)
     }
 
+    func testAttentionVisitsDroppedSiblingBeforeEarlierUnreadTabWithoutReconnecting() async throws {
+        let live = try await liveScene(machineIDs: ["alpha"]), scene = live.scene
+        let primary = try await connect(scene, "alpha")
+        var views = [try shown(primary)]
+        defer { views.forEach { $0.removeFromSuperview() } }
+        func newTab() async throws -> TerminalSessionController {
+            for _ in 0..<200 where !scene.canCreateAdditionalTerminal { try await Task.sleep(for: .milliseconds(25)) }
+            scene.newTerminal()
+            let tab = try XCTUnwrap(scene.additionalSessions["alpha"]?.last?.controller)
+            for _ in 0..<600 where tab.terminal == nil && !tab.settled { try await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertTrue(scene.selectedSession === tab)
+            return tab
+        }
+        let unread = try await newTab()
+        let unreadView = try shown(unread)
+        views.append(unreadView)
+        let marker = URL(fileURLWithPath: live.outPath + ".attention-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        // Release the waiting shell only after it is hidden. The loopback sshd
+        // shares the host file directory used by the other live scene tests.
+        try await type("while [ ! -f '\(marker.path)' ]; do sleep 0.1; done; echo OFFSCREEN", into: unreadView)
+        let failed = try await newTab()
+        let failedView = try shown(failed)
+        views.append(failedView)
+        try await type("kill -9 $PPID", into: failedView)
+        for _ in 0..<400 where !failed.settled { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertTrue(failed.dropped)
+        scene.selectTerminal(primary)
+        for _ in 0..<400 where scene.selectedSession !== primary || scene.navigation.phase != .ready {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(scene.selectedSession === primary)
+        try Data().write(to: marker)
+        for _ in 0..<400 where !unread.hasUnseenOutput { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertTrue(scene.hasUnseenOutputElsewhere)
+        XCTAssertTrue(scene.hasActionableAttentionElsewhere)
+        XCTAssertTrue(scene.attentionReasons("alpha").contains(.connectionTrouble))
+
+        scene.showNextAttention()
+        for _ in 0..<400 where scene.selectedSession !== failed { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertTrue(scene.selectedSession === failed, "Visit the original dropped tab without opening a replacement")
+        XCTAssertTrue(failed.settled)
+        XCTAssertNil(scene.owner.keyboard)
+        XCTAssertTrue(unread.hasUnseenOutput)
+        XCTAssertFalse(scene.hasActionableAttentionElsewhere)
+        XCTAssertTrue(scene.hasAttentionElsewhere)
+        scene.showNextAttention()
+        for _ in 0..<400 where scene.selectedSession !== unread || scene.navigation.phase != .ready {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(scene.selectedSession === unread, "Unread output remains the fallback once the decision is on screen")
+        await scene.close()
+    }
+
     /// Failed connections are useful attention destinations even without any
     /// output or pane inventory. Visiting them must not reconnect or resend.
     func testNextAttentionVisitsFailuresInMachineOrderWithoutRetryingThem() async throws {
