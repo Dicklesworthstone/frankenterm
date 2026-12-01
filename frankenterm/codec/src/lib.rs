@@ -3617,6 +3617,18 @@ macro_rules! pdu_encoded_body_limit {
             max_zstd_encoded_bytes: MAX_CONDITIONAL_RESIZE_RESPONSE_ZSTD_ENCODED_BYTES,
         }
     };
+    (ResizePaneConditionalV2, none) => {
+        PduEncodedBodyLimit::SchemaDecompressedWithZstdBound {
+            max_decompressed_bytes: MAX_CONDITIONAL_RESIZE_REQUEST_DECOMPRESSED_BYTES,
+            max_zstd_encoded_bytes: MAX_CONDITIONAL_RESIZE_REQUEST_ZSTD_ENCODED_BYTES,
+        }
+    };
+    (ResizePaneConditionalV2Response, none) => {
+        PduEncodedBodyLimit::SchemaDecompressedWithZstdBound {
+            max_decompressed_bytes: MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
+            max_zstd_encoded_bytes: MAX_CONDITIONAL_RESIZE_RESPONSE_ZSTD_ENCODED_BYTES,
+        }
+    };
     (SendPaneInputConditionalV1, none) => {
         PduEncodedBodyLimit::SchemaDecompressedWithZstdBound {
             max_decompressed_bytes: MAX_CONDITIONAL_PANE_INPUT_REQUEST_DECOMPRESSED_BYTES,
@@ -4384,7 +4396,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 75;
+pub const CODEC_VERSION: usize = 76;
 
 /// Lowest codec version this build can decode wire frames from.
 ///
@@ -4413,7 +4425,7 @@ pub const CODEC_VERSION_MIN_SUPPORTED: usize = 75;
 /// Exact historical mux dialect supported for reconnecting to v0.13 servers.
 ///
 /// This is deliberately not folded into [`CODEC_VERSION_MIN_SUPPORTED`].  The
-/// normal rolling-upgrade window remains 75..=75; codec 46 is an explicitly
+/// normal rolling-upgrade window spans 75..=76; codec 46 is an explicitly
 /// selected, schema-by-schema compatibility dialect for metadata and input.
 /// Its cell-bearing responses cannot preserve authoritative widths and are
 /// rejected before their bodies are read, without heuristic fallback.
@@ -5005,6 +5017,12 @@ pdu! {
     SendPaneInputConditionalV1Response: 124, 74, server_reply, none,
         interactive_input, interactive_input, interactive
         => deserialize_send_pane_input_conditional_v1_response;
+    ResizePaneConditionalV2: 125, 76, client_request, none,
+        interactive_state, interactive_state, interactive
+        => deserialize_resize_pane_conditional_v2;
+    ResizePaneConditionalV2Response: 126, 76, server_reply, none,
+        interactive_state, interactive_state, interactive
+        => deserialize_resize_pane_conditional_v2_response;
 }
 
 impl Pdu {
@@ -5038,6 +5056,8 @@ impl Pdu {
             Self::GetPaneIdentityV1Response(value) => value.validate()?,
             Self::ResizePaneConditionalV1(value) => value.validate()?,
             Self::ResizePaneConditionalV1Response(value) => value.validate()?,
+            Self::ResizePaneConditionalV2(value) => value.validate()?,
+            Self::ResizePaneConditionalV2Response(value) => value.validate()?,
             Self::SendPaneInputConditionalV1(value) => value.validate()?,
             Self::SendPaneInputConditionalV1Response(value) => value.validate()?,
             Self::SendKeyDownTracedV1(value) => value.validate()?,
@@ -6439,6 +6459,11 @@ impl Pdu {
             | Pdu::GetPaneIdentityV1Response(GetPaneIdentityV1Response { pane_id, .. })
             | Pdu::ResizePaneConditionalV1(ResizePaneConditionalV1 { pane_id, .. })
             | Pdu::ResizePaneConditionalV1Response(ResizePaneConditionalV1Response {
+                pane_id,
+                ..
+            })
+            | Pdu::ResizePaneConditionalV2(ResizePaneConditionalV2 { pane_id, .. })
+            | Pdu::ResizePaneConditionalV2Response(ResizePaneConditionalV2Response {
                 pane_id,
                 ..
             })
@@ -14968,6 +14993,113 @@ fn deserialize_resize_pane_conditional_v1_response(
         data,
         is_compressed,
         "ResizePaneConditionalV1Response",
+        MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
+    )?;
+    response.validate()?;
+    Ok(response)
+}
+
+/// Restore an exact pane only while its current rows and columns match the
+/// observed phone grid. Pixel extents and DPI belong to the desired size.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ResizePaneConditionalV2 {
+    pub containing_tab_id: TabId,
+    pub pane_id: PaneId,
+    pub identity: PaneIdentityV1,
+    pub size: TerminalSize,
+    pub expected_rows: usize,
+    pub expected_cols: usize,
+}
+
+impl ResizePaneConditionalV2 {
+    pub fn base_request(&self) -> ResizePaneConditionalV1 {
+        ResizePaneConditionalV1 {
+            containing_tab_id: self.containing_tab_id,
+            pane_id: self.pane_id,
+            identity: self.identity,
+            size: self.size,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConditionalResizeError> {
+        self.base_request().validate()?;
+        if self.expected_rows == 0
+            || self.expected_cols == 0
+            || self.expected_rows > u16::MAX as usize
+            || self.expected_cols > u16::MAX as usize
+            || self.expected_rows.checked_mul(self.expected_cols)
+                .is_none_or(|cells| cells > MAX_CONDITIONAL_RESIZE_CELLS)
+        {
+            return Err(ConditionalResizeError::InvalidGeometry);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ResizePaneConditionalOutcomeV2 {
+    /// Admission only. The worker rechecks the grid before resizing the PTY.
+    Enqueued,
+    PaneGone,
+    IdentityMismatch,
+    IdentityUnavailable,
+    Retired,
+    Indeterminate,
+    /// The observed terminal grid already differs from the requested witness.
+    GridMismatch,
+    /// The pane cannot safely schedule a guarded resize in its current state.
+    Unavailable,
+}
+
+impl From<ResizePaneConditionalOutcomeV1> for ResizePaneConditionalOutcomeV2 {
+    fn from(value: ResizePaneConditionalOutcomeV1) -> Self {
+        use ResizePaneConditionalOutcomeV1 as V1;
+        match value {
+            V1::Enqueued => Self::Enqueued,
+            V1::PaneGone => Self::PaneGone,
+            V1::IdentityMismatch => Self::IdentityMismatch,
+            V1::IdentityUnavailable => Self::IdentityUnavailable,
+            V1::Retired => Self::Retired,
+            V1::Indeterminate => Self::Indeterminate,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResizePaneConditionalV2Response {
+    pub pane_id: PaneId,
+    pub identity: PaneIdentityV1,
+    pub outcome: ResizePaneConditionalOutcomeV2,
+}
+
+impl ResizePaneConditionalV2Response {
+    pub fn validate(&self) -> Result<(), PaneIdentityError> {
+        self.identity.validate()
+    }
+}
+
+fn deserialize_resize_pane_conditional_v2(
+    data: &[u8],
+    is_compressed: bool,
+) -> Result<ResizePaneConditionalV2, Error> {
+    let request: ResizePaneConditionalV2 = deserialize_exact_payload_with_limit(
+        data,
+        is_compressed,
+        "ResizePaneConditionalV2",
+        MAX_CONDITIONAL_RESIZE_REQUEST_DECOMPRESSED_BYTES,
+    )?;
+    request.validate()?;
+    Ok(request)
+}
+
+fn deserialize_resize_pane_conditional_v2_response(
+    data: &[u8],
+    is_compressed: bool,
+) -> Result<ResizePaneConditionalV2Response, Error> {
+    let response: ResizePaneConditionalV2Response = deserialize_exact_payload_with_limit(
+        data,
+        is_compressed,
+        "ResizePaneConditionalV2Response",
         MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
     )?;
     response.validate()?;
@@ -24352,7 +24484,7 @@ mod test {
 
     #[test]
     fn codec_v75_cell_width_schema_advances_the_compatibility_floor() {
-        assert_eq!(CODEC_VERSION, 75);
+        assert_eq!(CODEC_VERSION, 76);
         assert_eq!(CODEC_VERSION_MIN_SUPPORTED, 75);
         assert_eq!(ORDERED_WINDOW_V1_MIN_CODEC_VERSION, 54);
         assert!(!codec_version_supports_ordered_window_v1(50));
@@ -26244,7 +26376,7 @@ mod test {
 
     #[test]
     fn codec_version_is_current() {
-        assert_eq!(CODEC_VERSION, 75);
+        assert_eq!(CODEC_VERSION, 76);
     }
 
     #[test]
@@ -26783,6 +26915,69 @@ mod test {
         assert!(boundary.validate().is_ok());
     }
 
+    fn grid_resize_fixture() -> ResizePaneConditionalV2 {
+        let request = conditional_resize_fixture();
+        ResizePaneConditionalV2 {
+            containing_tab_id: request.containing_tab_id,
+            pane_id: request.pane_id,
+            identity: request.identity,
+            size: request.size,
+            expected_rows: 24,
+            expected_cols: 80,
+        }
+    }
+
+    #[test]
+    fn grid_resize_requires_codec_76_and_a_bounded_expected_grid() {
+        let request = grid_resize_fixture();
+        let mut pdus = vec![Pdu::ResizePaneConditionalV2(request)];
+        for outcome in [
+            ResizePaneConditionalOutcomeV2::Enqueued,
+            ResizePaneConditionalOutcomeV2::PaneGone,
+            ResizePaneConditionalOutcomeV2::IdentityMismatch,
+            ResizePaneConditionalOutcomeV2::IdentityUnavailable,
+            ResizePaneConditionalOutcomeV2::Retired,
+            ResizePaneConditionalOutcomeV2::Indeterminate,
+            ResizePaneConditionalOutcomeV2::GridMismatch,
+            ResizePaneConditionalOutcomeV2::Unavailable,
+        ] {
+            pdus.push(Pdu::ResizePaneConditionalV2Response(ResizePaneConditionalV2Response {
+                pane_id: request.pane_id,
+                identity: request.identity,
+                outcome,
+            }));
+        }
+        for pdu in pdus {
+            assert_eq!(pdu.minimum_codec_version(), Some(76));
+            assert_eq!(pdu.pane_id(), Some(request.pane_id));
+            let (source, role) = if matches!(&pdu, Pdu::ResizePaneConditionalV2(_)) {
+                (PduProducer::Client, PduWireRole::Request)
+            } else {
+                (PduProducer::Server, PduWireRole::CorrelatedReply)
+            };
+            for (version, mode) in [(75, CompressionMode::Never), (76, CompressionMode::Always)] {
+                let frame = pdu.encode_frame_with_mode(31, mode).unwrap();
+                let observed = Pdu::decode(frame.as_slice()).unwrap().pdu;
+                assert_eq!(observed, pdu);
+                let prepared = observed.prepare_outbound_for_dialect(
+                    MuxWireDialect::current(version).unwrap(),
+                    source,
+                    role,
+                    None,
+                    CompressionMode::Never,
+                );
+                assert_eq!(prepared.is_ok(), version == 76);
+            }
+        }
+        for (expected_rows, expected_cols) in [(0, 80), (24, 0), (65536, 1), (4096, 4096)] {
+            let invalid = ResizePaneConditionalV2 { expected_rows, expected_cols, ..request };
+            assert!(invalid.validate().is_err());
+            assert!(deserialize_resize_pane_conditional_v2(
+                &varbincode::serialize(&invalid).unwrap(), false,
+            ).is_err());
+        }
+    }
+
     #[test]
     fn conditional_resize_exact_body_and_compression_caps_reject_ambiguous_receipts() {
         let request = conditional_resize_fixture();
@@ -26801,6 +26996,22 @@ mod test {
             (
                 ResizePaneConditionalV1Response::IDENT,
                 varbincode::serialize(&reply).unwrap(),
+                MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
+                MAX_CONDITIONAL_RESIZE_RESPONSE_ZSTD_ENCODED_BYTES,
+            ),
+            (
+                ResizePaneConditionalV2::IDENT,
+                varbincode::serialize(&grid_resize_fixture()).unwrap(),
+                MAX_CONDITIONAL_RESIZE_REQUEST_DECOMPRESSED_BYTES,
+                MAX_CONDITIONAL_RESIZE_REQUEST_ZSTD_ENCODED_BYTES,
+            ),
+            (
+                ResizePaneConditionalV2Response::IDENT,
+                varbincode::serialize(&ResizePaneConditionalV2Response {
+                    pane_id: request.pane_id,
+                    identity: request.identity,
+                    outcome: ResizePaneConditionalOutcomeV2::GridMismatch,
+                }).unwrap(),
                 MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
                 MAX_CONDITIONAL_RESIZE_RESPONSE_ZSTD_ENCODED_BYTES,
             ),
@@ -27882,7 +28093,7 @@ mod test {
     fn pdu_wire_registry_covers_every_assigned_id_and_only_the_historical_gaps() {
         const GAPS: &[u64] = &[5, 6, 7, 15, 16, 17, 18, 19, 21];
 
-        for ident in 0..=124 {
+        for ident in 0..=126 {
             let spec = Pdu::wire_spec_for_ident(ident);
             assert_eq!(
                 spec.is_none(),
@@ -27896,9 +28107,9 @@ mod test {
             }
         }
 
-        assert!(Pdu::wire_spec_for_ident(125).is_none());
+        assert!(Pdu::wire_spec_for_ident(127).is_none());
         assert!(Pdu::wire_spec_for_ident(u64::MAX).is_none());
-        assert_eq!(Pdu::all_wire_specs().len(), 125 - GAPS.len());
+        assert_eq!(Pdu::all_wire_specs().len(), 127 - GAPS.len());
     }
 
     #[test]
@@ -27949,6 +28160,7 @@ mod test {
                 119..=120 => 72,
                 121..=122 => 73,
                 123..=124 => 74,
+                125..=126 => 76,
                 ident => panic!("unexpected assigned PDU ID {}", ident),
             };
             assert_eq!(
@@ -27984,11 +28196,11 @@ mod test {
             1, 3, 9, 11, 12, 13, 14, 22, 24, 26, 28, 31, 33, 34, 35, 36, 38, 40, 41, 43, 45, 46,
             48, 50, 51, 56, 57, 58, 59, 60, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
             77, 80, 81, 85, 86, 88, 91, 93, 95, 96, 98, 99, 100, 102, 104, 106, 108, 110, 112, 114,
-            115, 117, 119, 121, 123,
+            115, 117, 119, 121, 123, 125,
         ];
         const SERVER_REPLIES: &[u64] = &[
             0, 2, 4, 8, 10, 23, 25, 27, 29, 30, 32, 42, 47, 49, 52, 61, 76, 78, 82, 87, 89, 92, 94,
-            97, 101, 103, 105, 107, 109, 111, 113, 116, 118, 120, 122, 124,
+            97, 101, 103, 105, 107, 109, 111, 113, 116, 118, 120, 122, 124, 126,
         ];
         const SERVER_UNILATERALS: &[u64] = &[
             20, 25, 37, 38, 39, 44, 53, 54, 55, 56, 57, 58, 79, 83, 84, 90,
@@ -28083,7 +28295,8 @@ mod test {
                 | 74
                 | 88
                 | 89
-                | 119..=120 => Class::InteractiveState,
+                | 119..=120
+                | 125..=126 => Class::InteractiveState,
                 3
                 | 4
                 | 37
@@ -28135,7 +28348,8 @@ mod test {
                 | 74
                 | 88
                 | 89
-                | 119..=120 => Cap::InteractiveState,
+                | 119..=120
+                | 125..=126 => Cap::InteractiveState,
                 37 | 39 | 44 | 53..=55 | 83 | 90 | 110 | 111 => Cap::StateSync,
                 24 | 25 | 79 | 80 | 84 | 85 | 91 | 92 | 114 => Cap::Render,
                 3
@@ -28180,7 +28394,7 @@ mod test {
                 | 89
                 | 95..=101
                 | 119..=120
-                | 123..=124 => Qos::Interactive,
+                | 123..=126 => Qos::Interactive,
                 3
                 | 22
                 | 24
@@ -29160,7 +29374,7 @@ mod test {
     #[test]
     fn check_compat_current_build_refuses_all_text_only_cell_versions() {
         assert_eq!(CODEC_VERSION_MIN_SUPPORTED, 75);
-        assert_eq!(CODEC_VERSION, 75);
+        assert_eq!(CODEC_VERSION, 76);
         for remote in 46..75 {
             assert!(check_compat(CODEC_VERSION, CODEC_VERSION_MIN_SUPPORTED, remote, 46).is_err());
             assert!(check_compat(remote, 46, CODEC_VERSION, CODEC_VERSION_MIN_SUPPORTED).is_err());

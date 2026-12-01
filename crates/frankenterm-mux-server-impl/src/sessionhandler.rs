@@ -7777,6 +7777,88 @@ fn conditional_resize_response(
     })
 }
 
+fn grid_resize_response(
+    request: &codec::ResizePaneConditionalV1,
+    outcome: codec::ResizePaneConditionalOutcomeV2,
+) -> Pdu {
+    Pdu::ResizePaneConditionalV2Response(codec::ResizePaneConditionalV2Response {
+        pane_id: request.pane_id,
+        identity: request.identity,
+        outcome,
+    })
+}
+
+fn dispatch_conditional_resize(
+    authority: &Rc<SessionMutationGuard>,
+    request: codec::ResizePaneConditionalV1,
+    expected_grid: Option<(usize, usize)>,
+    send_response: impl Fn(anyhow::Result<Pdu>) + 'static,
+) {
+    use codec::ResizePaneConditionalOutcomeV1 as Outcome;
+    use codec::ResizePaneConditionalOutcomeV2 as GridOutcome;
+    use mux::pane::GridResizeAdmission as Admission;
+
+    let reply = move |outcome: Outcome| {
+        if expected_grid.is_some() {
+            grid_resize_response(&request, outcome.into())
+        } else {
+            conditional_resize_response(&request, outcome)
+        }
+    };
+    let pane_authority = match recover_line_read_callback(|| {
+        admit_conditional_resize(authority, &request)
+    }) {
+        Ok(Ok(pane)) => pane,
+        Ok(Err(outcome)) => {
+            send_response(Ok(reply(outcome)));
+            return;
+        }
+        Err(error) => {
+            send_response(Err(error));
+            return;
+        }
+    };
+    schedule_main_thread_rpc(
+        MainThreadServiceClass::Topology,
+        MAIN_THREAD_RPC_BASE_ESTIMATED_BYTES,
+        move |send_response| async move {
+            let entered = Cell::new(false);
+            let result = pane_authority.try_with_pane(|pane| {
+                entered.set(true);
+                let Some(durable) = pane.durable_pane_id().filter(|id| *id != [0; 16]) else {
+                    return Ok(reply(Outcome::IdentityUnavailable));
+                };
+                if durable != request.identity.durable_pane_id {
+                    return Ok(reply(Outcome::IdentityMismatch));
+                }
+                if let Some((rows, cols)) = expected_grid {
+                    let outcome = match pane.resize_if_grid_in_tab(
+                        request.containing_tab_id, request.size, rows, cols, durable,
+                    ) {
+                        Ok(Admission::Enqueued) => GridOutcome::Enqueued,
+                        Ok(Admission::GridMismatch) => GridOutcome::GridMismatch,
+                        Ok(Admission::Unavailable) => GridOutcome::Unavailable,
+                        Err(_) => GridOutcome::Indeterminate,
+                    };
+                    return Ok(grid_resize_response(&request, outcome));
+                }
+                let outcome = match pane.resize_in_tab(request.containing_tab_id, request.size) {
+                    Ok(()) => Outcome::Enqueued,
+                    Err(_) => Outcome::Indeterminate,
+                };
+                Ok(reply(outcome))
+            });
+            let response = match result {
+                Ok(response) => response,
+                Err(_) if !entered.get() => reply(Outcome::Retired),
+                Err(_) => reply(Outcome::Indeterminate),
+            };
+            send_response(Ok(response));
+        },
+        send_response,
+    );
+}
+
 /// Compare the client witness to the retained operation authority, never to a
 /// fresh lookup of a numeric pane ID. Proxy panes need no durable UUID here:
 /// the mux incarnation and exact registration identify this live input sink.
@@ -9559,61 +9641,17 @@ impl SessionHandler {
             }
 
             Pdu::ResizePaneConditionalV1(request) => {
-                let pane_authority = match recover_line_read_callback(|| {
-                    admit_conditional_resize(&request_authority, &request)
-                }) {
-                    Ok(Ok(pane)) => pane,
-                    Ok(Err(outcome)) => {
-                        send_response(Ok(conditional_resize_response(&request, outcome)));
-                        return;
-                    }
-                    Err(error) => {
-                        send_response(Err(error));
-                        return;
-                    }
-                };
-                schedule_main_thread_rpc(
-                    MainThreadServiceClass::Topology,
-                    MAIN_THREAD_RPC_BASE_ESTIMATED_BYTES,
-                    move |send_response| async move {
-                        catch(
-                            move || {
-                                use codec::ResizePaneConditionalOutcomeV1 as Outcome;
-                                let entered = Cell::new(false);
-                                let outcome = pane_authority.try_with_pane(|pane| {
-                                    entered.set(true);
-                                    // A backend must not change its durable ID
-                                    // during an exact registration's lifetime.
-                                    // Refuse even that violation before resize.
-                                    let outcome = match pane.durable_pane_id() {
-                                        None => Outcome::IdentityUnavailable,
-                                        Some(identity) if identity == [0; 16] => {
-                                            Outcome::IdentityUnavailable
-                                        }
-                                        Some(identity)
-                                            if identity != request.identity.durable_pane_id =>
-                                        {
-                                            Outcome::IdentityMismatch
-                                        }
-                                        Some(_) => match pane
-                                            .resize_in_tab(request.containing_tab_id, request.size)
-                                        {
-                                            Ok(()) => Outcome::Enqueued,
-                                            Err(_) => Outcome::Indeterminate,
-                                        },
-                                    };
-                                    Ok(outcome)
-                                });
-                                let outcome = match outcome {
-                                    Ok(outcome) => outcome,
-                                    Err(_) if !entered.get() => Outcome::Retired,
-                                    Err(_) => Outcome::Indeterminate,
-                                };
-                                Ok(conditional_resize_response(&request, outcome))
-                            },
-                            send_response,
-                        );
-                    },
+                dispatch_conditional_resize(&request_authority, request, None, send_response);
+            }
+            Pdu::ResizePaneConditionalV2(request) => {
+                if request.validate().is_err() {
+                    send_response(Err(MuxServerRejection::invalid_request().into()));
+                    return;
+                }
+                dispatch_conditional_resize(
+                    &request_authority,
+                    request.base_request(),
+                    Some((request.expected_rows, request.expected_cols)),
                     send_response,
                 );
             }
@@ -11800,6 +11838,7 @@ impl SessionHandler {
             | Pdu::GetPaneUserVarsV1Response { .. }
             | Pdu::GetPaneIdentityV1Response { .. }
             | Pdu::ResizePaneConditionalV1Response { .. }
+            | Pdu::ResizePaneConditionalV2Response { .. }
             | Pdu::SendPaneInputConditionalV1Response { .. }
             | Pdu::ReorderWindowTabsV1Response { .. }
             | Pdu::WindowOrderEventV1 { .. }
@@ -19026,6 +19065,54 @@ mod tests {
                 dpi: 96,
             },
         }
+    }
+
+    #[test]
+    fn grid_restore_refuses_an_unsupported_pane_and_echoes_stale_identity_without_resizing() {
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let executor = SimpleExecutor::new();
+        let mut fake = FakePane::new_with_id(7_081, None);
+        fake.durable_pane_id = Some([0x39; 16]);
+        let pane = Arc::new(fake);
+        let pane_dyn: Arc<dyn Pane> = pane.clone();
+        let tab = Arc::new(mux::tab::Tab::new(&test_tab_size()));
+        tab.assign_pane(&pane_dyn);
+        let (mux, _mux_guard) = install_tab_with_window(&tab);
+        let base = conditional_resize_request(&mux, tab.tab_id(), pane.pane_id);
+        let request = codec::ResizePaneConditionalV2 {
+            pane_id: base.pane_id,
+            containing_tab_id: base.containing_tab_id,
+            identity: base.identity,
+            size: base.size,
+            expected_rows: 24,
+            expected_cols: 80,
+        };
+        let baseline = pane.resize_count.load(Ordering::Relaxed);
+        let (sender, captured) = capturing_sender();
+        let mut handler =
+            SessionHandler::new_for_session(sender, SessionOwner::new(Arc::clone(&mux))).unwrap();
+        let mut stale = request;
+        stale.identity.durable_pane_id = [0x42; 16];
+        for (input, expected) in [
+            (request, codec::ResizePaneConditionalOutcomeV2::Unavailable),
+            (stale, codec::ResizePaneConditionalOutcomeV2::IdentityMismatch),
+        ] {
+            handler.process_one(DecodedPdu {
+                serial: 605,
+                pdu: Pdu::ResizePaneConditionalV2(input),
+            });
+            tick_until_response(&executor, &captured, 1);
+            let Pdu::ResizePaneConditionalV2Response(reply) = take_response(&captured).pdu else {
+                panic!("expected a typed conditional grid reply");
+            };
+            assert_eq!(reply.identity, input.identity);
+            assert_eq!(reply.outcome, expected);
+            assert_eq!(pane.resize_count.load(Ordering::Relaxed), baseline);
+        }
+        drop(handler);
+        drain_simple_executor(&executor);
     }
 
     #[test]
