@@ -10,12 +10,12 @@ import FrankenTermKit
 private typealias SourceKeyUnlockRequest = OpenSSHSourceKeyUnlocker<AppleCryptography>.Request
 
 private enum ExportSourceSheet: Identifiable {
-    case sshHosts(UUID), keyUnlock(SourceKeyUnlockRequest), recipientCamera(UUID)
+    case sshHosts(UUID), keyUnlock(SourceKeyUnlockRequest), recipientCamera(UUID), repairCamera(scan: UUID, export: UUID)
     var id: UUID {
         switch self {
         case let .sshHosts(id): return id
         case let .keyUnlock(request): return request.id
-        case let .recipientCamera(id): return id
+        case let .recipientCamera(id), let .repairCamera(id, _): return id
         }
     }
 }
@@ -88,6 +88,7 @@ private final class ExportApplicationDelegate: NSObject, NSApplicationDelegate {
 private actor MacExportEngine {
     struct Prepared: Sendable {
         let id: UUID
+        let identity: OpticalFrame.Identity
         let comparison: String, pages: Int, bytes: Int
         let protection: ExportProtection
         let recipientComparison: String?
@@ -543,7 +544,7 @@ private actor MacExportEngine {
         return metadata(candidate, recipientComparison: nil, isReplay: true)
     }
     private func metadata(_ value: OpticalExportSession, recipientComparison: String?, isReplay: Bool) -> Prepared {
-        .init(id: value.id, comparison: FTAG.comparison(value.envelope, using: crypto), pages: value.identity.pageCount,
+        .init(id: value.id, identity: value.identity, comparison: FTAG.comparison(value.envelope, using: crypto), pages: value.identity.pageCount,
               bytes: value.envelope.count, protection: value.mode == .code ? .code : .recipient,
               recipientComparison: recipientComparison, hasTransferCode: value.hasTransferCode, isReplay: isReplay)
     }
@@ -1038,7 +1039,7 @@ private final class MacExportModel {
     private(set) var confirmedRecipientDigest: Data?
     private(set) var scanningRecipient = false
     private(set) var requestingCameraAccess = false
-    private(set) var recipientScanID = UUID()
+    private(set) var requestScanID = UUID()
     private(set) var isReadingRecording = false
     private(set) var recordingRecovery: OpticalRecordingRecovery.Progress?
     private(set) var recordingReadProgress: OpticalRecordingProgress?
@@ -1109,13 +1110,13 @@ private final class MacExportModel {
         switch sheet {
         case let .sshHosts(id): dismissSSHSelection(id: id)
         case let .keyUnlock(request): cancelKeyUnlock(requestID: request.id)
-        case let .recipientCamera(id): cancelRecipientScan(scanID: id)
+        case let .recipientCamera(id), let .repairCamera(id, _): cancelRequestScan(scanID: id)
         }
     }
 
     func selectProtection(_ value: ExportProtection) {
         guard !busy, sourceSheet == nil, sourceKeyOperation == nil, value != protection else { return }
-        cancelRecipientScan(); invalidatePrepared()
+        cancelRequestScan(); invalidatePrepared()
         protection = value; recipientRequest = nil; recipientComparison = nil; confirmedRecipientDigest = nil
         perform { [self] _ in await engine.invalidateExport() }
     }
@@ -1131,7 +1132,7 @@ private final class MacExportModel {
         perform { [self] _ in await engine.invalidateExport() }
     }
     private func resetRecipient() {
-        cancelRecipientScan(); invalidatePrepared()
+        cancelRequestScan(); invalidatePrepared()
         recipientRequest = nil; recipientComparison = nil; confirmedRecipientDigest = nil
     }
     private func acceptRecipient(_ request: RecipientRequest) {
@@ -1140,7 +1141,7 @@ private final class MacExportModel {
         message = "Compare the recipient value directly with the iPhone before approving this destination."
     }
     private func presentRecipientCamera(scanID: UUID) {
-        guard foreground, NSApplication.shared.isActive, protection == .recipient, recipientScanID == scanID,
+        guard foreground, NSApplication.shared.isActive, protection == .recipient, requestScanID == scanID,
               sourceSheet == nil, sourceKeyOperation == nil, sshSelectionID == nil else { return }
         scanningRecipient = true; sourceSheet = .recipientCamera(scanID)
     }
@@ -1148,59 +1149,64 @@ private final class MacExportModel {
         guard !busy, foreground, sourceSheet == nil, sourceKeyOperation == nil,
               protection == .recipient, !requestingCameraAccess else { return }
         resetRecipient()
-        let token = recipientScanID
+        let token = requestScanID
         perform { [self] operation in
             await engine.invalidateExport()
             try requireCurrentWork(operation)
-            guard foreground, protection == .recipient, recipientScanID == token else { return }
-            let status = AVCaptureDevice.authorizationStatus(for: .video)
-            if status == .authorized { presentRecipientCamera(scanID: token); return }
-            guard status == .notDetermined else {
-                message = "Camera access is denied or restricted. Allow FrankenTerm Export in System Settings, or scan a local image of the phone’s recipient QR."
-                return
-            }
-            requestingCameraAccess = true
-            cameraPermission = Task { [weak self] in
-                let granted = await AVCaptureDevice.requestAccess(for: .video)
-                guard let self, self.recipientScanID == token else { return }
-                self.requestingCameraAccess = false; self.cameraPermission = nil
-                guard !Task.isCancelled, self.foreground, NSApplication.shared.isActive,
-                      self.protection == .recipient else { return }
-                if granted { self.presentRecipientCamera(scanID: token) }
-                else { self.message = "Camera access was not granted. You can scan a local image of the recipient QR, or use a generated transfer code." }
-            }
+            guard foreground, protection == .recipient, requestScanID == token else { return }
+            authorizeCamera(scanID: token) { $0.presentRecipientCamera(scanID: token) }
         }
     }
-    func cancelRecipientScan(scanID: UUID? = nil) {
-        if let scanID, scanID != recipientScanID { return }
-        recipientScanID = UUID(); scanningRecipient = false; requestingCameraAccess = false
+    private func authorizeCamera(scanID: UUID, present: @escaping @MainActor @Sendable (MacExportModel) -> Void) {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        if status == .authorized { present(self); return }
+        guard status == .notDetermined else {
+            message = "Allow camera access in System Settings or choose a local QR photo."
+            return
+        }
+        requestingCameraAccess = true
+        cameraPermission = Task { [weak self] in
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard let self, self.requestScanID == scanID else { return }
+            self.requestingCameraAccess = false; self.cameraPermission = nil
+            guard !Task.isCancelled, self.foreground, NSApplication.shared.isActive else { return }
+            if granted { present(self) }
+            else { self.message = "Camera access was not granted. You can choose a local QR photo." }
+        }
+    }
+    func cancelRequestScan(scanID: UUID? = nil) {
+        if let scanID, scanID != requestScanID { return }
+        requestScanID = UUID(); scanningRecipient = false; requestingCameraAccess = false
         cameraPermission?.cancel(); cameraPermission = nil
-        if case .some(.recipientCamera(_)) = sourceSheet { sourceSheet = nil }
+        switch sourceSheet {
+        case .recipientCamera, .repairCamera: sourceSheet = nil
+        default: break
+        }
     }
     func receiveRecipient(_ request: RecipientRequest, scanID: UUID) {
         guard foreground, NSApplication.shared.isActive, !busy, protection == .recipient, scanningRecipient,
-              sourceSheet?.id == scanID, recipientScanID == scanID else { return }
-        cancelRecipientScan(scanID: scanID)
+              sourceSheet?.id == scanID, requestScanID == scanID else { return }
+        cancelRequestScan(scanID: scanID)
         acceptRecipient(request)
     }
-    func recipientCameraFailed(_ error: RecipientRequestCameraError, scanID: UUID) {
-        guard scanningRecipient, sourceSheet?.id == scanID, recipientScanID == scanID else { return }
-        cancelRecipientScan(scanID: scanID); message = error.localizedDescription
+    func requestCameraFailed(_ error: RecipientRequestCameraError, scanID: UUID) {
+        guard sourceSheet?.id == scanID, requestScanID == scanID else { return }
+        cancelRequestScan(scanID: scanID); message = error.localizedDescription
     }
     func scanRecipientImage() {
         guard !busy, sourceSheet == nil, sourceKeyOperation == nil, protection == .recipient else { return }
         // A delayed camera-permission callback must not present over a file panel.
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg, .heic]
         panel.message = "Choose a local image containing only the iPhone’s FrankenTerm recipient-request QR. You must compare its recipient value with the phone before exporting."
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else { return }
         resetRecipient()
-        let token = recipientScanID
+        let token = requestScanID
         perform { [self] operation in
             let request = try await engine.scanRecipientImage(url)
             try requireCurrentWork(operation)
-            guard foreground, protection == .recipient, recipientScanID == token else { return }
+            guard foreground, protection == .recipient, requestScanID == token else { return }
             acceptRecipient(request)
         }
     }
@@ -1209,7 +1215,7 @@ private final class MacExportModel {
     /// desktop is configured now. Runs when the window first opens.
     func loadThisMac() {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
         perform { [self] operation in
             try await discardRecordingRecoveryForSourceChange(operation)
             let result = try await engine.loadThisMac()
@@ -1240,7 +1246,7 @@ private final class MacExportModel {
     }
     func chooseWorkspace() {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json, .data]; panel.message = "Choose a local .ftworkspace JSON document. Executable Mac configuration is never evaluated."
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else { return }
@@ -1254,7 +1260,7 @@ private final class MacExportModel {
     }
     func chooseEncryptedTransfer() {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.data, .movie, .png]
         panel.message = "Open local .ftairgap ciphertext, or recover it from an MP4, MOV, M4V, PNG or APNG recording. Another recording can continue the same partial transfer. Its original code or matching iPhone request key is still required."
@@ -1292,7 +1298,7 @@ private final class MacExportModel {
     }
     func chooseRecordingCheckpoint() {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.data]
         panel.message = "Select one .ftqrprogress file to resume, or select saved files from the same transfer to combine their encrypted pieces. The original code or matching iPhone request key is still required."
@@ -1441,7 +1447,7 @@ private final class MacExportModel {
     }
     func chooseSSHConfiguration() {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
@@ -1467,7 +1473,7 @@ private final class MacExportModel {
     func importSelectedSSHHosts() {
         guard !busy, sshSelectionID != nil, !selectedSSHAliases.isEmpty, selectedSSHAliases.count <= 128 else { return }
         let aliases = sshAliases.filter { selectedSSHAliases.contains($0) }
-        cancelRecipientScan(); retireSourceKeyPrompt(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); invalidatePrepared()
         perform { [self] operation in
             let result = try await engine.loadSSHSelection(aliases)
             try requireCurrentWork(operation)
@@ -1477,7 +1483,7 @@ private final class MacExportModel {
     }
     func dismissSSHSelection(id: UUID? = nil) {
         guard !busy, let current = sshSelectionID, id == nil || id == current else { return }
-        cancelRecipientScan(); retireSourceKeyPrompt(); retireSSHSelection()
+        cancelRequestScan(); retireSourceKeyPrompt(); retireSSHSelection()
         perform { [self] _ in await engine.cancelSSHSelection() }
     }
     func selectGroup(_ id: String, included: Bool) {
@@ -1485,7 +1491,7 @@ private final class MacExportModel {
         var groups = selectedGroupIDs
         if included { groups.insert(id) } else { groups.remove(id) }
         guard !groups.isEmpty else { return }
-        cancelRecipientScan(); retireSourceKeyPrompt(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); invalidatePrepared()
         perform { [self] operation in
             let result = try await engine.selectGroups(groups)
             try requireCurrentWork(operation)
@@ -1497,7 +1503,7 @@ private final class MacExportModel {
         var machines = selectedMachineIDs
         if included { machines.insert(id) } else { machines.remove(id) }
         guard !machines.isEmpty else { return }
-        cancelRecipientScan(); retireSourceKeyPrompt(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); invalidatePrepared()
         perform { [self] operation in
             let result = try await engine.selectMachines(machines)
             try requireCurrentWork(operation)
@@ -1506,7 +1512,7 @@ private final class MacExportModel {
     }
     func decide(_ value: WorkspaceExportSelection.IdentityDecision, fingerprint: String) {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan(); retireSourceKeyPrompt(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); invalidatePrepared()
         perform { [self] operation in
             let result = try await engine.decide(value, fingerprint: fingerprint)
             try requireCurrentWork(operation)
@@ -1529,7 +1535,7 @@ private final class MacExportModel {
     }
     func chooseKey(_ credentialID: String) {
         guard !busy, sourceSheet == nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
         if let reference = identityReferences[credentialID], let hint = MacExportEngine.identityURL(reference) {
@@ -1542,7 +1548,7 @@ private final class MacExportModel {
         startKeyLoad(.selectedFile(url, credentialID: credentialID))
     }
     private func startKeyLoad(_ source: KeySource) {
-        cancelRecipientScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
+        cancelRequestScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
         let token = UUID(); sourceKeyOperation = token
         perform { [self] operation in
             do {
@@ -1671,10 +1677,38 @@ private final class MacExportModel {
         guard !busy, [3, 5, 10].contains(value), value != rate else { return }
         rate = value; playbackSettings = UUID()
     }
+    func scanRepairWithCamera() {
+        guard !busy, foreground, windowOpen, sessionActive, screensAwake, NSApplication.shared.isActive,
+              sourceSheet == nil, sourceKeyOperation == nil, !requestingCameraAccess, let prepared else { return }
+        cancelRequestScan(); pause()
+        let token = requestScanID, fence = generation, exportID = prepared.id
+        authorizeCamera(scanID: token) { model in
+            guard model.requestScanID == token, model.generation == fence, model.foreground,
+                  model.windowOpen, model.sessionActive, model.screensAwake, model.sourceSheet == nil,
+                  model.sourceKeyOperation == nil, !model.busy, model.prepared?.id == exportID,
+                  NSApplication.shared.isActive else { return }
+            model.sourceSheet = .repairCamera(scan: token, export: exportID)
+        }
+    }
+    func receiveRepair(_ request: OpticalRepairRequest, scanID: UUID, exportID: UUID) {
+        guard foreground, windowOpen, sessionActive, screensAwake, NSApplication.shared.isActive, !busy,
+              case let .repairCamera(scan, boundExport)? = sourceSheet, scan == scanID, boundExport == exportID,
+              requestScanID == scanID, let prepared, prepared.id == exportID else { return }
+        cancelRequestScan(scanID: scanID)
+        guard request.identity == prepared.identity else {
+            message = "The phone is requesting pieces of a different encrypted transfer."
+            return
+        }
+        applyRepair(request)
+    }
+    private func applyRepair(_ request: OpticalRepairRequest) {
+        repairPage = -1; repairRequest = request; playbackSettings = UUID()
+        message = "Repair request loaded. Resume playback to send the requested pieces."
+    }
     func scanRepairImage() {
         guard !busy, foreground, windowOpen, sourceSheet == nil, sourceKeyOperation == nil, let prepared else { return }
         let exportID = prepared.id, resume = playing
-        pause()
+        cancelRequestScan(); pause()
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg, .heic]
@@ -1688,7 +1722,7 @@ private final class MacExportModel {
             let request = try await engine.scanRepairImage(url, exportID: exportID)
             try requireCurrentWork(operation)
             guard foreground, windowOpen, self.prepared?.id == exportID else { return }
-            repairPage = -1; repairRequest = request; playbackSettings = UUID()
+            applyRepair(request)
         }
     }
     func selectRepairPage(_ value: Int) {
@@ -1779,11 +1813,11 @@ private final class MacExportModel {
     }
     func setSessionActive(_ value: Bool) {
         sessionActive = value
-        if !value { pause(); if isReadingRecording { work?.cancel() } }
+        if !value { pause(); cancelRequestScan(); if isReadingRecording { work?.cancel() } }
     }
     func setScreensAwake(_ value: Bool) {
         screensAwake = value
-        if !value { pause(); if isReadingRecording { work?.cancel() } }
+        if !value { pause(); cancelRequestScan(); if isReadingRecording { work?.cancel() } }
     }
     func setForeground(_ value: Bool) {
         foreground = value && windowOpen
@@ -1792,7 +1826,7 @@ private final class MacExportModel {
             // continue playing while the user looks at the phone; display sleep,
             // session lock and window closure pause it explicitly.
             hideTransferCode()
-            cancelRecipientScan()
+            cancelRequestScan()
             if isReadingRecording { work?.cancel() }
             if let token = sourceKeyOperation {
                 work?.cancel(); retireSourceKeyPrompt()
@@ -1824,7 +1858,7 @@ private final class MacExportModel {
     }
     func savePublicWorkspace() {
         guard !busy, sourceSheet == nil, selection != nil else { return }
-        cancelRecipientScan()
+        cancelRequestScan()
         pause()
         let panel = NSSavePanel(); panel.nameFieldStringValue = "FrankenTerm-Workspace.ftworkspace"
         panel.message = "Save selected hosts, groups, public identities, and trust policy without private keys. The document is unencrypted. Check its file comparison value on your phone before importing. Choose a new filename."
@@ -2101,7 +2135,8 @@ private struct MacExportView: View {
                     switch sheet {
                     case .sshHosts(_): sshSelection
                     case let .keyUnlock(request): SourceKeyUnlockSheet(model: model, request: request).id(request.id)
-                    case let .recipientCamera(scanID): recipientCamera(scanID: scanID)
+                    case let .recipientCamera(scanID): requestCamera(scanID: scanID)
+                    case let .repairCamera(scanID, exportID): requestCamera(scanID: scanID, repairExport: exportID)
                     }
                 }.onDisappear { model.sourceSheetDismissed(sheet) }
             }
@@ -2320,7 +2355,13 @@ private struct MacExportView: View {
                         Spacer(minLength: 0)
                     }.disabled(model.busy)
                     HStack {
-                        Button("Load Repair QR Photo…") { model.scanRepairImage() }
+                        if model.requestingCameraAccess {
+                            Text("Waiting for camera access…")
+                            Button("Cancel") { model.cancelRequestScan() }
+                        } else {
+                            Button("Scan iPhone Repair QR") { model.scanRepairWithCamera() }
+                            Button("Load Repair QR Photo…") { model.scanRepairImage() }
+                        }
                         if let request = model.repairRequest {
                             Text("Playback cycles through \(request.sequences.count) requested pieces on page \(request.pageIndex + 1).")
                                 .font(.caption)
@@ -2453,17 +2494,26 @@ private struct MacExportView: View {
         }
     }
 
-    private func recipientCamera(scanID: UUID) -> some View {
+    private func requestCamera(scanID: UUID, repairExport: UUID? = nil) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Scan this iPhone’s request").font(.title2.bold())
-            Text("On the iPhone, open the recipient-request QR in FrankenTerm. Hold it in front of this Mac’s camera. Only a FrankenTerm recipient request is accepted.")
+            Text(repairExport == nil ? "Scan this iPhone’s request" : "Scan the iPhone’s repair request").font(.title2.bold())
+            Text(repairExport == nil
+                 ? "On the iPhone, open the recipient-request QR in FrankenTerm. Hold it in front of this Mac’s camera."
+                 : "On the iPhone, show the repair QR for the incomplete page, then hold it in front of this Mac’s camera.")
                 .font(.callout)
-            RecipientRequestCamera(onRequest: { model.receiveRecipient($0, scanID: scanID) },
-                                   onError: { model.recipientCameraFailed($0, scanID: scanID) })
-                .id(scanID).frame(width: 640, height: 360).clipShape(RoundedRectangle(cornerRadius: 12))
-            Text("Camera frames stay on this Mac. Scanning stops after one candidate; you must still compare and confirm its recipient value.")
+            RequestCameraView {
+                if let repairExport {
+                    return NativeRecipientRequestScanner(onRepairRequest: { model.receiveRepair($0, scanID: scanID, exportID: repairExport) },
+                        onFailure: { model.requestCameraFailed($0, scanID: scanID) })
+                }
+                return NativeRecipientRequestScanner(onRequest: { model.receiveRecipient($0, scanID: scanID) },
+                    onFailure: { model.requestCameraFailed($0, scanID: scanID) })
+            }.id(scanID).frame(width: 640, height: 360).clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(repairExport == nil
+                 ? "Camera frames stay on this Mac. Compare and confirm the recipient value after scanning."
+                 : "The camera closes after one request. Resume playback to send the missing pieces of this same encrypted transfer.")
                 .font(.caption).foregroundStyle(.secondary)
-            HStack { Spacer(); Button("Cancel Scan", role: .cancel) { model.cancelRecipientScan(scanID: scanID) } }
+            HStack { Spacer(); Button("Cancel Scan", role: .cancel) { model.cancelRequestScan(scanID: scanID) } }
         }.padding(24).frame(width: 690)
     }
 
@@ -2701,7 +2751,7 @@ private struct MacExportView: View {
                             .disabled(model.busy || model.requestingCameraAccess)
                         if model.requestingCameraAccess {
                             ProgressView().controlSize(.small)
-                            Button("Cancel") { model.cancelRecipientScan() }
+                            Button("Cancel") { model.cancelRequestScan() }
                         }
                     }
                     if let request = model.recipientRequest, let comparison = model.recipientComparison {
@@ -2889,12 +2939,11 @@ private struct MacExportView: View {
 /// The capture session and metadata delegate stay on one serial queue. Only a
 /// bounded request string crosses to the main actor; frames are never recorded.
 @MainActor
-private struct RecipientRequestCamera: NSViewControllerRepresentable {
-    let onRequest: @MainActor @Sendable (RecipientRequest) -> Void
-    let onError: @MainActor @Sendable (RecipientRequestCameraError) -> Void
+private struct RequestCameraView: NSViewControllerRepresentable {
+    let makeController: @MainActor () -> NativeRecipientRequestScanner
 
     func makeNSViewController(context: Context) -> NativeRecipientRequestScanner {
-        NativeRecipientRequestScanner(onRequest: onRequest, onFailure: onError)
+        makeController()
     }
     func updateNSViewController(_ controller: NativeRecipientRequestScanner, context: Context) {}
     static func dismantleNSViewController(_ controller: NativeRecipientRequestScanner, coordinator: ()) {

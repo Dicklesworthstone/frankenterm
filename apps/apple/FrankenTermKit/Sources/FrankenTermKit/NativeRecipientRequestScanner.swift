@@ -1,12 +1,6 @@
-#if os(macOS) && canImport(AVFoundation) && canImport(AppKit) && canImport(Vision)
 import Foundation
-import AppKit
-import CoreMedia
-import CoreVideo
-@preconcurrency import AVFoundation
-import Vision
 
-public enum RecipientRequestCameraError: Error, Sendable, LocalizedError {
+public enum RecipientRequestCameraError: Error, Equatable, Sendable, LocalizedError {
     case permissionDenied, unavailable, invalidRequest, multipleRequests, interrupted, timedOut
     public var errorDescription: String? {
         switch self {
@@ -15,24 +9,53 @@ public enum RecipientRequestCameraError: Error, Sendable, LocalizedError {
         case .unavailable:
             "A compatible camera is unavailable. Connect a camera and start a new scan."
         case .invalidRequest:
-            "The scanned recipient request is invalid or unsupported. Ask the phone to create a new request."
+            "The scanned QR request is invalid or unsupported. Ask the phone to show the request again."
         case .multipleRequests:
-            "More than one recipient request is visible. Show only the intended phone’s request and start a new scan."
+            "More than one request is visible. Show only the intended phone’s request and start a new scan."
         case .interrupted:
-            "Recipient scanning stopped when the camera, app, or device became inactive. Start a new scan when ready."
+            "Scanning stopped when the camera, app, or device became inactive. Start a new scan when ready."
         case .timedOut:
-            "No recipient request was accepted within two minutes. Show the phone's request clearly and start a new scan."
+            "No request was accepted within two minutes. Show the phone's request clearly and start a new scan."
         }
     }
 }
 
-/// An explicit, single-request camera surface. It recognizes only FTREQ1 and
-/// emits one fully parsed public request; it never opens URLs, interprets terminal
-/// commands, accepts workspace transfer frames, records audio, or saves images.
-/// Construct this controller only after the user chooses Scan Phone Request.
+enum MacCameraRequest: Sendable {
+    case recipient(RecipientRequest), repair(OpticalRepairRequest)
+}
+
+/// The operator chooses a purpose before opening the camera. A recognized
+/// request is fully parsed on the capture queue before it can reach the UI.
+enum MacCameraScanPurpose: Equatable, Sendable {
+    case recipient, repair
+
+    func select(_ payloads: [String]) throws -> MacCameraRequest? {
+        guard payloads.count <= 8 else { throw RecipientRequestCameraError.multipleRequests }
+        let prefix = self == .recipient ? "FTREQ1:" : "FTREPAIR1/"
+        let candidates = payloads.filter { $0.hasPrefix(prefix) }
+        guard let text = candidates.first else { return nil }
+        guard candidates.count == 1 else { throw RecipientRequestCameraError.multipleRequests }
+        do {
+            switch self {
+            case .recipient: return .recipient(try RecipientRequest(text: text))
+            case .repair: return .repair(try OpticalRepairRequest(text: text))
+            }
+        } catch { throw RecipientRequestCameraError.invalidRequest }
+    }
+}
+
+#if os(macOS) && canImport(AVFoundation) && canImport(AppKit) && canImport(Vision)
+import AppKit
+import CoreMedia
+import CoreVideo
+@preconcurrency import AVFoundation
+import Vision
+
+/// A foreground camera scan delivers at most one typed request for its chosen purpose.
 @MainActor
 public final class NativeRecipientRequestScanner: NSViewController {
-    private let onRequest: @MainActor @Sendable (RecipientRequest) -> Void
+    private let purpose: MacCameraScanPurpose
+    private let onRequest: @MainActor @Sendable (MacCameraRequest) -> Void
     private let onFailure: @MainActor @Sendable (RecipientRequestCameraError) -> Void
     private var capture: RecipientRequestCapture?
     private var preview: AVCaptureVideoPreviewLayer?
@@ -43,7 +66,17 @@ public final class NativeRecipientRequestScanner: NSViewController {
 
     public init(onRequest: @escaping @MainActor @Sendable (RecipientRequest) -> Void,
                 onFailure: @escaping @MainActor @Sendable (RecipientRequestCameraError) -> Void) {
-        self.onRequest = onRequest; self.onFailure = onFailure
+        purpose = .recipient
+        self.onRequest = { if case let .recipient(request) = $0 { onRequest(request) } }
+        self.onFailure = onFailure
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    public init(onRepairRequest: @escaping @MainActor @Sendable (OpticalRepairRequest) -> Void,
+                onFailure: @escaping @MainActor @Sendable (RecipientRequestCameraError) -> Void) {
+        purpose = .repair
+        onRequest = { if case let .repair(request) = $0 { onRepairRequest(request) } }
+        self.onFailure = onFailure
         super.init(nibName: nil, bundle: nil)
     }
     @available(*, unavailable)
@@ -58,9 +91,9 @@ public final class NativeRecipientRequestScanner: NSViewController {
     public override func loadView() {
         let surface = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 340))
         surface.wantsLayer = true; surface.layer?.backgroundColor = NSColor.black.cgColor
-        surface.setAccessibilityLabel("Recipient request camera")
+        surface.setAccessibilityLabel(purpose == .recipient ? "Recipient request camera" : "Repair request camera")
         view = surface
-        let capture = RecipientRequestCapture { [weak self] token, event in
+        let capture = RecipientRequestCapture(purpose: purpose) { [weak self] token, event in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token else { return }
                 guard NSApplication.shared.isActive, self.view.window != nil else {
@@ -149,17 +182,18 @@ private final class RecipientCameraObservations: @unchecked Sendable {
 /// The sole shared reference is the session's documented preview attachment,
 /// created before start. Only immutable parsed requests cross to MainActor.
 private final class RecipientRequestCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    enum Event: Sendable { case request(RecipientRequest), failure(RecipientRequestCameraError) }
+    enum Event: Sendable { case request(MacCameraRequest), failure(RecipientRequestCameraError) }
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "org.frankenterm.recipient-camera", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
+    private let purpose: MacCameraScanPurpose
     private let completion: @Sendable (UUID, Event) -> Void
     private let observations = RecipientCameraObservations()
     private var generation: UUID?
     private var lastAttempt: UInt64 = 0
 
-    init(completion: @escaping @Sendable (UUID, Event) -> Void) {
-        self.completion = completion; super.init()
+    init(purpose: MacCameraScanPurpose, completion: @escaping @Sendable (UUID, Event) -> Void) {
+        self.purpose = purpose; self.completion = completion; super.init()
     }
 
     func start(token: UUID) {
@@ -261,17 +295,12 @@ private final class RecipientRequestCapture: NSObject, AVCaptureVideoDataOutputS
         catch { finish(.failure(.unavailable), token: token); return }
         let observations = request.results ?? []
         guard observations.count <= 8 else { finish(.failure(.multipleRequests), token: token); return }
-        let candidates = observations.compactMap { observation -> String? in
-            guard observation.symbology == .qr, let text = observation.payloadStringValue,
-                  text.hasPrefix("FTREQ1:") else { return nil }
-            return text
-        }
-        guard !candidates.isEmpty else { return }
-        guard candidates.count == 1 else { finish(.failure(.multipleRequests), token: token); return }
-        let text = candidates[0]
-        guard text.utf8.count <= RecipientRequest.maximumTextBytes else { finish(.failure(.invalidRequest), token: token); return }
-        do { finish(.request(try RecipientRequest(text: text)), token: token) }
-        catch { finish(.failure(.invalidRequest), token: token) }
+        let texts = observations.compactMap { $0.symbology == .qr ? $0.payloadStringValue : nil }
+        do {
+            if let result = try purpose.select(texts) { finish(.request(result), token: token) }
+        } catch let error as RecipientRequestCameraError {
+            finish(.failure(error), token: token)
+        } catch { finish(.failure(.invalidRequest), token: token) }
     }
 }
 #endif

@@ -324,7 +324,8 @@ node scripts/recover-qr-checkpoints.mjs --repair-apng reply.apng \
 
 On the iPhone, open **Repair a page**, pick an incomplete page, then choose
 **Show Repair QR**. With the original export open in FrankenTerm Export on the
-Mac, choose **Load Repair QR Photo…** and select a still image of the iPhone QR.
+Mac, choose **Scan iPhone Repair QR** and hold the iPhone QR in front of the Mac camera.
+You can also choose **Load Repair QR Photo…** to use a local still image.
 Choose **Resume Playback** to cycle through the requested pieces, or **Use All
 Pages** to return to normal playback.
 
