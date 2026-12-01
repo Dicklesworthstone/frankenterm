@@ -197,8 +197,7 @@ fn visit_snapshot_archives(
     if !source.symlink_metadata()?.is_dir() {
         return Err(std::io::Error::other("snapshot source must be a plain directory").into());
     }
-    let mut archives = crate::backup::list_backup_entries(source).map_err(std::io::Error::other)?;
-    archives.sort_by(|a, b| a.path.cmp(&b.path));
+    let archives = crate::backup::sync_archive_candidates(source).map_err(std::io::Error::other)?;
     for archive in archives {
         let name = archive
             .path
@@ -227,7 +226,13 @@ fn visit_snapshot_archives(
                     && (config.sync.allow_paths.is_empty()
                         || config.sync.allow_paths.iter().any(matches))
             });
-        let decision = if included {
+        let decision = if !included {
+            SnapshotDecision::Excluded
+        } else if let Some(reason) = archive.problem {
+            SnapshotDecision::Rejected {
+                reason: reason.to_owned(),
+            }
+        } else {
             match crate::backup::replicate_backup(
                 &archive.path,
                 &destination.join(name),
@@ -240,8 +245,6 @@ fn visit_snapshot_archives(
                     reason: error.to_string(),
                 },
             }
-        } else {
-            SnapshotDecision::Excluded
         };
         visit(name, decision)?;
     }

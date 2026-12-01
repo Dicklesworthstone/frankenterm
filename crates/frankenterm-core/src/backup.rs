@@ -790,6 +790,103 @@ pub fn list_backup_entries(base_dir: &Path) -> Result<Vec<BackupEntry>> {
 }
 
 #[cfg(feature = "sync")]
+pub(crate) struct SyncArchiveCandidate {
+    pub path: PathBuf,
+    pub problem: Option<&'static str>,
+}
+
+#[cfg(feature = "sync")]
+fn generated_backup_name(name: &str) -> bool {
+    let Some(stamp) = name.strip_prefix("ft_backup_") else {
+        return false;
+    };
+    let mut parts = stamp.split('_');
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(|s| s.len() == 8 && digits(s))
+        && parts.next().is_some_and(|s| s.len() == 6 && digits(s))
+        && parts.next().is_none_or(|s| {
+            (2..=4).contains(&s.len())
+                && s.parse::<u16>()
+                    .is_ok_and(|n| (1..=1000).contains(&n) && format!("{n:02}") == s)
+        })
+        && parts.next().is_none()
+}
+
+/// Rotation only owns finalized archives. Sync also reports recognizable damaged
+/// exports, so a successful run cannot silently omit a restore point.
+#[cfg(feature = "sync")]
+pub(crate) fn sync_archive_candidates(base: &Path) -> Result<Vec<SyncArchiveCandidate>> {
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".ft-backup-") || name.starts_with(".ft-sync-") {
+            continue;
+        }
+        if rotation_manifest(&path)?.is_some() {
+            candidates.push(SyncArchiveCandidate {
+                path,
+                problem: None,
+            });
+            continue;
+        }
+        let member = |file: &str| -> std::io::Result<Option<fs::Metadata>> {
+            match path.join(file).symlink_metadata() {
+                Ok(meta) => Ok(Some(meta)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let manifest = member("manifest.json")?;
+        let checksums = member("checksums.sha256")?;
+        let plain = member("database.db")?;
+        let compressed = member("database.db.zst")?;
+        let has_db = plain.is_some() || compressed.is_some();
+        let named = generated_backup_name(&name)
+            || (name.ends_with(".backup") && (manifest.is_some() || checksums.is_some() || has_db));
+        // A custom name can still be identified by the paired restore members
+        // or by the export manifest schema. An unrelated manifest is insufficient.
+        if !named && !(has_db && checksums.is_some()) {
+            let typed_manifest = if manifest
+                .as_ref()
+                .is_some_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+            {
+                let f = fs::File::open(path.join("manifest.json"))?;
+                serde_json::from_reader::<_, BackupManifest>(std::io::BufReader::new(
+                    f.take(1024 * 1024 + 1),
+                ))
+                .is_ok()
+            } else {
+                false
+            };
+            if !typed_manifest {
+                continue;
+            }
+        }
+        let reason = if !manifest.is_some_and(|m| m.is_file()) {
+            "missing or non-regular manifest.json"
+        } else if !checksums.is_some_and(|m| m.is_file()) {
+            "missing or non-regular checksums.sha256"
+        } else if !has_db {
+            "missing backup database (database.db or database.db.zst)"
+        } else {
+            "invalid backup manifest, database layout, or unexpected archive members"
+        };
+        candidates.push(SyncArchiveCandidate {
+            path,
+            problem: Some(reason),
+        });
+    }
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(candidates)
+}
+
+#[cfg(feature = "sync")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicaMode {
     Preview,
@@ -3061,6 +3158,132 @@ mod tests {
         config.sync.targets[0].transport = "ssh".into();
         assert!(preview(&config, &plan(&config, None)).is_none());
         assert!(apply_snapshot_sync(&config, &plan(&config, None)).is_err());
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_reports_torn_exports_and_ignores_unrelated_directories() {
+        use crate::config::{Config, SyncDirection, SyncTargetConfig, WorkspaceLayout};
+        use crate::sync::{
+            SnapshotDecision, SyncCategory, SyncPlanOptions, apply_snapshot_sync, build_sync_plan,
+            preview_snapshot_sync,
+        };
+
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("backups");
+        let target = temp.path().join("replicas");
+        fs::create_dir(&source).unwrap();
+        let db = temp.path().join("live.db");
+        drop(create_test_db(&db));
+        let valid = source.join("valid");
+        export_backup(
+            &db,
+            temp.path(),
+            &ExportOptions {
+                output: Some(valid.clone()),
+                include_sql_dump: false,
+                verify: true,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "ft_backup_20261130_235959",
+            "ft_backup_20261130_235959_01",
+            "torn",
+            "foreign",
+            "unused.backup",
+            ".ft-backup-in-progress",
+            "ft_backup_notes",
+        ] {
+            fs::create_dir(source.join(name)).unwrap();
+        }
+        let corrupt = source.join("ft_backup_20261130_235959_01");
+        fs::write(corrupt.join("manifest.json"), b"{").unwrap();
+        fs::write(corrupt.join("database.db"), b"partial").unwrap();
+        fs::write(corrupt.join("checksums.sha256"), b"").unwrap();
+        fs::copy(
+            valid.join("manifest.json"),
+            source.join("torn/manifest.json"),
+        )
+        .unwrap();
+        fs::copy(
+            valid.join("checksums.sha256"),
+            source.join("torn/checksums.sha256"),
+        )
+        .unwrap();
+        fs::write(
+            source.join("foreign/manifest.json"),
+            br#"{"name":"some other product"}"#,
+        )
+        .unwrap();
+        fs::write(source.join("foreign/checksums.sha256"), b"").unwrap();
+        fs::copy(
+            valid.join("manifest.json"),
+            source.join(".ft-backup-in-progress/manifest.json"),
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.sync.enabled = true;
+        config.backup.scheduled.destination = Some(source.display().to_string());
+        config.sync.targets.push(SyncTargetConfig {
+            name: "replica".into(),
+            transport: "local".into(),
+            endpoint: "localhost".into(),
+            root: target.display().to_string(),
+            ..Default::default()
+        });
+        let layout = WorkspaceLayout::new(
+            temp.path().to_owned(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let mut plan = build_sync_plan(
+            &config,
+            &layout,
+            SyncPlanOptions {
+                direction: SyncDirection::Push,
+                target: None,
+                dry_run: true,
+                apply: false,
+                yes: true,
+                include: vec![SyncCategory::Snapshots],
+                allow_overwrite: false,
+                config_path: None,
+            },
+        )
+        .unwrap();
+        let entries = preview_snapshot_sync(&config, &plan).unwrap().unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            [
+                "ft_backup_20261130_235959",
+                "ft_backup_20261130_235959_01",
+                "torn",
+                "valid"
+            ]
+        );
+        for (entry, expected) in entries.iter().zip([
+            "manifest.json",
+            "invalid backup manifest",
+            "missing backup database",
+        ]) {
+            assert!(
+                matches!(&entry.decision, SnapshotDecision::Rejected { reason } if reason.contains(expected))
+            );
+        }
+        assert_eq!(entries[3].decision, SnapshotDecision::Copy);
+        assert_eq!(
+            entries[3].blocked_by.as_deref(),
+            Some("ft_backup_20261130_235959")
+        );
+        assert_eq!(list_backup_entries(&source).unwrap().len(), 1);
+        assert!(!target.exists());
+        plan.dry_run = false;
+        plan.apply = true;
+        assert!(apply_snapshot_sync(&config, &plan).is_err());
+        assert!(!target.exists());
     }
 
     #[test]
