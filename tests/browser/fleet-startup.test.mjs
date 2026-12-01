@@ -37,6 +37,7 @@ class Node extends Events {
   get textContent() { return this.text; }
   set innerHTML(_) { throw new Error("captured data must stay native text"); }
   setAttribute(key, value) { this.attrs[key] = value; }
+  removeAttribute(key) { delete this.attrs[key]; }
   append(...children) { for (const child of children) child.parent = this; this.children.push(...children); }
   remove() {
     if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
@@ -1172,6 +1173,44 @@ test("opening a paused pin in the inspector preserves its text, identity and rep
   assert.equal(f.get("pane-output-text").value, "capture A updated inspected");
   assert.equal(tile.transcript.value, "capture A updated");
   assert.equal(tile.pause.textContent, "Resume");
+});
+
+
+test("a shared pane link opens its capture before WASM loads and waits for a visible session", async (t) => {
+  const uuid = "a".repeat(32), pane = "18446744073709551615";
+  const fragment = `#watch/${OUTPUT_EPOCH}/${pane}/${uuid}`;
+  const f = fixture(t, { hidden: true, pendingModel: true, pendingRenderer: true });
+  f.host.location.hash = fragment;
+  f.host.emit("hashchange");
+  assert.equal(f.sources.length, 0);
+  f.visibility("visible");
+  const source = f.sources.at(-1);
+  assert.equal(source.url.pathname, "/prefix/stream/deltas");
+  assert.equal(source.url.searchParams.get("pane_id"), pane);
+  assert.equal(source.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(source.url.searchParams.get("recent"), "32");
+  assert.equal(f.get("pane-output-attach-link").hidden, true);
+  const cursor = deltaCursor("5", pane, uuid);
+  source.emit("ready", {
+    data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"ready","data":{"pane_id":${pane},"pane_uuid":"${uuid}","recent_segments":32,"resume_after_id":5,"cursor":${JSON.stringify(cursor)}}}`,
+    lastEventId: cursor,
+  });
+  pinnedDelta(source, "6", "idle pane context", "3", uuid);
+  f.frame();
+  assert.equal(f.get("pane-output-text").value, "idle pane context");
+  assert.equal(f.get("pane-output-attach-link").attrs.href, fragment);
+  assert.doesNotMatch(f.get("pane-output-warnings").textContent, /Reconnected before/);
+  const count = f.sources.length;
+  f.host.emit("hashchange");
+  assert.equal(f.sources.length, count, "same fragment preserves the admitted stream");
+  f.host.location.hash = "#watch/invalid";
+  f.host.emit("hashchange");
+  assert.equal(f.sources.length, count);
+  assert.equal(f.get("pane-output-text").value, "idle pane context");
+  assert.match(f.get("pane-output-hint").textContent, /Invalid pane link/);
+  f.get("pane-output-close").emit("click");
+  assert.equal(f.get("pane-output-attach-link").hidden, true);
+  assert.equal(f.get("pane-output-attach-link").attrs.href, undefined);
 });
 
 test("three pins compare exact independent panes while reserving an HTTP connection for session checks", async (t) => {

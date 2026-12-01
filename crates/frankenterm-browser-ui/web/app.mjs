@@ -1394,10 +1394,23 @@ export function mountFleetApp({
     attention.render();
     scheduleFrame();
   }
+  let consumedFragment = null;
+  function openPaneLink() {
+    if (!active || disposed || !pagePresent) return;
+    const fragment = host.location.hash || "";
+    if (fragment === consumedFragment) return;
+    consumedFragment = null;
+    if ((fragment.startsWith("#watch/") || fragment === "#watch") && inspector.openLinkedCapture(fragment)) {
+      consumedFragment = fragment;
+    }
+  }
+  host.addEventListener("hashchange", openPaneLink);
+
   function resume() {
     if (active || disposed || !pagePresent || doc.visibilityState === "hidden") return;
     active = true;
     activityGeneration += 1;
+    openPaneLink();
     inspector.restore();
     pinnedOutputs.restore();
     updateMode();
@@ -1424,6 +1437,8 @@ export function mountFleetApp({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    consumedFragment = null;
+    host.removeEventListener?.("hashchange", openPaneLink);
     attention.clear();
     notifications.dispose();
     suspend();

@@ -48,6 +48,22 @@ function cursorFor(id, pane, allowZero = false) {
     ? { token: id, epoch: match[2], segment, paneUuid: match[4] ?? null } : null;
 }
 
+export function paneLinkTarget(fragment) {
+  // Fragments are opaque. Never decode escapes, coerce a pane ID to Number,
+  // or treat extra fields in a shared link as commands or request options.
+  if (typeof fragment !== "string" || fragment.length > 93) return null;
+  const match = /^#watch\/([0-9a-f]{32})\/(0|[1-9][0-9]{0,19})\/([0-9a-f]{32})$/.exec(fragment);
+  if (!match || match[0] !== fragment || unsigned(match[2], U64_MAX) !== match[2]) return null;
+  return { epoch: match[1], paneId: match[2], paneUuid: match[3] };
+}
+
+export function paneLinkFragment(state) {
+  if (state.capture !== null || state.terminal || !state.paneUuid) return null;
+  const checkpoint = cursorFor(state.resumeCursor, state.paneId, true);
+  if (!checkpoint || checkpoint.paneUuid !== state.paneUuid) return null;
+  return `#watch/${checkpoint.epoch}/${state.paneId}/${state.paneUuid}`;
+}
+
 function safeSuffix(text, limit) {
   let start = Math.max(0, text.length - limit);
   // Never retain the second half of a UTF-16 surrogate pair on its own.
@@ -178,6 +194,7 @@ function makePaneOutput(options, initial = null) {
   // A fleet selection and a followed historical segment both name a capture
   // lifetime. Manual numeric-ID selection intentionally spans lifetimes.
   let captureProvenance = null;
+  let expectedEpoch = null;
   let capturePending = false;
   let contextFlight = null;
   let context = null;
@@ -307,8 +324,9 @@ function makePaneOutput(options, initial = null) {
     terminal = true;
     capturePending = false;
     status = capture === null ? "discontinuous" : "unavailable";
-    error = capture === null
-      ? `${reason}. Open a pane or load retained history to choose the current capture history.`
+    error = expectedEpoch !== null
+      ? `${reason}. Choose a pane from the current inventory to start a new inspection.`
+      : capture === null ? `${reason}. Open a pane or load retained history to choose the current capture history.`
       : `${reason}. Search again to choose a capture from the current history.`;
     dirty = true;
   }
@@ -495,7 +513,8 @@ function makePaneOutput(options, initial = null) {
           }
           const validCheckpoint = typeof data.resume_after_id === "number" && resume !== null
             && checkpoint?.segment === resume && data.cursor === message.lastEventId;
-          if (validCheckpoint && expectedCursor !== null && checkpoint.epoch !== expectedCursor.epoch) {
+          if (validCheckpoint && ((expectedCursor !== null && checkpoint.epoch !== expectedCursor.epoch)
+              || (expectedEpoch !== null && checkpoint.epoch !== expectedEpoch))) {
             halt("output capture database changed");
             return;
           }
@@ -571,18 +590,19 @@ function makePaneOutput(options, initial = null) {
       paneId: pane, status, paused, suspended, history, recent, cursor: received,
       resumeCursor: receivedCursor?.token ?? null, terminal,
       text, discardedChars, gapNotifications: gaps, gapScope, unanchored, error, capture, followFromSegment,
-      captureIdentified: captureProvenance !== null, paneUuid: captureProvenance,
+      captureIdentified: captureProvenance !== null, paneUuid: captureProvenance, expectedEpoch,
       sequence: receivedSequence, sequenceDiscontinuities, sequenceRestarted, retainedPrefixMissing,
       context, contextAvailable: readBody !== null,
     };
   }
 
-  function startSelection(selected, retainedHistory, target = null, recentHistory = false, paneUuid = null) {
+  function startSelection(selected, retainedHistory, target = null, recentHistory = false, paneUuid = null, epoch = null) {
     retire();
     pane = selected;
     capture = target;
     followFromSegment = null;
     captureProvenance = paneUuid;
+    expectedEpoch = epoch;
     capturePending = target !== null;
     context = null;
     history = Boolean(retainedHistory);
@@ -695,6 +715,7 @@ function makePaneOutput(options, initial = null) {
     history = initial.history;
     recent = initial.recent;
     captureProvenance = initial.paneUuid;
+    expectedEpoch = initial.expectedEpoch;
     received = initial.cursor;
     receivedCursor = cursorFor(initial.resumeCursor, pane, true);
     receivedSequence = initial.sequence;
@@ -726,14 +747,17 @@ function makePaneOutput(options, initial = null) {
     },
     // A new explicit selection is a new identity boundary, even for the same
     // numeric pane. Navigation elsewhere must not silently call this method.
-    select(paneId, { retainedHistory = false, recentHistory = false, paneUuid = null } = {}) {
+    select(paneId, { retainedHistory = false, recentHistory = false, paneUuid = null, epoch = null } = {}) {
       const selected = unsigned(paneId, U64_MAX);
       if (selected === null) throw new Error("invalid pane id");
       if (retainedHistory && recentHistory) throw new Error("choose one history window");
       if (paneUuid !== null && (typeof paneUuid !== "string" || paneUuid.length !== 32 || !/^[0-9a-f]{32}$/.test(paneUuid))) {
         throw new Error("invalid pane capture identity");
       }
-      startSelection(selected, retainedHistory, null, recentHistory, paneUuid);
+      if (epoch !== null && (paneUuid === null || typeof epoch !== "string" || epoch.length !== 32 || !/^[0-9a-f]{32}$/.test(epoch))) {
+        throw new Error("invalid capture database epoch");
+      }
+      startSelection(selected, retainedHistory, null, recentHistory, paneUuid, epoch);
     },
     // Search results identify a capture, not a current pane attachment. Keep
     // every identity as an exact decimal string; validate before retiring the
@@ -818,7 +842,7 @@ function makePaneOutput(options, initial = null) {
     restore() {
       if (!suspended) return;
       suspended = false;
-      if (pane !== null && capture === null && !terminal && !paused && received === null && !history) unanchored = true;
+      if (pane !== null && capture === null && !terminal && !paused && received === null && !history && !recent) unanchored = true;
       if (pane !== null && capture === null && !terminal) status = paused ? "paused" : "connecting";
       dirty = true;
       open();
@@ -829,6 +853,7 @@ function makePaneOutput(options, initial = null) {
       capture = null;
       followFromSegment = null;
       captureProvenance = null;
+      expectedEpoch = null;
       capturePending = false;
       context = null;
       received = null;
@@ -926,6 +951,8 @@ export function mountPaneOutput({
   const closeButton = element("pane-output-close");
   const pinButton = element("pane-output-pin");
   const openButton = element("pane-output-open");
+  const attachLink = element("pane-output-attach-link");
+  let displayedLink = null;
   const paneInput = element("pane-output-id");
   const paneForm = element("pane-output-form");
   const paneSubmit = element("pane-output-submit");
@@ -936,6 +963,7 @@ export function mountPaneOutput({
   const findStatus = element("pane-output-find-status");
   const canvas = element("terminal");
   let formPaneUuid = null;
+  let formEpoch = null;
   let matchAt = -1;
   let matchQuery = "";
   let matchText = "";
@@ -951,6 +979,13 @@ export function mountPaneOutput({
     if (!state) return;
     const opened = state.paneId !== null;
     const historical = state.capture !== null;
+    const fragment = paneLinkFragment(state);
+    if (fragment !== displayedLink) {
+      displayedLink = fragment;
+      attachLink.hidden = fragment === null;
+      if (fragment === null) attachLink.removeAttribute("href");
+      else attachLink.setAttribute("href", fragment);
+    }
     const holdingSelection = opened && !historical
       && transcript.selectionStart !== transcript.selectionEnd;
     heldSelection = holdingSelection;
@@ -1028,7 +1063,7 @@ export function mountPaneOutput({
     onOpen();
     transcript.setSelectionRange(0, 0);
     const state = output.snapshot();
-    fillPaneForm(state.paneId, state.paneUuid);
+    fillPaneForm(state.paneId, state.paneUuid, state.expectedEpoch);
     hint.textContent = message;
     follow.checked = followLive;
     search.value = "";
@@ -1062,9 +1097,10 @@ export function mountPaneOutput({
     return true;
   }
 
-  function fillPaneForm(paneId, paneUuid = null) {
+  function fillPaneForm(paneId, paneUuid = null, epoch = null) {
     paneInput.value = paneId;
     formPaneUuid = paneUuid;
+    formEpoch = epoch;
   }
 
   function openCapture(hit) {
@@ -1075,6 +1111,16 @@ export function mountPaneOutput({
       return false;
     }
     presentSelection("Showing one historical capture. Load earlier or later output to browse nearby captures, or follow captured output from here.", false);
+    return true;
+  }
+
+  function openLinkedCapture(fragment) {
+    const target = paneLinkTarget(fragment);
+    if (!target) {
+      hint.textContent = "Invalid pane link. Choose a verified pane or enter a pane ID.";
+      return false;
+    }
+    show(target.paneId, { paneUuid: target.paneUuid, epoch: target.epoch, recentHistory: true });
     return true;
   }
 
@@ -1139,10 +1185,10 @@ export function mountPaneOutput({
 
   openButton.disabled = paneInput.disabled = paneSubmit.disabled = false;
   openButton.addEventListener("click", openSelected);
-  paneInput.addEventListener("input", () => { formPaneUuid = null; });
+  paneInput.addEventListener("input", () => { formPaneUuid = null; formEpoch = null; });
   paneForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    show(paneInput.value.trim(), { paneUuid: formPaneUuid });
+    show(paneInput.value.trim(), { paneUuid: formPaneUuid, epoch: formEpoch });
   });
   pause.addEventListener("click", () => {
     if (output.snapshot().paused) {
@@ -1159,11 +1205,11 @@ export function mountPaneOutput({
       follow.checked = true;
       hint.textContent = "Following captured output after the selected segment.";
       render();
-    } else if (state.paneId !== null) show(state.paneId, { retainedHistory: true, paneUuid: state.paneUuid });
+    } else if (state.paneId !== null) show(state.paneId, { retainedHistory: true, paneUuid: state.paneUuid, epoch: state.expectedEpoch });
   });
   recentButton.addEventListener("click", () => {
     const state = output.snapshot();
-    if (state.paneId !== null && !recentButton.disabled) show(state.paneId, { recentHistory: true, paneUuid: state.paneUuid });
+    if (state.paneId !== null && !recentButton.disabled) show(state.paneId, { recentHistory: true, paneUuid: state.paneUuid, epoch: state.expectedEpoch });
   });
   function navigateContext(direction) {
     if ((direction === "earlier" ? earlierButton : laterButton).disabled) return;
@@ -1223,7 +1269,7 @@ export function mountPaneOutput({
   });
   render();
   return {
-    render, openSelected, openCapture, openPinned, fillPaneForm, close,
+    render, openSelected, openCapture, openPinned, openLinkedCapture, fillPaneForm, close,
     suspend() { output.suspend(); render(); },
     restore() { output.restore(); render(); },
   };
@@ -1479,7 +1525,7 @@ export function mountPinnedOutputs({
     function loadHistory(options) {
       if (!current() || suspended || capture !== null) return;
       transcript.setSelectionRange(0, 0);
-      output.select(pane, { ...options, paneUuid });
+      output.select(pane, { ...options, paneUuid, epoch: output.snapshot().expectedEpoch });
       follow.checked = true;
       render();
     }

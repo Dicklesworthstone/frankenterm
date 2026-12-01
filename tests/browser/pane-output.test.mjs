@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPaneOutput, mountPaneOutput } from "../../crates/frankenterm-browser-ui/web/pane-output.mjs";
+import { createPaneOutput, mountPaneOutput, paneLinkFragment, paneLinkTarget } from "../../crates/frankenterm-browser-ui/web/pane-output.mjs";
 import { handleFleetKey } from "../../crates/frankenterm-browser-ui/web/app.mjs";
 import { readFileSync } from "node:fs";
 
@@ -993,11 +993,70 @@ test("invalid bounds are rejected before a source can be opened", () => {
   }
 });
 
+
+test("pane links accept only a complete canonical storage epoch and capture lifetime", () => {
+  const epoch = "0123456789abcdef".repeat(2), paneUuid = "abcdef0123456789".repeat(2);
+  const link = (paneId) => `#watch/${epoch}/${paneId}/${paneUuid}`;
+  for (const paneId of ["0", "9007199254740993", "18446744073709551615"]) {
+    assert.deepEqual(paneLinkTarget(link(paneId)), { epoch, paneId, paneUuid });
+  }
+  const good = link("7");
+  for (const bad of [undefined, null, 7, {}, "", "watch/7", "#watch", "#watch/", "#watch/7",
+    link("-1"), link("+7"), link("07"), link("7.0"), link("1e2"), link("18446744073709551616"),
+    link("%37"), link("7?cursor=0"), link("7/../8"), link("７"), link("7".repeat(256)),
+    good.toUpperCase(), good.slice(0, -1), good + "0", good + "\n", good + "\u0000",
+    good + "?session_epoch=other", good + "#another", good.replace("#watch/", "#watch//"),
+    good.replace(epoch, "f".repeat(31)), good.replace(paneUuid, "g".repeat(32))]) {
+    assert.equal(paneLinkTarget(bad), null);
+  }
+});
+
+test("pane links are issued only from the confirmed scope and carry no output or token", () => {
+  const epoch = "a".repeat(32), paneUuid = "b".repeat(32), paneId = "9007199254740993";
+  const state = { paneId, paneUuid, capture: null, terminal: false, text: "private output",
+    resumeCursor: `delta-v3:${epoch}:pane:${paneId}:capture:${paneUuid}:0` };
+  const fragment = paneLinkFragment(state);
+  assert.equal(fragment, `#watch/${epoch}/${paneId}/${paneUuid}`);
+  assert.deepEqual(paneLinkTarget(fragment), { epoch, paneId, paneUuid });
+  for (const change of [{ capture: {} }, { terminal: true }, { paneUuid: null },
+    { paneId: "9007199254740992" }, { paneUuid: "c".repeat(32) }, { resumeCursor: null },
+    { resumeCursor: "unconfirmed" }, { resumeCursor: `delta-v2:${epoch}:pane:${paneId}:0` }]) {
+    assert.equal(paneLinkFragment({ ...state, ...change }), null);
+  }
+});
+
+test("a pane link opens the bounded recent window and resumes only the named lifetime and epoch", () => {
+  const uuid = OTHER_OUTPUT_EPOCH;
+  const f = fixture({ defaultPaneUuid: uuid });
+  const fragment = `#watch/${OUTPUT_EPOCH}/7/${uuid}`;
+  const target = paneLinkTarget(fragment);
+  f.output.select(target.paneId, { paneUuid: target.paneUuid, epoch: target.epoch, recentHistory: true });
+  const source = f.latest();
+  assert.equal(source.url.searchParams.get("recent"), "32");
+  assert.equal(source.url.searchParams.get("pane_uuid"), uuid);
+  const ready = (epoch) => readyPayload("7", "40", epoch, uuid).replace('"resume_after_id":', '"recent_segments":32,"resume_after_id":');
+  source.emit("ready", ready(OUTPUT_EPOCH));
+  assert.equal(paneLinkFragment(f.output.snapshot()), fragment);
+  delta(source, "41", "retained tail", "7", { sequence: "8" });
+  f.output.pause(); f.output.resume();
+  assertResume(f.latest(), "41", "7", uuid);
+  delta(f.latest(), "42", " and new output", "7", { sequence: "9" });
+  assert.equal(f.output.snapshot().text, "retained tail and new output");
+  f.output.select(target.paneId, { paneUuid: target.paneUuid, epoch: target.epoch, recentHistory: true });
+  const replaced = f.latest();
+  replaced.emit("ready", ready(OTHER_OUTPUT_EPOCH));
+  delta(replaced, "41", "replacement database", "7", { epoch: OTHER_OUTPUT_EPOCH, sequence: "8" });
+  assert.equal(f.output.snapshot().terminal, true);
+  assert.equal(f.output.snapshot().text, "");
+  assert.equal(f.output.snapshot().resumeCursor, null);
+  assert.equal(paneLinkFragment(f.output.snapshot()), null);
+});
+
 const CONTROL_IDS = [
   "workspace", "pane-output", "pane-output-title", "pane-output-status", "pane-output-warnings",
   "pane-output-text", "pane-output-follow", "pane-output-pause", "pane-output-history", "pane-output-recent",
   "pane-output-earlier", "pane-output-later", "pane-output-context-cancel", "pane-output-anchor",
-  "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
+  "pane-output-attach-link", "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
   "pane-output-hint", "pane-output-search", "pane-output-find-form", "pane-output-previous",
   "pane-output-find-status", "terminal",
 ];
@@ -1019,6 +1078,7 @@ function panelFixture(options = {}) {
     set innerHTML(_) { throw new Error("capture content must never enter innerHTML"); }
     addEventListener(type, handler) { this.handlers.set(type, handler); }
     setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
     focus() { focused = this.id; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     emit(type, values = {}) {
