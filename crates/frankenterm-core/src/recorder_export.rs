@@ -815,18 +815,15 @@ mod casr_export {
     }
 
     fn contains_normalized_secret(redactor: &Redactor, text: &str) -> bool {
-        if !text.chars().any(char::is_control) {
+        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control()) {
             return false;
         }
-        let stripped = crate::output::strip_ansi(text);
-        let invisible_removed: String = stripped.chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
-            .collect();
-        if invisible_removed != text && redactor.contains_secrets(&invisible_removed) {
+        let visible = crate::output::terminal_text_without_invisible_controls(text);
+        if visible != text && redactor.contains_secrets(&visible) {
             return true;
         }
         let normalized = crate::output::normalize_terminal_text_for_redaction(text);
-        normalized != text && normalized != invisible_removed && redactor.contains_secrets(&normalized)
+        normalized != text && normalized != visible && redactor.contains_secrets(&normalized)
     }
 
     struct SessionBuilder {
@@ -1647,6 +1644,10 @@ mod casr_export {
                 &["FTLOCAL-[a-z]+".into()], Some("FTLOCAL-fuchsia"),
             ).unwrap();
             run(vec![output("FTLO\x1b[31m", 7), output("CAL-fuchsia", 7)], &local);
+
+            for hidden in ["\u{200e}", "\u{200b}"] {
+                run(vec![output(&format!("FTLO{hidden}"), 7), output("CAL-fuchsia", 7)], &local);
+            }
 
             let dense = Redactor::with_custom_patterns_and_placeholder(
                 &[".".into()], Some("*"),

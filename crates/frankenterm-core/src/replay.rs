@@ -858,12 +858,26 @@ impl<'a> RecordingExportRedactor<'a> {
         self.redactor.contains_secrets(text) || self.extra_patterns.iter().any(|p| p.is_match(text))
     }
 
+    fn secret_behind_invisible_control(&self, text: &str) -> bool {
+        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control()) {
+            return false;
+        }
+        let visible = crate::output::terminal_text_without_invisible_controls(text);
+        visible != crate::output::strip_ansi(text) && self.contains_secret(&visible)
+    }
+
     fn redact_title(&self, text: &str) -> String {
+        if self.secret_behind_invisible_control(text) {
+            return crate::redactor::REDACTED_MARKER.to_owned();
+        }
         let normalized = crate::output::normalize_terminal_text_for_redaction(text);
         self.redact_patterns(&normalized)
     }
 
     fn redact_frame(&self, text: &str) -> String {
+        if self.secret_behind_invisible_control(text) {
+            return crate::redactor::REDACTED_MARKER.to_owned();
+        }
         let normalized = crate::output::normalize_terminal_text_for_redaction(text);
         let redacted = self.redact_patterns(&normalized);
         if redacted != normalized || crate::output::strip_ansi(text) != normalized {
@@ -928,14 +942,20 @@ fn inspect_joined_output(
         return Ok(());
     }
     let mut mapped = mark_joined_matches(policy, &text, &ends, masked, cross_only);
-    if mapped && text.chars().any(char::is_control) {
-        let normalized = crate::output::normalize_terminal_text_for_redaction(&text);
+    for project in [
+        crate::output::normalize_terminal_text_for_redaction as fn(&str) -> String,
+        crate::output::terminal_text_without_invisible_controls,
+    ] {
+        if !mapped || (text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control())) {
+            break;
+        }
+        let normalized = project(&text);
         if normalized != text && policy.contains_secret(&normalized) {
             let mut separately = String::new();
             let mut normalized_ends = Vec::with_capacity(ends.len());
             let mut start = 0;
             for &(index, end) in &ends {
-                let piece = crate::output::normalize_terminal_text_for_redaction(&text[start..end]);
+                let piece = project(&text[start..end]);
                 if !piece.is_empty() {
                     separately.push_str(&piece);
                     normalized_ends.push((index, separately.len()));
@@ -2245,6 +2265,31 @@ mod tests {
             assert!(!text.contains("prefix") && !text.contains("suffix"));
             assert!(!text.contains('密') && !text.contains('鍵'));
             assert!(!text.contains("hidden continuation"));
+        }
+    }
+
+    #[test]
+    fn invisible_unicode_cannot_expose_a_title_marker_or_split_playback_secret() {
+        let bytes = build_recording(&[
+            (0, FrameType::Output, "独立 テキスト ".as_bytes().into()),
+            (1, FrameType::Output, "token: INV\u{200b}".as_bytes().into()),
+            (2, FrameType::Marker, "INV\u{200e}ISIBLE".as_bytes().into()),
+            (3, FrameType::Output, b"ISIBLE end".to_vec()),
+        ]);
+        let rec = Recording::from_bytes(&bytes).unwrap();
+        let opts = ExportOptions {
+            title: Some("INV\u{200b}ISIBLE".into()),
+            extra_redact_patterns: vec!["INVISIBLE".into()],
+            ..Default::default()
+        };
+        let mut cast = Vec::new();
+        export_asciinema(&rec, &opts, &mut cast).unwrap();
+        let mut html = Vec::new();
+        export_html(&rec, &opts, &mut html).unwrap();
+        for bytes in [cast, html] {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("独立 テキスト"));
+            assert!(!text.contains("INV") && !text.contains("ISIBLE"));
         }
     }
 
