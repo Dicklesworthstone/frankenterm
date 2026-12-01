@@ -581,7 +581,7 @@ pub fn export_backup(
 
     // Step 9: Verify backup integrity if requested
     if opts.verify {
-        verify_backup(&output_dir, &manifest)?;
+        verify_resolved_database(&dest_db_path, &manifest)?;
     }
 
     let total_size = dir_size(&output_dir);
@@ -1020,7 +1020,11 @@ pub(crate) fn replicate_backup(
         db.sync_all()?;
     }
     drop(db);
-    verify_backup(&archive, &manifest)?;
+    if compressed {
+        verify_backup(&archive, &manifest)?;
+    } else {
+        verify_resolved_database(&db_path, &manifest)?;
+    }
     if !publish {
         return Ok(needs_copy);
     }
@@ -1126,55 +1130,43 @@ pub fn prune_backups(
     Ok(PruneSummary { removed, kept })
 }
 
-/// Resolve a readable, uncompressed SQLite file for a backup directory.
-///
-/// For an uncompressed backup this returns `backup_dir/database.db` directly
-/// (no guard). For a compressed backup (`manifest.compressed == true`) it
-/// decompresses `backup_dir/database.db.zst` into a uniquely-named temp file and
-/// returns a private temporary-file guard that deletes it on drop — callers MUST
-/// keep the guard alive for as long as they use the returned path.
-///
-/// Without this, `verify_backup`/`import_backup` only ever looked for
-/// `database.db`, so a compressed backup (produced by `compress_backup_dir`,
-/// e.g. scheduled backups with `compress = true`) could be created but never
-/// verified or restored.
-fn resolve_backup_database(
+/// Copy the manifest's exact image into private storage before SQLite opens it.
+/// An archive can be moved or have SQLite sidecars beside it during restore.
+/// Neither later path lookups nor sidecars may change the image we verified.
+fn stage_verified_database(
     backup_dir: &Path,
     manifest: &BackupManifest,
-) -> Result<(PathBuf, Option<tempfile::TempPath>)> {
-    if manifest.compressed {
-        let compressed_path = backup_dir.join("database.db.zst");
-        if !compressed_path.exists() {
-            return Err(Error::Storage(crate::StorageError::Database(
-                "Backup database.db.zst not found (manifest marks backup compressed)".to_string(),
-            )));
-        }
-        let input = fs::File::open(&compressed_path)?;
-        let mut decoder = zstd::stream::read::Decoder::new(input)?;
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        let written = std::io::copy(
-            &mut (&mut decoder).take(manifest.db_size_bytes),
-            tmp.as_file_mut(),
-        )?;
-        // Read at most one byte beyond the declared size to distinguish an
-        // exact match from an oversized frame, without writing the excess.
-        if written != manifest.db_size_bytes || decoder.read(&mut [0; 1])? != 0 {
-            return Err(Error::Storage(crate::StorageError::Database(format!(
-                "Backup verification failed: decompressed size differs from manifest db_size_bytes {}",
-                manifest.db_size_bytes
-            ))));
-        }
-        let guard = tmp.into_temp_path();
-        Ok((guard.to_path_buf(), Some(guard)))
-    } else {
-        let db_path = backup_dir.join("database.db");
-        if !db_path.exists() {
-            return Err(Error::Storage(crate::StorageError::Database(
-                "Backup verification failed: database.db not found".to_string(),
-            )));
-        }
-        Ok((db_path, None))
+) -> Result<tempfile::TempDir> {
+    let mut stage = tempfile::Builder::new();
+    stage.prefix(".ft-restore-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stage.permissions(fs::Permissions::from_mode(0o700));
     }
+    let scratch = stage.tempdir()?;
+    let image = scratch.path().join("database.db");
+    let mut output = fs::File::create_new(&image)?;
+    let mut input: Box<dyn Read> = if manifest.compressed {
+        let file = fs::File::open(backup_dir.join("database.db.zst"))?;
+        Box::new(zstd::stream::read::Decoder::new(file)?)
+    } else {
+        Box::new(fs::File::open(backup_dir.join("database.db"))?)
+    };
+    // Bound disk usage by the declared size, including for compressed streams.
+    let written = std::io::copy(
+        &mut input.by_ref().take(manifest.db_size_bytes),
+        &mut output,
+    )?;
+    if written != manifest.db_size_bytes || input.read(&mut [0; 1])? != 0 {
+        return Err(Error::Storage(crate::StorageError::Database(format!(
+            "Backup verification failed: database size differs from manifest db_size_bytes {}",
+            manifest.db_size_bytes
+        ))));
+    }
+    drop(output);
+    verify_resolved_database(&image, manifest)?;
+    Ok(scratch)
 }
 
 /// Verify an already-resolved (uncompressed) database file against its manifest.
@@ -1212,13 +1204,9 @@ fn verify_resolved_database(db_path: &Path, manifest: &BackupManifest) -> Result
     Ok(())
 }
 
-/// Verify a backup directory's integrity.
-///
-/// Transparently handles compressed backups (`database.db.zst`) by
-/// decompressing to a temp file (cleaned up before return).
+/// Verify the database image named in the manifest, independent of archive sidecars.
 pub fn verify_backup(backup_dir: &Path, manifest: &BackupManifest) -> Result<()> {
-    let (db_path, _guard) = resolve_backup_database(backup_dir, manifest)?;
-    verify_resolved_database(&db_path, manifest)
+    stage_verified_database(backup_dir, manifest).map(drop)
 }
 
 /// Result of an import operation.
@@ -1295,12 +1283,9 @@ pub fn import_backup(
         ))));
     }
 
-    // Step 3: Resolve (decompressing if needed) + verify backup integrity.
-    // Compressed backups store the database as `database.db.zst`;
-    // `resolve_backup_database` materialises a temp uncompressed copy that the
-    // `_decompressed_guard` cleans up once the restore below has consumed it.
-    let (backup_db, _decompressed_guard) = resolve_backup_database(backup_dir, &manifest)?;
-    verify_resolved_database(&backup_db, &manifest)?;
+    // Keep this verified private image alive through the destination transaction.
+    let verified = stage_verified_database(backup_dir, &manifest)?;
+    let backup_db = verified.path().join("database.db");
 
     // Dry-run: report what would happen and return
     if opts.dry_run {
@@ -3892,6 +3877,56 @@ mod tests {
         let safety_path = PathBuf::from(result.safety_backup_path.unwrap());
         assert!(safety_path.join("database.db").exists());
         assert!(safety_path.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn import_reads_only_the_manifest_image_when_archive_has_a_live_wal() {
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source.db");
+        drop(create_test_db(&source));
+        let archive = tmp.path().join("backup");
+        let mut manifest = export_backup(
+            &source,
+            tmp.path(),
+            &ExportOptions {
+                output: Some(archive.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .manifest;
+
+        let member = archive.join("database.db");
+        let writer = Connection::open(&member).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        // Switching journal mode changes the main file's header. Seal that
+        // version, then commit a row that lives exclusively in the sidecar.
+        manifest.db_checksum = sha256_file(&member).unwrap();
+        manifest.db_size_bytes = fs::metadata(&member).unwrap().len();
+        fs::write(
+            archive.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        writer
+            .execute("INSERT INTO panes(name) VALUES ('later')", [])
+            .unwrap();
+        assert_eq!(sha256_file(&member).unwrap(), manifest.db_checksum);
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM panes", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&writer), 3);
+
+        let target = tmp.path().join("restored.db");
+        import_backup(&archive, &target, tmp.path(), &ImportOptions::default()).unwrap();
+        assert_eq!(count(&Connection::open(target).unwrap()), 2);
+        assert_eq!(count(&writer), 3);
+
+        manifest.db_size_bytes += 1;
+        assert!(verify_backup(&archive, &manifest).is_err());
     }
 
     #[test]
