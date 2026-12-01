@@ -552,6 +552,8 @@ public final class TerminalMuxControl: @unchecked Sendable {
         public let id: UUID
         public let query: SearchQuery
         public let panes: [Int]
+        /// A result can only navigate from the original visit to the original pane registration.
+        var navigationPlans: [Int: TerminalMuxInputRouting.NavigationPlan] = [:]
         /// Panes that have not answered yet.
         public var pending: Set<Int>
         public var results: [Int: TerminalMuxSearchResults] = [:]
@@ -950,7 +952,12 @@ public final class TerminalMuxControl: @unchecked Sendable {
             if queriesEnded { search.issue = "This connection is closed. Reconnect to search again." }
             else if !validText { search.issue = "Enter between 1 and 4,096 UTF-8 bytes to search." }
             else if !validPanes { search.issue = "Choose at most 128 distinct, currently available panes." }
-            else { search.pending = Set(panes) }
+            else {
+                search.pending = Set(panes)
+                for pane in panes {
+                    search.navigationPlans[pane] = try? inputRouting.navigation(pane: pane)
+                }
+            }
             state.search = search; state.context = nil; pendingContext = nil
             // Publish state and work in the SAME critical section. A reentrant
             // observer clearing/replacing this search cannot revive old work.
@@ -1002,6 +1009,23 @@ public final class TerminalMuxControl: @unchecked Sendable {
         notify?(snapshot); wake?()
     }
 
+    /// Resolve against both the captured query and the routing owner's current
+    /// registrations. Metadata callbacks may trail routing changes.
+    public func navigationForSearchMatch(_ match: TerminalMuxSearchMatch, pane: Int,
+                                         searchID: UUID) -> TerminalMuxInputRouting.NavigationPlan? {
+        lock.withLock {
+            guard !queriesEnded, let search = state.search, search.id == searchID,
+                  search.results[pane]?.matches.contains(match) == true else { return nil }
+            return currentSearchPlan(search, pane: pane)
+        }
+    }
+
+    private func currentSearchPlan(_ search: Search?, pane: Int) -> TerminalMuxInputRouting.NavigationPlan? {
+        guard let plan = search?.navigationPlans[pane],
+              (try? inputRouting.validateNavigation(plan)) != nil else { return nil }
+        return plan
+    }
+
     /// Reads the rows around `row` of `pane` into `current.context`.
     /// A result reader supplies searchID to refuse a replaced/expired hit.
     public func readContext(pane: Int, row: Int64, before: Int = 12, after: Int = 12, searchID: UUID? = nil) {
@@ -1014,7 +1038,8 @@ public final class TerminalMuxControl: @unchecked Sendable {
             else if pane < 0 || !state.panes.contains(where: { $0.paneId == pane }) {
                 problem = "This pane is no longer available."
             } else if let searchID, state.search?.id != searchID
-                || state.search?.results[pane]?.matches.contains(where: { $0.row == row }) != true {
+                || state.search?.results[pane]?.matches.contains(where: { $0.row == row }) != true
+                || currentSearchPlan(state.search, pane: pane) == nil {
                 problem = "This search result changed. Search again before reading its rows."
             } else if row < 0 || !(0..<Self.maximumContextLines).contains(before)
                 || !(0..<Self.maximumContextLines).contains(after)

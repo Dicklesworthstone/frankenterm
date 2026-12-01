@@ -366,8 +366,35 @@ final class TerminalMuxControlTests: XCTestCase {
         XCTAssertEqual(control.current.context, context)
     }
 
+    func testRoutingChangeBeforeMetadataPublicationExpiresResultActions() throws {
+        let control = TerminalMuxControl()
+        let routing = control.inputRouting
+        try routing.replaceInventory([1, 2])
+        _ = try routing.select(pane: 1)
+        control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
+        control.setVisible(true)
+        let id = control.search(queryNeedle, panes: [2])
+        let results = queryResults(1)
+        let match = try XCTUnwrap(results.matches.first)
+        control.deliver(search: id, pane: 2, results: results)
+        let original = try XCTUnwrap(control.navigationForSearchMatch(match, pane: 2, searchID: id))
+
+        routing.remove(pane: 2)
+        try routing.replaceInventory([1, 2])
+        XCTAssertNotNil(control.current.search?.results[2])
+        XCTAssertNil(control.navigationForSearchMatch(match, pane: 2, searchID: id))
+        control.readContext(pane: 2, row: match.row, searchID: id)
+        XCTAssertNil(control.takeContext())
+        XCTAssertNotNil(control.current.context?.error)
+        control.clearSearch()
+        XCTAssertThrowsError(try control.request(original))
+        XCTAssertNil(control.takeRequest())
+    }
+
     func testInventoryReplacementExpiresSearchContextAndNumericPaneReuse() throws {
-        let control = TerminalMuxControl(); control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
+        let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory([1, 2])
+        control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
         let id = control.search(queryNeedle, panes: [1, 2])
         control.deliver(search: id, pane: 1, results: queryResults(1))
         control.readContext(pane: 1, row: 5, searchID: id)

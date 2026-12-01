@@ -385,11 +385,12 @@ private struct MuxSearchContextScreen: View {
         session.muxState?.context.flatMap { $0.pane == hit.pane && $0.row == hit.match.row ? $0 : nil }
     }
 
-    private var hitIsCurrent: Bool {
-        guard session.phase == .live, let state = session.muxControl?.current,
-              state.search?.id == hit.searchID, state.panes.contains(where: { $0.paneId == hit.pane }) else { return false }
-        return state.search?.results[hit.pane]?.matches.contains(hit.match) == true
+    private var navigationPlan: TerminalMuxInputRouting.NavigationPlan? {
+        guard session.phase == .live else { return nil }
+        return session.muxControl?.navigationForSearchMatch(hit.match, pane: hit.pane, searchID: hit.searchID)
     }
+
+    private var hitIsCurrent: Bool { navigationPlan != nil }
 
     /// Only display or copy surrounding rows when the full captured match
     /// still occupies its original rows in this bounded read.
@@ -432,8 +433,8 @@ private struct MuxSearchContextScreen: View {
                        systemImage: copied ? "checkmark" : "doc.on.doc") { copy() }
                 Spacer()
                 Button("Show Pane", systemImage: "rectangle.portrait.and.arrow.right") {
-                    guard hitIsCurrent else { return }
-                    session.endMuxSearch(resumingView: false); session.showPane(hit.pane); close()
+                    guard let plan = navigationPlan else { return }
+                    session.endMuxSearch(resumingView: false); session.showPane(plan); close()
                 }.buttonStyle(.borderedProminent).disabled(!hitIsCurrent)
             }
         }
