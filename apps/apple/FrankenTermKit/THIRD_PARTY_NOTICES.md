@@ -1,7 +1,7 @@
 # Multipart UR consensus and Bytewords
 
 The UR consensus sampler/PRNG/fragment choices and Bytewords alphabet in
-`OpticalTransfer.swift` follow Blockchain Commons URKit and the published
+`OpticalTransfer.swift` and `scripts/optical-symbol.mjs` follow Blockchain Commons URKit and the published
 BCR-2024-001 implementation guide. Reference repository revision:
 `ebba59b2e1538cb368d98147dd58c452e6d1dc47`.
 

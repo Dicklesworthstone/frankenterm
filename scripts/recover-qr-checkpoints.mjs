@@ -8,15 +8,12 @@ import { link, mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const PAGE_BYTES = 32768;
-const MAX_ENVELOPE = 4 * 1024 * 1024;
+import { Reader, crc32, requireValue } from "./optical-wire.mjs";
+import { MAX_ENVELOPE, MAX_QR_TEXT, PAGE_BYTES, parseOpticalSymbol } from "./optical-symbol.mjs";
+
 const MAX_CHECKPOINT = 6 * 1024 * 1024;
 const MAX_INPUTS = 128;
 const DOMAIN = "FrankenTerm/FTDC/v1/checksum\0";
-
-function requireValue(condition, message) {
-    if (!condition) throw new Error(message);
-}
 
 function equal(a, b) {
     return a.length === b.length && a.every((value, i) => value === b[i]);
@@ -24,60 +21,6 @@ function equal(a, b) {
 
 function digest(bytes, domain = "") {
     return createHash("sha256").update(domain).update(bytes).digest();
-}
-
-// FTDC contains only definite, canonical CBOR arrays, byte strings and unsigned
-// integers up to UInt32.max. Check sizes before reading or allocating.
-class Reader {
-    constructor(bytes) {
-        this.bytes = bytes;
-        this.offset = 0;
-    }
-
-    take(length) {
-        requireValue(length <= this.bytes.length - this.offset, "Truncated checkpoint");
-        const start = this.offset;
-        this.offset += length;
-        return this.bytes.subarray(start, this.offset);
-    }
-
-    head(major) {
-        const tag = this.take(1)[0];
-        requireValue(tag >> 5 === major, "Unexpected CBOR type");
-        const info = tag & 31;
-        if (info < 24) return info;
-        requireValue(info <= 26, "Unsupported CBOR length");
-        const width = 1 << (info - 24);
-        let value = 0;
-        for (const octet of this.take(width)) value = value * 256 + octet;
-        requireValue(value >= [24, 256, 65536][info - 24], "Noncanonical CBOR integer");
-        return value;
-    }
-
-    tuple(size) {
-        requireValue(this.head(4) === size, "Incorrect checkpoint tuple length");
-    }
-
-    bytesOf(size) {
-        requireValue(this.head(2) === size, "Incorrect checkpoint byte string length");
-        return this.take(size);
-    }
-
-    finish() {
-        requireValue(this.offset === this.bytes.length, "Trailing checkpoint bytes");
-    }
-}
-
-const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, i) => {
-    let value = i;
-    for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-    return value >>> 0;
-});
-
-function crc32(data) {
-    let value = 0xffffffff;
-    for (const byte of data) value = CRC_TABLE[(value ^ byte) & 255] ^ (value >>> 8);
-    return (value ^ 0xffffffff) >>> 0;
 }
 
 function xorInto(target, source) {
@@ -170,6 +113,15 @@ function solvePage(page) {
     checkPage(page, bytes);
 }
 
+function basisFor(page, count, length, width, checksum) {
+    if (!page.bytes && !page.basis) {
+        page.basis = { count, length, width, checksum, rows: Array(count), rank: 0 };
+    }
+    const basis = page.basis;
+    requireValue((basis ? basis.checksum : page.checksum) === checksum, "Conflicting fountain messages for one page");
+    return basis;
+}
+
 function readPartial(reader, page) {
     reader.tuple(4);
     const count = reader.head(0), length = reader.head(0), checksum = reader.head(0);
@@ -179,11 +131,7 @@ function readPartial(reader, page) {
     const width = Math.ceil(length / count);
     const rank = reader.head(4);
     requireValue(rank > 0 && rank < count, "Invalid checkpoint rank");
-    if (!page.bytes && !page.basis) {
-        page.basis = { count, length, width, checksum, rows: Array(count), rank: 0 };
-    }
-    const basis = page.basis;
-    requireValue((basis ? basis.checksum : page.checksum) === checksum, "Conflicting fountain messages for one page");
+    const basis = basisFor(page, count, length, width, checksum);
     let previous = -1;
     for (let i = 0; i < rank; i++) {
         reader.tuple(3);
@@ -201,6 +149,26 @@ function readPartial(reader, page) {
     if (basis && basis.rank === count) solvePage(page);
 }
 
+function selectTransfer(state, id, hash, length) {
+    requireValue(length >= 4170 && length <= MAX_ENVELOPE, "Invalid envelope length");
+    if (state.identity) {
+        requireValue(length === state.identity.length && equal(id, state.identity.id) && equal(hash, state.identity.hash),
+            "Inputs refer to different transfers");
+    } else {
+        state.identity = { id: Uint8Array.from(id), hash: Uint8Array.from(hash), length };
+        state.pages = Array(Math.ceil(length / PAGE_BYTES)).fill(null);
+    }
+}
+
+function selectPage(state, index, pageHash) {
+    const page = state.pages[index] ??= {
+        hash: Uint8Array.from(pageHash), length: Math.min(PAGE_BYTES, state.identity.length - index * PAGE_BYTES),
+        basis: null, bytes: null,
+    };
+    requireValue(equal(pageHash, page.hash), "Conflicting digests for one transfer page");
+    return page;
+}
+
 function absorb(state, input) {
     requireValue(input instanceof Uint8Array && input.length >= 92 && input.length <= MAX_CHECKPOINT,
         "Invalid FTDC checkpoint size");
@@ -212,14 +180,7 @@ function absorb(state, input) {
     reader.tuple(5);
     requireValue(reader.head(0) === 1, "Unsupported FTDC version");
     const id = reader.bytesOf(16), hash = reader.bytesOf(32), length = reader.head(0);
-    requireValue(length >= 4170 && length <= MAX_ENVELOPE, "Invalid envelope length");
-    if (state.identity) {
-        requireValue(length === state.identity.length && equal(id, state.identity.id) && equal(hash, state.identity.hash),
-            "Checkpoints refer to different transfers");
-    } else {
-        state.identity = { id: Uint8Array.from(id), hash: Uint8Array.from(hash), length };
-        state.pages = Array(Math.ceil(length / PAGE_BYTES)).fill(null);
-    }
+    selectTransfer(state, id, hash, length);
     const pages = reader.head(4);
     requireValue(pages <= state.pages.length, "Too many pages in checkpoint");
     let previous = -1;
@@ -228,11 +189,7 @@ function absorb(state, input) {
         const index = reader.head(0);
         requireValue(index > previous && index < state.pages.length, "Invalid checkpoint page order");
         const pageHash = reader.bytesOf(32);
-        const page = state.pages[index] ??= {
-            hash: Uint8Array.from(pageHash), length: Math.min(PAGE_BYTES, length - index * PAGE_BYTES),
-            basis: null, bytes: null,
-        };
-        requireValue(equal(pageHash, page.hash), "Conflicting digests for one transfer page");
+        const page = selectPage(state, index, pageHash);
         const kind = reader.head(0);
         if (kind === 0) checkPage(page, reader.bytesOf(page.length));
         else if (kind === 1) readPartial(reader, page);
@@ -240,6 +197,25 @@ function absorb(state, input) {
         previous = index;
     }
     reader.finish();
+}
+
+// Admit the same equations whether they came from a camera symbol or an FTDC file.
+function absorbSymbol(state, text) {
+    const frame = parseOpticalSymbol(text);
+    selectTransfer(state, frame.id, frame.hash, frame.length);
+    const page = selectPage(state, frame.index, frame.pageHash);
+    if (frame.page) {
+        checkPage(page, frame.page);
+        return;
+    }
+    const width = frame.payload.length;
+    const basis = basisFor(page, frame.count, frame.messageLength, width, frame.checksum);
+    if (basis) {
+        addEquation(basis, frame.mask, frame.payload, 0);
+        if (basis.rank === basis.count) solvePage(page);
+    } else {
+        verifyEquation(page.message, width, frame.mask, frame.payload);
+    }
 }
 
 function finish(state) {
@@ -357,6 +333,55 @@ async function readCheckpoint(path) {
     }
 }
 
+// A capture can exceed a checkpoint in size because scanners report duplicate
+// symbols. Bound total work and line length independently of file or pipe chunks.
+async function readFrameLines(stream, state, budget) {
+    const line = Buffer.alloc(MAX_QR_TEXT + 1); // also accept CRLF
+    let length = 0, number = 0, seen = false;
+    function finishLine() {
+        number++;
+        requireValue(++budget.lines <= 262144, "Too many QR capture lines");
+        if (length && line[length - 1] === 13) length--;
+        if (length) {
+            try {
+                absorbSymbol(state, line.toString("latin1", 0, length));
+            } catch (error) {
+                throw new Error("Line " + number + ": " + error.message);
+            }
+            seen = true;
+        }
+        length = 0;
+    }
+    for await (const bytes of stream) {
+        budget.bytes += bytes.length;
+        requireValue(budget.bytes <= 128 * 1024 * 1024, "QR capture exceeds 128 MiB");
+        let start = 0;
+        while (start < bytes.length) {
+            const lf = bytes.indexOf(10, start);
+            const end = lf < 0 ? bytes.length : lf;
+            requireValue(end - start <= line.length - length, "QR capture line too long");
+            bytes.copy(line, length, start, end);
+            length += end - start;
+            if (lf < 0) break;
+            finishLine();
+            start = lf + 1;
+        }
+    }
+    if (length) finishLine();
+    requireValue(seen, "QR capture contained no symbols");
+}
+
+async function readFrameFile(path, state, budget) {
+    if (path === "-") return readFrameLines(process.stdin, state, budget);
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+        requireValue((await file.stat()).isFile(), "Expected a regular QR capture file");
+        await readFrameLines(file.createReadStream({ autoClose: false }), state, budget);
+    } finally {
+        await file.close();
+    }
+}
+
 async function publish(output, data) {
     const parent = dirname(resolve(output));
     const staging = await mkdtemp(join(parent, ".ftqr-recover-"));
@@ -385,12 +410,13 @@ async function publish(output, data) {
     }
 }
 
-const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap SCAN.ftqrprogress [MORE.ftqrprogress ...]
-   or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress SCAN.ftqrprogress [MORE.ftqrprogress ...]
-Combine saved Mac or iPhone FTDC v1 checkpoints for the same transfer, including unfinished pages.
-Use --save-progress to resume the combined equations in FrankenTerm when more pieces are needed.
-With --output, the new file contains the original encrypted FTAG envelope. Open it in FrankenTerm with the original
-transfer code or recipient key to authenticate and review the workspace. Existing files are preserved.`;
+const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.ftairgap INPUT...
+   or: node scripts/recover-qr-checkpoints.mjs --save-progress merged.ftqrprogress INPUT...
+Each input is a saved Mac/iPhone .ftqrprogress file or --frames FILE (use --frames - for stdin).
+A frame stream contains one decoded FTQR1 ciphertext symbol per line, from the same transfer.
+Combine checkpoints and captures in any order. Use --save-progress to resume a partial scan.
+Open the recovered encrypted FTAG in FrankenTerm with its original code or recipient key.
+Existing destination files are preserved.`;
 
 async function main(args) {
     if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
@@ -398,11 +424,24 @@ async function main(args) {
         return;
     }
     const progress = args[0] === "--save-progress";
-    requireValue((args[0] === "--output" || progress) && args[1] && args.length >= 3 && args.length <= MAX_INPUTS + 2, usage);
-    const state = {};
-    for (const path of args.slice(2)) {
+    requireValue((args[0] === "--output" || progress) && args[1] && args.length >= 3, usage);
+    const inputs = [];
+    let usesStdin = false;
+    for (let i = 2; i < args.length; i++) {
+        const frames = args[i] === "--frames";
+        const path = frames ? args[++i] : args[i];
+        requireValue(path && inputs.length < MAX_INPUTS, usage);
+        if (frames && path === "-") {
+            requireValue(!usesStdin, "Standard input can be read only once");
+            usesStdin = true;
+        }
+        inputs.push({ path, frames });
+    }
+    const state = {}, budget = { bytes: 0, lines: 0 };
+    for (const { path, frames } of inputs) {
         try {
-            absorb(state, await readCheckpoint(path));
+            if (frames) await readFrameFile(path, state, budget);
+            else absorb(state, await readCheckpoint(path));
         } catch (error) {
             throw new Error(path + ": " + error.message);
         }
