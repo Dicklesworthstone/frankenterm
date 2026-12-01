@@ -118,6 +118,7 @@ function fixture(t, options = {}) {
     screenText() { return this.overrideText ?? `${this.view} frame ${this.revision}\nPane ${this.selected} <not-markup>`; }
     selectedPaneId() { return this.selected; }
     selectedPaneUuid() { return this.selectedUuid; }
+    selectedDetectionCapture() { return this.detectionCapture || null; }
     pushEncodedInput(json) { const input = JSON.parse(json); this.inputs.push(input); this.pending.push(input); this.dirty = true; return true; }
     takeFlatPatches() { this.drains += 1; return { cells: new Uint32Array([0, 1, 65, 0]), spans: new Uint32Array([0, 1]) }; }
     takeRefreshRequest() { const requested = this.refreshRequested; this.refreshRequested = false; return requested; }
@@ -956,6 +957,54 @@ test("triggering output resolves the exact event even after its pane has closed"
   f.frame();
   assert.equal(f.get("pane-output-text").value, "original row");
   assert.equal(source.closed, true);
+});
+
+test("a selected historical detection opens its exact segment with no live pane or alert", async (t) => {
+  const pane = "18446744073709551615", uuid = "b".repeat(32), id = "9007199254740995";
+  const token = `event-v1:${DETECTION_EPOCH}:all:${id}`;
+  const cursor = deltaCursor("899", pane);
+  const f = fixture(t, { paneSnapshot: '{"ok":true,"data":{"panes":[]}}',
+    captureReply: () => new Response(JSON.stringify({ ok: true, data: {
+      event_id: id, event_epoch: DETECTION_EPOCH, pane_id: pane, pane_uuid: uuid,
+      segment_id: "900", capture_cursor: cursor, captured_at: "1000", content_len: "12",
+    } })) });
+  await f.app.ready; await flush();
+  const model = f.viewers[0], button = f.get("fleet-detection-capture");
+  assert.equal(button.disabled, true);
+  model.selectedUuid = null;
+  model.detectionCapture = [token, pane, uuid]; model.dirty = true; f.frame();
+  assert.equal(button.disabled, false);
+  assert.equal(f.get("history-search-selected").disabled, true);
+  assert.equal(f.get("attention-items").children.length, 0);
+  button.emit("click"); await flush();
+  const req = f.requests.find((r) => r.url.pathname.endsWith("/events/capture"));
+  assert.deepEqual(Object.fromEntries(req.url.searchParams), { cursor: token, pane_id: pane, pane_uuid: uuid });
+  assert.equal(f.sources.at(-1).url.searchParams.get("cursor"), cursor);
+  assert.match(f.get("fleet-detection-capture-status").textContent, /Opened the triggering capture/);
+});
+
+test("clearing or replacing the selected detection cancels an in-flight capture lookup", async (t) => {
+  for (const replacement of [null, [`event-v1:${"c".repeat(32)}:all:1`, "7", "a".repeat(32)]]) {
+    const pending = deferred(), uuid = "a".repeat(32);
+    const f = fixture(t, { captureReply: () => pending.promise });
+    await f.app.ready; await flush();
+    const model = f.viewers[0], button = f.get("fleet-detection-capture");
+    model.detectionCapture = [`event-v1:${DETECTION_EPOCH}:all:1`, "7", uuid]; model.dirty = true; f.frame();
+    button.emit("click"); await flush();
+    const req = f.requests.find((r) => r.url.pathname.endsWith("/events/capture"));
+    assert.ok(req);
+    const before = f.sources.length;
+    model.detectionCapture = replacement; model.dirty = true; f.frame();
+    pending.resolve(new Response(JSON.stringify({ ok: true, data: {
+      event_id: "1", event_epoch: DETECTION_EPOCH, pane_id: "7", pane_uuid: uuid,
+      segment_id: "3", captured_at: "1000", content_len: "4", capture_cursor: deltaCursor("2", "7"),
+    } })));
+    await flush();
+    assert.equal(f.sources.length, before);
+    assert.equal(f.get("pane-output").hidden, true);
+    assert.equal(f.get("fleet-detection-capture-status").textContent, "");
+    f.app.dispose();
+  }
 });
 
 test("a triggering-output lookup cannot open a deselected alert", async (t) => {

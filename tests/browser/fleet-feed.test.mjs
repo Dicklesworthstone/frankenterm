@@ -519,7 +519,10 @@ test("ready requires matching frame and transport tokens for this durable all-pa
 });
 
 test("persisted identity is checked exactly beyond Number precision and keeps JSON numeric types", () => {
+  const wrongEpoch = JSON.parse(durablePayload("9"));
+  wrongEpoch.data.event_cursor = cursor("9", OTHER_EPOCH);
   for (const [payload, token] of [
+    [JSON.stringify(wrongEpoch), cursor("9")],
     [durablePayload("9007199254740992"), cursor("9007199254740993")],
     [durablePayload('"9"'), cursor("9")],
     [durablePayload("9e0"), cursor("9")],

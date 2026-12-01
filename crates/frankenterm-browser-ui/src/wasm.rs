@@ -95,6 +95,15 @@ impl FleetViewer {
         self.inner.model().selected_pane_uuid().map(str::to_owned)
     }
 
+    /// The original durable cursor, exact decimal pane ID and recorded capture UUID.
+    #[wasm_bindgen(js_name = selectedDetectionCapture)]
+    pub fn selected_detection_capture(&self) -> JsValue {
+        let Some((cursor, pane_id, uuid)) = self.inner.model().selected_detection_capture() else {
+            return JsValue::NULL;
+        };
+        js_sys::Array::of3(&cursor.into(), &pane_id.to_string().into(), &uuid.into()).into()
+    }
+
     #[wasm_bindgen(js_name = takeFlatPatches)]
     pub fn take_flat_patches(&mut self) -> JsValue {
         self.inner.prepare_flat_patches();

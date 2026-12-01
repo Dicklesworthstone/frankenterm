@@ -78,6 +78,8 @@ pub fn decode_panes(body: &str) -> Result<Vec<Pane>, WireError> {
 pub struct Detection {
     /// Persisted event id; `None` for a live event the watcher did not store.
     pub id: Option<i64>,
+    /// Database-scoped identity of a persisted detection.
+    pub event_cursor: Option<String>,
     pub pane_id: u64,
     /// Capture identity recorded with this event, never inferred from a newer pane.
     pub pane_uuid: Option<String>,
@@ -89,6 +91,8 @@ pub struct Detection {
 #[derive(Debug, Deserialize)]
 struct StoredEvent {
     id: i64,
+    #[serde(default)]
+    event_cursor: Option<String>,
     pane_id: u64,
     #[serde(default)]
     pane_uuid: Option<String>,
@@ -109,6 +113,7 @@ pub fn decode_events(body: &str) -> Result<Vec<Detection>, WireError> {
             .into_iter()
             .map(|e| Detection {
                 id: Some(e.id),
+                event_cursor: e.event_cursor,
                 pane_id: e.pane_id,
                 pane_uuid: e.pane_uuid,
                 rule_id: e.rule_id,
@@ -221,6 +226,11 @@ pub fn decode_stream_frame(payload: &str) -> Result<StreamUpdate, WireError> {
                     event_id,
                 } => StreamUpdate::Detection(Detection {
                     id: event_id,
+                    event_cursor: if frame.data["delivery"] == "durable" {
+                        frame.data["event_cursor"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    },
                     pane_id,
                     pane_uuid,
                     rule_id: detection.rule_id,
@@ -298,6 +308,7 @@ mod tests {
             decode_stream_frame(detection),
             Ok(StreamUpdate::Detection(Detection {
                 id: Some(41),
+                event_cursor: None,
                 pane_id: 3,
                 pane_uuid: Some("capture-a".to_string()),
                 rule_id: "codex.usage.reached".to_string(),
@@ -313,6 +324,20 @@ mod tests {
             panic!("expected replayed detection");
         };
         assert_eq!(replayed.detected_at_ms, 123);
+        let token = format!("event-v1:{}:all:41", "f".repeat(32));
+        for delivery in ["durable", "live_only"] {
+            let bound = detection.replace(
+                r#""replayed":false"#,
+                &format!(r#""delivery":"{delivery}","event_cursor":"{token}""#),
+            );
+            let Ok(StreamUpdate::Detection(row)) = decode_stream_frame(&bound) else {
+                panic!("expected a detection");
+            };
+            assert_eq!(
+                row.event_cursor.as_deref(),
+                (delivery == "durable").then_some(token.as_str())
+            );
+        }
         let ready = r#"{"schema":"ft.stream.v1","stream":"events","kind":"ready","seq":1,"ts_ms":1,"data":{"channel":"all"}}"#;
         assert_eq!(decode_stream_frame(ready), Ok(StreamUpdate::Ready));
         let lag = r#"{"schema":"ft.stream.v1","stream":"events","kind":"lag","seq":3,"ts_ms":1,"data":{"missed":4}}"#;

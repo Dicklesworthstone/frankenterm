@@ -63,6 +63,7 @@ enum SelectionAnchor {
     },
     PersistedDetection {
         id: i64,
+        event_cursor: Option<String>,
         pane_id: u64,
         pane_uuid: Option<String>,
     },
@@ -313,6 +314,25 @@ impl FleetModel {
         }
     }
 
+    /// The original event capture, even after a pane closes or its ID is reused.
+    #[must_use]
+    pub fn selected_detection_capture(&self) -> Option<(&str, u64, &str)> {
+        if self.view != View::Events {
+            return None;
+        }
+        let row = self.events.get(self.selected()?)?;
+        let id = row.id.filter(|id| *id > 0)?;
+        let cursor = row.event_cursor.as_deref()?;
+        let (epoch, decimal) = cursor.strip_prefix("event-v1:")?.split_once(":all:")?;
+        let uuid = row.pane_uuid.as_deref()?;
+        let hex_identity = |value: &str| {
+            value.len() == 32
+                && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        (hex_identity(epoch) && hex_identity(uuid) && decimal == id.to_string())
+            .then_some((cursor, row.pane_id, uuid))
+    }
+
     fn selection_anchor(&self) -> Option<SelectionAnchor> {
         let index = self.selected()?;
         match self.view {
@@ -324,6 +344,7 @@ impl FleetModel {
             View::Events => self.events.get(index).map(|event| match event.id {
                 Some(id) => SelectionAnchor::PersistedDetection {
                     id,
+                    event_cursor: event.event_cursor.clone(),
                     pane_id: event.pane_id,
                     pane_uuid: event.pane_uuid.clone(),
                 },
@@ -359,10 +380,14 @@ impl FleetModel {
             }),
             Some(SelectionAnchor::PersistedDetection {
                 id,
+                event_cursor,
                 pane_id,
                 pane_uuid,
             }) => self.events.iter().position(|event| {
-                event.id == Some(id) && event.pane_id == pane_id && event.pane_uuid == pane_uuid
+                event.id == Some(id)
+                    && event.event_cursor == event_cursor
+                    && event.pane_id == pane_id
+                    && event.pane_uuid == pane_uuid
             }),
             Some(SelectionAnchor::UnstoredDetection(selected)) => {
                 self.events.iter().position(|event| event == &selected)
@@ -1076,6 +1101,36 @@ mod tests {
                 None,
                 "a numeric pane match cannot replace the event's capture identity"
             );
+        }
+    }
+
+    #[test]
+    fn historical_detection_only_opens_its_persisted_capture() {
+        let mut model = FleetModel::new();
+        let uuid = "b".repeat(32);
+        let token = format!("event-v1:{}:all:9007199254740995", "a".repeat(32));
+        let mut history = serde_json::json!({"ok": true, "data": {"events": [{
+            "id": 9_007_199_254_740_995_i64, "pane_id": u64::MAX, "pane_uuid": uuid,
+            "event_cursor": token, "rule_id":"build.done", "severity":"info", "detected_at": 100
+        }]}});
+        model.ingest_events(&history.to_string()).unwrap();
+        assert_eq!(model.selected_detection_capture(), None);
+        model.update(key(KeyCode::Char('2')));
+        assert_eq!(model.selected_pane_uuid(), None);
+        assert_eq!(
+            model.selected_detection_capture(),
+            Some((token.as_str(), u64::MAX, uuid.as_str()))
+        );
+        history["data"]["events"][0]["event_cursor"] =
+            format!("event-v1:{}:all:9007199254740995", "c".repeat(32)).into();
+        model.ingest_events(&history.to_string()).unwrap();
+        assert_eq!(model.selected(), None, "new database reused the numeric event ID");
+        let mismatch = format!("event-v1:{}:all:1", "a".repeat(32));
+        for invalid in ["", "event-v1:bad:all:9007199254740995", mismatch.as_str()] {
+            history["data"]["events"][0]["event_cursor"] = invalid.into();
+            model.ingest_events(&history.to_string()).unwrap();
+            model.update(key(KeyCode::Home));
+            assert_eq!(model.selected_detection_capture(), None);
         }
     }
 

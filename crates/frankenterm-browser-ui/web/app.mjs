@@ -129,8 +129,7 @@ function mountAttentionQueue(doc, inspect, now) {
         if (!cursor || cursor.epoch !== feedEpoch || cursor.id === 0n
             || typeof row.id !== "number" || cursor.decimal !== exact.data.events[i].id) continue;
         const paneId = exact.data.events[i].pane_id;
-        if (typeof row.pane_id !== "number" || typeof paneId !== "string"
-            || !/^(0|[1-9][0-9]{0,19})$/.test(paneId) || BigInt(paneId) > 18_446_744_073_709_551_615n) continue;
+        if (typeof row.pane_id !== "number" || !exactPaneId(paneId)) continue;
         const observedAt = frame.data.observed_at;
         const localTime = Number.isSafeInteger(observedAt) && observedAt >= 0
           && Number.isSafeInteger(row.detected_at) && row.detected_at >= 0
@@ -356,6 +355,11 @@ function eventCursor(token) {
     ? { token, epoch: match[1], id, decimal: match[2] } : null;
 }
 
+function exactPaneId(value) {
+  return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value)
+    && BigInt(value) <= 18_446_744_073_709_551_615n;
+}
+
 function streamFrame(payload, kind) {
   const limit = kind === "event" ? STREAM_FRAME_MAX_CHARS : 4096;
   if (typeof payload !== "string" || payload.length > limit) throw new Error("invalid frame size");
@@ -550,7 +554,8 @@ export function createFleetStream(viewer, {
         nextCursor = eventCursor(message.lastEventId);
         const event = frame.data.event;
         if (nextCursor === null || nextCursor.id === 0n || event?.type !== "pattern_detected"
-            || typeof event.event_id !== "number" || exact.data.event?.event_id !== nextCursor.decimal) {
+            || typeof event.event_id !== "number" || exact.data.event?.event_id !== nextCursor.decimal
+            || (frame.data.event_cursor !== undefined && frame.data.event_cursor !== nextCursor.token)) {
           rejectFrame("stream: invalid persisted event cursor");
           return;
         }
@@ -592,9 +597,7 @@ export function createFleetStream(viewer, {
         if (nextCursor && message.type === "event") {
           const event = frame.data.event;
           const paneId = exact.data.event.pane_id;
-          if (typeof event.pane_id === "number" && typeof paneId === "string"
-              && /^(0|[1-9][0-9]{0,19})$/.test(paneId)
-              && BigInt(paneId) <= 18_446_744_073_709_551_615n) {
+          if (typeof event.pane_id === "number" && exactPaneId(paneId)) {
             onDetection({
               epoch: nextCursor.epoch, id: nextCursor.decimal, paneId,
               paneUuid: typeof event.pane_uuid === "string" && event.pane_uuid.length <= 128 ? event.pane_uuid : null,
@@ -940,6 +943,8 @@ export function mountFleetApp({
   const modeLine = element("fleet-mode");
   const selectionLine = element("fleet-selection");
   const captureSearchButton = element("history-search-selected");
+  const detectionCaptureButton = element("fleet-detection-capture");
+  const detectionCaptureStatus = element("fleet-detection-capture-status");
   const textToggle = element("fleet-text-toggle");
   const notificationToggle = element("fleet-notifications-toggle");
   const notificationStatus = element("fleet-notifications-status");
@@ -964,7 +969,8 @@ export function mountFleetApp({
   let notificationsHalted = false;
   let notifications = null;
   let inspection = null;
-  let inspectionFromQueue = false;
+  let inspectionSource = null;
+  let selectedCaptureToken = null;
   let inspectionController = null;
   let inspectionGeneration = 0;
   let refreshTimer = null;
@@ -979,6 +985,27 @@ export function mountFleetApp({
   };
   const clearTextSelection = () => { if (textSelected()) host.getSelection().removeAllRanges(); };
 
+  function selectedCapture() {
+    const row = viewer?.selectedDetectionCapture?.();
+    if (!Array.isArray(row) || row.length !== 3) return null;
+    const [token, paneId, paneUuid] = row;
+    const cursor = eventCursor(token);
+    if (!cursor || cursor.id === 0n || !exactPaneId(paneId)
+        || typeof paneUuid !== "string" || !/^[0-9a-f]{32}$/.test(paneUuid)) return null;
+    return { token, epoch: cursor.epoch, id: cursor.decimal, paneId, paneUuid };
+  }
+
+  function updateDetectionCapture() {
+    const target = active && !disposed ? selectedCapture() : null;
+    detectionCaptureButton.disabled = !target;
+    const identity = target && [target.token, target.paneId, target.paneUuid].join("/");
+    if (identity !== selectedCaptureToken) {
+      selectedCaptureToken = identity;
+      if (inspectionSource === "selection") cancelInspection();
+      setText(detectionCaptureStatus, "");
+    }
+  }
+
   function updateMode() {
     const asText = textView();
     const moveFocus = doc.activeElement === (asText ? canvas : screenText);
@@ -991,6 +1018,7 @@ export function mountFleetApp({
     element("pane-output-open").disabled = !viewer;
     captureSearchButton.disabled = !active || disposed || !viewer
       || captureSearchScope(viewer.selectedPaneId(), viewer.selectedPaneUuid()) === null;
+    updateDetectionCapture();
     textToggle.disabled = !viewer || !term;
     notificationToggle.disabled = !viewer || disposed || notificationsHalted || typeof NotificationImpl !== "function"
       || typeof NotificationImpl.requestPermission !== "function" || notifications?.isRequesting();
@@ -1021,6 +1049,7 @@ export function mountFleetApp({
       if (typeof text !== "string" || text.length > SCREEN_TEXT_MAX_CHARS) throw new Error("invalid fleet frame");
       setText(screenText, text);
     }
+    updateDetectionCapture();
     const paneId = viewer.selectedPaneId();
     captureSearchButton.disabled = !active || disposed
       || captureSearchScope(paneId, viewer.selectedPaneUuid()) === null;
@@ -1146,30 +1175,49 @@ export function mountFleetApp({
   const attention = mountAttentionQueue(doc, (target, triggeringOutput = false) => {
     if (!active || disposed || !viewer) return;
     cancelInspection();
-    inspection = { target, fromQueue: true, triggeringOutput };
-    inspectionFromQueue = true;
+    inspection = { target, source: "queue", triggeringOutput };
+    inspectionSource = "queue";
     void inspectDetection();
   }, now);
 
-  // A queue verification answers to the attention queue, not to
-  // notifications, so a notification state change passes keepQueue.
-  function cancelInspection({ keepQueue = false } = {}) {
-    if (keepQueue && inspectionFromQueue) return;
+  detectionCaptureButton.addEventListener("click", () => {
+    if (!active || disposed || !viewer) return;
+    advance();
+    const target = selectedCapture();
+    if (!target) return;
+    cancelInspection();
+    inspection = { target, source: "selection", triggeringOutput: true };
+    inspectionSource = "selection";
+    setText(detectionCaptureStatus, "Locating the triggering output…");
+    void inspectDetection();
+  });
+
+  function cancelInspection({ notificationsOnly = false } = {}) {
+    if (notificationsOnly && inspectionSource !== "notification") return;
     inspectionGeneration += 1;
     inspection = null;
-    inspectionFromQueue = false;
+    inspectionSource = null;
     inspectionController?.abort();
     inspectionController = null;
   }
   async function inspectDetection() {
     if (!inspection || !active || disposed) return;
-    const { target, fromQueue, triggeringOutput } = inspection;
-    const admitted = () => fromQueue ? attention.contains(target) : notifications.isEnabled();
+    const { target, source, triggeringOutput } = inspection;
+    const admitted = () => {
+      if (source === "queue") return attention.contains(target);
+      if (source === "notification") return notifications.isEnabled();
+      const row = selectedCapture();
+      return row?.token === target.token && row.paneId === target.paneId && row.paneUuid === target.paneUuid;
+    };
     if (!admitted()) return;
     // The result goes to the fleet view and the pane form, which pinned focus
     // mode hides. This runs only for an explicit click, so leave focus mode.
     pinnedOutputs.showAll();
-    const report = (message) => fromQueue ? attention.report(message) : notifications.report(message);
+    const report = (message) => {
+      if (source === "selection") setText(detectionCaptureStatus, message);
+      else if (source === "queue") attention.report(message);
+      else notifications.report(message);
+    };
     inspection = null;
     const expected = ++inspectionGeneration;
     const controller = new AbortController();
@@ -1240,7 +1288,7 @@ export function mountFleetApp({
       setText(notificationToggle, state.enabled ? "Disable notifications" : "Enable notifications");
       setText(notificationStatus, state.message);
       if (!state.enabled) {
-        cancelInspection({ keepQueue: true });
+        cancelInspection({ notificationsOnly: true });
         if (backgroundNotifications) stopFleet();
       }
       onNotificationsChanged(state.enabled);
@@ -1248,7 +1296,8 @@ export function mountFleetApp({
     onInspect(target) {
       if (disposed || !notifications.isEnabled()) return;
       cancelInspection();
-      inspection = { target, fromQueue: false };
+      inspection = { target, source: "notification" };
+      inspectionSource = "notification";
       host.focus?.();
       if (active) return inspectDetection();
       notifications.report("Return to this tab to verify the session and inspect the detection.");

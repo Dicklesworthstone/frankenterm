@@ -925,17 +925,15 @@ where
             if !advance_stream_sequence(seq) {
                 return EventReplayProgress::Stopped;
             }
+            let event_cursor = cursor.token_at(pane_filter, event_id);
             let frame = make_stream_frame(
                 "events",
                 "event",
                 *seq,
-                json!({ "event": event_json, "replayed": true, "delivery": "durable", "detected_at": detected_at }),
+                json!({ "event": event_json, "replayed": true, "delivery": "durable",
+                    "detected_at": detected_at, "event_cursor": event_cursor }),
             );
-            let Some(event) = frame_to_sse_with_event_id(
-                "event",
-                Some(cursor.token_at(pane_filter, event_id)),
-                frame,
-            ) else {
+            let Some(event) = frame_to_sse_with_event_id("event", Some(event_cursor), frame) else {
                 return EventReplayProgress::Stopped;
             };
             if !send_replay_sse(cx, tx, event, next_emit_at, min_interval).await {
@@ -1959,8 +1957,12 @@ mod tests {
                 .into_iter()
                 .filter(|frame| frame.event_type.as_deref() == Some("event"))
                 .map(|frame| {
-                    serde_json::from_str::<serde_json::Value>(frame.data.as_deref().unwrap())
-                        .unwrap()
+                    let payload = serde_json::from_str::<serde_json::Value>(
+                        frame.data.as_deref().unwrap(),
+                    ).unwrap();
+                    assert!(frame.id.is_some());
+                    assert_eq!(payload["data"]["event_cursor"].as_str(), frame.id.as_deref());
+                    payload
                 })
                 .collect::<Vec<_>>();
             assert_eq!(events.len(), 2);
