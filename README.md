@@ -3858,6 +3858,38 @@ Required fields: `mission_version`, `mission_id`, `generation`, `revision`, `tit
 
 `ft mission plan` validates the contract and produces a planning summary. `ft mission run` advances the lifecycle into execution. `ft mission status` shows current assignment + approval state and the exact `revision_token` required by assignment dispatch.
 
+### Add bounded waits to a mission draft
+
+Use `ft mission add-wait` to place an explicit pane observation between stored
+actions. Like `add-assignment`, it requires an unstarted, unreviewed draft and
+the exact current revision token; the new assignment remains pending approval.
+
+```bash
+mission_file=".ft/mission/active.json"
+mission_token=$(ft mission status --mission-file "$mission_file" -f json |
+  jq -c '.data.revision_token')
+
+# Preview a wait for one second of unchanged output, bounded to 30 seconds.
+ft mission add-wait --mission-file "$mission_file" \
+  --expected-token "$mission_token" --pane-id 7 \
+  --stable-for-ms 1000 --timeout-ms 30000 --dry-run -f json
+```
+
+Remove `--dry-run` to save the wait, then obtain the new revision token
+before appending another action. Choose exactly one condition:
+`--rule-id <configured-rule-id>`, `--idle-for-ms <duration>`, or
+`--stable-for-ms <duration>`. Timeouts accept 1–300,000 ms, and idle/stable
+durations must be positive and no longer than the timeout. Rule waits use the
+configured pattern engine against current pane output; they are not literal
+substring or regular-expression arguments. Idle and stable output do not
+certify that a command succeeded.
+
+Authoring does not read, write, or wait on the live pane. After review and
+approval, `mission drive` executes the stored send → wait → send sequence in
+order through the existing transaction executor. A failed wait stops the
+drive before subsequent assignments. Dry-run retains the current token and
+writes no mission update.
+
 ### Dispatch one assignment
 
 The mission's `workspace_id` must exactly match the canonical root of the workspace running the command. Set this when creating the mission. A copied mission from another workspace or a path alias such as `/project/.` is refused before preview, transaction publication or recovery; changing the spelling must not create a new retry identity for an existing assignment. Run an existing mission from its original workspace.

@@ -2227,14 +2227,17 @@ impl Assignment {
 pub const MISSION_AUTHORING_MAX_ASSIGNMENTS: usize = 100;
 /// Maximum UTF-8 bytes in one explicitly authored pane send.
 pub const MISSION_AUTHORING_MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum timeout for an authored pane wait or a bounded mission drive.
+pub const MISSION_AUTHORING_MAX_WAIT_MS: u64 = 300_000;
 
 /// An explicitly selected pane action; no objective or shell text is inferred.
 ///
 /// IDs must be fresh within the mission. The actor is audit attribution, not
-/// an authentication credential. Literal SendText is the supported authoring
-/// action; its stored text and paste mode are preserved exactly. Execution
-/// retains the existing SendText submission semantics, including the executor's
-/// appended newline; this request does not define a separate raw-input mode.
+/// an authentication credential. Literal SendText and bounded, explicit-pane
+/// WaitFor actions retain their stored payloads exactly. SendText execution
+/// appends a newline; this request does not define a separate raw-input mode.
+/// Pattern waits name a configured rule, while idle/stable waits observe pane
+/// state without certifying that the preceding command succeeded.
 #[derive(Debug, Clone)]
 pub struct MissionAssignmentDraftRequest {
     pub assignment_id: AssignmentId,
@@ -2278,10 +2281,16 @@ pub enum MissionAuthoringError {
     InvalidWorkspace,
     #[error("actors and assignees must be nonempty printable labels of at most 128 bytes")]
     InvalidActor,
-    #[error("draft authoring supports only an explicit pane SendText action")]
+    #[error("draft authoring supports only explicit pane SendText and WaitFor actions")]
     UnsupportedAction,
     #[error("pane text must contain 1-65536 UTF-8 bytes without NUL characters")]
     InvalidText,
+    #[error("a pane wait must identify one explicit, non-conflicting pane")]
+    InvalidWaitTarget,
+    #[error("a pane wait timeout must be between 1 and 300000 milliseconds")]
+    InvalidWaitTimeout,
+    #[error("a pane wait requires one configured rule or a positive idle/stable duration within its timeout")]
+    InvalidWaitCondition,
     #[error("the authoring timestamp predates recorded mission or assignment state")]
     InvalidTimestamp,
     #[error("the candidate ID already exists")]
@@ -2308,6 +2317,9 @@ impl MissionAuthoringError {
             Self::InvalidActor => "mission.authoring.invalid_actor",
             Self::UnsupportedAction => "mission.authoring.unsupported_action",
             Self::InvalidText => "mission.authoring.invalid_text",
+            Self::InvalidWaitTarget => "mission.authoring.invalid_wait_target",
+            Self::InvalidWaitTimeout => "mission.authoring.invalid_wait_timeout",
+            Self::InvalidWaitCondition => "mission.authoring.invalid_wait_condition",
             Self::InvalidTimestamp => "mission.authoring.invalid_timestamp",
             Self::DuplicateCandidate => "mission.authoring.duplicate_candidate",
             Self::DuplicateAssignment => "mission.authoring.duplicate_assignment",
@@ -2518,6 +2530,51 @@ impl Mission {
                     || text.contains('\0')
                 {
                     return Err(MissionAuthoringError::InvalidText);
+                }
+            }
+            StepAction::WaitFor {
+                pane_id,
+                condition,
+                timeout_ms,
+            } => {
+                if !(1..=MISSION_AUTHORING_MAX_WAIT_MS).contains(timeout_ms) {
+                    return Err(MissionAuthoringError::InvalidWaitTimeout);
+                }
+                let condition_pane = match condition {
+                    WaitCondition::Pattern { pane_id, rule_id } => {
+                        if !valid_mission_authoring_label(rule_id, 256) {
+                            return Err(MissionAuthoringError::InvalidWaitCondition);
+                        }
+                        *pane_id
+                    }
+                    WaitCondition::PaneIdle {
+                        pane_id,
+                        idle_threshold_ms,
+                    } => {
+                        if !(1..=*timeout_ms).contains(idle_threshold_ms) {
+                            return Err(MissionAuthoringError::InvalidWaitCondition);
+                        }
+                        *pane_id
+                    }
+                    WaitCondition::StableTail {
+                        pane_id,
+                        stable_for_ms,
+                    } => {
+                        if !(1..=*timeout_ms).contains(stable_for_ms) {
+                            return Err(MissionAuthoringError::InvalidWaitCondition);
+                        }
+                        *pane_id
+                    }
+                    WaitCondition::External { .. } => {
+                        return Err(MissionAuthoringError::UnsupportedAction);
+                    }
+                };
+                if pane_id.or(condition_pane).is_none()
+                    || pane_id
+                        .zip(condition_pane)
+                        .is_some_and(|(outer, inner)| outer != inner)
+                {
+                    return Err(MissionAuthoringError::InvalidWaitTarget);
                 }
             }
             _ => return Err(MissionAuthoringError::UnsupportedAction),
@@ -9393,6 +9450,232 @@ mod tests {
             prior, before,
             "existing immutable bindings must remain exact"
         );
+    }
+
+    #[test]
+    fn mission_authoring_preserves_bounded_waits_as_pending_assignments() {
+        let pane = 9_007_199_254_740_993;
+        for condition in [
+            WaitCondition::Pattern {
+                pane_id: Some(pane),
+                rule_id: "codex.prompt.ready".to_string(),
+            },
+            WaitCondition::PaneIdle {
+                pane_id: Some(pane),
+                idle_threshold_ms: 1_000,
+            },
+            WaitCondition::StableTail {
+                pane_id: Some(pane),
+                stable_for_ms: 2_000,
+            },
+        ] {
+            let mut request = authored_draft_request();
+            request.initial_assignment.action = StepAction::WaitFor {
+                pane_id: None,
+                condition,
+                timeout_ms: MISSION_AUTHORING_MAX_WAIT_MS,
+            };
+            let draft = Mission::create_draft(&request, 1_000).expect("bounded pane wait");
+            assert_eq!(
+                serde_json::to_value(&draft.candidates[0].action).unwrap(),
+                serde_json::to_value(&request.initial_assignment.action).unwrap(),
+                "authoring preserves exact condition, target and timeout"
+            );
+            assert!(matches!(
+                draft.assignments[0].approval_state,
+                ApprovalState::Pending { .. }
+            ));
+            assert!(draft.assignments[0].outcome.is_none());
+            assert_eq!(draft.revision, 0);
+        }
+    }
+
+    #[test]
+    fn mission_authoring_waits_refuse_ambiguous_targets_and_external_signals() {
+        let draft = Mission::create_draft(&authored_draft_request(), 1_000).unwrap();
+        let before = serde_json::to_value(&draft).unwrap();
+        for (outer, inner, expected) in [
+            (None, None, Err(MissionAuthoringError::InvalidWaitTarget)),
+            (Some(7), Some(8), Err(MissionAuthoringError::InvalidWaitTarget)),
+            (Some(7), None, Ok(())),
+            (None, Some(7), Ok(())),
+            (Some(u64::MAX), Some(u64::MAX), Ok(())),
+        ] {
+            let mut request = authored_assignment(1);
+            request.action = StepAction::WaitFor {
+                pane_id: outer,
+                condition: WaitCondition::StableTail {
+                    pane_id: inner,
+                    stable_for_ms: 100,
+                },
+                timeout_ms: 1_000,
+            };
+            assert_eq!(
+                draft.append_assignment(&request, 1_001).map(|_| ()),
+                expected
+            );
+            assert_eq!(serde_json::to_value(&draft).unwrap(), before);
+        }
+        let mut external = authored_assignment(1);
+        external.action = StepAction::WaitFor {
+            pane_id: Some(7),
+            condition: WaitCondition::External {
+                key: "unowned-signal".to_string(),
+            },
+            timeout_ms: 1_000,
+        };
+        assert_eq!(
+            draft.append_assignment(&external, 1_001).unwrap_err(),
+            MissionAuthoringError::UnsupportedAction
+        );
+        assert_eq!(serde_json::to_value(&draft).unwrap(), before);
+    }
+
+    #[test]
+    fn mission_authoring_waits_bound_timeout_intervals_and_rule_labels() {
+        let draft = Mission::create_draft(&authored_draft_request(), 1_000).unwrap();
+        let before = serde_json::to_value(&draft).unwrap();
+        let mut request = authored_assignment(1);
+        for timeout_ms in [0, MISSION_AUTHORING_MAX_WAIT_MS + 1, u64::MAX] {
+            request.action = StepAction::WaitFor {
+                pane_id: Some(7),
+                condition: WaitCondition::StableTail {
+                    pane_id: None,
+                    stable_for_ms: 1,
+                },
+                timeout_ms,
+            };
+            assert_eq!(
+                draft.append_assignment(&request, 1_001).unwrap_err(),
+                MissionAuthoringError::InvalidWaitTimeout
+            );
+        }
+        for duration in [0, 1_001, u64::MAX] {
+            for condition in [
+                WaitCondition::PaneIdle {
+                    pane_id: None,
+                    idle_threshold_ms: duration,
+                },
+                WaitCondition::StableTail {
+                    pane_id: None,
+                    stable_for_ms: duration,
+                },
+            ] {
+                request.action = StepAction::WaitFor {
+                    pane_id: Some(7),
+                    condition,
+                    timeout_ms: 1_000,
+                };
+                assert_eq!(
+                    draft.append_assignment(&request, 1_001).unwrap_err(),
+                    MissionAuthoringError::InvalidWaitCondition
+                );
+            }
+        }
+        for rule_id in [
+            String::new(),
+            " codex.ready".to_string(),
+            "codex.ready\nspoof".to_string(),
+            "x".repeat(257),
+        ] {
+            request.action = StepAction::WaitFor {
+                pane_id: Some(7),
+                condition: WaitCondition::Pattern {
+                    pane_id: None,
+                    rule_id,
+                },
+                timeout_ms: 1_000,
+            };
+            assert_eq!(
+                draft.append_assignment(&request, 1_001).unwrap_err(),
+                MissionAuthoringError::InvalidWaitCondition
+            );
+        }
+        assert_eq!(serde_json::to_value(&draft).unwrap(), before);
+    }
+
+    #[cfg(feature = "subprocess-bridge")]
+    #[test]
+    fn mission_authoring_send_wait_send_retains_order_and_wait_failure_barrier() {
+        use crate::mission_dispatch::{
+            MissionDriveStop, compile_assignment_dispatch, compile_mission_drive,
+        };
+        let request = authored_draft_request();
+        let mut wait = authored_assignment(1);
+        wait.action = StepAction::WaitFor {
+            pane_id: Some(9_007_199_254_740_993),
+            condition: WaitCondition::Pattern {
+                pane_id: None,
+                rule_id: "codex.prompt.ready".to_string(),
+            },
+            timeout_ms: 30_000,
+        };
+        let mut followup = authored_assignment(2);
+        followup.action = StepAction::SendText {
+            pane_id: 9_007_199_254_740_993,
+            text: "followup".to_string(),
+            paste_mode: Some(false),
+        };
+        let mut mission = Mission::create_draft(&request, 1_000)
+            .unwrap()
+            .append_assignment(&wait, 1_001)
+            .unwrap()
+            .append_assignment(&followup, 1_002)
+            .unwrap();
+        let ids = [
+            request.initial_assignment.assignment_id.clone(),
+            wait.assignment_id.clone(),
+            followup.assignment_id.clone(),
+        ];
+        for transition in [
+            MissionLifecycleTransitionKind::PlanFinalized,
+            MissionLifecycleTransitionKind::DispatchStarted,
+            MissionLifecycleTransitionKind::RequestApproval,
+        ] {
+            mission.apply_lifecycle_transition(transition, 1_003).unwrap();
+        }
+        for assignment_id in &ids {
+            (mission, _) = mission
+                .resolve_assignment_approval(
+                    &MissionAssignmentApprovalRequest {
+                        assignment_id: assignment_id.clone(),
+                        decision: MissionAssignmentApprovalDecision::Approve,
+                        actor: "operator".to_string(),
+                        reason_code: "operator.reviewed".to_string(),
+                    },
+                    1_004,
+                )
+                .unwrap();
+        }
+        let selection = compile_mission_drive(&mission, 3).unwrap();
+        assert_eq!(selection.assignment_ids, ids);
+        assert_eq!(selection.stop, MissionDriveStop::QueueEnd);
+        let transaction = compile_assignment_dispatch(&mission, &wait.assignment_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&transaction.plan.steps[0].action).unwrap(),
+            serde_json::to_value(&wait.action).unwrap()
+        );
+        mission.assignments[0].outcome = Some(Outcome::Success {
+            reason_code: "mission.assignment_action_committed".to_string(),
+            completed_at_ms: 1_005,
+        });
+        let remaining = compile_mission_drive(&mission, 3).unwrap();
+        assert_eq!(remaining.assignment_ids, ids[1..]);
+        mission.assignments[1].outcome = Some(Outcome::Failed {
+            reason_code: "wait_for_timeout".to_string(),
+            error_code: "FTX_WAIT_TIMEOUT".to_string(),
+            completed_at_ms: 1_006,
+        });
+        let blocked = compile_mission_drive(&mission, 3).unwrap();
+        assert!(blocked.assignment_ids.is_empty());
+        assert_eq!(
+            blocked.stop,
+            MissionDriveStop::Blocked {
+                assignment_id: wait.assignment_id,
+                error_code: "mission.drive.prior_assignment_failed".to_string(),
+            }
+        );
+        assert!(mission.assignments[2].outcome.is_none());
     }
 
     #[test]

@@ -208,7 +208,7 @@ pub const MISSION_DRIVE_MAX_ASSIGNMENTS: u32 = 100;
 /// The driver never rewrites a stored action's timeout: the exact action is
 /// part of its durable transaction identity. Longer observations remain
 /// available through an explicitly selected single-assignment dispatch.
-pub const MISSION_DRIVE_MAX_WAIT_MS: u64 = 300_000;
+pub const MISSION_DRIVE_MAX_WAIT_MS: u64 = crate::plan::MISSION_AUTHORING_MAX_WAIT_MS;
 
 /// Failure to establish a valid mission-wide drive admission boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

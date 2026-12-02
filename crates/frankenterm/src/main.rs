@@ -6556,6 +6556,53 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         format: String,
     },
 
+    /// Append a bounded pane observation before later assignments may run
+    #[command(
+        group(clap::ArgGroup::new("wait_condition").required(true).args(["rule_id", "idle_for_ms", "stable_for_ms"])),
+        long_about = "Append a Pending-approval pane wait to an unreviewed, unstarted mission. Select exactly one configured pattern rule, idle duration, or stable-tail duration. The timeout is at most five minutes. Drive preserves stored order and stops if the wait fails, so later sends remain unexecuted. A rule examines current output and may already match; idle and stable-tail observations do not certify command success."
+    )]
+    AddWait {
+        /// Exact revision_token JSON from mission status; stale tokens fail closed
+        #[arg(long)]
+        expected_token: String,
+
+        /// Explicit pane to observe; the wait never selects another pane
+        #[arg(long)]
+        pane_id: u64,
+
+        /// Configured pattern rule ID to match, not literal text or a regular expression
+        #[arg(long)]
+        rule_id: Option<String>,
+
+        /// Require an idle prompt for this many milliseconds
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        idle_for_ms: Option<u64>,
+
+        /// Require an unchanged pane-output tail for this many milliseconds
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        stable_for_ms: Option<u64>,
+
+        /// Maximum wait duration; must cover the selected idle/stable duration
+        #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        timeout_ms: u64,
+
+        /// Assignment attribution; does not grant runtime authority
+        #[arg(long, default_value = "cli-operator")]
+        assignee: String,
+
+        /// Mission JSON file (default: .ft/mission/active.json)
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+
+        /// Preview the Pending wait without saving it or observing the pane
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output format: plain or json
+        #[arg(long, short = 'f', default_value = "plain", value_parser = ["plain", "json"])]
+        format: String,
+    },
+
     /// Compile an operator objective into a read-only dry-run plan
     ObjectivePlan {
         #[command(flatten)]
@@ -84575,8 +84622,22 @@ fn mission_assignment_draft_request(
     text: &str,
     assignee: &str,
 ) -> frankenterm_core::plan::MissionAssignmentDraftRequest {
+    mission_action_draft_request(
+        frankenterm_core::plan::StepAction::SendText {
+            pane_id,
+            text: text.to_string(),
+            paste_mode: Some(false),
+        },
+        assignee,
+    )
+}
+
+fn mission_action_draft_request(
+    action: frankenterm_core::plan::StepAction,
+    assignee: &str,
+) -> frankenterm_core::plan::MissionAssignmentDraftRequest {
     use frankenterm_core::plan::{
-        AssignmentId, CandidateActionId, MissionAssignmentDraftRequest, StepAction,
+        AssignmentId, CandidateActionId, MissionAssignmentDraftRequest,
     };
     let id = uuid::Uuid::new_v4().simple().to_string();
     MissionAssignmentDraftRequest {
@@ -84584,12 +84645,46 @@ fn mission_assignment_draft_request(
         candidate_id: CandidateActionId(format!("candidate:{id}")),
         assignee: assignee.to_string(),
         actor: "cli-operator".to_string(),
-        action: StepAction::SendText {
-            pane_id,
-            text: text.to_string(),
-            paste_mode: Some(false),
-        },
+        action,
     }
+}
+
+fn mission_wait_draft_request(
+    pane_id: u64,
+    rule_id: Option<&str>,
+    idle_for_ms: Option<u64>,
+    stable_for_ms: Option<u64>,
+    timeout_ms: u64,
+    assignee: &str,
+) -> Result<
+    frankenterm_core::plan::MissionAssignmentDraftRequest,
+    frankenterm_core::plan::MissionAuthoringError,
+> {
+    use frankenterm_core::plan::{MissionAuthoringError, StepAction, WaitCondition};
+
+    let condition = match (rule_id, idle_for_ms, stable_for_ms) {
+        (Some(rule_id), None, None) => WaitCondition::Pattern {
+            pane_id: Some(pane_id),
+            rule_id: rule_id.to_string(),
+        },
+        (None, Some(idle_threshold_ms), None) => WaitCondition::PaneIdle {
+            pane_id: Some(pane_id),
+            idle_threshold_ms,
+        },
+        (None, None, Some(stable_for_ms)) => WaitCondition::StableTail {
+            pane_id: Some(pane_id),
+            stable_for_ms,
+        },
+        _ => return Err(MissionAuthoringError::InvalidWaitCondition),
+    };
+    Ok(mission_action_draft_request(
+        StepAction::WaitFor {
+            pane_id: Some(pane_id),
+            condition,
+            timeout_ms,
+        },
+        assignee,
+    ))
 }
 
 fn mission_draft_request(
@@ -84625,29 +84720,66 @@ fn mission_draft_request(
     })
 }
 
-/// Describe authoring without copying literal pane input into command output.
+/// Describe authoring without copying pane input or pattern identifiers into output.
 fn mission_authored_assignment_summary(
     request: &frankenterm_core::plan::MissionAssignmentDraftRequest,
 ) -> serde_json::Value {
+    use frankenterm_core::plan::{StepAction, WaitCondition};
+
     let mut summary = serde_json::json!({
         "assignment_id": request.assignment_id,
         "candidate_id": request.candidate_id,
         "assignee": request.assignee,
         "approval_state": "pending",
     });
-    if let frankenterm_core::plan::StepAction::SendText {
-        pane_id,
-        text,
-        paste_mode,
-    } = &request.action
-    {
-        summary["action"] = serde_json::json!({
-            "kind": "send_text",
-            "pane_id": pane_id.to_string(),
-            "input_bytes": text.len(),
-            "paste_mode": paste_mode,
-            "newline_appended_by_executor": true,
-        });
+    match &request.action {
+        StepAction::SendText {
+            pane_id,
+            text,
+            paste_mode,
+        } => {
+            summary["action"] = serde_json::json!({
+                "kind": "send_text",
+                "pane_id": pane_id.to_string(),
+                "input_bytes": text.len(),
+                "paste_mode": paste_mode,
+                "newline_appended_by_executor": true,
+            });
+        }
+        StepAction::WaitFor {
+            pane_id,
+            condition,
+            timeout_ms,
+        } => {
+            let (condition_pane, details) = match condition {
+                WaitCondition::Pattern { pane_id, rule_id } => (
+                    *pane_id,
+                    serde_json::json!({"kind": "pattern", "rule_id_bytes": rule_id.len()}),
+                ),
+                WaitCondition::PaneIdle {
+                    pane_id,
+                    idle_threshold_ms,
+                } => (
+                    *pane_id,
+                    serde_json::json!({"kind": "pane_idle", "idle_threshold_ms": idle_threshold_ms}),
+                ),
+                WaitCondition::StableTail {
+                    pane_id,
+                    stable_for_ms,
+                } => (
+                    *pane_id,
+                    serde_json::json!({"kind": "stable_tail", "stable_for_ms": stable_for_ms}),
+                ),
+                WaitCondition::External { .. } => (None, serde_json::Value::Null),
+            };
+            summary["action"] = serde_json::json!({
+                "kind": "wait_for",
+                "pane_id": pane_id.or(condition_pane).map(|pane| pane.to_string()),
+                "condition": details,
+                "timeout_ms": timeout_ms,
+            });
+        }
+        _ => {}
     }
     summary
 }
@@ -84914,7 +85046,11 @@ fn run_mission_add_assignment(
         .as_ref()
         .map_or(observed, |receipt| receipt.current.clone());
     let data = serde_json::json!({
-        "command": "add_assignment",
+        "command": if matches!(&request.action, frankenterm_core::plan::StepAction::WaitFor { .. }) {
+            "add_wait"
+        } else {
+            "add_assignment"
+        },
         "mission_file": mission_path.display().to_string(),
         "mission_id": next.mission_id,
         "lifecycle_state": next.lifecycle_state.to_string(),
@@ -84938,8 +85074,14 @@ fn run_mission_add_assignment(
             "  Draft assignments: {}; new approval: pending",
             next.assignments.len()
         ),
-        "  Input is stored unchanged; dispatch appends Enter. No pane action has executed."
-            .to_string(),
+        match &request.action {
+            frankenterm_core::plan::StepAction::WaitFor { .. } => {
+                "  Wait is stored in queue order; no pane was observed. Run and approval remain required."
+                    .to_string()
+            }
+            _ => "  Input is stored unchanged; dispatch appends Enter. No pane action has executed."
+                .to_string(),
+        },
         if dry_run {
             "  Preview only: the current revision token is unchanged.".to_string()
         } else {
@@ -85143,6 +85285,40 @@ async fn handle_mission_command(
                 Ok(result) => result,
                 Err(error) => emit_mission_error(output_format, error),
             };
+            emit_mission_success(output_format, data, &plain_lines)?;
+        }
+
+        MissionCommands::AddWait {
+            expected_token,
+            pane_id,
+            rule_id,
+            idle_for_ms,
+            stable_for_ms,
+            timeout_ms,
+            assignee,
+            mission_file,
+            dry_run,
+            format,
+        } => {
+            let output_format = MissionCommandOutputFormat::from_flag(&format);
+            let mission_path = resolve_mission_file_path(layout, mission_file);
+            let request = mission_wait_draft_request(
+                pane_id,
+                rule_id.as_deref(),
+                idle_for_ms,
+                stable_for_ms,
+                timeout_ms,
+                &assignee,
+            )
+            .unwrap_or_else(|error| emit_mission_error(output_format, mission_authoring_error(error)));
+            let (data, plain_lines) = run_mission_add_assignment(
+                layout,
+                &mission_path,
+                &expected_token,
+                &request,
+                dry_run,
+            )
+            .unwrap_or_else(|error| emit_mission_error(output_format, error));
             emit_mission_success(output_format, data, &plain_lines)?;
         }
 
@@ -110102,6 +110278,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mission_wait_cli_requires_one_condition_explicit_pane_token_and_bounded_timeout() {
+        let base = [
+            "ft",
+            "mission",
+            "add-wait",
+            "--expected-token",
+            "{}",
+            "--pane-id",
+            "18446744073709551615",
+        ];
+        for extra in [
+            vec![],
+            vec!["--rule-id", "codex.ready", "--idle-for-ms", "100"],
+            vec!["--idle-for-ms", "100", "--stable-for-ms", "100"],
+            vec!["--idle-for-ms", "0"],
+            vec!["--stable-for-ms", "300001"],
+            vec!["--rule-id", "codex.ready", "--timeout-ms", "0"],
+            vec!["--rule-id", "codex.ready", "--timeout-ms", "300001"],
+        ] {
+            assert!(Cli::try_parse_from(base.iter().copied().chain(extra)).is_err());
+        }
+        for args in [
+            vec![
+                "ft", "mission", "add-wait", "--pane-id", "7", "--idle-for-ms", "100",
+            ],
+            vec![
+                "ft", "mission", "add-wait", "--expected-token", "{}", "--idle-for-ms", "100",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for (flag, value) in [
+            ("--rule-id", "codex.ready"),
+            ("--idle-for-ms", "1500"),
+            ("--stable-for-ms", "2000"),
+        ] {
+            let cli = Cli::try_parse_from(base.iter().copied().chain([
+                flag,
+                value,
+                "--timeout-ms",
+                "300000",
+                "--dry-run",
+                "-f",
+                "json",
+            ]))
+            .expect("explicit bounded wait syntax");
+            let Some(Commands::Mission {
+                command:
+                    MissionCommands::AddWait {
+                        expected_token,
+                        pane_id,
+                        rule_id,
+                        idle_for_ms,
+                        stable_for_ms,
+                        timeout_ms,
+                        dry_run,
+                        format,
+                        ..
+                    },
+            }) = cli.command.map(|command| *command)
+            else {
+                panic!("expected mission add-wait");
+            };
+            assert_eq!(expected_token, "{}");
+            assert_eq!(pane_id, u64::MAX);
+            assert_eq!(
+                timeout_ms,
+                frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS
+            );
+            assert_eq!(rule_id.is_some(), flag == "--rule-id");
+            assert_eq!(idle_for_ms.is_some(), flag == "--idle-for-ms");
+            assert_eq!(stable_for_ms.is_some(), flag == "--stable-for-ms");
+            assert!(dry_run);
+            assert_eq!(format, "json");
+        }
+        assert!(mission_wait_draft_request(7, None, None, None, 1_000, "worker").is_err());
+        assert!(
+            mission_wait_draft_request(7, Some("codex.ready"), Some(100), None, 1_000, "worker")
+                .is_err()
+        );
+    }
+
     fn mission_authoring_fixture() -> (
         tempfile::TempDir,
         frankenterm_core::config::WorkspaceLayout,
@@ -110561,6 +110820,82 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn mission_wait_authoring_previews_then_commits_and_refuses_stale_or_invalid_waits() {
+        use frankenterm_core::plan::ApprovalState;
+
+        let (_dir, layout, path) = mission_authoring_fixture();
+        let request = mission_draft_request(&layout, None, "Wait draft", 7, "first", "worker")
+            .expect("draft request");
+        let (created, _) = run_mission_create(&layout, &path, &request, false).expect("create");
+        let token = created["revision_token"].to_string();
+        let rule_id = "private-rule-identifier";
+        let wait = mission_wait_draft_request(
+            u64::MAX,
+            Some(rule_id),
+            None,
+            None,
+            30_000,
+            "worker",
+        )
+        .expect("explicit pane rule");
+        let before = std::fs::read(&path).expect("initial bytes");
+        let (preview, lines) = run_mission_add_assignment(&layout, &path, &token, &wait, true)
+            .expect("preview wait without observing the pane");
+        assert_eq!(preview["command"], "add_wait");
+        assert_eq!(preview["persisted"], false);
+        assert_eq!(preview["action_executed"], false);
+        assert_eq!(preview["runtime_policy_grant_created"], false);
+        assert_eq!(preview["revision_token"], created["revision_token"]);
+        assert_eq!(preview["assignment"]["action"]["pane_id"], u64::MAX.to_string());
+        assert_eq!(preview["assignment"]["action"]["condition"]["kind"], "pattern");
+        assert_eq!(
+            preview["assignment"]["action"]["condition"]["rule_id_bytes"],
+            rule_id.len()
+        );
+        assert!(!preview.to_string().contains(rule_id));
+        assert!(!lines.join("\n").contains(rule_id));
+        assert_eq!(std::fs::read(&path).expect("unchanged preview"), before);
+
+        let (added, _) = run_mission_add_assignment(&layout, &path, &token, &wait, false)
+            .expect("commit wait under exact token");
+        assert_eq!(added["command"], "add_wait");
+        assert_eq!(added["revision_token"]["revision"], "1");
+        let mission = load_mission_from_path(&path).expect("authored wait");
+        assert!(matches!(
+            mission.assignments[1].approval_state,
+            ApprovalState::Pending { .. }
+        ));
+        assert!(mission.assignments[1].outcome.is_none());
+        assert_eq!(
+            serde_json::to_value(&mission.candidates[1].action).unwrap(),
+            serde_json::to_value(&wait.action).unwrap()
+        );
+        let committed = std::fs::read(&path).expect("committed wait");
+        let next = mission_wait_draft_request(7, None, Some(100), None, 1_000, "worker")
+            .expect("another wait");
+        let error = run_mission_add_assignment(&layout, &path, &token, &next, false)
+            .expect_err("stale wait token");
+        assert_eq!(error.error_code, "mission.revision_conflict");
+        let invalid = mission_wait_draft_request(7, None, None, Some(2_000), 1_000, "worker")
+            .expect("condition projection is validated before saving");
+        for dry_run in [true, false] {
+            let error = run_mission_add_assignment(
+                &layout,
+                &path,
+                &added["revision_token"].to_string(),
+                &invalid,
+                dry_run,
+            )
+            .expect_err("wait interval must fit in its budget");
+            assert_eq!(error.error_code, "mission.authoring.invalid_wait_condition");
+            assert_eq!(std::fs::read(&path).expect("retained draft"), committed);
+        }
+        assert!(!layout.db_path.exists());
+        assert!(!layout.ft_dir.join("mission-dispatch").exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn mission_authoring_append_refuses_reviewed_drafts_and_foreign_workspaces() {
         use frankenterm_core::plan::{
             MissionAssignmentApprovalDecision, MissionAssignmentApprovalRequest,
@@ -110623,15 +110958,25 @@ mod tests {
                 mission_draft_request(&layout, None, "Operator mission", 7, "first", "worker")
                     .expect("draft request");
             let (created, _) = run_mission_create(&layout, &path, &request, false).expect("create");
-            let append = mission_assignment_draft_request(9, "second", "worker");
-            let (added, _) = run_mission_add_assignment(
+            let wait = mission_wait_draft_request(7, None, None, Some(100), 1_000, "worker")
+                .expect("bounded wait before followup send");
+            let (wait_added, _) = run_mission_add_assignment(
                 &layout,
                 &path,
                 &created["revision_token"].to_string(),
+                &wait,
+                false,
+            )
+            .expect("append wait before admission");
+            let append = mission_assignment_draft_request(7, "second", "worker");
+            let (added, _) = run_mission_add_assignment(
+                &layout,
+                &path,
+                &wait_added["revision_token"].to_string(),
                 &append,
                 false,
             )
-            .expect("append before admission");
+            .expect("append followup send before admission");
             let token = added["revision_token"].to_string();
             let guard = acquire_mission_mutation(&layout, &path, Some(&token)).expect("run lock");
             let mut mission = guard.mission().clone();
@@ -110646,6 +110991,7 @@ mod tests {
             let mut token = serde_json::to_string(&receipt.current).expect("run token");
             let ids = [
                 request.initial_assignment.assignment_id.clone(),
+                wait.assignment_id.clone(),
                 append.assignment_id.clone(),
             ];
             for (index, assignment_id) in ids.iter().enumerate() {
@@ -110661,12 +111007,12 @@ mod tests {
                 token = approved["revision_token"].to_string();
                 assert_eq!(
                     approved["resolution"]["blocking_approvals_remaining"],
-                    1 - index
+                    ids.len() - index - 1
                 );
             }
             let mission = load_mission_from_path(&path).expect("approved mission");
             assert_eq!(mission.lifecycle_state, MissionLifecycleState::Executing);
-            assert_eq!(mission.revision, 4);
+            assert_eq!(mission.revision, 6);
             assert!(
                 mission
                     .assignments
@@ -110674,13 +111020,13 @@ mod tests {
                     .all(|assignment| assignment.outcome.is_none())
             );
 
-            // Seed real durable receipts through the existing unit executor.
-            // The production drive exercises recovery, not live pane transport.
+            // Seed the real durable ledger with the existing synthetic executor.
+            // Recovery/checkpoint ordering is exercised, not live pane transport.
             seed_mission_drive_commits(
                 &layout,
                 &path,
                 &token,
-                &[ids[0].0.as_str(), ids[1].0.as_str()],
+                &[ids[0].0.as_str(), ids[1].0.as_str(), ids[2].0.as_str()],
             );
             let output = run_mission_drive(
                 &layout,
@@ -110689,17 +111035,24 @@ mod tests {
                 MissionDriveRequest {
                     mission_path: &path,
                     expected_token: &token,
-                    max_assignments: 2,
+                    max_assignments: 3,
                     admission_budget_ms: 300_000,
                     dry_run: false,
                 },
             )
             .await
-            .expect("production drive accepts authored approved assignments");
+            .expect("production drive accepts authored send-wait-send assignments");
             assert!(output.error.is_none());
-            assert_eq!(output.progress.committed_actions.len(), 2);
+            assert_eq!(output.progress.committed_actions.len(), 3);
+            assert_eq!(
+                output.progress.selected_actions[1].action["kind"],
+                "wait_for"
+            );
+            for (receipt, assignment_id) in output.progress.committed_actions.iter().zip(&ids) {
+                assert_eq!(&receipt.assignment_id, assignment_id);
+            }
             let mission = load_mission_from_path(&path).expect("checkpointed authored mission");
-            assert_eq!(mission.revision, 6);
+            assert_eq!(mission.revision, 9);
             assert_eq!(mission.lifecycle_state, MissionLifecycleState::Executing);
             assert!(
                 mission
