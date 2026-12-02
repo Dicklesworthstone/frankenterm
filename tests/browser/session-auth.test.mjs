@@ -10,6 +10,7 @@ const deferred = () => {
 };
 const reply = (data) => new Response(JSON.stringify({ ok: true, data }));
 const authorized = () => ({ required: true, authenticated: true, expires_at_ms: 3_610_000,
+  expires_in_ms: 3_600_000,
   session_epoch: "1234567890abcdef1234567890abcdef" });
 
 class Events {
@@ -53,7 +54,7 @@ function fixture(t, initial = { required: true, authenticated: false }, { hidden
   let sequence = 0, time = 10_000;
   let responder = async (request) => request.method === "GET" ? reply(initial) : new Response("{}");
   const gate = mountAuthenticatedFleet({
-    document: doc, window: host, now: () => time,
+    document: doc, window: host, monotonicNow: () => time,
     EventSourceImpl: class extends Events {
       static CLOSED = 2;
       constructor(url) { super(); this.url = new URL(url); sources.push(this); }
@@ -256,6 +257,84 @@ test("malformed or oversized session status is refused, never a legacy-mode bypa
   assert.match(f.get("web-auth-status").textContent, /could not be verified/);
 });
 
+test("viewer expiry follows remaining lifetime regardless of server wall-clock hints", async (t) => {
+  for (const expiresAt of [0, 1, 3_610_000, Date.now() - 86_400_000, Date.now() + 86_400_000]) {
+    const f = fixture(t, { ...authorized(), expires_at_ms: expiresAt, expires_in_ms: 20_000 });
+    await f.gate.ready;
+    assert.equal(f.apps.length, 1, `wall-clock hint ${expiresAt}`);
+    assert.equal(f.get("workspace").hidden, false);
+    assert.ok([...f.timers.values()].some(({ delay }) => delay === 20_000));
+    f.setTime(30_000);
+    f.timer(20_000);
+    assert.equal(f.apps[0].disposals, 1);
+    assert.equal(f.get("workspace").hidden, true);
+  }
+});
+
+test("status polling uses the shrinking server lifetime instead of renewing the original duration", async (t) => {
+  const f = fixture(t, { ...authorized(), expires_in_ms: 20_000 }); await f.gate.ready;
+  f.setTime(25_000);
+  f.respond(async () => reply({ ...authorized(), expires_in_ms: 5_000 }));
+  f.timer(15_000); await flush();
+  assert.equal(f.apps[0].disposals, 0);
+  assert.equal(f.timers.size, 2);
+  assert.ok([...f.timers.values()].some(({ delay }) => delay === 5_000));
+  assert.ok([...f.timers.values()].every(({ delay }) => delay !== 20_000));
+  f.setTime(30_000);
+  f.timer(5_000);
+  assert.equal(f.apps[0].disposals, 1);
+  assert.equal(f.get("workspace").hidden, true);
+});
+
+test("receiving the status body consumes the advertised session lifetime before mounting", async (t) => {
+  for (const elapsed of [3_000, 5_000, 5_001]) {
+    const f = fixture(t); await f.gate.ready;
+    let body;
+    const stream = new ReadableStream({ start(controller) { body = controller; } });
+    f.respond(async () => new Response(stream));
+    f.get("web-auth-retry").emit("click"); await flush();
+    assert.equal(f.apps.length, 0);
+    f.setTime(10_000 + elapsed);
+    body.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true,
+      data: { ...authorized(), expires_in_ms: 5_000 } })));
+    body.close(); await flush();
+    if (elapsed < 5_000) {
+      assert.equal(f.apps.length, 1);
+      assert.ok([...f.timers.values()].some(({ delay }) => delay === 2_000));
+      f.setTime(15_000);
+      f.timer(2_000);
+      assert.equal(f.apps[0].disposals, 1);
+    } else {
+      assert.equal(f.apps.length, 0, `exhausted after ${elapsed}ms`);
+      assert.equal(f.get("workspace").hidden, true);
+      assert.match(f.get("web-auth-status").textContent, /could not be verified/);
+    }
+  }
+});
+
+test("delayed or regressing monotonic status checks cannot admit a viewer", async (t) => {
+  for (const receivedAt of [9_999, NaN, Infinity, 15_000]) {
+    const f = fixture(t); await f.gate.ready;
+    f.respond(async () => {
+      f.setTime(receivedAt);
+      return reply({ ...authorized(), expires_in_ms: 5_000 });
+    });
+    f.get("web-auth-retry").emit("click"); await flush();
+    assert.equal(f.apps.length, 0, `received at ${receivedAt}`);
+    assert.equal(f.get("workspace").hidden, true);
+    assert.match(f.get("web-auth-status").textContent, /could not be verified/);
+  }
+});
+
+test("missing, invalid or unbounded remaining lifetime cannot fall back to a wall-clock hint", async (t) => {
+  for (const remaining of [undefined, null, "3600000", 0, -1, 0.5, 86_400_001, Number.MAX_SAFE_INTEGER]) {
+    const f = fixture(t, { ...authorized(), expires_in_ms: remaining }); await f.gate.ready;
+    assert.equal(f.apps.length, 0, `remaining lifetime ${remaining}`);
+    assert.equal(f.get("workspace").hidden, true);
+    assert.match(f.get("web-auth-status").textContent, /could not be verified/);
+  }
+});
+
 test("an initially hidden tab waits for visibility before authentication or viewer startup", async (t) => {
   const f = fixture(t, authorized(), { hidden: true }); await f.gate.ready;
   assert.equal(f.requests.length, 0);
@@ -348,10 +427,10 @@ test("changed, refused, expired or unverifiable grants never resume hidden captu
   for (const outcome of ["changed", "refused", "expired", "unavailable"]) {
     const f = fixture(t, authorized()); await f.gate.ready;
     f.visibility("hidden");
-    if (outcome === "expired") f.setTime(authorized().expires_at_ms + 1);
     f.respond(async () => outcome === "unavailable" ? new Response("private proxy text", { status: 503 })
       : reply(outcome === "changed" ? { ...authorized(), session_epoch: "abcdef0123456789abcdef0123456789" }
-        : outcome === "refused" ? { required: true, authenticated: false } : authorized()));
+        : outcome === "refused" ? { required: true, authenticated: false }
+        : outcome === "expired" ? { ...authorized(), expires_in_ms: 0 } : authorized()));
     f.visibility("visible"); await flush();
     assert.equal(f.apps[0].resumptions, 0, outcome);
     assert.equal(f.apps[0].disposals, 1, outcome);

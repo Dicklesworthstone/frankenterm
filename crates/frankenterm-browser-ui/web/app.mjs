@@ -1672,7 +1672,7 @@ export function mountAuthenticatedFleet({
   mountApp = mountFleetApp,
   setTimer = globalThis.setTimeout,
   clearTimer = globalThis.clearTimeout,
-  now = Date.now,
+  monotonicNow = () => globalThis.performance.now(),
 } = {}) {
   const element = (id) => doc.getElementById(id);
   const panel = element("web-auth");
@@ -1738,6 +1738,13 @@ export function mountAuthenticatedFleet({
     showGate(message);
   }
 
+  function remainingLifetime(session) {
+    const checkedAt = monotonicNow();
+    if (!Number.isFinite(checkedAt) || checkedAt < session.checkedAt
+        || checkedAt >= session.deadline) throw new Error("session lifetime exhausted");
+    return session.deadline - checkedAt;
+  }
+
   // One bounded control request at a time. The body is either bounded status
   // JSON or an ignored login/logout response; never echo proxy error bodies.
   async function request(method, secret) {
@@ -1747,6 +1754,7 @@ export function mountAuthenticatedFleet({
     const timeout = setTimer(() => controller.abort(), 10_000);
     try {
       if (method === "GET") {
+        const startedAt = monotonicNow();
         const body = await readSnapshot("auth/status", apiRoot,
           (url, init) => fetchImpl(url, { ...init, redirect: "error" }), controller.signal, 4096);
         const reply = JSON.parse(body);
@@ -1755,11 +1763,24 @@ export function mountAuthenticatedFleet({
             || typeof session?.authenticated !== "boolean"
             || (!session.required && !session.authenticated)
             || (session.required && session.authenticated
-                && (!Number.isSafeInteger(session.expires_at_ms) || session.expires_at_ms <= now()
+                && (!Number.isSafeInteger(session.expires_in_ms) || session.expires_in_ms < 1
+                    || session.expires_in_ms > 86_400_000
                     || typeof session.session_epoch !== "string" || !/^[0-9a-f]{32}$/.test(session.session_epoch)))) {
           throw new Error("invalid session response");
         }
-        return session;
+        const checked = { required: session.required, authenticated: session.authenticated,
+          session_epoch: session.session_epoch };
+        if (session.required && session.authenticated) {
+          if (!Number.isFinite(startedAt) || startedAt < 0) throw new Error("invalid session clock");
+          // Anchor to request start, conservatively subtracting all fetch,
+          // body-read and parsing time from the server's monotonic lifetime.
+          // expires_at_ms is a display hint; device clocks need not agree.
+          checked.checkedAt = startedAt;
+          checked.deadline = startedAt + session.expires_in_ms;
+          if (!Number.isFinite(checked.deadline)) throw new Error("invalid session deadline");
+          remainingLifetime(checked);
+        }
+        return checked;
       }
       let abortListener;
       const aborted = new Promise((_, reject) => {
@@ -1788,12 +1809,13 @@ export function mountAuthenticatedFleet({
   function schedule(session) {
     clearTimers();
     if (!active) return;
+    const remaining = session.required ? remainingLifetime(session) : null;
     const expected = timerGeneration;
     const current = () => active && !disposed && timerGeneration === expected;
     if (session.required) expiryTimer = setTimer(() => {
       if (!current()) return;
       lock("Your session expired. Sign in again to reconnect.");
-    }, Math.min(86_400_000, Math.max(1, session.expires_at_ms - now())));
+    }, remaining);
     // Revalidate revocation from another tab and server restarts. This also
     // detects a server that has newly enabled authentication.
     pollTimer = setTimer(() => {
@@ -1815,6 +1837,7 @@ export function mountAuthenticatedFleet({
         lock("Enter the access token configured by the operator to view this fleet.");
         return;
       }
+      if (session.required) remainingLifetime(session);
       const nextEpoch = session.required ? session.session_epoch : null;
       if (mounted && sessionEpoch !== nextEpoch) {
         lock("Your session changed. Reloading the viewer with fresh state…");

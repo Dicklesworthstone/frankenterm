@@ -333,8 +333,15 @@ exact configured Origin and `Content-Type: application/json`. Successful sign-in
 sets a `HttpOnly`, `SameSite=Strict` session cookie. The default lifetime is
 one hour, with a maximum of 16 active sessions. `/auth/status` reports
 whether authentication is required and whether the current cookie is valid;
-an authenticated response includes `expires_at_ms` and a nonsecret
-`session_epoch`. Authenticated SSE requests must include
+an authenticated response includes `expires_in_ms`, `expires_at_ms` and a
+nonsecret `session_epoch`. `expires_in_ms` is the remaining server monotonic
+lifetime in whole milliseconds. The viewer subtracts the time spent fetching
+and reading status using its own monotonic clock, so clock skew cannot reject
+a valid session or extend its local lifetime. `expires_at_ms` is only a display
+hint; it must not decide admission or expiry. An authenticated viewer refuses
+to mount against an older server without `expires_in_ms`, because expiry could
+not be verified; deploy the viewer and server together. Authenticated SSE
+requests must include
 `session_epoch=<epoch>` in the query, and read clients can send
 `x-ft-session-epoch: <epoch>` to reject a changed cookie. The browser viewer
 does both automatically. `DELETE /auth/session` revokes the cookie's

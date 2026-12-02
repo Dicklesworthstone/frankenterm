@@ -313,8 +313,12 @@ pub(super) struct SessionGrant(Arc<SessionLease>);
 
 impl SessionGrant {
     fn is_valid(&self) -> bool {
+        self.is_valid_at(Instant::now())
+    }
+
+    fn is_valid_at(&self, now: Instant) -> bool {
         !self.0.revoked.load(Ordering::Acquire)
-            && Instant::now() < self.0.deadline
+            && now < self.0.deadline
             && self
                 .0
                 .authority
@@ -444,17 +448,37 @@ struct SessionStatus {
     authenticated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at_ms: Option<u64>,
+    // Remaining monotonic lifetime, rounded down. Clients subtract elapsed
+    // request time instead of comparing clocks on different machines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_epoch: Option<String>,
 }
 
 fn status(auth: Option<&WebSessionAuth>, grant: Option<&SessionGrant>) -> Response {
-    let grant = grant.filter(|grant| grant.is_valid());
+    status_at(auth, grant, Instant::now())
+}
+
+fn status_at(
+    auth: Option<&WebSessionAuth>,
+    grant: Option<&SessionGrant>,
+    now: Instant,
+) -> Response {
+    let grant = grant
+        .filter(|grant| grant.is_valid_at(now))
+        .and_then(|grant| {
+            u64::try_from(grant.0.deadline.saturating_duration_since(now).as_millis())
+                .ok()
+                .filter(|remaining| *remaining > 0)
+                .map(|remaining| (grant, remaining))
+        });
     json_ok(SessionStatus {
         required: auth.is_some(),
-        authenticated: auth.is_none() || grant.is_some_and(SessionGrant::is_valid),
-        expires_at_ms: grant.map(|grant| grant.0.expires_at_ms),
-        session_epoch: grant.map(|grant| grant.0.session_epoch.clone()),
+        authenticated: auth.is_none() || grant.is_some(),
+        expires_at_ms: grant.map(|(grant, _)| grant.0.expires_at_ms),
+        expires_in_ms: grant.map(|(_, remaining)| remaining),
+        session_epoch: grant.map(|(grant, _)| grant.0.session_epoch.clone()),
     })
 }
 
@@ -1514,6 +1538,7 @@ mod tests {
         assert_eq!(value["data"]["required"], true);
         assert_eq!(value["data"]["authenticated"], true);
         assert!(value["data"]["expires_at_ms"].as_u64().unwrap() > 0);
+        assert!((1..=3_600_000).contains(&value["data"]["expires_in_ms"].as_u64().unwrap()));
         let epoch = value["data"]["session_epoch"].as_str().unwrap();
         assert_eq!(epoch.len(), 32);
         assert!(epoch.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -1523,7 +1548,46 @@ mod tests {
         let private = body(&status(None, None));
         assert_eq!(private["data"]["required"], false);
         assert_eq!(private["data"]["authenticated"], true);
+        assert!(private["data"].get("expires_in_ms").is_none());
         assert!(private["data"].get("session_epoch").is_none());
+    }
+
+    #[test]
+    fn session_status_lifetime_uses_the_monotonic_deadline_not_the_wall_clock_hint() {
+        let auth = authority();
+        let (token, grant) = issue(&auth);
+        let digest = session_digest(&token);
+        drop(grant);
+        let grant = {
+            let mut sessions = auth.sessions.lock().unwrap();
+            let grant = sessions.get_mut(&digest).unwrap();
+            Arc::get_mut(&mut grant.0).unwrap().expires_at_ms = 1;
+            grant.clone()
+        };
+        let deadline = grant.0.deadline;
+        for remaining in [3_600_000, 20_000, 1] {
+            let now = deadline.checked_sub(Duration::from_millis(remaining)).unwrap();
+            let value = body(&status_at(Some(&auth), Some(&grant), now));
+            assert_eq!(value["data"]["authenticated"], true);
+            assert_eq!(value["data"]["expires_at_ms"], 1);
+            assert_eq!(value["data"]["expires_in_ms"], remaining);
+            assert_eq!(value["data"]["session_epoch"], grant.0.session_epoch);
+        }
+        for now in [
+            deadline.checked_sub(Duration::from_micros(999)).unwrap(),
+            deadline,
+            deadline.checked_add(Duration::from_secs(1)).unwrap(),
+        ] {
+            let value = body(&status_at(Some(&auth), Some(&grant), now));
+            assert_eq!(value["data"]["authenticated"], false);
+            assert!(value["data"].get("expires_at_ms").is_none());
+            assert!(value["data"].get("expires_in_ms").is_none());
+            assert!(value["data"].get("session_epoch").is_none());
+        }
+        grant.revoke();
+        let value = body(&status(Some(&auth), Some(&grant)));
+        assert_eq!(value["data"]["authenticated"], false);
+        assert!(value["data"].get("expires_in_ms").is_none());
     }
 
     #[test]
