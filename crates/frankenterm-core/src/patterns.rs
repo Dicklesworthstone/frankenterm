@@ -4799,6 +4799,37 @@ impl PatternEngine {
     /// Detect patterns in text
     #[must_use]
     pub fn detect(&self, text: &str) -> Vec<Detection> {
+        self.detect_projected(text, |value, _| value.to_owned())
+    }
+
+    /// Match the original input while projecting only publishable match and capture text.
+    /// A capture can contain just the middle of a credential. Redacting its value
+    /// in isolation would lose the context that identified it as a secret.
+    #[must_use]
+    pub fn detect_for_output(&self, text: &str, redactor: &Redactor) -> Vec<Detection> {
+        let source_spans = std::cell::OnceCell::new();
+        self.detect_projected(text, |value, (start, end)| {
+            let spans = source_spans.get_or_init(|| {
+                let mut spans = redactor.redact_with_replacement_spans(text).replacements;
+                spans.sort_unstable_by_key(|&(_, start, _)| start);
+                spans
+            });
+            // Each removed source byte has one owner, so the sorted intervals are disjoint.
+            let first = spans.partition_point(|&(_, _, stop)| stop <= start);
+            let overlaps: Vec<_> = spans[first..]
+                .iter()
+                .take_while(|&&(_, begin, _)| begin < end)
+                .map(|&(_, begin, stop)| (begin.saturating_sub(start), stop.min(end) - start))
+                .collect();
+            redactor.redact_with_source_spans(value, &overlaps)
+        })
+    }
+
+    fn detect_projected(
+        &self,
+        text: &str,
+        project: impl Fn(&str, (usize, usize)) -> String,
+    ) -> Vec<Detection> {
         saturating_atomic_add(&self.telemetry.scans_total, 1);
 
         if text.is_empty() {
@@ -4868,12 +4899,13 @@ impl PatternEngine {
                         }
                     };
 
-                    let extracted = Self::extract_captures(compiled, &captures);
+                    let extracted = Self::project_captures(compiled, &captures, &project);
 
-                    let (matched_text, span) = captures.get(0).map_or_else(
-                        || (fallback_anchor.to_string(), fallback_span),
-                        |m| (m.as_str().to_string(), (m.start(), m.end())),
+                    let (value, span) = captures.get(0).map_or_else(
+                        || (fallback_anchor, fallback_span),
+                        |m| (m.as_str(), (m.start(), m.end())),
                     );
+                    let matched_text = project(value, span);
 
                     detections.push(Detection {
                         rule_id: rule.id.clone(),
@@ -4894,7 +4926,7 @@ impl PatternEngine {
                     severity: rule.severity,
                     confidence: 0.6,
                     extracted: serde_json::Value::Object(serde_json::Map::new()),
-                    matched_text: fallback_anchor.to_string(),
+                    matched_text: project(fallback_anchor, fallback_span),
                     span: fallback_span,
                 });
             }
@@ -5822,12 +5854,20 @@ impl PatternEngine {
         compiled: &CompiledRule,
         captures: &fancy_regex::Captures<'_, str>,
     ) -> serde_json::Map<String, serde_json::Value> {
+        Self::project_captures(compiled, captures, &|value, _| value.to_owned())
+    }
+
+    fn project_captures(
+        compiled: &CompiledRule,
+        captures: &fancy_regex::Captures<'_, str>,
+        project: &impl Fn(&str, (usize, usize)) -> String,
+    ) -> serde_json::Map<String, serde_json::Value> {
         let mut extracted = serde_json::Map::new();
         for name in &compiled.capture_names {
             if let Some(value) = captures.name(name) {
                 extracted.insert(
                     name.clone(),
-                    serde_json::Value::String(value.as_str().to_string()),
+                    serde_json::Value::String(project(value.as_str(), (value.start(), value.end()))),
                 );
             }
         }
@@ -9935,6 +9975,49 @@ rules:
             .find(|g| g.gate == "dedupe")
             .expect("dedupe gate should exist");
         assert!(!dedupe_gate.passed);
+    }
+
+    #[test]
+    fn rules_test_redacts_captures_using_their_original_source_positions() {
+        let engine = engine_with_rules(vec![
+            rule_with_anchor(
+                "codex.match",
+                "status=",
+                Some(r"(?P<code>\d+) status=(?P<status>\w+)"),
+            ),
+            rule_with_anchor("codex.anchor", "private-", None),
+        ]);
+        let redactor = Redactor::with_custom_patterns_and_placeholder(
+            &[r"private-\d+".to_owned()],
+            Some("<hidden>"),
+        )
+        .unwrap();
+        // The two identical digit captures have different source context.
+        let text = "private-123 status=busy; 123 status=ready";
+        let raw = engine.detect(text);
+        let projected = engine.detect_for_output(text, &redactor);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected
+                .iter()
+                .map(|d| (&d.rule_id, d.span))
+                .collect::<Vec<_>>(),
+            raw.iter().map(|d| (&d.rule_id, d.span)).collect::<Vec<_>>()
+        );
+        assert!(
+            projected
+                .iter()
+                .any(|d| d.rule_id == "codex.anchor" && d.matched_text == "<hidden>")
+        );
+        let captures: Vec<_> = projected
+            .iter()
+            .filter(|d| d.rule_id == "codex.match")
+            .collect();
+        assert_eq!(captures[0].matched_text, "<hidden> status=busy");
+        assert_eq!(captures[0].extracted["code"], "<hidden>");
+        assert_eq!(captures[0].extracted["status"], "busy");
+        assert_eq!(captures[1].matched_text, "123 status=ready");
+        assert_eq!(captures[1].extracted["code"], "123");
     }
 
     #[test]

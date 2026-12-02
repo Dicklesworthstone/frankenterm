@@ -58657,8 +58657,8 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     print_robot_response(&response, format, stats)?;
                                 }
                                 RobotRulesCommands::Test { text, trace, pack } => {
-                                    // Run detection on the provided text
-                                    let detections = engine.detect(&text);
+                                    let redactor = config.safety.redaction.build_redactor()?;
+                                    let detections = engine.detect_for_output(&text, &redactor);
 
                                     let matches: Vec<RobotRuleMatchItem> = detections
                                         .iter()
@@ -58688,11 +58688,13 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                                 Some(d.extracted.clone())
                                             },
                                             trace: if trace {
-                                                // Trace output would include match evidence
-                                                // For now, provide basic info
+                                                let rules = engine.rules();
+                                                let regex_matched = rules
+                                                    .binary_search_by(|rule| rule.id.cmp(&d.rule_id))
+                                                    .is_ok_and(|index| rules[index].regex.is_some());
                                                 Some(RobotRuleTraceInfo {
                                                     anchors_checked: true,
-                                                    regex_matched: !d.matched_text.is_empty(),
+                                                    regex_matched,
                                                 })
                                             } else {
                                                 None
@@ -77419,7 +77421,11 @@ async fn handle_rules_command(
                 _ => detect_format(),
             };
 
-            let detections = engine.detect(&text);
+            let redactor = config.safety.redaction.build_redactor().unwrap_or_else(|err| {
+                eprintln!("Failed to load rule-test redaction policy: {err}");
+                std::process::exit(1);
+            });
+            let detections = engine.detect_for_output(&text, &redactor);
             let matches: Vec<RuleTestMatch> = detections
                 .iter()
                 .map(|d| RuleTestMatch {
