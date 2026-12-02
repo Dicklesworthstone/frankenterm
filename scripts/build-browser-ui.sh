@@ -83,7 +83,7 @@ cp "$repo/LICENSE" "$out/site/LICENSE"
 # it lists, after checking each digest.
 digest() { shasum -a 256 "$1" | awk '{ print $1 }'; }
 {
-  printf '{\n  "schema": "ft-browser-ui-package-v1",\n'
+  printf '{\n  "schema": "ft-browser-ui-package-v2",\n'
   printf '  "toolchain": "%s",\n  "wasm_bindgen": "%s",\n' "$toolchain" "$bindgen_version"
   printf '  "renderer": {"revision": "%s", "archive_sha256": "%s", "lock_sha256": "%s"},\n' \
     "$renderer_revision" "$renderer_archive_sha256" "$(digest "$renderer_lock")"

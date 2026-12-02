@@ -609,7 +609,20 @@ impl SessionAuthMiddleware {
         } else {
             response
         };
-        private_response(response)
+        if matches!(req.method(), Method::Get | Method::Head)
+            && self.public_assets.contains(req.path())
+            && response.status() == StatusCode::OK
+        {
+            // These exact routes serve only verified package bytes. The
+            // package owns their cache policy: stable HTML is no-store,
+            // build-pinned JS/WASM/fonts are immutable. Health, auth, pane
+            // data, errors and all streams retain the private response rule.
+            response
+                .remove_header("referrer-policy")
+                .header("referrer-policy", b"no-referrer".to_vec())
+        } else {
+            private_response(response)
+        }
     }
 }
 
@@ -655,7 +668,9 @@ impl Middleware for SessionAuthMiddleware {
 
 fn private_response(response: Response) -> Response {
     response
+        .remove_header("cache-control")
         .header("cache-control", b"no-store".to_vec())
+        .remove_header("referrer-policy")
         .header("referrer-policy", b"no-referrer".to_vec())
 }
 
@@ -1566,7 +1581,9 @@ mod tests {
         };
         let deadline = grant.0.deadline;
         for remaining in [3_600_000, 20_000, 1] {
-            let now = deadline.checked_sub(Duration::from_millis(remaining)).unwrap();
+            let now = deadline
+                .checked_sub(Duration::from_millis(remaining))
+                .unwrap();
             let value = body(&status_at(Some(&auth), Some(&grant), now));
             assert_eq!(value["data"]["authenticated"], true);
             assert_eq!(value["data"]["expires_at_ms"], 1);
@@ -1952,6 +1969,58 @@ mod tests {
     }
 
     #[test]
+    fn only_successful_verified_assets_keep_their_cache_policy() {
+        let guard = middleware(authority());
+        let immutable = b"public, max-age=31536000, immutable".to_vec();
+        for path in ["/ui/app.mjs", "/panes", "/health", "/auth/status"] {
+            let response =
+                Response::with_status(StatusCode::OK).header("cache-control", immutable.clone());
+            let result = guard.finish(&request(Method::Get, path), response);
+            assert_eq!(
+                header(&result, "cache-control"),
+                Some(if path == "/ui/app.mjs" {
+                    immutable.as_slice()
+                } else {
+                    b"no-store"
+                }),
+                "{path}"
+            );
+        }
+        for (method, status) in [
+            (Method::Post, StatusCode::OK),
+            (Method::Get, StatusCode::NOT_FOUND),
+            (Method::Get, StatusCode::UNAUTHORIZED),
+        ] {
+            let response = Response::with_status(status).header("cache-control", immutable.clone());
+            let result = guard.finish(&request(method, "/ui/app.mjs"), response);
+            assert_eq!(
+                header(&result, "cache-control"),
+                Some(b"no-store".as_slice())
+            );
+        }
+        let shell = guard.finish(
+            &request(Method::Get, "/ui/"),
+            Response::with_status(StatusCode::OK).header("cache-control", b"no-store".to_vec()),
+        );
+        assert_eq!(
+            header(&shell, "cache-control"),
+            Some(b"no-store".as_slice())
+        );
+        let conflicting = private_response(
+            Response::with_status(StatusCode::OK)
+                .header("Cache-Control", b"public, max-age=600".to_vec())
+                .header("cache-control", immutable),
+        );
+        let cache_headers: Vec<_> = conflicting
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        assert_eq!(cache_headers, vec![b"no-store".as_slice()]);
+    }
+
+    #[test]
     fn capture_context_checks_read_epoch_and_fences_revoked_finite_responses() {
         let auth = authority();
         let guard = middleware(auth.clone());
@@ -1985,7 +2054,11 @@ mod tests {
         auth.revoke(Some(session_digest(&token))).unwrap();
         let revoked = guard.finish(&req, json_ok("retained-capture-context"));
         assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
-        assert!(!body(&revoked).to_string().contains("retained-capture-context"));
+        assert!(
+            !body(&revoked)
+                .to_string()
+                .contains("retained-capture-context")
+        );
         assert_eq!(
             header(&revoked, "cache-control"),
             Some(b"no-store".as_slice())

@@ -1188,8 +1188,8 @@ mod web_tests {
         });
     }
 
-    /// `ft web --ui-dir` serves exactly the manifest's verified files under
-    /// `/ui/`, beside an unchanged API; nothing else on disk is reachable.
+    /// The stable shell pins every asset request to its verified package.
+    /// Assets from a previous server generation never resolve to new bytes.
     #[test]
     fn web_serves_verified_ui_package_beside_the_api() {
         use frankenterm_core::web::{UI_PACKAGE_SCHEMA, UiAssetSet};
@@ -1197,7 +1197,10 @@ mod web_tests {
 
         let package = tempfile::tempdir().unwrap();
         let files: &[(&str, &str)] = &[
-            ("index.html", "<!doctype html><title>fleet viewer</title>"),
+            (
+                "index.html",
+                "<!doctype html><title>fleet viewer</title><script type=\"module\" src=\"./__FT_UI_BUILD_SHA256__/app.mjs\"></script>",
+            ),
             ("app.mjs", "export const viewer = true;"),
             ("pkg/viewer_bg.wasm", "wasm-module-bytes"),
         ];
@@ -1220,6 +1223,28 @@ mod web_tests {
         // On disk inside the package directory, but not in the manifest.
         std::fs::write(package.path().join("secret.txt"), "never served").unwrap();
         let set = Arc::new(UiAssetSet::load(package.path()).expect("package verifies"));
+        let build = set.manifest_sha256().to_string();
+        let module_path = set.route("app.mjs");
+        let wasm_path = set.route("pkg/viewer_bg.wasm");
+
+        // Model an upgrade between the HTML/JS and WASM requests. The old
+        // server retains its opened bytes; the successor loads a new package
+        // whose manifest necessarily selects another namespace.
+        let next_wasm = "replacement-wasm-module-bytes";
+        std::fs::write(package.path().join("pkg/viewer_bg.wasm"), next_wasm).unwrap();
+        listed.insert(
+            "pkg/viewer_bg.wasm".to_string(),
+            hex::encode(Sha256::digest(next_wasm.as_bytes())).into(),
+        );
+        std::fs::write(
+            package.path().join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({"schema": UI_PACKAGE_SCHEMA, "files": listed}))
+                .unwrap(),
+        )
+        .unwrap();
+        let next = Arc::new(UiAssetSet::load(package.path()).unwrap());
+        let next_wasm_path = next.route("pkg/viewer_bg.wasm");
+        assert_ne!(wasm_path, next_wasm_path);
 
         run_async_test(async move {
             let server =
@@ -1229,8 +1254,10 @@ mod web_tests {
             let addr = server.bound_addr();
             let index = fetch_path(addr, "/ui/").await;
             let bare = fetch_path(addr, "/ui").await;
-            let module = fetch_path(addr, "/ui/app.mjs").await;
-            let wasm = fetch_path(addr, "/ui/pkg/viewer_bg.wasm").await;
+            let module = fetch_path(addr, &module_path).await;
+            let wasm = fetch_path(addr, &wasm_path).await;
+            let unpinned = fetch_path(addr, "/ui/app.mjs").await;
+            let future_build = fetch_path(addr, &next_wasm_path).await;
             let unlisted = fetch_path(addr, "/ui/secret.txt").await;
             let manifest = fetch_path(addr, "/ui/manifest.json").await;
             let health = fetch_health(addr).await;
@@ -1238,7 +1265,11 @@ mod web_tests {
 
             let index = index.unwrap();
             assert_eq!(extract_status(&index), 200, "{index}");
-            assert_eq!(extract_body(&index), files[0].1);
+            assert_eq!(
+                extract_body(&index),
+                files[0].1.replace("__FT_UI_BUILD_SHA256__", &build)
+            );
+            assert_eq!(header_value(&index, "cache-control"), Some("no-store"));
             assert_eq!(
                 header_value(&index, "content-type"),
                 Some("text/html; charset=utf-8")
@@ -1264,16 +1295,72 @@ mod web_tests {
                 header_value(&module, "x-content-type-options"),
                 Some("nosniff")
             );
+            assert_eq!(
+                header_value(&module, "cache-control"),
+                Some("public, max-age=31536000, immutable")
+            );
             let wasm = wasm.unwrap();
             assert_eq!(
                 header_value(&wasm, "content-type"),
                 Some("application/wasm")
             );
             assert_eq!(extract_body(&wasm), files[2].1);
+            assert!(header_value(&wasm, "etag").is_some());
 
+            assert_eq!(extract_status(&unpinned.unwrap()), 404);
+            assert_eq!(extract_status(&future_build.unwrap()), 404);
             assert_eq!(extract_status(&unlisted.unwrap()), 404);
             assert_eq!(extract_status(&manifest.unwrap()), 404);
             assert_eq!(extract_status(&health.unwrap()), 200);
+
+            let successor = start_web_server(
+                WebServerConfig::default()
+                    .with_port(0)
+                    .with_ui_assets(next)
+                    .with_session_auth(WebSessionAuth::new(VIEWER_TEST_CREDENTIAL).unwrap()),
+            )
+            .await
+            .unwrap();
+            let successor_addr = successor.bound_addr();
+            let cookie = login_viewer(successor_addr, None).await.unwrap();
+            let obsolete = fetch_raw(
+                successor_addr,
+                session_request(successor_addr, "GET", &wasm_path, Some(&cookie), None).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let current = fetch_raw(
+                successor_addr,
+                session_request(successor_addr, "GET", &next_wasm_path, None, None).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let shell = fetch_raw(
+                successor_addr,
+                session_request(successor_addr, "GET", "/ui/", None, None).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let protected = fetch_raw(
+                successor_addr,
+                session_request(successor_addr, "GET", "/panes", None, None).as_bytes(),
+            )
+            .await
+            .unwrap();
+            successor.shutdown().await.unwrap();
+            assert_eq!(extract_status(&obsolete), 404);
+            assert!(!extract_body(&obsolete).contains(next_wasm));
+            assert_eq!(extract_status(&current), 200);
+            assert_eq!(extract_body(&current), next_wasm);
+            assert_eq!(
+                header_value(&current, "cache-control"),
+                Some("public, max-age=31536000, immutable")
+            );
+            assert_eq!(extract_status(&shell), 200);
+            assert_eq!(header_value(&shell, "cache-control"), Some("no-store"));
+            assert!(!extract_body(&shell).contains(&build));
+            assert_eq!(extract_status(&protected), 401);
+            assert_eq!(header_value(&protected, "cache-control"), Some("no-store"));
         });
     }
 
@@ -1922,7 +2009,7 @@ mod web_tests {
                     "application version must match"
                 );
                 let paths = spec["paths"].as_object().context("live paths object")?;
-                // The same inventory as web::openapi's unit test: eleven reads
+                // The same inventory as web::openapi's unit test: twelve reads
                 // plus local viewer sign-in and sign-out.
                 let expected: std::collections::BTreeSet<_> = [
                     "/health",
@@ -1930,6 +2017,7 @@ mod web_tests {
                     "/panes",
                     "/events",
                     "/events/capture",
+                    "/captures/context",
                     "/search",
                     "/bookmarks",
                     "/ruleset-profile",
@@ -1978,7 +2066,7 @@ mod web_tests {
                     "health operation must map to /health"
                 );
                 ensure!(
-                    paths.len() == 11,
+                    paths.len() == 13,
                     "review missing or newly exposed operations"
                 );
                 ensure!(

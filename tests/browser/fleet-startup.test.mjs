@@ -4,6 +4,43 @@ import { readFileSync } from "node:fs";
 import { mountFleetApp } from "../../crates/frankenterm-browser-ui/web/app.mjs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
+
+test("shell, imported modules, WASM and fonts resolve within one package build", () => {
+  const sourceRoot = new URL("../../crates/frankenterm-browser-ui/web/", import.meta.url);
+  const html = readFileSync(new URL("index.html", sourceRoot), "utf8");
+  const module = readFileSync(new URL("app.mjs", sourceRoot), "utf8");
+  const css = readFileSync(new URL("app.css", sourceRoot), "utf8");
+  const token = "__FT_UI_BUILD_SHA256__";
+  const build = "a".repeat(64);
+  const refs = [...html.matchAll(/(?:src|href)="(\.\/[^\"]+)"/g)].map((match) => match[1]);
+  assert.equal(refs.length, 4, "font, both stylesheets and module are all build-pinned");
+  for (const ref of refs) assert.ok(ref.startsWith(`./${token}/`), ref);
+  const imports = [...module.matchAll(/(?:from\s+|import\()"(\.\/[^\"]+)"/g)].map((match) => match[1]);
+  assert.ok(imports.includes("./pkg/ft_fleet_viewer.js"));
+  assert.ok(imports.includes("./pkg/FrankenTerm.js"));
+  const font = css.match(/url\("(\.\/[^\"]+)"\)/)[1];
+  for (const page of ["http://localhost:4321/ui/", "https://fleet.example/prefix/ui/"]) {
+    const expected = new URL(`./${build}/`, page);
+    for (const ref of refs) {
+      assert.ok(new URL(ref.replace(token, build), page).href.startsWith(expected.href));
+    }
+    const app = new URL(`./${build}/app.mjs`, page);
+    for (const ref of imports) {
+      const resolved = new URL(ref, app);
+      assert.ok(resolved.href.startsWith(expected.href), resolved.href);
+      if (ref.startsWith("./pkg/")) {
+        // wasm-bindgen resolves its matching WASM relative to the glue URL.
+        const wasm = new URL(resolved.pathname.endsWith("FrankenTerm.js")
+          ? "./FrankenTerm_bg.wasm" : "./ft_fleet_viewer_bg.wasm", resolved);
+        assert.ok(wasm.href.startsWith(expected.href), wasm.href);
+      }
+    }
+    const stylesheet = new URL(`./${build}/app.css`, page);
+    assert.equal(new URL(font, stylesheet).href, new URL(refs[0].replace(token, build), page).href);
+    assert.ok(!new URL("panes", new URL("..", page)).pathname.includes(build), "API stays outside asset namespace");
+  }
+});
+
 const deltaCursor = (id, pane = "7", paneUuid = null) => paneUuid === null
   ? `delta-v2:${OUTPUT_EPOCH}:pane:${pane}:${id}`
   : `delta-v3:${OUTPUT_EPOCH}:pane:${pane}:capture:${paneUuid}:${id}`;

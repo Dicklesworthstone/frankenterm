@@ -39,10 +39,7 @@ pub(super) fn build_app(
         runtime_limits,
     };
     let public_assets = ui_assets.as_ref().map_or_else(Vec::new, |ui| {
-        let mut paths = ui
-            .paths()
-            .map(|path| format!("/ui/{path}"))
-            .collect::<Vec<_>>();
+        let mut paths = ui.paths().map(|path| ui.route(path)).collect::<Vec<_>>();
         paths.extend(["/ui".to_string(), "/ui/".to_string()]);
         paths
     });
@@ -147,12 +144,12 @@ pub(super) fn build_app(
     }
 }
 
-/// Serve the browser fleet viewer: every manifest file at `/ui/<path>`, and
-/// the page itself at `/ui/`.
+/// Serve the stable HTML shell and only this package's exact build-pinned
+/// asset URLs. A request from a prior shell must never receive a newer WASM.
 fn with_ui_routes(mut builder: AppBuilder, ui: &Arc<UiAssetSet>) -> AppBuilder {
     for path in ui.paths().map(str::to_owned) {
         let set = Arc::clone(ui);
-        let route = format!("/ui/{path}");
+        let route = ui.route(&path);
         builder = builder.route(
             route,
             Method::Get,
@@ -174,6 +171,7 @@ fn with_ui_routes(mut builder: AppBuilder, ui: &Arc<UiAssetSet>) -> AppBuilder {
             } else {
                 Response::with_status(StatusCode::PERMANENT_REDIRECT)
                     .header("location", b"/ui/".to_vec())
+                    .header("cache-control", b"no-store".to_vec())
                     .body(ResponseBody::Bytes(Vec::new()))
             };
             async move { response }
