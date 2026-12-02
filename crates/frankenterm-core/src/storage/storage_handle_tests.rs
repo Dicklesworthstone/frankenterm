@@ -1091,17 +1091,87 @@ fn storage_handle_streaming_redactor_redacts_secret_split_across_segments() {
 
         handle.upsert_pane(test_pane(1)).await.unwrap();
 
+        use crate::search::Embedder;
+
+        handle.set_semantic_budget_config(SemanticBudgetConfig {
+            max_semantic_latency_ms: u64::MAX,
+            cache_ttl_ms: 60_000,
+            ..Default::default()
+        });
         let token_prefix = ["sk", "ant", "api03"].join("-");
         let token_prefix_with_delimiter = format!("{token_prefix}-");
         let token_body = "A".repeat(48);
-        handle
+        let first = handle
             .append_segment(1, &format!("prefix {token_prefix_with_delimiter}"), None)
             .await
             .unwrap();
+        let embedder = crate::search::HashEmbedder::default();
+        let embedder_id = embedder.info().name;
+        let query_vector = embedder.embed(&first.content).unwrap();
+        assert!(
+            handle
+                .get_embedding(first.id, &embedder_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        handle
+            .store_embedding_f32(first.id, "alternate-model", &[1.0, 0.0])
+            .await
+            .unwrap();
+        let options = SearchOptions {
+            limit: Some(5),
+            include_snippets: Some(false),
+            ..Default::default()
+        };
+        let before = handle
+            .hybrid_search_with_results(
+                "prefix",
+                options.clone(),
+                &embedder_id,
+                &query_vector,
+                crate::search::SearchMode::Semantic,
+                60,
+                1.0,
+                1.0,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(before.results.iter().any(|hit| hit.result.segment.id == first.id));
+        assert!(handle.semantic_budget_snapshot().cache_entries > 0);
+
         handle
             .append_segment(1, &format!("{token_body} suffix"), None)
             .await
             .unwrap();
+        for model in [embedder_id.as_str(), "alternate-model"] {
+            assert!(
+                handle.get_embedding(first.id, model).await.unwrap().is_none(),
+                "rewriting a split-secret prefix must retire every model's old vector"
+            );
+        }
+        assert_eq!(
+            handle.semantic_budget_snapshot().cache_entries,
+            0,
+            "the writer must retire cached pre-redaction hits before replying"
+        );
+        let after = handle
+            .hybrid_search_with_results(
+                "prefix",
+                options,
+                &embedder_id,
+                &query_vector,
+                crate::search::SearchMode::Semantic,
+                60,
+                1.0,
+                1.0,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!after.semantic_cache_hit);
+        assert!(after.results.iter().all(|hit| hit.result.segment.id != first.id));
         handle
             .record_gap(1, "flush_streaming_redactor")
             .await

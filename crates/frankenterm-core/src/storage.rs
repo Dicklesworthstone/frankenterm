@@ -4178,7 +4178,13 @@ impl StorageHandle {
         let terminal_admission_gate_for_writer = Arc::clone(&write_tx.terminal_admission_gate);
         let io_summary_for_writer = Arc::clone(&write_tx.io_summary);
         let mmap_runtime_for_writer = mmap_runtime.clone();
-        let redactor_for_writer = Arc::clone(&redactor);
+        let semantic_budget_state = Arc::new(Mutex::new(SemanticBudgetState::new(
+            SemanticBudgetConfig::default(),
+        )));
+        let segment_redactors_for_writer = SegmentRedactionState {
+            semantic_budget_state: Some(Arc::clone(&semantic_budget_state)),
+            ..SegmentRedactionState::with_redactor(Arc::clone(&redactor))
+        };
         #[cfg(test)]
         let receive_gate = Arc::clone(&write_tx.receive_gate);
 
@@ -4213,7 +4219,7 @@ impl StorageHandle {
                     &writer_wakeup_for_writer,
                     group_commit_adaptive,
                     Some(&io_summary_for_writer),
-                    redactor_for_writer,
+                    segment_redactors_for_writer,
                 );
             })
             .map_err(|e| {
@@ -4230,9 +4236,7 @@ impl StorageHandle {
             redactor,
             mmap_mirror_dir: mmap_runtime.map(|runtime| Arc::new(runtime.base_dir)),
             writer_join_state: Arc::new(WriterJoinAuthority::new(writer_handle)),
-            semantic_budget_state: Arc::new(Mutex::new(SemanticBudgetState::new(
-                SemanticBudgetConfig::default(),
-            ))),
+            semantic_budget_state,
             #[cfg(test)]
             test_cancel_after_batch: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -14909,9 +14913,8 @@ fn writer_loop(
     writer_wakeup: &WriterWakeup,
     group_commit_adaptive: bool,
     io_summary: Option<&Arc<Mutex<Option<StorageIoOperatorSummary>>>>,
-    redactor: Arc<Redactor>,
+    mut segment_redactors: SegmentRedactionState,
 ) {
-    let mut segment_redactors = SegmentRedactionState::with_redactor(redactor);
     let mut io_gate = StorageIoWriterGate::default();
     io_gate.summary_slot = io_summary.cloned();
 
@@ -16064,7 +16067,7 @@ mod writer_epoch_transaction_tests {
                 &WriterWakeup::new(),
                 true,
                 None,
-                Arc::new(Redactor::new()),
+                SegmentRedactionState::default(),
             );
 
             let first = crate::runtime_async::oneshot_recv(first_rx)
@@ -16154,7 +16157,7 @@ mod writer_epoch_transaction_tests {
                 &WriterWakeup::new(),
                 false,
                 None,
-                Arc::new(Redactor::new()),
+                SegmentRedactionState::default(),
             );
 
             crate::runtime_async::oneshot_recv(shutdown_rx)
@@ -17271,6 +17274,14 @@ mod writer_io_scheduler_tests {
         append_segment_commit_backend(&backend, 71, "prefix sk-", None, None, None, &mut redactors)
             .expect("seed split-secret prefix");
         let redactors_before = redactors.clone();
+        let embeddings_before = backend
+            .query_map_strings(
+                "SELECT segment_id, embedder_id, hex(vector) FROM segment_embeddings
+                 ORDER BY segment_id, embedder_id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(embeddings_before.len(), 1);
 
         set_append_commit_fault_for_test(AppendCommitFaultForTest::SingletonAfterRedaction);
         let error = match append_segment_commit_backend(
@@ -17298,6 +17309,17 @@ mod writer_io_scheduler_tests {
         assert_eq!(
             redactors.panes, redactors_before.panes,
             "ordinary rollback must restore the exact pre-transaction lookback"
+        );
+        assert_eq!(
+            backend
+                .query_map_strings(
+                    "SELECT segment_id, embedder_id, hex(vector) FROM segment_embeddings
+                     ORDER BY segment_id, embedder_id",
+                    &[],
+                )
+                .unwrap(),
+            embeddings_before,
+            "rollback must restore vectors retired by the redaction rewrite"
         );
 
         append_segment_commit_backend(
@@ -17332,6 +17354,14 @@ mod writer_io_scheduler_tests {
             .expect("seed grouped split-secret prefix");
         }
         let redactors_before = redactors.clone();
+        let embeddings_before = backend
+            .query_map_strings(
+                "SELECT segment_id, embedder_id, hex(vector) FROM segment_embeddings
+                 ORDER BY segment_id, embedder_id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(embeddings_before.len(), 2);
         let (first_tx, _first_rx) = oneshot::channel();
         let (second_tx, _second_rx) = oneshot::channel();
         let writes = vec![
@@ -17377,6 +17407,17 @@ mod writer_io_scheduler_tests {
         assert_eq!(
             redactors.panes, redactors_before.panes,
             "group rollback must restore one exact snapshot per uniquely touched pane"
+        );
+        assert_eq!(
+            backend
+                .query_map_strings(
+                    "SELECT segment_id, embedder_id, hex(vector) FROM segment_embeddings
+                     ORDER BY segment_id, embedder_id",
+                    &[],
+                )
+                .unwrap(),
+            embeddings_before,
+            "group rollback must restore every retired vector"
         );
     }
 
@@ -18334,7 +18375,7 @@ mod writer_io_scheduler_tests {
                 &WriterWakeup::new(),
                 true,
                 None,
-                Arc::new(Redactor::new()),
+                SegmentRedactionState::default(),
             );
 
             let mutation = crate::runtime_async::oneshot_recv(mutation_rx)
@@ -20938,6 +20979,9 @@ struct SegmentRedactionState {
     /// receipts must name the policy that actually protected their contents.
     catalog_version: String,
     panes: HashMap<u64, SegmentPersistRedactor>,
+    /// Shared with readers so a durable append retires cached pre-redaction
+    /// text even when its caller has stopped waiting for the receipt.
+    semantic_budget_state: Option<Arc<Mutex<SemanticBudgetState>>>,
 }
 
 impl SegmentRedactionState {
@@ -20946,6 +20990,13 @@ impl SegmentRedactionState {
             catalog_version: redactor.policy_version(),
             redactor,
             panes: HashMap::new(),
+            semantic_budget_state: None,
+        }
+    }
+
+    fn invalidate_semantic_cache(&self) {
+        if let Some(state) = &self.semantic_budget_state {
+            lock_semantic_budget_state(state).invalidate_cache();
         }
     }
 }
@@ -21313,6 +21364,15 @@ fn mask_split_secret_in_prior_segments_backend(
             ],
         )
         .map_err(|err| storage_backend_error("Failed to strip split secret tail", err))?;
+        // Every model describes the old text. Retire those vectors in this
+        // same append transaction; retaining one would preserve a semantic
+        // representation of the credential prefix after its text was masked.
+        execute_typed(
+            backend,
+            "DELETE FROM segment_embeddings WHERE segment_id = ?1",
+            &[ToSqlValue::Integer(segment_id)],
+        )
+        .map_err(|err| storage_backend_error("Failed to retire redacted embeddings", err))?;
         edited_any = true;
     }
 
@@ -22087,6 +22147,9 @@ fn append_segment_commit_with_capture_backend(
             })
         },
     );
+    // Run on the writer before replying, including ambiguous commit outcomes.
+    // In-flight searches from the old generation cannot refill this cache.
+    segment_redactors.invalidate_semantic_cache();
 
     if let Some(trace) = transaction_trace {
         trace.finish(
@@ -22131,6 +22194,7 @@ fn append_segment_group_commit_backend(
         "append segment group commit",
         || append_segment_group_commit_inner(backend, writes, segment_redactors),
     );
+    segment_redactors.invalidate_semantic_cache();
     if let Some(trace) = transaction_trace {
         trace.finish(
             result
