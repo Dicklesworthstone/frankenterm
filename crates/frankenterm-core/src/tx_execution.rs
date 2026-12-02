@@ -4183,11 +4183,23 @@ fn execute_step_action(
             text,
             paste_mode,
         } => {
+            use std::future::Future as _;
+
+            // Dynamic capability restrictions live on the caller's thread,
+            // so cloning Cx alone cannot carry them into the send worker.
+            let thread_cx = parent_cx.clone().unwrap_or_else(crate::cx::for_request);
+            let thread_mask = crate::cx::effective_cap_mask(&thread_cx);
+            if !thread_cx.capabilities().effective.io {
+                return StepDispatchOutcome::Settled((
+                    false,
+                    "send_text_capability_denied".to_string(),
+                    Some("FTX_SEND_IO_CAPABILITY_DENIED".to_string()),
+                ));
+            }
             let h = handle.clone();
             let pane_id = *pane_id;
             let text = text.clone();
             let no_paste = paste_mode.is_some_and(|pm| !pm);
-            let thread_cx = parent_cx.clone();
             let result = match std::thread::Builder::new()
                 .name("ft-tx-send-step".to_string())
                 .spawn(move || {
@@ -4211,17 +4223,27 @@ fn execute_step_action(
                                 }
                             };
                             rt.block_on(async move {
-                                // ft-xbnl0.2.3 tick 262: cx-first tx-execution send.
-                                // ft-506i5: use the parent tx Cx captured on the driver
-                                // thread (thread::spawn does not propagate the task-local
-                                // Cx); fall back to a fresh request Cx only when there was
-                                // no ambient cx to begin with.
-                                let send_cx = thread_cx.unwrap_or_else(crate::cx::for_request);
-                                let result = if no_paste {
-                                    h.send_text_no_paste_with_cx(&send_cx, pane_id, &text).await
-                                } else {
-                                    h.send_text_with_cx(&send_cx, pane_id, &text).await
+                                // Preserve caller effect authority across worker scheduling.
+                                // Match pane waits: install the exact caller and its
+                                // captured restrictions for every backend poll, also
+                                // covering ambient helpers and trait-default sends.
+                                let send_cx = thread_cx;
+                                let send = async {
+                                    if no_paste {
+                                        h.send_text_no_paste_with_cx(&send_cx, pane_id, &text).await
+                                    } else {
+                                        h.send_text_with_cx(&send_cx, pane_id, &text).await
+                                    }
                                 };
+                                let mut send = std::pin::pin!(send);
+                                let result = std::future::poll_fn(|task_cx| {
+                                    let _context =
+                                        crate::cx::Cx::set_current(Some(send_cx.clone()));
+                                    let _capabilities =
+                                        crate::cx::Cx::push_restriction(thread_mask);
+                                    send.as_mut().poll(task_cx)
+                                })
+                                .await;
                                 match result {
                                     Ok(()) => StepDispatchOutcome::Settled((
                                         true, "send_text_succeeded".to_string(), None,
@@ -17205,6 +17227,93 @@ mod tests {
     }
 
     #[test]
+    fn pane_send_workers_preserve_caller_authority_across_backend_polls() {
+        let rt = crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for paste_mode in [Some(true), Some(false)] {
+            for (mask, expected_capabilities) in crate::cx::capability_mask_test_cases() {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("effects.log");
+                let audit = Arc::new(FileEffectPanicAudit::default());
+                let handle = FileEffectBackend::handle_with_panic_audit(
+                    &path,
+                    "authority-check",
+                    FileEffectFault::YieldBeforeEffect,
+                    audit.clone(),
+                );
+                let action = StepAction::SendText {
+                    pane_id: 0,
+                    text: "authority-check".to_string(),
+                    paste_mode,
+                };
+                rt.block_on(async {
+                    let caller = crate::cx::Cx::current().unwrap();
+                    let expected_task = format!("{:?}", caller.task_id());
+                    let _restriction = crate::cx::Cx::push_restriction(mask);
+                    let result =
+                        execute_step_action(&handle, &action, None, None, None, None, None);
+                    assert!(matches!(&result, StepDispatchOutcome::Settled(_)));
+                    if expected_capabilities[3] {
+                        assert!(result.input().0, "{result:?}");
+                        assert_eq!(
+                            audit.send_authority.lock().unwrap().as_slice(),
+                            &[
+                                (expected_task.clone(), expected_capabilities),
+                                (expected_task, expected_capabilities),
+                            ],
+                            "paste/raw sends must retain the caller across Pending and repoll"
+                        );
+                    } else {
+                        assert!(!result.input().0);
+                        assert_eq!(result.input().1, "send_text_capability_denied");
+                        assert_eq!(
+                            result.input().2.as_deref(),
+                            Some("FTX_SEND_IO_CAPABILITY_DENIED")
+                        );
+                        assert!(audit.send_authority.lock().unwrap().is_empty());
+                    }
+                });
+                if expected_capabilities[3] {
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "authority-check\n");
+                } else {
+                    assert!(!path.exists(), "denied I/O must create no backend effect");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_send_without_ambient_cx_preserves_callers_io_restriction() {
+        use crate::cx::{CapSet, CapSetRuntimeMask};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("effects.log");
+        let audit = Arc::new(FileEffectPanicAudit::default());
+        let handle = FileEffectBackend::handle_with_panic_audit(
+            &path,
+            "denied",
+            FileEffectFault::YieldBeforeEffect,
+            audit.clone(),
+        );
+        let action = StepAction::SendText {
+            pane_id: 0,
+            text: "denied".to_string(),
+            paste_mode: None,
+        };
+        let _context = crate::cx::Cx::set_current(None);
+        let _restriction = crate::cx::Cx::push_restriction(
+            <CapSet<true, true, true, false, true> as CapSetRuntimeMask>::MASK,
+        );
+        let result = execute_step_action(&handle, &action, None, None, None, None, None);
+        assert!(matches!(&result, StepDispatchOutcome::Settled(_)));
+        assert!(!result.input().0);
+        assert_eq!(result.input().1, "send_text_capability_denied");
+        assert!(audit.send_authority.lock().unwrap().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn send_failure_certainty_requires_consistent_operation_and_target_authority() {
         use crate::error::{
             MuxEffectCertainty, MuxOperation, MuxRejection, MuxRejectionCode, MuxRetryAuthority,
@@ -17252,6 +17361,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum FileEffectFault {
         None,
+        YieldBeforeEffect,
         RefuseBeforeEffect,
         LoseReplyAfterEffect,
         PanicAfterEffect,
@@ -17262,9 +17372,18 @@ mod tests {
         dispatch_marked: std::sync::atomic::AtomicBool,
         payload_dropped: std::sync::atomic::AtomicBool,
         disposal_marked: std::sync::atomic::AtomicBool,
+        send_authority: Mutex<Vec<(String, [bool; 5])>>,
     }
 
     impl FileEffectPanicAudit {
+        fn record_send_authority(&self) {
+            let cx = crate::cx::Cx::current().expect("send backend has an ambient context");
+            self.send_authority.lock().unwrap().push((
+                format!("{:?}", cx.task_id()),
+                crate::cx::effective_capability_bits(&cx),
+            ));
+        }
+
         fn assert_contained(&self) {
             // Assert only on the driver thread: an assertion in the worker
             // could itself be caught as the expected indeterminate outcome.
@@ -17405,6 +17524,21 @@ mod tests {
                 } else {
                     FileEffectFault::None
                 };
+                if fault == FileEffectFault::YieldBeforeEffect {
+                    self.panic_audit.record_send_authority();
+                    let mut yielded = false;
+                    std::future::poll_fn(|task_cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            task_cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    self.panic_audit.record_send_authority();
+                }
                 if fault == FileEffectFault::RefuseBeforeEffect {
                     return Err(crate::error::WeztermError::MuxRejection(
                         MuxRejection::backend_failure(MuxOperation::SendText),
@@ -17436,7 +17570,9 @@ mod tests {
                         );
                         std::panic::panic_any(FileEffectPanicPayload(self.panic_audit.clone()));
                     }
-                    FileEffectFault::None | FileEffectFault::RefuseBeforeEffect => Ok(()),
+                    FileEffectFault::None
+                    | FileEffectFault::YieldBeforeEffect
+                    | FileEffectFault::RefuseBeforeEffect => Ok(()),
                 }
             })
         }
