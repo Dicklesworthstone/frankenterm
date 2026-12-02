@@ -113,7 +113,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     @ObservationIgnored private var onScreen = false
     /// A touch begun before a lifecycle or machine transition cannot become a
     /// fresh navigation request merely because the same screen returns later.
-    @ObservationIgnored private var canvasGeneration = UUID()
+    private var canvasGeneration = UUID()
     @ObservationIgnored private var keyboardPresentation: (id: UUID, selection: TerminalNavigationSelection, visible: Bool)?
     /// A retained scene can reopen at another machine. Its previous selection
     /// must not create a terminal before the requested focus handoff commits.
@@ -1428,6 +1428,28 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         return TerminalUnseenOutput.next(after: current, ring: ring, unseen: unseen)
     }
 
+    /// SwiftUI loads the system paste payload asynchronously. Bind the control
+    /// to the displayed visit so a late callback cannot deliver to a successor
+    /// when a tab closes remotely or the person leaves and returns.
+    struct ToolbarPasteTarget: Hashable {
+        let generation: UUID
+        let controller: UUID
+        let view: ObjectIdentifier
+        let pane: TerminalMuxInputRouting.Destination?
+    }
+
+    var toolbarPasteTarget: ToolbarPasteTarget? {
+        guard permitsTerminalCreation, onScreen, let session = selectedSession,
+              session.phase == .live, let view = session.terminal else { return nil }
+        return .init(generation: canvasGeneration, controller: session.id, view: ObjectIdentifier(view),
+                     pane: session.muxControl?.inputRouting.current.destination)
+    }
+
+    func deliverToolbarPaste(_ items: [String], to target: ToolbarPasteTarget) {
+        guard toolbarPasteTarget == target else { return }
+        selectedSession?.paste(items: items)
+    }
+
     var permitsCanvasNavigation: Bool {
         !closed && foreground && onScreen && !overviewBlocksInput && !groupAppearanceBlocksInput && appearanceSelection == nil
             && selectedSession?.clipboardIsPresenting != true
@@ -2498,13 +2520,15 @@ struct WorkspaceTerminalScreen: View {
                     .accessibilityIdentifier("terminal.history.open")
                 // The system paste control reads the pasteboard without iOS
                 // asking for permission each time, and needs no keyboard.
-                PasteButton(payloadType: String.self) { strings in
-                    let text = strings.joined(separator: "\n")
-                    Task { @MainActor in session.paste(text: text) }
+                if let target = scene.toolbarPasteTarget {
+                    PasteButton(payloadType: String.self) { strings in
+                        Task { @MainActor in scene.deliverToolbarPaste(strings, to: target) }
+                    }
+                    .id(target)
+                    .labelStyle(.iconOnly)
+                    .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
+                    .accessibilityIdentifier("terminal.paste")
                 }
-                .labelStyle(.iconOnly)
-                .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
-                .accessibilityIdentifier("terminal.paste")
             }
             Menu {
                 if let session = scene.selectedSession, session.phase == .live, session.attachedToMux {

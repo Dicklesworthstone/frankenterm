@@ -197,7 +197,25 @@ public struct TerminalPasteReview: Sendable, CustomDebugStringConvertible {
     public var containsLineBreaks: Bool { text.contains("\n") || text.contains("\r") }
     public var utf8Bytes: Int { text.utf8.count }
 
-    public init(text: String, keyboardID: UUID, focus: TerminalFocus, maximumUTF8Bytes: Int = 32_768) throws {
+    public static let defaultMaximumUTF8Bytes = 32_768
+
+    /// The system paste control can deliver several items. Account for their
+    /// UTF-8 bytes and the separating newlines before allocating a joined copy.
+    public static func joinedText(_ items: [String]) throws -> String {
+        guard !items.isEmpty else { throw TerminalInputError.emptyInput }
+        var bytes = items.count - 1
+        guard bytes <= defaultMaximumUTF8Bytes else { throw TerminalInputError.capacity }
+        for item in items {
+            let count = item.utf8.count
+            guard count <= defaultMaximumUTF8Bytes - bytes else { throw TerminalInputError.capacity }
+            bytes += count
+        }
+        guard bytes > 0 else { throw TerminalInputError.emptyInput }
+        return items.joined(separator: "\n")
+    }
+
+    public init(text: String, keyboardID: UUID, focus: TerminalFocus,
+                maximumUTF8Bytes: Int = TerminalPasteReview.defaultMaximumUTF8Bytes) throws {
         guard (1...131_072).contains(maximumUTF8Bytes), text.utf8.count <= maximumUTF8Bytes else {
             throw TerminalInputError.capacity
         }

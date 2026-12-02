@@ -1107,6 +1107,19 @@ final class TerminalSessionController {
     private var canPasteIntoSelection: Bool {
         !isViewingOnly && !stopped && phase == .live && hasFocusedPresentation
             && !clipboardIsPresenting && !overviewBlocking && !paneNavigationBusy
+            && pasteRoutingIsCurrent
+    }
+
+    private var pasteRoutingIsCurrent: Bool {
+        guard let routing = connection?.muxControl?.inputRouting.current else { return true }
+        return routing.ready && !routing.retired && routing.destination != nil
+            && routing.destination == displayedMuxDestination
+    }
+
+    func paste(items: [String]) {
+        guard canPasteIntoSelection else { return }
+        do { paste(text: try TerminalPasteReview.joinedText(items)) }
+        catch { inputFailed(error) }
     }
 
     /// The system paste control may need to activate a hidden keyboard. An

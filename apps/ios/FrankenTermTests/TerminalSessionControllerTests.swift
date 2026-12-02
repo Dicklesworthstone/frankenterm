@@ -1281,6 +1281,21 @@ final class TerminalSessionControllerTests: XCTestCase {
         await assertReleased(session, connections: live.connections)
     }
 
+    func testToolbarPasteBoundsItemsAndUTF8BeforeJoining() throws {
+        let limit = TerminalPasteReview.defaultMaximumUTF8Bytes
+        let full = String(repeating: "é", count: (limit - 2) / 2)
+        XCTAssertEqual(try TerminalPasteReview.joinedText([full, "x"]), full + "\nx")
+        XCTAssertThrowsError(try TerminalPasteReview.joinedText([full, "é"])) {
+            XCTAssertEqual($0 as? TerminalInputError, .capacity)
+        }
+        XCTAssertThrowsError(try TerminalPasteReview.joinedText(Array(repeating: "", count: limit + 2))) {
+            XCTAssertEqual($0 as? TerminalInputError, .capacity)
+        }
+        XCTAssertThrowsError(try TerminalPasteReview.joinedText([])) {
+            XCTAssertEqual($0 as? TerminalInputError, .emptyInput)
+        }
+    }
+
     /// The toolbar's Paste (the system paste control, so iOS asks nothing)
     /// sends its text to this terminal at once: no review panel, no Return,
     /// and nothing needs typing first. The edit menu's Paste is sent at once
@@ -1299,7 +1314,8 @@ final class TerminalSessionControllerTests: XCTestCase {
             terminal.input.insertText("\n")
         }
 
-        session.paste(text: "echo PASTE-\(run)-$((40+2)) > \(path)")
+        let target = try XCTUnwrap(scene.toolbarPasteTarget)
+        scene.deliverToolbarPaste(["echo PASTE-\(run)-$((40+2)) > \(path)"], to: target)
         XCTAssertFalse(session.clipboardIsPresenting, "nothing to review")
         // A paste made before the caret is placed waits for it, so Return is
         // typed only once the pasted text is on screen.
@@ -3215,7 +3231,9 @@ final class TerminalSessionControllerTests: XCTestCase {
         let text = try await hostFile(out, containing: "NEWTAB-\(run)-42")
         XCTAssertTrue(text.contains("NEWTAB-\(run)-42"), "the new tab's shell runs commands (\(text))")
 
-        // Its shell ends: a remaining pane opens, with nothing to dismiss.
+        // Start a system paste on this tab, then let its payload arrive after
+        // the shell exits and the same controller is presenting a different pane.
+        let oldPasteTarget = try XCTUnwrap(scene.toolbarPasteTarget)
         try await type("exit", into: view)
         for _ in 0..<600 where session.muxState?.shown.map({ $0 == created }) != false
             || session.muxState?.shown == nil || session.paneNavigationBusy || session.terminal == nil
@@ -3229,9 +3247,23 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertNil(session.interactionProblem)
         view.removeFromSuperview()
         let again = try shown(session)
-        try await type("echo BACK-\(run)-$((40+2)) >> \(out)", into: again)
+        XCTAssertNotEqual(scene.toolbarPasteTarget, oldPasteTarget)
+        for _ in 0..<200 where !again.input.canReviewPaste {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(again.input.canReviewPaste, "the replacement pane would accept a paste")
+        let currentPasteTarget = try XCTUnwrap(scene.toolbarPasteTarget)
+        scene.deliverToolbarPaste(["echo WRONG-PASTE-\(run) >> \(out); "], to: oldPasteTarget)
+        XCTAssertFalse(session.clipboardIsPresenting)
+        XCTAssertFalse(again.input.isWaitingForPasteProjection)
+        scene.deliverToolbarPaste(["echo BACK-\(run)-$((40+2)) >> \(out)"], to: currentPasteTarget)
+        let ready = try await rows(of: again) { $0.joined().contains("BACK-\(run)") }
+        XCTAssertTrue(ready.joined().contains("BACK-\(run)"))
+        XCTAssertFalse(ready.joined().contains("WRONG-PASTE-\(run)"))
+        again.input.insertText("\n")
         let back = try await hostFile(out, containing: "BACK-\(run)-42")
         XCTAssertTrue(back.contains("BACK-\(run)-42"), back)
+        XCTAssertFalse(back.contains("WRONG-PASTE-\(run)"), back)
         again.removeFromSuperview()
         await scene.close()
         await assertReleased(session, connections: live.connections)
