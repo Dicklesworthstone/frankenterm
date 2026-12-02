@@ -60,8 +60,8 @@ pub use hybrid_search::{
 pub use indexing::{
     CassContentHashProvider, CommandBlockExtractionConfig, IndexFlushReason, IndexableDocument,
     IndexedDocument, IndexingConfig, IndexingIngestReport, IndexingTickResult, ScrollbackLine,
-    SearchDocumentSource, SearchIndex, SearchIndexError, SearchIndexStats, chunk_scrollback_lines,
-    extract_agent_artifacts, extract_command_output_blocks,
+    SearchDocumentSource, SearchIndex, SearchIndexError, SearchIndexRebuild, SearchIndexStats,
+    chunk_scrollback_lines, extract_agent_artifacts, extract_command_output_blocks,
 };
 pub use indexing_pipeline::{
     ContentIndexingPipeline, PaneWatermark, PipelineConfig, PipelineIngestError,

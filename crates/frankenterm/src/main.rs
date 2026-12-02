@@ -10731,9 +10731,12 @@ fn search_embedder_tiers(config: &frankenterm_core::config::Config) -> Vec<Strin
 
 fn build_segment_index_documents(
     segment: &frankenterm_core::storage::Segment,
+    redactor: &frankenterm_core::policy::Redactor,
 ) -> Vec<frankenterm_core::search::IndexableDocument> {
-    let lines = segment
-        .content
+    // Historical rows may predate the current redaction policy. Redact before
+    // extraction, preserving safe OSC prompt boundaries when policy permits.
+    let content = redact_pane_text_with_redactor(&segment.content, true, redactor);
+    let lines = content
         .lines()
         .map(|line| frankenterm_core::search::ScrollbackLine {
             text: line.to_string(),
@@ -10753,7 +10756,7 @@ fn build_segment_index_documents(
         &frankenterm_core::search::CommandBlockExtractionConfig::default(),
     ));
     docs.extend(frankenterm_core::search::extract_agent_artifacts(
-        &segment.content,
+        &content,
         segment.captured_at,
         Some(segment.pane_id),
         None,
@@ -10763,28 +10766,126 @@ fn build_segment_index_documents(
 
 fn build_pane_metadata_index_document(
     pane: &frankenterm_core::storage::PaneRecord,
+    redactor: &frankenterm_core::policy::Redactor,
 ) -> frankenterm_core::search::IndexableDocument {
+    let redact = |text: &str| redact_pane_text_with_redactor(text, false, redactor);
     frankenterm_core::search::IndexableDocument {
         source: frankenterm_core::search::SearchDocumentSource::PaneMetadata,
         text: String::new(),
         captured_at_ms: pane.last_seen_at,
         pane_id: Some(pane.pane_id),
-        session_id: pane.pane_uuid.clone(),
+        session_id: pane.pane_uuid.as_deref().map(redact),
         metadata: serde_json::json!({
             "pane_id": pane.pane_id,
-            "pane_uuid": pane.pane_uuid.clone(),
-            "domain": pane.domain.clone(),
+            "pane_uuid": pane.pane_uuid.as_deref().map(redact),
+            "domain": redact(&pane.domain),
             "window_id": pane.window_id,
             "tab_id": pane.tab_id,
-            "title": pane.title.clone(),
-            "cwd": pane.cwd.clone(),
-            "tty_name": pane.tty_name.clone(),
+            "title": pane.title.as_deref().map(redact),
+            "cwd": pane.cwd.as_deref().map(redact),
+            "tty_name": pane.tty_name.as_deref().map(redact),
             "observed": pane.observed,
-            "ignore_reason": pane.ignore_reason.clone(),
+            "ignore_reason": pane.ignore_reason.as_deref().map(redact),
             "first_seen_at": pane.first_seen_at,
             "last_seen_at": pane.last_seen_at,
         }),
     }
+}
+
+/// Rebuild from bounded storage scans and publish only after every source read
+/// succeeds. This is the production robot handler's indexing path, also used
+/// by the SQLite regressions below.
+async fn rebuild_search_index_with_cx(
+    cx: &frankenterm_core::cx::Cx,
+    storage: &frankenterm_core::storage::StorageHandle,
+    index: &mut frankenterm_core::search::SearchIndex,
+    mut query: frankenterm_core::storage::SegmentScanQuery,
+    redactor: &frankenterm_core::policy::Redactor,
+) -> anyhow::Result<RobotSearchIndexReindexData> {
+    if let (Some(since), Some(until)) = (query.since, query.until)
+        && since > until
+    {
+        anyhow::bail!("Search index rebuild requires since <= until");
+    }
+    query.after_id = None;
+    query.limit = query.limit.clamp(1, 10_000);
+    let mut data = RobotSearchIndexReindexData {
+        batch_size: query.limit,
+        pane_filter: query.pane_id,
+        since_filter: query.since,
+        until_filter: query.until,
+        ..RobotSearchIndexReindexData::default()
+    };
+    // Capture the durable ID boundary before scanning. A timestamp cutoff
+    // cannot bound new imports with old timestamps or an explicit future until.
+    let snapshot = storage
+        .get_segment_stream_snapshot_with_cx(cx, query.pane_id)
+        .await
+        .context("Failed to capture reindex source boundary")?;
+    let max_segment_id = snapshot.max_segment_id;
+    let mut rebuild = index.begin_reindex();
+
+    loop {
+        cx.checkpoint()
+            .map_err(|error| anyhow::anyhow!("Search index rebuild cancelled: {error}"))?;
+        let mut segments = storage
+            .scan_segments_with_cx(cx, query.clone())
+            .await
+            .context("Failed to scan segments for reindex")?;
+        segments.retain(|segment| segment.id <= max_segment_id);
+        if segments.is_empty() {
+            break;
+        }
+        data.scanned_segments = data.scanned_segments.saturating_add(segments.len());
+        query.after_id = segments.last().map(|segment| segment.id);
+
+        let mut docs = Vec::new();
+        for segment in &segments {
+            docs.extend(build_segment_index_documents(segment, redactor));
+        }
+        let report = rebuild
+            .ingest_documents(&docs, now_ms_i64(), None)
+            .context("Failed to ingest reindex batch")?;
+        data.add_ingest_report(&report);
+        if query.after_id.is_some_and(|id| id >= max_segment_id) {
+            break;
+        }
+    }
+
+    let panes = storage
+        .get_panes_with_cx(cx)
+        .await
+        .context("Failed to load pane metadata for reindex")?;
+    for batch in panes.chunks(query.limit) {
+        cx.checkpoint()
+            .map_err(|error| anyhow::anyhow!("Search index rebuild cancelled: {error}"))?;
+        let docs = batch
+            .iter()
+            .filter(|record| query.pane_id.is_none_or(|id| record.pane_id == id))
+            .map(|record| build_pane_metadata_index_document(record, redactor))
+            .collect::<Vec<_>>();
+        data.pane_metadata_docs = data.pane_metadata_docs.saturating_add(docs.len());
+        let report = rebuild
+            .ingest_documents(&docs, now_ms_i64(), None)
+            .context("Failed to ingest pane metadata during reindex")?;
+        data.add_ingest_report(&report);
+    }
+
+    // A late cancellation still leaves the previous complete index in place.
+    cx.checkpoint()
+        .map_err(|error| anyhow::anyhow!("Search index rebuild cancelled: {error}"))?;
+    let flush = rebuild
+        .commit(now_ms_i64())
+        .context("Failed to publish rebuilt index")?;
+    data.flushed_docs = data.flushed_docs.saturating_add(flush.flushed_docs);
+    data.expired_docs = data.expired_docs.saturating_add(flush.expired_docs);
+    data.evicted_docs = data.evicted_docs.saturating_add(flush.evicted_docs);
+    data.flush_operations = 1;
+    let stats = index.stats(now_ms_i64());
+    data.final_document_count = stats.doc_count;
+    data.final_index_size_bytes = stats.total_bytes;
+    data.source_counts = stats.source_counts.into_iter().collect();
+    Ok(data)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -15104,7 +15205,7 @@ struct RobotSearchIndexStatsData {
 }
 
 /// Robot search-index reindex response data
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct RobotSearchIndexReindexData {
     batch_size: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -15129,6 +15230,29 @@ struct RobotSearchIndexReindexData {
     final_document_count: usize,
     final_index_size_bytes: u64,
     source_counts: BTreeMap<String, usize>,
+}
+
+impl RobotSearchIndexReindexData {
+    fn add_ingest_report(&mut self, report: &frankenterm_core::search::IndexingIngestReport) {
+        self.submitted_docs = self.submitted_docs.saturating_add(report.submitted_docs);
+        self.accepted_docs = self.accepted_docs.saturating_add(report.accepted_docs);
+        self.skipped_empty_docs = self
+            .skipped_empty_docs
+            .saturating_add(report.skipped_empty_docs);
+        self.skipped_duplicate_docs = self
+            .skipped_duplicate_docs
+            .saturating_add(report.skipped_duplicate_docs);
+        self.skipped_cass_docs = self.skipped_cass_docs.saturating_add(report.skipped_cass_docs);
+        self.skipped_resize_pause_docs = self
+            .skipped_resize_pause_docs
+            .saturating_add(report.skipped_resize_pause_docs);
+        self.deferred_rate_limited_docs = self
+            .deferred_rate_limited_docs
+            .saturating_add(report.deferred_rate_limited_docs);
+        self.flushed_docs = self.flushed_docs.saturating_add(report.flushed_docs);
+        self.expired_docs = self.expired_docs.saturating_add(report.expired_docs);
+        self.evicted_docs = self.evicted_docs.saturating_add(report.evicted_docs);
+    }
 }
 
 /// Robot events response data
@@ -54558,253 +54682,34 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     }
                                 };
 
-                                let now_ms = now_ms_i64();
-                                if let Err(err) = index.reindex_documents(&[], now_ms, None) {
-                                    let response = RobotResponse::<RobotSearchIndexReindexData>::error_with_code(
+                                let reindex_cx = frankenterm_core::cx::Cx::current()
+                                    .unwrap_or_else(frankenterm_core::cx::for_request);
+                                let query = frankenterm_core::storage::SegmentScanQuery {
+                                    after_id: None,
+                                    pane_id: pane,
+                                    since,
+                                    until,
+                                    limit: batch_size,
+                                };
+                                let response = match rebuild_search_index_with_cx(
+                                    &reindex_cx,
+                                    &storage,
+                                    &mut index,
+                                    query,
+                                    output_redactor(),
+                                )
+                                .await
+                                {
+                                    Ok(data) => {
+                                        RobotResponse::success(data, elapsed_ms(start))
+                                    }
+                                    Err(error) => RobotResponse::<RobotSearchIndexReindexData>::error_with_code(
                                         ROBOT_ERR_STORAGE,
-                                        format!("Failed to reset search index state: {err}"),
+                                        format!("{error:#}"),
                                         None,
                                         elapsed_ms(start),
-                                    );
-                                    print_robot_response(&response, format, stats)?;
-                                    return Ok(());
-                                }
-
-                                let scan_batch_size = batch_size.clamp(1, 10_000);
-                                let mut after_id: Option<i64> = None;
-                                let mut scanned_segments = 0usize;
-                                let mut submitted_docs = 0usize;
-                                let mut accepted_docs = 0usize;
-                                let mut skipped_empty_docs = 0usize;
-                                let mut skipped_duplicate_docs = 0usize;
-                                let mut skipped_cass_docs = 0usize;
-                                let mut skipped_resize_pause_docs = 0usize;
-                                let mut deferred_rate_limited_docs = 0usize;
-                                let mut flushed_docs = 0usize;
-                                let mut expired_docs = 0usize;
-                                let mut evicted_docs = 0usize;
-                                let mut flush_operations = 0usize;
-
-                                loop {
-                                    let query = frankenterm_core::storage::SegmentScanQuery {
-                                        after_id,
-                                        pane_id: pane,
-                                        since,
-                                        until,
-                                        limit: scan_batch_size,
-                                    };
-                                    // ft-xbnl0.2.3 tick 271: cx-first segment scan.
-                                    let scan_cx = frankenterm_core::cx::Cx::current()
-                                        .unwrap_or_else(frankenterm_core::cx::for_request);
-                                    let segments = match storage
-                                        .scan_segments_with_cx(&scan_cx, query)
-                                        .await
-                                    {
-                                        Ok(segments) => segments,
-                                        Err(err) => {
-                                            let response = RobotResponse::<
-                                                RobotSearchIndexReindexData,
-                                            >::error_with_code(
-                                                ROBOT_ERR_STORAGE,
-                                                format!(
-                                                    "Failed to scan segments for reindex: {err}"
-                                                ),
-                                                None,
-                                                elapsed_ms(start),
-                                            );
-                                            print_robot_response(&response, format, stats)?;
-                                            return Ok(());
-                                        }
-                                    };
-
-                                    if segments.is_empty() {
-                                        break;
-                                    }
-
-                                    scanned_segments =
-                                        scanned_segments.saturating_add(segments.len());
-                                    after_id = segments.last().map(|segment| segment.id);
-
-                                    let mut docs_batch = Vec::new();
-                                    for segment in &segments {
-                                        docs_batch.extend(build_segment_index_documents(segment));
-                                    }
-                                    submitted_docs =
-                                        submitted_docs.saturating_add(docs_batch.len());
-
-                                    if docs_batch.is_empty() {
-                                        continue;
-                                    }
-
-                                    match index.ingest_documents(
-                                        &docs_batch,
-                                        now_ms_i64(),
-                                        false,
-                                        None,
-                                    ) {
-                                        Ok(report) => {
-                                            accepted_docs =
-                                                accepted_docs.saturating_add(report.accepted_docs);
-                                            skipped_empty_docs = skipped_empty_docs
-                                                .saturating_add(report.skipped_empty_docs);
-                                            skipped_duplicate_docs = skipped_duplicate_docs
-                                                .saturating_add(report.skipped_duplicate_docs);
-                                            skipped_cass_docs = skipped_cass_docs
-                                                .saturating_add(report.skipped_cass_docs);
-                                            skipped_resize_pause_docs = skipped_resize_pause_docs
-                                                .saturating_add(report.skipped_resize_pause_docs);
-                                            deferred_rate_limited_docs = deferred_rate_limited_docs
-                                                .saturating_add(report.deferred_rate_limited_docs);
-                                            flushed_docs =
-                                                flushed_docs.saturating_add(report.flushed_docs);
-                                            expired_docs =
-                                                expired_docs.saturating_add(report.expired_docs);
-                                            evicted_docs =
-                                                evicted_docs.saturating_add(report.evicted_docs);
-                                            if report.flushed_docs > 0 {
-                                                flush_operations =
-                                                    flush_operations.saturating_add(1);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            let response = RobotResponse::<
-                                                RobotSearchIndexReindexData,
-                                            >::error_with_code(
-                                                ROBOT_ERR_STORAGE,
-                                                format!("Failed to ingest reindex batch: {err}"),
-                                                None,
-                                                elapsed_ms(start),
-                                            );
-                                            print_robot_response(&response, format, stats)?;
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-
-                                // ft-xbnl0.2.3 tick 249: cx-first storage read.
-                                let reindex_panes_cx = frankenterm_core::cx::Cx::current()
-                                    .unwrap_or_else(frankenterm_core::cx::for_request);
-                                let panes = match storage.get_panes_with_cx(&reindex_panes_cx).await
-                                {
-                                    Ok(panes) => panes,
-                                    Err(err) => {
-                                        let response = RobotResponse::<RobotSearchIndexReindexData>::error_with_code(
-                                            ROBOT_ERR_STORAGE,
-                                            format!("Failed to load pane metadata for reindex: {err}"),
-                                            None,
-                                            elapsed_ms(start),
-                                        );
-                                        print_robot_response(&response, format, stats)?;
-                                        return Ok(());
-                                    }
+                                    ),
                                 };
-                                let pane_metadata_docs = panes.len();
-                                let pane_docs = panes
-                                    .iter()
-                                    .map(build_pane_metadata_index_document)
-                                    .collect::<Vec<_>>();
-                                submitted_docs = submitted_docs.saturating_add(pane_docs.len());
-
-                                if !pane_docs.is_empty() {
-                                    match index.ingest_documents(
-                                        &pane_docs,
-                                        now_ms_i64(),
-                                        false,
-                                        None,
-                                    ) {
-                                        Ok(report) => {
-                                            accepted_docs =
-                                                accepted_docs.saturating_add(report.accepted_docs);
-                                            skipped_empty_docs = skipped_empty_docs
-                                                .saturating_add(report.skipped_empty_docs);
-                                            skipped_duplicate_docs = skipped_duplicate_docs
-                                                .saturating_add(report.skipped_duplicate_docs);
-                                            skipped_cass_docs = skipped_cass_docs
-                                                .saturating_add(report.skipped_cass_docs);
-                                            skipped_resize_pause_docs = skipped_resize_pause_docs
-                                                .saturating_add(report.skipped_resize_pause_docs);
-                                            deferred_rate_limited_docs = deferred_rate_limited_docs
-                                                .saturating_add(report.deferred_rate_limited_docs);
-                                            flushed_docs =
-                                                flushed_docs.saturating_add(report.flushed_docs);
-                                            expired_docs =
-                                                expired_docs.saturating_add(report.expired_docs);
-                                            evicted_docs =
-                                                evicted_docs.saturating_add(report.evicted_docs);
-                                            if report.flushed_docs > 0 {
-                                                flush_operations =
-                                                    flush_operations.saturating_add(1);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            let response = RobotResponse::<
-                                                RobotSearchIndexReindexData,
-                                            >::error_with_code(
-                                                ROBOT_ERR_STORAGE,
-                                                format!(
-                                                    "Failed to ingest pane metadata during reindex: {err}"
-                                                ),
-                                                None,
-                                                elapsed_ms(start),
-                                            );
-                                            print_robot_response(&response, format, stats)?;
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-
-                                let flush = match index.flush_now(
-                                    now_ms_i64(),
-                                    frankenterm_core::search::IndexFlushReason::Manual,
-                                ) {
-                                    Ok(flush) => flush,
-                                    Err(err) => {
-                                        let response = RobotResponse::<RobotSearchIndexReindexData>::error_with_code(
-                                            ROBOT_ERR_STORAGE,
-                                            format!("Failed to flush rebuilt index: {err}"),
-                                            None,
-                                            elapsed_ms(start),
-                                        );
-                                        print_robot_response(&response, format, stats)?;
-                                        return Ok(());
-                                    }
-                                };
-                                flushed_docs = flushed_docs.saturating_add(flush.flushed_docs);
-                                expired_docs = expired_docs.saturating_add(flush.expired_docs);
-                                evicted_docs = evicted_docs.saturating_add(flush.evicted_docs);
-                                if flush.flushed_docs > 0 {
-                                    flush_operations = flush_operations.saturating_add(1);
-                                }
-
-                                let index_stats = index.stats(now_ms_i64());
-                                let source_counts = index_stats
-                                    .source_counts
-                                    .into_iter()
-                                    .collect::<BTreeMap<_, _>>();
-
-                                let data = RobotSearchIndexReindexData {
-                                    batch_size: scan_batch_size,
-                                    pane_filter: pane,
-                                    since_filter: since,
-                                    until_filter: until,
-                                    scanned_segments,
-                                    submitted_docs,
-                                    accepted_docs,
-                                    skipped_empty_docs,
-                                    skipped_duplicate_docs,
-                                    skipped_cass_docs,
-                                    skipped_resize_pause_docs,
-                                    deferred_rate_limited_docs,
-                                    flushed_docs,
-                                    expired_docs,
-                                    evicted_docs,
-                                    pane_metadata_docs,
-                                    flush_operations,
-                                    final_document_count: index_stats.doc_count,
-                                    final_index_size_bytes: index_stats.total_bytes,
-                                    source_counts,
-                                };
-                                let response = RobotResponse::success(data, elapsed_ms(start));
                                 print_robot_response(&response, format, stats)?;
                             }
                         },
@@ -146066,6 +145971,225 @@ printf x > "$MINISIGN_MARKER"
             },
             _ => panic!("expected Robot command"),
         }
+    }
+
+    async fn search_reindex_test_fixture() -> (
+        tempfile::TempDir,
+        frankenterm_core::storage::StorageHandle,
+        frankenterm_core::search::SearchIndex,
+    ) {
+        use frankenterm_core::search::{IndexableDocument, IndexingConfig, SearchDocumentSource};
+
+        let directory = tempfile::tempdir().expect("search reindex fixture");
+        let db_path = directory.path().join("capture.db");
+        let storage = frankenterm_core::storage::StorageHandle::new(
+            db_path.to_str().expect("fixture database path"),
+        )
+        .await
+        .expect("open capture storage");
+        let now = now_ms_i64();
+        for pane_id in [7, 8] {
+            storage
+                .upsert_pane(frankenterm_core::storage::PaneRecord {
+                    pane_id,
+                    pane_uuid: Some(format!("pane-{pane_id}-tenant-marker-4321")),
+                    domain: "local".to_string(),
+                    window_id: None,
+                    tab_id: None,
+                    title: Some("tenant-marker-4321".to_string()),
+                    cwd: Some("/workspace/tenant-marker-4321".to_string()),
+                    tty_name: None,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                    observed: true,
+                    ignore_reason: None,
+                    last_decision_at: Some(now),
+                })
+                .await
+                .expect("seed pane");
+        }
+        let mut index = frankenterm_core::search::SearchIndex::open(IndexingConfig {
+            index_dir: directory.path().join("index"),
+            ttl_days: 0,
+            flush_docs_threshold: 3,
+            max_docs_per_second: 1,
+            ..IndexingConfig::default()
+        })
+        .expect("open search index");
+        index
+            .reindex_documents(
+                &[IndexableDocument::text(
+                    SearchDocumentSource::Scrollback,
+                    "previous complete index",
+                    now,
+                    Some(7),
+                    None,
+                )],
+                now,
+                None,
+            )
+            .expect("seed previous index");
+        (directory, storage, index)
+    }
+
+    #[test]
+    fn robot_search_reindex_keeps_all_sqlite_batches_and_redacts_historical_rows() {
+        run_async_test(async {
+            let (_directory, storage, mut index) = search_reindex_test_fixture().await;
+            for ordinal in 0..125 {
+                storage
+                    .append_segment(
+                        7,
+                        &format!("history-doc-{ordinal:03} tenant-marker-4321"),
+                        None,
+                    )
+                    .await
+                    .expect("seed historical segment");
+            }
+            storage
+                .append_segment(8, "excluded-pane-history", None)
+                .await
+                .expect("seed excluded pane");
+            let query = frankenterm_core::storage::SegmentScanQuery {
+                pane_id: Some(7),
+                until: Some(i64::MAX),
+                limit: 17,
+                ..Default::default()
+            };
+            let historical = storage.scan_segments(query.clone()).await.unwrap();
+            assert!(historical[0].content.contains("tenant-marker-4321"));
+            let redactor = frankenterm_core::policy::Redactor::with_custom_patterns_and_placeholder(
+                &["tenant-marker-[0-9]+".to_string()],
+                Some("[HIDDEN]"),
+            )
+            .expect("current redaction policy");
+            let data = rebuild_search_index_with_cx(
+                &frankenterm_core::cx::for_testing(),
+                &storage,
+                &mut index,
+                query,
+                &redactor,
+            )
+            .await
+            .expect("rebuild every SQLite batch");
+
+            assert_eq!(data.batch_size, 17);
+            assert_eq!(data.scanned_segments, 125);
+            assert_eq!(data.accepted_docs, 126);
+            assert_eq!(data.deferred_rate_limited_docs, 0);
+            assert_eq!(data.pane_metadata_docs, 1);
+            assert_eq!(data.flush_operations, 1);
+            assert_eq!(data.final_document_count, 126);
+            let reopened = frankenterm_core::search::SearchIndex::open(index.config().clone())
+                .expect("reopen complete publication");
+            assert_eq!(reopened.documents().len(), 126);
+            assert!(reopened.documents().iter().all(|doc| doc.pane_id == Some(7)));
+            for ordinal in 0..125 {
+                let expected = format!("history-doc-{ordinal:03} [HIDDEN]");
+                assert!(reopened.documents().iter().any(|doc| doc.text == expected));
+            }
+            let published = fs::read_to_string(index.state_path()).expect("read published index");
+            assert!(!published.contains("tenant-marker-4321"));
+            assert!(!published.contains("excluded-pane-history"));
+            assert!(!published.contains("previous complete index"));
+            assert!(published.contains("/workspace/[HIDDEN]"));
+            assert!(published.contains("pane-7-[HIDDEN]"));
+            storage.shutdown().await.expect("shutdown fixture storage");
+        });
+    }
+
+    #[test]
+    fn robot_search_reindex_cancellation_and_invalid_window_keep_previous_index() {
+        run_async_test(async {
+            let (_directory, storage, mut index) = search_reindex_test_fixture().await;
+            let previous = fs::read(index.state_path()).expect("previous index bytes");
+            let redactor = frankenterm_core::policy::Redactor::new();
+            let cancelled = frankenterm_core::cx::for_testing();
+            cancelled.cancel_with(
+                frankenterm_core::outcome::CancelKind::User,
+                Some("cancel reindex before source scan"),
+            );
+            let result = rebuild_search_index_with_cx(
+                &cancelled,
+                &storage,
+                &mut index,
+                frankenterm_core::storage::SegmentScanQuery::default(),
+                &redactor,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(fs::read(index.state_path()).unwrap(), previous);
+            assert_eq!(index.documents()[0].text, "previous complete index");
+
+            let result = rebuild_search_index_with_cx(
+                &frankenterm_core::cx::for_testing(),
+                &storage,
+                &mut index,
+                frankenterm_core::storage::SegmentScanQuery {
+                    since: Some(200),
+                    until: Some(100),
+                    ..Default::default()
+                },
+                &redactor,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(fs::read(index.state_path()).unwrap(), previous);
+            assert_eq!(index.documents().len(), 1);
+            assert_eq!(index.documents()[0].text, "previous complete index");
+            storage.shutdown().await.expect("shutdown fixture storage");
+        });
+    }
+
+    #[test]
+    fn robot_search_reindex_metadata_read_failure_does_not_publish_staged_segments() {
+        run_async_test(async {
+            let (directory, storage, mut index) = search_reindex_test_fixture().await;
+            for ordinal in 0..8 {
+                storage
+                    .append_segment(7, &format!("unpublished-history-{ordinal}"), None)
+                    .await
+                    .expect("seed staged history");
+            }
+            let previous = fs::read(index.state_path()).expect("previous index bytes");
+            let conn = rusqlite::Connection::open(directory.path().join("capture.db"))
+                .expect("open isolated failure fixture");
+            // Segment scans stay readable, but the later metadata read fails
+            // after staging multiple batches beyond the flush threshold.
+            conn.execute_batch("ALTER TABLE panes RENAME TO unavailable_panes")
+                .expect("inject metadata query failure");
+            drop(conn);
+            assert_eq!(
+                storage
+                    .scan_segments(frankenterm_core::storage::SegmentScanQuery::default())
+                    .await
+                    .expect("history scan remains readable")
+                    .len(),
+                8
+            );
+            let result = rebuild_search_index_with_cx(
+                &frankenterm_core::cx::for_testing(),
+                &storage,
+                &mut index,
+                frankenterm_core::storage::SegmentScanQuery {
+                    limit: 2,
+                    ..Default::default()
+                },
+                &frankenterm_core::policy::Redactor::new(),
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("metadata source failure must abort publication");
+            };
+            assert!(error.to_string().contains("Failed to load pane metadata"));
+            assert_eq!(fs::read(index.state_path()).unwrap(), previous);
+            assert_eq!(index.documents().len(), 1);
+            assert_eq!(index.documents()[0].text, "previous complete index");
+            let reopened = frankenterm_core::search::SearchIndex::open(index.config().clone())
+                .expect("reopen previous complete index");
+            assert_eq!(reopened.documents(), index.documents());
+            storage.shutdown().await.expect("shutdown fixture storage");
+        });
     }
 
     #[test]

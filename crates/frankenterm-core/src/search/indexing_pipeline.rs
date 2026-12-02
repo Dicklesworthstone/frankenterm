@@ -127,7 +127,9 @@ pub struct PipelineIngestError {
 impl PipelineIngestError {
     fn from_search_index_error(error: &SearchIndexError) -> Self {
         let kind = match error {
-            SearchIndexError::Io(_) => PipelineIngestErrorKind::Io,
+            SearchIndexError::Io(_) | SearchIndexError::Publication(_) => {
+                PipelineIngestErrorKind::Io
+            }
             SearchIndexError::Serde(_) => PipelineIngestErrorKind::Serde,
             SearchIndexError::InvalidConfig(_) => PipelineIngestErrorKind::InvalidConfig,
             SearchIndexError::UnsupportedStateVersion(_) => {

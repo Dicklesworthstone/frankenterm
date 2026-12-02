@@ -250,6 +250,8 @@ pub enum SearchIndexError {
     InvalidConfig(String),
     #[error("unsupported index state version: {0}")]
     UnsupportedStateVersion(u32),
+    #[error("index publication failed: {0}")]
+    Publication(#[from] crate::lock::AtomicWriteError),
 }
 
 pub type Result<T> = std::result::Result<T, SearchIndexError>;
@@ -297,6 +299,62 @@ pub struct SearchIndex {
     known_hashes: HashSet<String>,
     rate_window_started_ms: i64,
     rate_window_docs: u32,
+    staged_rebuild: bool,
+}
+
+/// A bounded, incremental full rebuild that leaves the published index intact.
+///
+/// Batches use the normal extraction, deduplication, expiry and eviction rules,
+/// but an explicit rebuild is not subject to the live-ingestion rate limit.
+/// Nothing is published until commit is called. Dropping a rebuild after a
+/// failed source read or cancellation retains the previous index, including
+/// its unflushed documents and rate-limit accounting.
+#[must_use = "a staged rebuild does not publish until commit is called"]
+pub struct SearchIndexRebuild<'a> {
+    destination: &'a mut SearchIndex,
+    staged: SearchIndex,
+}
+
+impl SearchIndexRebuild<'_> {
+    /// Admit one bounded source batch. Flush counts describe staged documents;
+    /// they become published only after a successful commit.
+    pub fn ingest_documents(
+        &mut self,
+        docs: &[IndexableDocument],
+        now_ms: i64,
+        cass_hashes: Option<&dyn CassContentHashProvider>,
+    ) -> Result<IndexingIngestReport> {
+        self.staged.ingest_documents(docs, now_ms, false, cass_hashes)
+    }
+
+    /// Atomically replace the published index with the completed rebuild.
+    ///
+    /// This also publishes an empty index when the selected source is empty.
+    /// A failure before rename leaves the previous index untouched. A typed
+    /// IndeterminateAfterRename error means publication may have occurred:
+    /// retain the rebuilt in-memory state instead of pretending to roll back.
+    pub fn commit(mut self, now_ms: i64) -> Result<IndexingTickResult> {
+        let flush = self.staged.flush_pending(now_ms, IndexFlushReason::Reindex)?;
+        let publication = self.staged.persist_state();
+        if publication.is_ok()
+            || matches!(
+                &publication,
+                Err(SearchIndexError::Publication(
+                    crate::lock::AtomicWriteError::IndeterminateAfterRename { .. }
+                ))
+            )
+        {
+            self.staged.staged_rebuild = false;
+            *self.destination = self.staged;
+        }
+        publication?;
+        Ok(IndexingTickResult {
+            flushed_docs: flush.flushed_docs,
+            expired_docs: flush.expired_docs,
+            evicted_docs: flush.evicted_docs,
+            flush_reason: Some(flush.reason),
+        })
+    }
 }
 
 impl SearchIndex {
@@ -333,7 +391,31 @@ impl SearchIndex {
             known_hashes,
             rate_window_started_ms: 0,
             rate_window_docs: 0,
+            staged_rebuild: false,
         })
+    }
+
+    /// Start a full rebuild without clearing or writing the published index.
+    ///
+    /// Feed bounded batches through the returned builder, then commit once all
+    /// source reads have succeeded. The configured size and TTL limits still
+    /// apply to staged flushes, so a rebuild does not retain the entire source
+    /// history just to publish the bounded resulting index.
+    pub fn begin_reindex(&mut self) -> SearchIndexRebuild<'_> {
+        let staged = Self {
+            config: self.config.clone(),
+            state_path: self.state_path.clone(),
+            state: PersistedIndexState::default(),
+            pending: Vec::new(),
+            known_hashes: HashSet::new(),
+            rate_window_started_ms: 0,
+            rate_window_docs: 0,
+            staged_rebuild: true,
+        };
+        SearchIndexRebuild {
+            destination: self,
+            staged,
+        }
     }
 
     /// Path to the index state file.
@@ -398,10 +480,12 @@ impl SearchIndex {
         }
 
         for doc in docs {
-            self.reset_rate_window_if_needed(now_ms);
-            if self.rate_window_docs >= self.config.max_docs_per_second {
-                report.deferred_rate_limited_docs += 1;
-                continue;
+            if !self.staged_rebuild {
+                self.reset_rate_window_if_needed(now_ms);
+                if self.rate_window_docs >= self.config.max_docs_per_second {
+                    report.deferred_rate_limited_docs += 1;
+                    continue;
+                }
             }
 
             let basis = doc.dedupe_basis();
@@ -424,7 +508,9 @@ impl SearchIndex {
 
             let indexed_doc = self.build_indexed_document(doc, now_ms, content_hash);
             self.pending.push(indexed_doc);
-            self.rate_window_docs = self.rate_window_docs.saturating_add(1);
+            if !self.staged_rebuild {
+                self.rate_window_docs = self.rate_window_docs.saturating_add(1);
+            }
             report.accepted_docs += 1;
             if let Some(pane_id) = doc.pane_id {
                 *accepted_docs_by_pane.entry(pane_id).or_insert(0) += 1;
@@ -489,49 +575,14 @@ impl SearchIndex {
         now_ms: i64,
         cass_hashes: Option<&dyn CassContentHashProvider>,
     ) -> Result<IndexingIngestReport> {
-        let original_state = self.state.clone();
-        let original_pending = self.pending.clone();
-        let original_known_hashes = self.known_hashes.clone();
-        let original_rate_window_started_ms = self.rate_window_started_ms;
-        let original_rate_window_docs = self.rate_window_docs;
-
-        self.state.documents.clear();
-        self.pending.clear();
-        self.known_hashes.clear();
-        self.state.next_document_id = 1;
-        self.state.last_flush_at_ms = None;
-        self.rate_window_started_ms = 0;
-        self.rate_window_docs = 0;
-
-        // Reindex should not be constrained by per-second throttle.
-        let original_limit = std::mem::replace(&mut self.config.max_docs_per_second, u32::MAX);
-        let reindex_result = (|| {
-            let mut report = self.ingest_documents(docs, now_ms, false, cass_hashes)?;
-            let flush = self.flush_now(now_ms, IndexFlushReason::Reindex)?;
-            report.flushed_docs = report.flushed_docs.saturating_add(flush.flushed_docs);
-            report.expired_docs = report.expired_docs.saturating_add(flush.expired_docs);
-            report.evicted_docs = report.evicted_docs.saturating_add(flush.evicted_docs);
-            report.flush_reason = flush.flush_reason;
-            Ok(report)
-        })();
-        self.config.max_docs_per_second = original_limit;
-
-        match reindex_result {
-            Ok(report) => Ok(report),
-            Err(err) => {
-                // Restore in-memory state so the index is consistent.
-                self.state = original_state;
-                self.pending = original_pending;
-                self.known_hashes = original_known_hashes;
-                self.rate_window_started_ms = original_rate_window_started_ms;
-                self.rate_window_docs = original_rate_window_docs;
-                // Also persist the restored state to disk so a process restart
-                // does not reload the partially-reindexed on-disk state that
-                // may have been written by a mid-ingest flush_if_due.
-                let _ = self.persist_state();
-                Err(err)
-            }
-        }
+        let mut rebuild = self.begin_reindex();
+        let mut report = rebuild.ingest_documents(docs, now_ms, cass_hashes)?;
+        let flush = rebuild.commit(now_ms)?;
+        report.flushed_docs = report.flushed_docs.saturating_add(flush.flushed_docs);
+        report.expired_docs = report.expired_docs.saturating_add(flush.expired_docs);
+        report.evicted_docs = report.evicted_docs.saturating_add(flush.evicted_docs);
+        report.flush_reason = flush.flush_reason;
+        Ok(report)
     }
 
     /// Search indexed documents with simple normalized substring matching.
@@ -693,7 +744,9 @@ impl SearchIndex {
 
         self.state.last_flush_at_ms = Some(now_ms);
         let (expired_docs, evicted_docs) = self.apply_maintenance(now_ms);
-        self.persist_state()?;
+        if !self.staged_rebuild {
+            self.persist_state()?;
+        }
 
         Ok(FlushOutcome {
             flushed_docs,
@@ -751,13 +804,15 @@ impl SearchIndex {
     }
 
     fn persist_state(&self) -> Result<()> {
-        if let Some(parent) = self.state_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_vec_pretty(&self.state)?;
-        let tmp = self.state_path.with_extension("json.tmp");
-        fs::write(&tmp, raw)?;
-        fs::rename(tmp, &self.state_path)?;
+        // The retention budget bounds documents; JSON escaping and metadata
+        // can make the encoding larger. Admit precisely this encoding, using
+        // the shared writer's unique staging file and fsync/rename protocol.
+        crate::lock::write_file_atomic_with_policy(
+            &self.state_path,
+            &raw,
+            crate::lock::AtomicWritePolicy::default().with_max_bytes(raw.len()),
+        )?;
         Ok(())
     }
 
@@ -2065,12 +2120,11 @@ mod tests {
     }
 
     #[test]
-    fn test_reindex_restores_state_and_rate_limit_after_ingest_error() {
+    fn test_reindex_retains_state_and_rate_limit_after_publication_error() {
         let dir = tempdir().expect("tempdir");
         let mut cfg = make_config(dir.path());
         cfg.flush_docs_threshold = 1;
         cfg.max_docs_per_second = 2;
-        let index_dir = cfg.index_dir.clone();
         let mut index = SearchIndex::open(cfg).expect("open");
 
         let original = make_doc("old content", 1000, SearchDocumentSource::Scrollback);
@@ -2078,8 +2132,12 @@ mod tests {
             .ingest_documents(&[original], 1010, false, None)
             .expect("ingest original doc");
 
-        std::fs::remove_dir_all(&index_dir).expect("remove index dir");
-        std::fs::write(&index_dir, b"not-a-directory").expect("replace index dir with file");
+        let published_path = index.state_path.clone();
+        let published_bytes = fs::read(&published_path).expect("read previous index");
+        // Refuse publication without destroying the previous valid index.
+        let blocked_target = dir.path().join("not-a-file");
+        fs::create_dir(&blocked_target).expect("create blocked target");
+        index.state_path = blocked_target;
 
         let err = index
             .reindex_documents(
@@ -2091,13 +2149,208 @@ mod tests {
                 2200,
                 None,
             )
-            .expect_err("reindex should fail when state path parent is not a directory");
-        assert!(matches!(err, SearchIndexError::Io(_)));
+            .expect_err("publication must not replace a directory");
+        assert!(matches!(
+            err,
+            SearchIndexError::Publication(crate::lock::AtomicWriteError::NotRegularTarget { .. })
+        ));
+        assert_eq!(fs::read(published_path).unwrap(), published_bytes);
         assert_eq!(index.config().max_docs_per_second, 2);
         assert_eq!(index.documents().len(), 1);
         let hits = index.search("old content", 10, 2300);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "old content");
+    }
+
+    #[test]
+    fn staged_reindex_keeps_every_batch_beyond_the_live_rate_limit() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = make_config(dir.path());
+        cfg.flush_docs_threshold = 3;
+        cfg.max_docs_per_second = 100;
+        let mut index = SearchIndex::open(cfg.clone()).expect("open");
+        index
+            .reindex_documents(
+                &[make_doc(
+                    "previous complete index",
+                    1000,
+                    SearchDocumentSource::Scrollback,
+                )],
+                1000,
+                None,
+            )
+            .expect("seed previous index");
+        let previous = fs::read(index.state_path()).expect("previous bytes");
+
+        let mut rebuild = index.begin_reindex();
+        for batch in 0..3 {
+            let docs = (0..401)
+                .map(|offset| {
+                    make_doc(
+                        &format!("batch-{batch}-document-{offset}"),
+                        2000,
+                        SearchDocumentSource::Scrollback,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let report = rebuild
+                .ingest_documents(&docs, 2000, None)
+                .expect("stage batch");
+            assert_eq!(report.accepted_docs, 401);
+            assert_eq!(report.deferred_rate_limited_docs, 0);
+            assert_eq!(fs::read(rebuild.destination.state_path()).unwrap(), previous);
+            let reader = SearchIndex::open(cfg.clone()).expect("concurrent reader");
+            assert_eq!(reader.documents().len(), 1);
+            assert_eq!(reader.documents()[0].text, "previous complete index");
+        }
+        rebuild.commit(2000).expect("commit complete rebuild");
+        let reopened = SearchIndex::open(cfg).expect("reopen committed index");
+        assert_eq!(reopened.documents().len(), 1203);
+        for batch in 0..3 {
+            assert!(
+                reopened
+                    .documents()
+                    .iter()
+                    .any(|doc| doc.text == format!("batch-{batch}-document-400"))
+            );
+        }
+        assert_eq!(index.config().max_docs_per_second, 100);
+        let live_docs = (0..101)
+            .map(|offset| {
+                make_doc(
+                    &format!("live-{offset}"),
+                    2000,
+                    SearchDocumentSource::Scrollback,
+                )
+            })
+            .collect::<Vec<_>>();
+        let report = index
+            .ingest_documents(&live_docs, 2000, false, None)
+            .expect("live ingest");
+        assert_eq!(report.accepted_docs, 100);
+        assert_eq!(
+            report.deferred_rate_limited_docs, 1,
+            "rebuild must not disable live limits"
+        );
+    }
+
+    #[test]
+    fn dropped_reindex_preserves_published_pending_and_rate_state() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = make_config(dir.path());
+        cfg.flush_docs_threshold = 2;
+        let mut index = SearchIndex::open(cfg).expect("open");
+        index
+            .reindex_documents(
+                &[make_doc("published", 1000, SearchDocumentSource::Scrollback)],
+                1000,
+                None,
+            )
+            .expect("seed");
+        index
+            .ingest_documents(
+                &[make_doc("pending", 1000, SearchDocumentSource::Scrollback)],
+                1000,
+                false,
+                None,
+            )
+            .expect("retain pending");
+        let previous = fs::read(index.state_path()).unwrap();
+        let previous_rate = (index.rate_window_started_ms, index.rate_window_docs);
+        {
+            let mut rebuild = index.begin_reindex();
+            let docs = (0..250)
+                .map(|offset| {
+                    make_doc(
+                        &format!("abandoned-{offset}"),
+                        2000,
+                        SearchDocumentSource::Scrollback,
+                    )
+                })
+                .collect::<Vec<_>>();
+            rebuild
+                .ingest_documents(&docs, 2000, None)
+                .expect("stage before cancellation");
+            // Source failure or future cancellation drops the builder here.
+        }
+        assert_eq!(fs::read(index.state_path()).unwrap(), previous);
+        assert_eq!(index.documents().len(), 1);
+        assert_eq!(index.documents()[0].text, "published");
+        assert_eq!(index.pending_len(), 1);
+        assert_eq!(index.pending[0].text, "pending");
+        assert_eq!(
+            (index.rate_window_started_ms, index.rate_window_docs),
+            previous_rate
+        );
+    }
+
+    #[test]
+    fn empty_reindex_publishes_an_empty_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = make_config(dir.path());
+        let mut index = SearchIndex::open(cfg.clone()).expect("open");
+        index
+            .reindex_documents(
+                &[make_doc("old", 1000, SearchDocumentSource::Scrollback)],
+                1000,
+                None,
+            )
+            .expect("seed");
+        index
+            .reindex_documents(&[], 2000, None)
+            .expect("empty replacement");
+        let reopened = SearchIndex::open(cfg).expect("reopen");
+        assert!(reopened.documents().is_empty());
+        assert_eq!(reopened.stats(2000).last_flush_at_ms, Some(2000));
+    }
+
+    #[test]
+    fn staged_reindex_preserves_dedupe_expiry_and_size_limits() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = make_config(dir.path());
+        cfg.ttl_days = 1;
+        cfg.flush_docs_threshold = 1;
+        cfg.max_index_size_bytes = 500;
+        cfg.max_docs_per_second = 1;
+        let mut index = SearchIndex::open(cfg).expect("open");
+        let now = 3 * ONE_DAY_MS;
+        let mut rebuild = index.begin_reindex();
+        let first = rebuild
+            .ingest_documents(
+                &[
+                    make_doc("expired", 0, SearchDocumentSource::Scrollback),
+                    make_doc("retained", now, SearchDocumentSource::Scrollback),
+                ],
+                now,
+                None,
+            )
+            .expect("first batch");
+        assert_eq!(first.expired_docs, 1);
+        let duplicate = rebuild
+            .ingest_documents(
+                &[make_doc("retained", now, SearchDocumentSource::Scrollback)],
+                now,
+                None,
+            )
+            .expect("duplicate batch");
+        assert_eq!(duplicate.skipped_duplicate_docs, 1);
+        let overflow_docs = (0..10)
+            .map(|offset| {
+                make_doc(
+                    &format!("bounded-{offset}"),
+                    now,
+                    SearchDocumentSource::Scrollback,
+                )
+            })
+            .collect::<Vec<_>>();
+        let overflow = rebuild
+            .ingest_documents(&overflow_docs, now, None)
+            .expect("bounded batch");
+        assert!(overflow.evicted_docs > 0);
+        rebuild.commit(now).expect("commit retained suffix");
+        assert!(index.stats(now).total_bytes <= 500);
+        assert!(index.documents().iter().all(|doc| doc.text != "expired"));
+        assert!(index.documents().iter().any(|doc| doc.text == "bounded-9"));
     }
 
     // -----------------------------------------------------------------------
