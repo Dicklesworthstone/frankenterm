@@ -297,6 +297,71 @@ fn state_only_deltas_require_explicit_capability_on_both_session_boundaries() {
 }
 
 #[test]
+fn terminal_lifecycle_and_optional_detections_have_independent_capabilities() {
+    let lifecycle = [
+        (PaneEventKind::Created, None, None),
+        (PaneEventKind::Resized, None, Some(dimensions(100))),
+        (
+            PaneEventKind::TitleChanged,
+            Some(Text::new("compiling").unwrap()),
+            None,
+        ),
+        (PaneEventKind::Gap, None, None),
+        (PaneEventKind::Closed, None, None),
+    ];
+    for capability in [Capability::TerminalState, Capability::Events] {
+        let (mut server, mut browser) = pair(vec![capability]);
+        bind(&mut server, &mut browser, 10);
+        for (event, title, dimensions) in &lifecycle {
+            let message = ServerMessage::PaneEvent(PaneEvent {
+                scope: scope(),
+                event: *event,
+                title: title.clone(),
+                dimensions: dimensions.clone(),
+            });
+            let frame = ServerFrame::new(Some(id("session-a")), message.clone()).unwrap();
+            let encoded = encode_server(&frame).unwrap();
+            if capability == Capability::TerminalState {
+                assert_eq!(server.encode_response(message).unwrap(), encoded);
+                assert_eq!(browser.decode_response(&encoded).unwrap(), frame);
+            } else {
+                assert_eq!(
+                    server.encode_response(message),
+                    Err(WireError::UnsupportedCapability)
+                );
+                assert_eq!(
+                    browser.decode_response(&encoded),
+                    Err(WireError::UnsupportedCapability)
+                );
+            }
+        }
+
+        let detection = ServerMessage::Detection(Detection {
+            scope: scope(),
+            event_id: WireU64(1),
+            rule_id: Text::new("codex.usage.reached").unwrap(),
+            severity: Severity::Warning,
+            detected_at_ms: WireU64(1),
+        });
+        let frame = ServerFrame::new(Some(id("session-a")), detection.clone()).unwrap();
+        let encoded = encode_server(&frame).unwrap();
+        if capability == Capability::Events {
+            assert_eq!(server.encode_response(detection).unwrap(), encoded);
+            assert_eq!(browser.decode_response(&encoded).unwrap(), frame);
+        } else {
+            assert_eq!(
+                server.encode_response(detection),
+                Err(WireError::UnsupportedCapability)
+            );
+            assert_eq!(
+                browser.decode_response(&encoded),
+                Err(WireError::UnsupportedCapability)
+            );
+        }
+    }
+}
+
+#[test]
 fn every_scoped_request_rejects_a_stale_epoch_before_it_can_be_dispatched() {
     let (mut server, mut browser) = pair(capabilities());
     bind(&mut server, &mut browser, 10);

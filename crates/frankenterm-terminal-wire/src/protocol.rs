@@ -17,12 +17,14 @@ macro_rules! record {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
+    /// Terminal snapshots, deltas, subscriptions and pane lifecycle metadata.
     TerminalState,
     /// Opt in to rowless cursor/mode deltas, in addition to TerminalState.
     StateDeltas,
     Input,
     Resize,
     Control,
+    /// Optional detection notifications; terminal lifecycle is TerminalState.
     Events,
     /// References/metadata only; this does not advertise image decoding.
     ResourceReferences,
@@ -799,7 +801,9 @@ impl ServerMessage {
             Self::InputReceipt(_) => Some(Capability::Input),
             Self::ResizeReceipt(_) => Some(Capability::Resize),
             Self::LeaseState(_) => Some(Capability::Control),
-            Self::Detection(_) | Self::PaneEvent(_) => Some(Capability::Events),
+            Self::Detection(_) => Some(Capability::Events),
+            // Resize, gap and closure are required to maintain a terminal
+            // baseline even when the client does not request detections.
             _ => Some(Capability::TerminalState),
         }
     }

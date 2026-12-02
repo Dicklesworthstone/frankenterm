@@ -148,18 +148,25 @@ struct Fixture {
 }
 impl Fixture {
     fn new(columns: u16, rows: u16) -> Self {
+        Self::with_capabilities(
+            columns,
+            rows,
+            vec![
+                Capability::TerminalState,
+                Capability::StateDeltas,
+                Capability::ResourceReferences,
+                Capability::Control,
+                Capability::Input,
+                Capability::Resize,
+                Capability::Events,
+            ],
+        )
+    }
+
+    fn with_capabilities(columns: u16, rows: u16, capabilities: Vec<Capability>) -> Self {
         let scope = scope("pane", 1);
         let dimensions = dims(columns, rows);
-        let caps = Capabilities::try_from(vec![
-            Capability::TerminalState,
-            Capability::StateDeltas,
-            Capability::ResourceReferences,
-            Capability::Control,
-            Capability::Input,
-            Capability::Resize,
-            Capability::Events,
-        ])
-        .unwrap();
+        let caps = Capabilities::try_from(capabilities).unwrap();
         let asset = Sha256::new(&"a".repeat(64)).unwrap();
         let hello = ClientFrame::new(
             None,
@@ -1163,6 +1170,157 @@ fn duplicates_cannot_extend_timeout_or_exceed_raw_transfer_budget() {
             .take_applied_ack(&json(&fixture.scope))
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn terminal_state_only_client_recovers_resize_and_gap_and_retires_closed_panes() {
+    let mut fixture = Fixture::with_capabilities(2, 2, vec![Capability::TerminalState]);
+    let scope_json = json(&fixture.scope);
+    let initial = fixture.publish(1, 10);
+    fixture.apply(&initial, 0);
+    fixture
+        .server
+        .record_delivery(&fixture.scope, WireU64(0), WireU64(10))
+        .unwrap();
+    let ack = fixture
+        .client
+        .take_applied_ack(&scope_json)
+        .unwrap()
+        .unwrap();
+    fixture.server.decode_request(&ack).unwrap();
+
+    let title = fixture
+        .server
+        .encode_response(title_event(&fixture.scope, "working"))
+        .unwrap();
+    fixture.client.ingest_server(&title, 1).unwrap();
+    assert_eq!(screen_title(&fixture.client, &fixture.scope), "working");
+
+    let dimensions = dims(3, 2);
+    fixture
+        .server
+        .update_dimensions(&fixture.scope, dimensions.clone())
+        .unwrap();
+    let resized = fixture
+        .server
+        .encode_response(ServerMessage::PaneEvent(PaneEvent {
+            scope: fixture.scope.clone(),
+            event: PaneEventKind::Resized,
+            title: None,
+            dimensions: Some(dimensions.clone()),
+        }))
+        .unwrap();
+    fixture.client.ingest_server(&resized, 2).unwrap();
+    assert!(
+        fixture
+            .client
+            .model()
+            .screen(&fixture.scope)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.client.take_applied_ack(&scope_json).unwrap(), None);
+    let recovery = fixture
+        .client
+        .take_recovery_request(&scope_json, "resize-recovery", 3)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fixture.server.decode_request(&recovery).unwrap().message,
+        ClientMessage::SnapshotRequest(_)
+    ));
+    fixture.dimensions = dimensions;
+    let resized_snapshot = fixture.publish(2, 11);
+    fixture.apply(&resized_snapshot, 4);
+    fixture
+        .server
+        .record_delivery(&fixture.scope, WireU64(10), WireU64(11))
+        .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .screen(&fixture.scope)
+            .unwrap()
+            .unwrap()
+            .dimensions(),
+        &fixture.dimensions
+    );
+    let ack = fixture
+        .client
+        .take_applied_ack(&scope_json)
+        .unwrap()
+        .unwrap();
+    fixture.server.decode_request(&ack).unwrap();
+
+    let gap = fixture
+        .server
+        .encode_response(ServerMessage::PaneEvent(PaneEvent {
+            scope: fixture.scope.clone(),
+            event: PaneEventKind::Gap,
+            title: None,
+            dimensions: None,
+        }))
+        .unwrap();
+    fixture.client.ingest_server(&gap, 5).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .recovery_reason(&fixture.scope)
+            .unwrap(),
+        Some(ResyncReason::Gap)
+    );
+    let recovery = fixture
+        .client
+        .take_recovery_request(&scope_json, "gap-recovery", 6)
+        .unwrap()
+        .unwrap();
+    let ClientMessage::Resync(recovery) =
+        fixture.server.decode_request(&recovery).unwrap().message
+    else {
+        panic!("gap recovery must retain the installed sequence");
+    };
+    assert_eq!(recovery.last_applied, WireU64(11));
+    let recovered_snapshot = fixture.publish(3, 12);
+    fixture.apply(&recovered_snapshot, 7);
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .applied_sequence(&fixture.scope)
+            .unwrap(),
+        Some(WireU64(12))
+    );
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .recovery_reason(&fixture.scope)
+            .unwrap(),
+        None
+    );
+
+    let closed = fixture
+        .server
+        .encode_response(ServerMessage::PaneEvent(PaneEvent {
+            scope: fixture.scope.clone(),
+            event: PaneEventKind::Closed,
+            title: None,
+            dimensions: None,
+        }))
+        .unwrap();
+    fixture.client.ingest_server(&closed, 8).unwrap();
+    assert_eq!(
+        fixture.client.take_applied_ack(&scope_json),
+        Err(WireError::StaleScope)
+    );
+    assert_eq!(
+        fixture
+            .client
+            .bind_scope(&scope_json, &json(&fixture.dimensions), "0"),
+        Err(WireError::StaleScope)
     );
 }
 
