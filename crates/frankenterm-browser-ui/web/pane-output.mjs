@@ -49,18 +49,33 @@ function cursorFor(id, pane, allowZero = false) {
 }
 
 export function paneLinkTarget(fragment) {
-  // Fragments are opaque. Never decode escapes, coerce a pane ID to Number,
-  // or treat extra fields in a shared link as commands or request options.
-  if (typeof fragment !== "string" || fragment.length > 93) return null;
-  const match = /^#watch\/([0-9a-f]{32})\/(0|[1-9][0-9]{0,19})\/([0-9a-f]{32})$/.exec(fragment);
-  if (!match || match[0] !== fragment || unsigned(match[2], U64_MAX) !== match[2]) return null;
-  return { epoch: match[1], paneId: match[2], paneUuid: match[3] };
+  // Fragments are opaque. Interpret only canonical identifiers and retain
+  // integer precision across browser history and copy/paste.
+  if (typeof fragment !== "string" || fragment.length > 156) return null;
+  const parts = fragment.split("/");
+  const [kind, epoch, paneId, paneUuid, segmentId, capturedAt, contentLength] = parts;
+  const uuid = (value) => typeof value === "string" && value.length === 32 && /^[0-9a-f]{32}$/.test(value);
+  if (!uuid(epoch) || !uuid(paneUuid) || unsigned(paneId, U64_MAX) !== paneId) return null;
+  if (kind === "#watch" && parts.length === 4) return { epoch, paneId, paneUuid };
+  if (kind !== "#capture" || parts.length !== 7 || segmentId === "0"
+      || unsigned(segmentId, I64_MAX) !== segmentId || unsigned(capturedAt, I64_MAX) !== capturedAt
+      || unsigned(contentLength, U64_MAX) !== contentLength) return null;
+  return { paneId, paneUuid, segmentId, capturedAt, contentLength,
+    captureCursor: `delta-v2:${epoch}:pane:${paneId}:${BigInt(segmentId) - 1n}` };
 }
 
 export function paneLinkFragment(state) {
-  if (state.capture !== null || state.terminal || !state.paneUuid) return null;
+  if (state.terminal || !state.paneUuid) return null;
   const checkpoint = cursorFor(state.resumeCursor, state.paneId, true);
-  if (!checkpoint || checkpoint.paneUuid !== state.paneUuid) return null;
+  if (!checkpoint) return null;
+  if (state.capture !== null) {
+    // Even an unscoped search result can learn the lifetime from its admitted
+    // delta. Only mint a link after the full historical identity was matched.
+    const capture = state.capture;
+    if (state.status !== "historical" || checkpoint.segment !== capture.segmentId) return null;
+    return `#capture/${checkpoint.epoch}/${state.paneId}/${state.paneUuid}/${capture.segmentId}/${capture.capturedAt}/${capture.contentLength}`;
+  }
+  if (checkpoint.paneUuid !== state.paneUuid) return null;
   return `#watch/${checkpoint.epoch}/${state.paneId}/${state.paneUuid}`;
 }
 
@@ -1004,7 +1019,12 @@ export function mountPaneOutput({
       displayedLink = fragment;
       attachLink.hidden = fragment === null;
       if (fragment === null) attachLink.removeAttribute("href");
-      else attachLink.setAttribute("href", fragment);
+      else {
+        attachLink.setAttribute("href", fragment);
+        setText(attachLink, historical ? "Open selected segment in new tab" : "Open live capture in new tab");
+        attachLink.title = historical ? "Open this exact historical segment if it is still retained."
+          : "Open the latest 32 retained segments of this capture and follow new output.";
+      }
     }
     const holdingSelection = opened && !historical
       && transcript.selectionStart !== transcript.selectionEnd;
@@ -1140,6 +1160,7 @@ export function mountPaneOutput({
       hint.textContent = "Invalid pane link. Choose a verified pane or enter a pane ID.";
       return false;
     }
+    if (target.captureCursor) return openCapture(target);
     show(target.paneId, { paneUuid: target.paneUuid, epoch: target.epoch, recentHistory: true });
     return true;
   }

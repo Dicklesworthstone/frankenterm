@@ -1513,7 +1513,7 @@ export function mountFleetApp({
     const fragment = host.location.hash || "";
     if (fragment === consumedFragment) return;
     consumedFragment = null;
-    if ((fragment.startsWith("#watch/") || fragment === "#watch") && inspector.openLinkedCapture(fragment)) {
+    if (/^#(?:watch|capture)(?:\/|$)/.test(fragment) && inspector.openLinkedCapture(fragment)) {
       consumedFragment = fragment;
     }
   }

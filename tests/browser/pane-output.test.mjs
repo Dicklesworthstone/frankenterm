@@ -1538,6 +1538,62 @@ test("a detection capture refuses missing or changed capture provenance before s
   }
 });
 
+test("an admitted search hit produces a link that reopens exactly one captured segment", () => {
+  const hit = captureHit({ paneId: "18446744073709551615", segmentId: "9223372036854775807",
+    capturedAt: "9223372036854775807", contentLength: "18446744073709551615" });
+  const uuid = OTHER_OUTPUT_EPOCH;
+  const f = panelFixture();
+  assert.equal(f.panel.openCapture(hit), true);
+  assert.equal(paneLinkFragment(f.output.snapshot()), null);
+  capturedDelta(f.latest(), hit, "first read", { paneUuid: uuid });
+  f.panel.render();
+  const link = f.nodes["pane-output-attach-link"];
+  const fragment = `#capture/${OUTPUT_EPOCH}/${hit.paneId}/${uuid}/${hit.segmentId}/${hit.capturedAt}/${hit.contentLength}`;
+  assert.equal(link.attributes.href, fragment);
+  assert.equal(link.textContent, "Open selected segment in new tab");
+  assert.deepEqual(paneLinkTarget(fragment), { ...hit, paneUuid: uuid });
+
+  const recipient = panelFixture();
+  assert.equal(recipient.panel.openLinkedCapture(fragment), true);
+  const request = recipient.latest();
+  assert.equal(request.url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(request.url.searchParams.get("cursor"), hit.captureCursor);
+  assert.equal(request.url.searchParams.has("recent"), false);
+  capturedDelta(request, hit, "currently redacted text", { paneUuid: uuid });
+  assert.equal(request.closed, true);
+  assert.equal(recipient.output.snapshot().text, "currently redacted text");
+  assert.equal(recipient.output.snapshot().status, "historical");
+});
+
+test("a malformed segment link cannot replace an open pane, and a stale link never follows its replacement", () => {
+  const uuid = OTHER_OUTPUT_EPOCH;
+  const hit = captureHit({ paneUuid: uuid });
+  const link = `#capture/${OUTPUT_EPOCH}/7/${uuid}/12/1000/90`;
+  const f = panelFixture();
+  f.panel.openSelected();
+  const original = f.latest();
+  for (const bad of [link + "\n", link + "/extra", link.replace("/12/", "/0/"),
+    link.replace("/12/", "/012/"), link.replace("/1000/", "/9223372036854775808/"),
+    link.replace("/90", "/18446744073709551616"), link.replace("/7/", "/%37/")]) {
+    assert.equal(f.panel.openLinkedCapture(bad), false);
+    assert.equal(f.latest(), original);
+    assert.equal(original.closed, false);
+  }
+  for (const replacement of [{ ...hit, segmentId: "13" }, { ...hit, capturedAt: "1001" },
+    { ...hit, contentLength: "89" }, { ...hit, paneUuid: OUTPUT_EPOCH }]) {
+    assert.equal(f.panel.openLinkedCapture(link), true);
+    capturedDelta(f.latest(), replacement, "different capture", { paneUuid: replacement.paneUuid });
+    assert.equal(f.output.snapshot().text, "");
+    assert.equal(f.output.snapshot().status, "unavailable");
+    assert.equal(paneLinkFragment(f.output.snapshot()), null);
+    assert.equal(f.latest().closed, true);
+  }
+  assert.equal(f.panel.openLinkedCapture(link), true);
+  f.latest().emit("ready", readyPayload("7", "11", OTHER_OUTPUT_EPOCH, uuid));
+  assert.equal(f.output.snapshot().status, "unavailable");
+  assert.equal(f.latest().closed, true);
+});
+
 function capturedDelta(source, hit, content, overrides = {}) {
   beginDelivery(source);
   const payload = '{"schema":"ft.stream.v1","stream":"deltas","kind":"delta","data":' +
