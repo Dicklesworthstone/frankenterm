@@ -837,10 +837,10 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     ConfigKeyWiringRecord {
         key: "search.daemon.enabled",
         status: ConfigKeyWiringStatus::Consumed,
-        consumer: "crate::ipc::build_search_status_payload",
-        evidence: "ipc.rs reads search.daemon.enabled to flip background_job_status between idle and paused",
+        consumer: "crate::runtime::ObservationRuntime::spawn_search_embedding_repair_task",
+        evidence: "the watcher owns a cancellable default-hash embedding repair task only when enabled",
         tracking_bead: "ft-v46vj",
-        validation: "accepted for both true and false",
+        validation: "accepted for both true and false; changing worker settings requires watcher restart",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.socket_path",
@@ -860,19 +860,19 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.worker_scan_interval_secs",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "none",
-        evidence: "no daemon worker loop scans for embedding work; the frankensearch coalescer uses its own batch-wait config",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "crate::runtime::ObservationRuntime::spawn_search_embedding_repair_task",
+        evidence: "the watcher waits this interval after a complete repair scan; bounded backlog pages yield cooperatively and shutdown wakes parked scans",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfig::validate accepts 1..=86400 seconds; restart required",
     },
     ConfigKeyWiringRecord {
         key: "search.daemon.worker_batch_size",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "none",
-        evidence: "no daemon worker batches embedding jobs; frankensearch batching uses its own independently-defaulted max/min_batch_size",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "crate::storage::StorageHandle::repair_hash_embeddings_with_cx",
+        evidence: "each repair turn scans at most this many segment IDs, loads one bounded text at a time, and yields between rows after 50 ms",
         tracking_bead: "ft-v46vj",
-        validation: "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect",
+        validation: "SearchDaemonConfig::validate accepts 1..=256 segments; restart required",
     },
     ConfigKeyWiringRecord {
         key: "search.reranker_enabled",
@@ -1112,19 +1112,24 @@ impl SearchIndexingConfig {
     }
 }
 
-/// Configuration for the search daemon background service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for watcher-owned search index repair.
+///
+/// The worker repairs missing default hash embeddings for retained terminal
+/// history. It does not run an ONNX model or a separate socket service.
+/// Changes to these settings require a watcher restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchDaemonConfig {
-    /// Enable the background daemon.
+    /// Enable background repair of missing default hash embeddings.
     pub enabled: bool,
     /// UDS socket path for daemon communication.
     pub socket_path: String,
     /// Auto-spawn daemon when client connects.
     pub auto_spawn: bool,
-    /// Worker scan interval in seconds.
+    /// Delay between complete repair scans, in seconds (1..=86400).
+    /// Backlog pages use a short cooperative delay to avoid slowing backfill.
     pub worker_scan_interval_secs: u64,
-    /// Batch size for worker embedding jobs.
+    /// Maximum segment IDs scanned per turn (1..=256).
     pub worker_batch_size: usize,
 }
 
@@ -1141,23 +1146,11 @@ impl Default for SearchDaemonConfig {
 }
 
 impl SearchDaemonConfig {
-    /// Validate daemon configuration.
+    /// Validate bounded watcher repair and reject unsupported transport keys.
     ///
-    /// `enabled` is the only consumed field: `ipc.rs` reads it to flip the
-    /// search background-job status between `idle` and `paused`. The four
-    /// sibling fields are parsed into the config but have **no production
-    /// consumer** — there is no running search daemon that binds `socket_path`,
-    /// honors `auto_spawn`, or drives a worker loop at
-    /// `worker_scan_interval_secs` / `worker_batch_size`. `EmbedServer`,
-    /// `EmbedClient`, and the `daemon_bridge` coalescer are foundation types
-    /// exercised only by tests; the frankensearch batch path uses its own
-    /// independently-defaulted batch config.
-    ///
-    /// Mirroring the `search.reranker_enabled` honesty gate, reject any
-    /// non-default value for these dead keys so a malformed or operator-supplied
-    /// config fails closed instead of being silently ignored. Wiring an actual
-    /// daemon service (UDS bind, auto-spawn, scan loop) is a separate feature;
-    /// until it lands, leave these keys at their defaults. (ft-v46vj)
+    /// Enablement, scan interval and batch size configure the runtime's repair
+    /// task. Socket binding and client-triggered spawning remain separate
+    /// features; non-default values for those keys fail closed.
     pub fn validate(&self) -> Result<(), String> {
         let defaults = Self::default();
         if self.socket_path != defaults.socket_path {
@@ -1172,16 +1165,13 @@ impl SearchDaemonConfig {
                 "no client-connect path spawns a search daemon, so toggling auto_spawn has no effect",
             ));
         }
-        if self.worker_scan_interval_secs != defaults.worker_scan_interval_secs {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.worker_scan_interval_secs",
-                "no daemon worker loop scans for embedding work; the frankensearch coalescer uses its own batch-wait config",
-            ));
+        if !(1..=86_400).contains(&self.worker_scan_interval_secs) {
+            return Err("search.daemon.worker_scan_interval_secs must be between 1 and 86400".into());
         }
-        if self.worker_batch_size != defaults.worker_batch_size {
-            return Err(parsed_but_unconsumed_config_key_message(
-                "search.daemon.worker_batch_size",
-                "no daemon worker batches embedding jobs; frankensearch batching uses its own independently-defaulted max/min_batch_size",
+        if !(1..=crate::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX).contains(&self.worker_batch_size) {
+            return Err(format!(
+                "search.daemon.worker_batch_size must be between 1 and {}",
+                crate::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX,
             ));
         }
         Ok(())
@@ -5409,6 +5399,14 @@ impl Config {
             });
         }
 
+        if self.search.daemon != new_config.search.daemon {
+            forbidden.push(ForbiddenChange {
+                name: "search.daemon".to_string(),
+                reason: "Background index repair settings are captured at watcher startup; requires restart"
+                    .to_string(),
+            });
+        }
+
         if self.backup.scheduled != new_config.backup.scheduled {
             forbidden.push(ForbiddenChange {
                 name: "backup.scheduled".to_string(),
@@ -7496,8 +7494,6 @@ models_dir = "/tmp/ft-jl09u-operator-models"
 
     #[test]
     fn search_daemon_default_config_validates() {
-        // The default daemon config must always pass: every dead key sits at
-        // its default, and the only consumed key (`enabled`) is free.
         SearchDaemonConfig::default()
             .validate()
             .expect("default daemon config must validate");
@@ -7505,8 +7501,6 @@ models_dir = "/tmp/ft-jl09u-operator-models"
 
     #[test]
     fn search_daemon_enabled_toggle_is_accepted() {
-        // `enabled` is consumed (ipc.rs flips background_job_status), so both
-        // values must validate as long as the dead keys stay at default.
         for enabled in [false, true] {
             let cfg = SearchDaemonConfig {
                 enabled,
@@ -7514,7 +7508,7 @@ models_dir = "/tmp/ft-jl09u-operator-models"
             };
             assert!(
                 cfg.validate().is_ok(),
-                "search.daemon.enabled={enabled} must validate when dead keys are default",
+                "search.daemon.enabled={enabled} must validate with bounded worker settings",
             );
         }
     }
@@ -7529,11 +7523,6 @@ models_dir = "/tmp/ft-jl09u-operator-models"
                 "search.daemon.socket_path",
             ),
             ("auto_spawn = false", "search.daemon.auto_spawn"),
-            (
-                "worker_scan_interval_secs = 15",
-                "search.daemon.worker_scan_interval_secs",
-            ),
-            ("worker_batch_size = 128", "search.daemon.worker_batch_size"),
         ];
         for (line, expected_key) in cases {
             let toml = format!("[search.daemon]\n{line}\n");
@@ -7563,8 +7552,6 @@ models_dir = "/tmp/ft-jl09u-operator-models"
         for key in [
             "search.daemon.socket_path",
             "search.daemon.auto_spawn",
-            "search.daemon.worker_scan_interval_secs",
-            "search.daemon.worker_batch_size",
         ] {
             let record = inventory
                 .iter()
@@ -7576,6 +7563,49 @@ models_dir = "/tmp/ft-jl09u-operator-models"
                 "{key} must be recorded as parsed-but-unconsumed",
             );
             assert_eq!(record.tracking_bead, "ft-v46vj");
+        }
+    }
+
+    #[test]
+    fn search_daemon_worker_bounds_validate_and_require_restart() {
+        let original = Config::default();
+        for input in [
+            "enabled = true",
+            "worker_scan_interval_secs = 1",
+            "worker_scan_interval_secs = 86400",
+            "worker_batch_size = 1",
+            "worker_batch_size = 256",
+        ] {
+            let changed = Config::from_toml(&format!("[search.daemon]\n{input}\n"))
+                .expect("bounded repair configuration must validate");
+            let diff = original.diff_for_hot_reload(&changed);
+            assert!(!diff.allowed, "{input} requires a watcher restart");
+            assert!(diff.forbidden.iter().any(|change| {
+                change.name == "search.daemon" && change.reason.contains("restart")
+            }));
+        }
+        for (input, key) in [
+            ("worker_scan_interval_secs = 0", "worker_scan_interval_secs"),
+            ("worker_scan_interval_secs = 86401", "worker_scan_interval_secs"),
+            ("worker_batch_size = 0", "worker_batch_size"),
+            ("worker_batch_size = 257", "worker_batch_size"),
+        ] {
+            let error = Config::from_toml(&format!("[search.daemon]\n{input}\n"))
+                .expect_err("unbounded repair configuration must fail")
+                .to_string();
+            assert!(error.contains(key), "{input}: {error}");
+        }
+        assert!(original.diff_for_hot_reload(&original).allowed);
+        for key in [
+            "search.daemon.worker_scan_interval_secs",
+            "search.daemon.worker_batch_size",
+        ] {
+            let record = config_key_wiring_inventory()
+                .iter()
+                .find(|record| record.key == key)
+                .unwrap();
+            assert_eq!(record.status, ConfigKeyWiringStatus::Consumed);
+            assert!(record.validation.contains("restart required"));
         }
     }
 

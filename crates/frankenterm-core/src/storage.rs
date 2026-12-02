@@ -109,6 +109,37 @@ std::thread_local! {
 /// database parameter limit.  Callers that need more must page deliberately.
 pub const STORAGE_BULK_ID_INPUT_MAX: usize = 4_096;
 
+/// Maximum number of output rows examined by one hash embedding repair turn.
+pub const HASH_EMBEDDING_REPAIR_BATCH_MAX: usize = 256;
+/// Bound both persisted input and every intermediate redaction replacement.
+const HASH_EMBEDDING_REPAIR_MAX_SEGMENT_BYTES: usize = 1024 * 1024;
+const HASH_EMBEDDING_REPAIR_TURN_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HashEmbeddingRepairReport {
+    pub next_after_id: i64,
+    /// Frozen durable high-water mark for this sweep, including retained gaps.
+    pub through_id: i64,
+    pub reached_end: bool,
+    pub scanned: usize,
+    pub embedded: usize,
+    pub skipped: usize,
+    pub stale: usize,
+}
+
+/// Original durable contents are retained only for compare-and-insert authority.
+struct HashEmbeddingRepairCandidate {
+    segment_id: i64,
+    pane_id: i64,
+    seq: i64,
+    captured_at: i64,
+    catalog_version: Option<String>,
+    capture_uuid: Option<String>,
+    stream_epoch: String,
+    content: String,
+}
+
 /// Maximum number of downstream-delivery leases changed by one atomic batch.
 pub const EVENT_DELIVERY_LEASE_BULK_MAX: usize = 64;
 /// Maximum UTF-8 bytes accepted for one event-delivery ownership token.
@@ -8939,6 +8970,50 @@ impl StorageHandle {
     // =========================================================================
     // Embedding storage (semantic search)
     // =========================================================================
+
+    /// Repair missing default hash embeddings without holding up capture.
+    ///
+    /// Each turn scans at most `batch_size` primary-key-ordered rows, loads one
+    /// bounded text at a time, and yields between rows after 50 ms. The first
+    /// turn freezes a high-water mark; later turns must carry `through_id`
+    /// until `reached_end`. Continuous appends cannot prevent a sweep ending.
+    /// Publication compares exact content, redaction version, capture UUID and
+    /// stream epoch. Cancellation is checked between reads, computation and
+    /// publication, and never refunds a committed row.
+    pub(crate) async fn repair_hash_embeddings_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        after_id: i64,
+        through_id: Option<i64>,
+        batch_size: usize,
+    ) -> Result<HashEmbeddingRepairReport> {
+        Self::checkpoint_storage_operation(cx, "repair_hash_embeddings")?;
+        validate_hash_embedding_repair_bounds(after_id, through_id, batch_size)?;
+        let db_path = Arc::clone(&self.db_path);
+        let redactor = Arc::clone(&self.redactor);
+        let work_cx = cx.clone();
+        let cache = Arc::clone(&self.semantic_budget_state);
+        Self::spawn_blocking_storage_mutation_with_cx(cx, "repair_hash_embeddings", move || {
+            let result = pooled_backend(db_path.as_str(), |backend| {
+                repair_hash_embeddings_backend(
+                    &work_cx,
+                    backend,
+                    &redactor,
+                    after_id,
+                    through_id,
+                    batch_size,
+                )
+            });
+            // The blocking closure owns invalidation: it can finish after its
+            // awaiting future is cancelled. A partial error may have published
+            // rows; read-only scans must not evict useful cached results.
+            if result.as_ref().map_or(true, |report| report.embedded > 0) {
+                lock_semantic_budget_state(&cache).invalidate_cache();
+            }
+            result
+        })
+        .await
+    }
 
     /// Store an embedding vector for a segment.
     pub async fn store_embedding(
@@ -22557,6 +22632,211 @@ fn index_segment_embedding_backend(
         );
     }
     Ok(())
+}
+
+fn validate_hash_embedding_repair_bounds(
+    after_id: i64,
+    through_id: Option<i64>,
+    batch_size: usize,
+) -> Result<()> {
+    if after_id < 0
+        || through_id.is_some_and(|through| through < after_id)
+        || !(1..=HASH_EMBEDDING_REPAIR_BATCH_MAX).contains(&batch_size)
+    {
+        return Err(StorageError::Database("invalid hash embedding repair bounds".into()).into());
+    }
+    Ok(())
+}
+
+fn load_hash_embedding_repair_candidate(
+    backend: &dyn StorageBackend,
+    segment_id: i64,
+) -> Result<Option<HashEmbeddingRepairCandidate>> {
+    let row = backend
+        .query_row_cells(
+            "SELECT s.pane_id, s.seq, s.captured_at, s.redaction_catalog_version,
+                    c.capture_uuid, state.cursor_epoch,
+                    CASE WHEN length(CAST(s.content AS BLOB)) BETWEEN 1 AND ?2
+                         THEN s.content ELSE NULL END
+             FROM output_segments s
+             LEFT JOIN output_segment_captures c ON c.segment_id = s.id
+             CROSS JOIN segment_stream_state state
+             WHERE s.id = ?1 AND state.singleton = 1",
+            &[
+                ToSqlValue::Integer(segment_id),
+                ToSqlValue::Integer(HASH_EMBEDDING_REPAIR_MAX_SEGMENT_BYTES as i64),
+            ],
+        )
+        .map_err(|error| storage_backend_error("read hash repair candidate", error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let read = CellRowReader::new(&row);
+    let decoded = (|| -> std::result::Result<_, BackendError> {
+        let Some(content) = read.optional_string(6)? else {
+            return Ok(None);
+        };
+        Ok(Some(HashEmbeddingRepairCandidate {
+            segment_id,
+            pane_id: read.i64(0)?,
+            seq: read.i64(1)?,
+            captured_at: read.i64(2)?,
+            catalog_version: read.optional_string(3)?,
+            capture_uuid: read.optional_string(4)?,
+            stream_epoch: read.string(5)?,
+            content,
+        }))
+    })();
+    decoded.map_err(|error| storage_backend_error("decode hash repair candidate", error).into())
+}
+
+fn publish_hash_embedding_repair(
+    backend: &dyn StorageBackend,
+    candidate: &HashEmbeddingRepairCandidate,
+    embedder_id: &str,
+    vector: &[f32],
+) -> Result<bool> {
+    let dimension = i32::try_from(vector.len()).map_err(|_| {
+        StorageError::Database("hash repair embedding dimension exceeds i32".into())
+    })?;
+    let blob = encode_f32_embedding_blob(vector)?;
+    let row = backend
+        .query_row_typed(
+            "INSERT INTO segment_embeddings (segment_id, embedder_id, dimension, vector, embedded_at)
+             SELECT s.id, ?2, ?3, ?4, ?5 FROM output_segments s
+             LEFT JOIN output_segment_captures c ON c.segment_id = s.id
+             CROSS JOIN segment_stream_state state
+             WHERE s.id = ?1 AND s.pane_id = ?6 AND s.seq = ?7 AND s.captured_at = ?8
+               AND s.content = ?9 AND s.redaction_catalog_version IS ?10
+               AND c.capture_uuid IS ?11 AND state.singleton = 1 AND state.cursor_epoch = ?12
+               AND NOT EXISTS (SELECT 1 FROM segment_embeddings existing
+                               WHERE existing.segment_id = s.id AND existing.embedder_id = ?2)
+             RETURNING segment_id",
+            &[
+                ToSqlValue::Integer(candidate.segment_id),
+                ToSqlValue::Text(embedder_id),
+                ToSqlValue::Integer(i64::from(dimension)),
+                ToSqlValue::Blob(&blob),
+                ToSqlValue::Integer(now_ms()),
+                ToSqlValue::Integer(candidate.pane_id),
+                ToSqlValue::Integer(candidate.seq),
+                ToSqlValue::Integer(candidate.captured_at),
+                ToSqlValue::Text(&candidate.content),
+                ToSqlValue::optional_text(candidate.catalog_version.as_deref()),
+                ToSqlValue::optional_text(candidate.capture_uuid.as_deref()),
+                ToSqlValue::Text(&candidate.stream_epoch),
+            ],
+        )
+        .map_err(|error| storage_backend_error("publish hash repair embedding", error))?;
+    Ok(row.is_some())
+}
+
+fn repair_hash_embeddings_backend(
+    cx: &crate::cx::Cx,
+    backend: &dyn StorageBackend,
+    redactor: &Redactor,
+    after_id: i64,
+    through_id: Option<i64>,
+    batch_size: usize,
+) -> Result<HashEmbeddingRepairReport> {
+    use crate::search::Embedder;
+
+    validate_hash_embedding_repair_bounds(after_id, through_id, batch_size)?;
+    StorageHandle::checkpoint_storage_operation(cx, "repair_hash_embeddings")?;
+    let started = Instant::now();
+    let through_id = match through_id {
+        Some(through_id) => through_id,
+        None => {
+            let row = backend
+                .query_row_typed(
+                    "SELECT max_segment_id FROM segment_stream_state WHERE singleton = 1",
+                    &[],
+                )
+                .map_err(|error| storage_backend_error("read hash repair high-water mark", error))?
+                .ok_or_else(|| {
+                    StorageError::Database("hash repair stream state is missing".into())
+                })?;
+            RowReader::new(&row)
+                .i64(0)
+                .map_err(|error| storage_backend_error("decode hash repair high-water mark", error))?
+        }
+    };
+    let embedder = crate::search::HashEmbedder::default();
+    let embedder_id = embedder.info().name;
+    let policy_version = redactor.policy_version();
+    // Page over *all* segment IDs. Filtering missing embeddings before LIMIT
+    // would let a sparse backlog scan the entire corpus in one SQLite call.
+    let rows = backend
+        .query_map_typed(
+            "SELECT s.id, se.segment_id IS NULL FROM output_segments s
+             LEFT JOIN segment_embeddings se ON se.segment_id = s.id AND se.embedder_id = ?1
+             WHERE s.id > ?2 AND s.id <= ?3 ORDER BY s.id ASC LIMIT ?4",
+            &[
+                ToSqlValue::Text(&embedder_id),
+                ToSqlValue::Integer(after_id),
+                ToSqlValue::Integer(through_id),
+                ToSqlValue::Integer(batch_size as i64),
+            ],
+        )
+        .map_err(|error| storage_backend_error("scan hash repair page", error))?;
+    let mut report = HashEmbeddingRepairReport {
+        next_after_id: after_id,
+        through_id,
+        ..Default::default()
+    };
+    for row in &rows {
+        StorageHandle::checkpoint_storage_operation(cx, "repair_hash_embeddings")?;
+        if report.scanned > 0 && started.elapsed() >= HASH_EMBEDDING_REPAIR_TURN_BUDGET {
+            break;
+        }
+        let read = RowReader::new(row);
+        let segment_id = read
+            .i64(0)
+            .map_err(|error| storage_backend_error("hash repair segment ID", error))?;
+        let missing = read
+            .i64(1)
+            .map_err(|error| storage_backend_error("hash repair missing flag", error))?
+            != 0;
+        report.next_after_id = segment_id;
+        report.scanned += 1;
+        if !missing {
+            continue;
+        }
+        let Some(candidate) = load_hash_embedding_repair_candidate(backend, segment_id)? else {
+            report.skipped += 1;
+            continue;
+        };
+        StorageHandle::checkpoint_storage_operation(cx, "repair_hash_embeddings")?;
+        // A current policy stamp proves the append path already redacted this
+        // exact content. Custom replacement policies need not be idempotent.
+        // Older history is bounded at every redaction pass before hashing.
+        let text = if candidate.catalog_version.as_deref() == Some(policy_version.as_str()) {
+            std::borrow::Cow::Borrowed(candidate.content.as_str())
+        } else {
+            let Some(redacted) = redactor.redact_bounded(
+                &candidate.content,
+                HASH_EMBEDDING_REPAIR_MAX_SEGMENT_BYTES,
+            ) else {
+                report.skipped += 1;
+                continue;
+            };
+            std::borrow::Cow::Owned(redacted)
+        };
+        let vector = embedder.embed(&text).map_err(|_| {
+            StorageError::Database("hash repair embedding computation failed".into())
+        })?;
+        StorageHandle::checkpoint_storage_operation(cx, "repair_hash_embeddings")?;
+        if publish_hash_embedding_repair(backend, &candidate, &embedder_id, &vector)? {
+            report.embedded += 1;
+        } else {
+            report.stale += 1;
+        }
+    }
+    report.reached_end = rows.len() < batch_size && report.scanned == rows.len();
+    if report.reached_end {
+        report.next_after_id = 0;
+    }
+    Ok(report)
 }
 
 fn next_output_segment_seq_for_group(
@@ -39499,6 +39779,243 @@ fn append_segment_assigns_gapless_monotonic_independent_seqs() {
         0,
         "no duplicate (pane_id, seq) pairs may exist"
     );
+}
+
+#[test]
+fn hash_embedding_repair_pages_history_and_applies_current_redaction() {
+    use crate::search::Embedder;
+
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let first = seed_segment_backend(&backend, 1, 0, "before PRIVATE_TOKEN after", 1_000);
+    let second = seed_segment_backend(&backend, 1, 1, "second retained segment", 1_001);
+    let redactor = Redactor::with_custom_patterns_and_placeholder(
+        &["PRIVATE_TOKEN".to_string()], Some("[PRIVATE]"),
+    ).unwrap();
+    let cx = crate::cx::Cx::for_testing();
+
+    let initial = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    assert_eq!(initial.scanned, 1);
+    assert_eq!(initial.embedded, 1);
+    assert_eq!(initial.next_after_id, first);
+    assert_eq!(initial.through_id, second);
+    assert!(!initial.reached_end);
+    let stored = backend.query_row_cells(
+        "SELECT vector FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(first)],
+    ).unwrap().unwrap();
+    let expected = crate::search::HashEmbedder::default()
+        .embed("before [PRIVATE] after").unwrap();
+    assert_eq!(stored[0], SqlCell::Blob(encode_f32_embedding_blob(&expected).unwrap()));
+    assert!(backend.query_row_typed(
+        "SELECT 1 FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(second)],
+    ).unwrap().is_none(), "a bounded first turn must not process the next segment");
+
+    let next = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, first, Some(initial.through_id), 1,
+    ).unwrap();
+    assert_eq!(next.embedded, 1);
+    assert_eq!(next.next_after_id, second);
+    let end = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, second, Some(initial.through_id), 1,
+    ).unwrap();
+    assert!(end.reached_end);
+    assert_eq!(end.next_after_id, 0);
+    let repeat = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    assert_eq!(repeat.scanned, 1);
+    assert_eq!(repeat.embedded, 0, "existing vectors must never be overwritten");
+    assert!(!repeat.reached_end);
+}
+
+#[test]
+fn hash_embedding_repair_does_not_publish_stale_or_replaced_inputs() {
+    for change in ["text", "catalog", "capture", "retention", "epoch", "existing"] {
+        let backend = memory_backend();
+        seed_pane_backend(&backend, 1, 1_000);
+        let id = seed_segment_backend(&backend, 1, 0, "old retained contents", 1_000);
+        let mut candidate = load_hash_embedding_repair_candidate(&backend, id).unwrap().unwrap();
+        match change {
+            "text" => execute_typed(&backend,
+                "UPDATE output_segments SET content = 'new redacted contents' WHERE id = ?1",
+                &[ToSqlValue::Integer(id)]).unwrap(),
+            "catalog" => execute_typed(&backend,
+                "UPDATE output_segments SET redaction_catalog_version = 'new-policy' WHERE id = ?1",
+                &[ToSqlValue::Integer(id)]).unwrap(),
+            "capture" => {
+                execute_typed(&backend,
+                    "INSERT INTO pane_capture_bindings (capture_uuid, pane_id, created_at)
+                     VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 1000)", &[]).unwrap();
+                execute_typed(&backend,
+                    "INSERT INTO output_segment_captures (segment_id, capture_uuid)
+                     VALUES (?1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
+                    &[ToSqlValue::Integer(id)]).unwrap();
+            }
+            "retention" => execute_typed(&backend,
+                "DELETE FROM output_segments WHERE id = ?1",
+                &[ToSqlValue::Integer(id)]).unwrap(),
+            "epoch" => candidate.stream_epoch.push('0'),
+            "existing" => seed_segment_embedding_backend(
+                &backend, id, "fnv1a-hash-128", 2,
+                &encode_f32_embedding_blob(&[0.0, 1.0]).unwrap(), 1_001,
+            ),
+            _ => unreachable!(),
+        }
+        assert!(!publish_hash_embedding_repair(
+            &backend, &candidate, "fnv1a-hash-128", &[1.0, 0.0],
+        ).unwrap(), "must reject stale {change} authority");
+        let remaining = backend.query_row_cells(
+            "SELECT vector FROM segment_embeddings WHERE segment_id = ?1",
+            &[ToSqlValue::Integer(id)],
+        ).unwrap();
+        if change == "existing" {
+            assert_eq!(remaining.unwrap()[0],
+                SqlCell::Blob(encode_f32_embedding_blob(&[0.0, 1.0]).unwrap()));
+        } else {
+            assert!(remaining.is_none(), "stale {change} must leave no embedding");
+        }
+    }
+}
+
+#[test]
+fn hash_embedding_repair_skips_unbounded_rows_without_starving_later_history() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let empty = seed_segment_backend(&backend, 1, 0, "", 1_000);
+    let oversized = seed_segment_backend(&backend, 1, 1,
+        &"x".repeat(HASH_EMBEDDING_REPAIR_MAX_SEGMENT_BYTES + 1), 1_001);
+    let valid = seed_segment_backend(&backend, 1, 2, "useful later history", 1_002);
+    let cx = crate::cx::Cx::for_testing();
+    let redactor = Redactor::new();
+    let first = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    assert_eq!(first.scanned, 1);
+    assert_eq!(first.skipped, 1);
+    assert_eq!(first.next_after_id, empty);
+    let skipped = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, empty, Some(first.through_id), 1,
+    ).unwrap();
+    assert_eq!(skipped.scanned, 1);
+    assert_eq!(skipped.skipped, 1);
+    assert_eq!(skipped.next_after_id, oversized);
+    assert!(load_hash_embedding_repair_candidate(&backend, oversized).unwrap().is_none());
+    let next = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, oversized, Some(first.through_id), 2,
+    ).unwrap();
+    assert_eq!(next.embedded, 1);
+    assert!(next.reached_end);
+    assert!(backend.query_row_typed(
+        "SELECT 1 FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(valid)],
+    ).unwrap().is_some());
+}
+
+#[test]
+fn hash_embedding_repair_rejects_invalid_bounds_and_expired_context() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    seed_segment_backend(&backend, 1, 0, "unindexed history", 1_000);
+    let cx = crate::cx::Cx::for_testing();
+    let redactor = Redactor::new();
+    for (after_id, through_id, batch) in [
+        (-1, None, 1), (2, Some(1), 1), (0, None, 0),
+        (0, None, HASH_EMBEDDING_REPAIR_BATCH_MAX + 1),
+    ] {
+        assert!(repair_hash_embeddings_backend(
+            &cx, &backend, &redactor, after_id, through_id, batch,
+        ).is_err());
+    }
+    let expired = crate::cx::Cx::for_testing_with_budget(
+        crate::cx::Budget::new().with_deadline(asupersync::types::Time::ZERO),
+    );
+    assert!(matches!(
+        repair_hash_embeddings_backend(&expired, &backend, &redactor, 0, None, 1),
+        Err(crate::Error::Cancelled(_)),
+    ));
+    assert!(backend.query_row_typed("SELECT 1 FROM segment_embeddings", &[]).unwrap().is_none());
+}
+
+#[test]
+fn hash_embedding_repair_freezes_sweep_before_concurrent_appends() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let first = seed_segment_backend(&backend, 1, 0, "first pass history", 1_000);
+    let cx = crate::cx::Cx::for_testing();
+    let redactor = Redactor::new();
+    let initial = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    let appended = seed_segment_backend(&backend, 1, 1, "new concurrent output", 1_001);
+    let end = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, first, Some(initial.through_id), 1,
+    ).unwrap();
+    assert!(end.reached_end, "new output must not indefinitely extend a repair sweep");
+    assert_eq!(end.next_after_id, 0);
+    assert!(backend.query_row_typed(
+        "SELECT 1 FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(appended)],
+    ).unwrap().is_none());
+    // Invalidate an older row after it was passed; the next bounded sweep
+    // revisits it before considering the concurrently appended row.
+    execute_typed(&backend, "DELETE FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(first)]).unwrap();
+    let restarted = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    assert_eq!(restarted.embedded, 1);
+    assert_eq!(restarted.through_id, appended);
+    assert_eq!(restarted.next_after_id, first);
+}
+
+#[test]
+fn hash_embedding_repair_bounds_redaction_expansion() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let expanding = seed_segment_backend(&backend, 1, 0, &"x".repeat(2048), 1_000);
+    let valid = seed_segment_backend(&backend, 1, 1, "retained history", 1_001);
+    let redactor = Redactor::with_custom_patterns_and_placeholder(
+        &["x".to_string()], Some(&"y".repeat(1024)),
+    ).unwrap();
+    let cx = crate::cx::Cx::for_testing();
+    let skipped = repair_hash_embeddings_backend(&cx, &backend, &redactor, 0, None, 1).unwrap();
+    assert_eq!(skipped.skipped, 1);
+    assert_eq!(skipped.embedded, 0);
+    assert_eq!(skipped.next_after_id, expanding);
+    let next = repair_hash_embeddings_backend(
+        &cx, &backend, &redactor, expanding, Some(skipped.through_id), 1,
+    ).unwrap();
+    assert_eq!(next.embedded, 1);
+    assert_eq!(next.next_after_id, valid);
+}
+
+#[test]
+fn hash_embedding_repair_preserves_current_non_idempotent_redaction() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let redactor = Redactor::with_custom_patterns_and_placeholder(
+        &["a".to_string()], Some("alpha"),
+    ).unwrap();
+    let persisted = redactor.redact("a");
+    assert_ne!(redactor.redact(&persisted), persisted);
+    let id = seed_segment_backend(&backend, 1, 0, &persisted, 1_000);
+    execute_typed(&backend,
+        "UPDATE output_segments SET redaction_catalog_version = ?2 WHERE id = ?1",
+        &[ToSqlValue::Integer(id), ToSqlValue::Text(&redactor.policy_version())],
+    ).unwrap();
+    index_segment_embedding_backend(
+        &backend, &crate::search::HashEmbedder::default(), "fnv1a-hash-128",
+        id, &persisted, 1_001,
+    ).unwrap();
+    let before = backend.query_row_cells(
+        "SELECT vector FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(id)],
+    ).unwrap().unwrap();
+    execute_typed(&backend, "DELETE FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(id)]).unwrap();
+    let repaired = repair_hash_embeddings_backend(
+        &crate::cx::Cx::for_testing(), &backend, &redactor, 0, None, 1,
+    ).unwrap();
+    assert_eq!(repaired.embedded, 1);
+    let after = backend.query_row_cells(
+        "SELECT vector FROM segment_embeddings WHERE segment_id = ?1",
+        &[ToSqlValue::Integer(id)],
+    ).unwrap().unwrap();
+    assert_eq!(after, before, "repair must preserve the append path's exact model input");
 }
 
 /// ft-xx5cl parity guard: the SINGLE-append path must write the same

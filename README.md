@@ -2201,9 +2201,41 @@ SQLite FTS5 indexes captured output at write time. A Tantivy secondary index exi
 
 ### Semantic (hash embeddings)
 
-Every appended segment also gets a 128-dimension FNV-1a hash embedding (`fnv1a-hash-128`) stored alongside it. Queries are embedded the same way and matched by vector similarity. This is a lexical-flavored semantic lane, not an ML model; fastembed and the embedder daemon are not on the production path.
+Appending a segment also attempts to store a 128-dimension FNV-1a hash embedding (`fnv1a-hash-128`). Queries are embedded the same way and matched by vector similarity. Hash indexing is best-effort so a failed embedding write does not discard captured terminal output. This lane measures token overlap; it does not run an ML embedding model.
 
 It sits behind the `semantic-search` feature, which the `ft` binary enables by default; without it, semantic and hybrid modes return lexical-only results.
+
+#### Repair missing history embeddings
+
+Enable the watcher-owned repair worker in `ft.toml`, then restart `ft watch`:
+
+```toml
+[search.daemon]
+enabled = true
+worker_scan_interval_secs = 30
+worker_batch_size = 64
+```
+
+The worker fills missing hash embeddings in retained history, including older
+captures and failed best-effort append indexing. Each sweep freezes its upper
+segment ID so continuous new output cannot prevent a return to older rows.
+Backlog pages yield for 25 ms; the configured interval is the delay after a
+complete sweep or a failed turn. Capture queue and storage writer pressure
+defer repair so live recording keeps priority.
+
+`worker_batch_size` accepts 1–256 segment IDs per turn;
+`worker_scan_interval_secs` accepts 1–86,400 seconds. Each turn checks
+cancellation between rows and yields after 50 ms of work between rows. Empty
+text, text over 1 MiB, and redaction that would exceed 1 MiB are skipped so they
+cannot block later history. Existing embeddings are preserved. Publication
+checks the source content, redaction policy stamp, capture identity, and stream
+epoch again, so retention or redaction racing a repair cannot publish a stale
+vector. Successful writes invalidate cached semantic results.
+
+Repair is disabled by default, and changing these settings requires a watcher
+restart. The `search.daemon` section configures this in-process hash repair
+worker; `socket_path` and `auto_spawn` still accept only their defaults because
+the separate socket service is not implemented.
 
 ### Hybrid (RRF fusion)
 

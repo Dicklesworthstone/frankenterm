@@ -2423,6 +2423,8 @@ pub struct RuntimeConfig {
     pub fleet_scrollback: FleetScrollbackBudgetConfig,
     /// Startup queue-pressure thresholds and recovery hysteresis.
     pub backpressure: BackpressureConfig,
+    /// Watcher-owned default-hash index repair; changes require restart.
+    pub search_daemon: crate::config::SearchDaemonConfig,
     /// Pattern detection configuration
     pub patterns: PatternsConfig,
     /// Optional root for resolving file-based pattern packs
@@ -2473,6 +2475,7 @@ impl Default for RuntimeConfig {
             capture_budgets: CaptureBudgetConfig::default(),
             fleet_scrollback: FleetScrollbackBudgetConfig::default(),
             backpressure: BackpressureConfig::default(),
+            search_daemon: crate::config::SearchDaemonConfig::default(),
             patterns: PatternsConfig::default(),
             patterns_root: None,
             channel_buffer: 1024,
@@ -5455,6 +5458,12 @@ impl ObservationRuntime {
                 "capability checkpoint failed before runtime startup",
             )
         })?;
+        self.config.search_daemon.validate().map_err(|_| {
+            Error::runtime_backend(
+                "search.repair.configure",
+                "invalid background index repair configuration",
+            )
+        })?;
         // Establish the durable initial cursor before capture producers start.
         let connector_session = if let Some(safety) = &self.connector_transport_safety {
             let event_bus = self.event_bus.clone().ok_or_else(|| {
@@ -5607,6 +5616,8 @@ impl ObservationRuntime {
 
         // Spawn maintenance task
         let maintenance_handle = self.spawn_maintenance_task(capture_queue_capacity);
+        let search_embedding_repair =
+            self.spawn_search_embedding_repair_task(capture_queue_capacity);
 
         // Spawn outbound connector bridge task. It is dormant unless both an
         // EventBus and runtime-owned bridge exist.
@@ -5758,6 +5769,7 @@ impl ObservationRuntime {
             relay: Some(relay_handle),
             persistence: Some(persistence_handle),
             maintenance: Some(maintenance_handle),
+            search_embedding_repair,
             connector_outbound,
             snapshot: snapshot_handle,
             snapshot_triggers,
@@ -6119,6 +6131,128 @@ impl ObservationRuntime {
             }
             }
             .with_subscriber(diagnostic_dispatch)
+        }))
+    }
+
+    /// Backfill retained history and retry failed best-effort hash indexing.
+    ///
+    /// A sweep freezes its durable high-water mark so continuous capture cannot
+    /// starve repairs behind the cursor. Backlog pages yield briefly; only a
+    /// completed sweep or a failed turn waits the configured scan interval.
+    fn spawn_search_embedding_repair_task(
+        &self,
+        capture_queue_capacity: usize,
+    ) -> Option<JoinHandle<()>> {
+        let config = self.config.search_daemon.clone();
+        if !config.enabled {
+            return None;
+        }
+        let storage = self.storage.clone();
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+        let admission = self.ingest_backpressure_gate();
+        let metrics = Arc::clone(&self.metrics);
+        let backpressure = Arc::clone(&self.backpressure_manager);
+        let scan_interval = Duration::from_secs(config.worker_scan_interval_secs);
+        let page_delay = Duration::from_millis(25);
+        let loop_cx = runtime_loop_cx();
+        Some(spawn_runtime_task(&loop_cx, move |loop_cx| async move {
+            let mut after_id = 0;
+            let mut through_id = None;
+            let mut consecutive_failures = 0_u64;
+            while !shutdown_flag.is_requested() && loop_cx.checkpoint().is_ok() {
+                // The serial persistence consumer can have a full capture ring
+                // while its storage writer queue is almost empty. Respect both
+                // pressure signals before admitting another bounded repair turn.
+                let depths = QueueDepths {
+                    capture_depth: metrics.capture_queue_depth(),
+                    capture_capacity: capture_queue_capacity,
+                    write_depth: storage.write_queue_depth(),
+                    write_capacity: storage.write_queue_capacity(),
+                };
+                if backpressure.config().enabled
+                    && backpressure.classify(&depths) != crate::backpressure::BackpressureTier::Green
+                {
+                    match runtime_sleep_until_shutdown(
+                        &loop_cx,
+                        shutdown_flag.as_ref(),
+                        page_delay,
+                    )
+                    .await
+                    {
+                        ShutdownAwareSleepOutcome::Elapsed => continue,
+                        ShutdownAwareSleepOutcome::ShutdownRequested => break,
+                        ShutdownAwareSleepOutcome::WaitFailed(failure) => {
+                            record_runtime_wait_failure(
+                                "search_embedding_repair_capture_pressure",
+                                failure,
+                            );
+                            break;
+                        }
+                    }
+                }
+                // Capture and its durable writer retain priority under pressure.
+                if admission.is_paused() {
+                    if let Err(error) = admission.wait_for_change(&loop_cx).await {
+                        record_runtime_wait_failure(
+                            "search_embedding_repair_pressure",
+                            runtime_context_error_kind(&loop_cx, &error),
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                let delay = match storage
+                    .repair_hash_embeddings_with_cx(
+                        &loop_cx,
+                        after_id,
+                        through_id,
+                        config.worker_batch_size,
+                    )
+                    .await
+                {
+                    Ok(report) => {
+                        consecutive_failures = 0;
+                        after_id = report.next_after_id;
+                        through_id = (!report.reached_end).then_some(report.through_id);
+                        if report.embedded > 0 || report.skipped > 0 || report.stale > 0 {
+                            debug!(
+                                scanned = report.scanned,
+                                embedded = report.embedded,
+                                skipped = report.skipped,
+                                stale = report.stale,
+                                "background hash embedding repair advanced"
+                            );
+                        }
+                        if report.reached_end {
+                            scan_interval
+                        } else {
+                            page_delay
+                        }
+                    }
+                    Err(_) => {
+                        if loop_cx.checkpoint().is_err() {
+                            break;
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures.is_power_of_two() {
+                            warn!(
+                                error_code = "search_embedding_repair_failed",
+                                consecutive_failures,
+                                "background hash embedding repair deferred"
+                            );
+                        }
+                        scan_interval
+                    }
+                };
+                match runtime_sleep_until_shutdown(&loop_cx, shutdown_flag.as_ref(), delay).await {
+                    ShutdownAwareSleepOutcome::Elapsed => {}
+                    ShutdownAwareSleepOutcome::ShutdownRequested => break,
+                    ShutdownAwareSleepOutcome::WaitFailed(failure) => {
+                        record_runtime_wait_failure("search_embedding_repair_interval", failure);
+                        break;
+                    }
+                }
+            }
         }))
     }
 
@@ -11762,6 +11896,8 @@ pub struct RuntimeHandle {
     pub persistence: Option<JoinHandle<()>>,
     /// Maintenance task handle (retention, checkpointing)
     pub maintenance: Option<JoinHandle<()>>,
+    /// Optional watcher-owned hash embedding backfill and repair task.
+    pub search_embedding_repair: Option<JoinHandle<()>>,
     /// Connector outbound bridge task handle (EventBus → host runtime dispatch).
     pub connector_outbound: Option<JoinHandle<()>>,
     /// Snapshot engine task handle (session persistence)
@@ -13279,6 +13415,7 @@ impl RuntimeHandle {
             self.native_events.take(),
             self.persistence.take(),
             self.maintenance.take(),
+            self.search_embedding_repair.take(),
             self.connector_outbound.take(),
             self.snapshot.take(),
             self.snapshot_triggers.take(),
@@ -14336,6 +14473,7 @@ impl Drop for RuntimeHandle {
             self.persistence.as_ref(),
             self.native_events.as_ref(),
             self.maintenance.as_ref(),
+            self.search_embedding_repair.as_ref(),
             self.connector_outbound.as_ref(),
             self.snapshot.as_ref(),
             self.snapshot_triggers.as_ref(),
@@ -21379,6 +21517,85 @@ mod tests {
     }
 
     #[test]
+    fn search_embedding_repair_is_disabled_by_default() {
+        run_async_test_isolated(|| async {
+            let (_dir, db_path) = temp_db_path();
+            let storage = StorageHandle::new(&db_path).await.unwrap();
+            let runtime = ObservationRuntime::new(
+                RuntimeConfig::default(),
+                storage.clone(),
+                Arc::new(RwLock::new(PatternEngine::new())),
+            );
+            assert!(runtime.spawn_search_embedding_repair_task(1).is_none());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn search_embedding_repair_drains_pages_and_wakes_for_shutdown() {
+        run_async_test_isolated(|| async {
+            let (_dir, db_path) = temp_db_path();
+            let storage = StorageHandle::new(&db_path).await.unwrap();
+            storage.upsert_pane(test_pane_record(1)).await.unwrap();
+            let first = storage.append_segment(1, "first retained history", None).await.unwrap();
+            let second = storage.append_segment(1, "second retained history", None).await.unwrap();
+            let expected = storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().unwrap();
+            {
+                let connection = rusqlite::Connection::open(&db_path).unwrap();
+                connection.execute("DELETE FROM segment_embeddings", []).unwrap();
+            }
+            let runtime = ObservationRuntime::new(
+                RuntimeConfig {
+                    search_daemon: crate::config::SearchDaemonConfig {
+                        enabled: true,
+                        worker_scan_interval_secs: 86_400,
+                        worker_batch_size: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                storage.clone(),
+                Arc::new(RwLock::new(PatternEngine::new())),
+            );
+            let capture_capacity = runtime.config.channel_buffer.saturating_mul(2).saturating_add(1);
+            runtime.metrics.record_capture_queue_depth(capture_capacity);
+            let task = runtime.spawn_search_embedding_repair_task(capture_capacity).unwrap();
+            sleep(Duration::from_millis(100)).await;
+            assert!(
+                storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().is_none(),
+                "capture backlog must defer repair even with an empty storage writer queue",
+            );
+            runtime.metrics.record_capture_queue_depth(0);
+            crate::runtime_async::timeout(Duration::from_secs(5), async {
+                loop {
+                    if storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().is_some()
+                        && storage.get_embedding(second.id, "fnv1a-hash-128").await.unwrap().is_some()
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("backlog pages must advance without waiting the full scan interval");
+            assert_eq!(
+                storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().unwrap(),
+                expected,
+                "repair must use the same hash model and input as capture",
+            );
+            // Allow the worker to finish its empty final page and park for the
+            // configured day-long idle interval; shutdown must still wake it.
+            sleep(Duration::from_millis(100)).await;
+            runtime.shutdown_flag.request();
+            crate::runtime_async::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("shutdown must wake a parked repair worker")
+                .expect("repair task must settle");
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn runtime_routes_connector_signal_to_live_event_bus() {
         run_async_test(async {
             let (_dir, db_path) = temp_db_path();
@@ -21650,6 +21867,7 @@ mod tests {
             native_events: None,
             persistence: Some(stubborn_runtime_task(duration, Arc::clone(&dropped[3]))),
             maintenance: None,
+            search_embedding_repair: None,
             connector_outbound: None,
             snapshot: None,
             snapshot_triggers: None,

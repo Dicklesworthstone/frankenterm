@@ -48356,6 +48356,7 @@ async fn run_distributed_agent(
         vendored_mux_compression: config.vendored.mux_pool.compression,
         native_event_socket,
         trauma_guard: config.safety.trauma_guard.clone(),
+        search_daemon: config.search.daemon.clone(),
     };
 
     let mut runtime = ObservationRuntime::new(runtime_config, storage, pattern_engine)
@@ -49476,6 +49477,7 @@ async fn run_watcher(
         vendored_mux_compression: config.vendored.mux_pool.compression,
         native_event_socket,
         trauma_guard: config.safety.trauma_guard.clone(),
+        search_daemon: config.search.daemon.clone(),
     };
     let mut runtime = ObservationRuntime::new(runtime_config, storage, pattern_engine)
         .with_tuning(config.tuning.clone())

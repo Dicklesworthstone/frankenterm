@@ -1206,15 +1206,14 @@ proptest! {
     }
 
     #[test]
-    fn proptest_search_config_dead_daemon_keys_reject_non_defaults(
+    fn proptest_search_config_daemon_worker_bounds_and_transport_gate(
         daemon_enabled in any::<bool>(),
         auto_spawn in any::<bool>(),
-        worker_scan_interval_secs in 0_u64..=64,
-        worker_batch_size in 0_usize..=128,
+        worker_scan_interval_secs in 0_u64..=86_401,
+        worker_batch_size in 0_usize..=257,
     ) {
-        // ft-v46vj: the daemon worker/spawn keys are parsed-but-unconsumed.
-        // `enabled` is the only consumed key, so it never affects validity; any
-        // non-default dead-key value must fail closed regardless of `enabled`.
+        // Worker bounds apply regardless of enablement; the independent
+        // socket/spawn service remains unavailable and rejects overrides.
         let defaults = SearchDaemonConfig::default();
         let mut cfg = valid_search_config();
         cfg.daemon.enabled = daemon_enabled;
@@ -1223,8 +1222,8 @@ proptest! {
         cfg.daemon.worker_batch_size = worker_batch_size;
 
         let expected_ok = auto_spawn == defaults.auto_spawn
-            && worker_scan_interval_secs == defaults.worker_scan_interval_secs
-            && worker_batch_size == defaults.worker_batch_size;
+            && (1..=86_400).contains(&worker_scan_interval_secs)
+            && (1..=256).contains(&worker_batch_size);
         prop_assert_eq!(cfg.validate().is_ok(), expected_ok);
     }
 }
