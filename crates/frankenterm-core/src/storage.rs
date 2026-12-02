@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering a
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::{
-    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    collections::{BinaryHeap, HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     time::Instant,
 };
@@ -9214,11 +9214,18 @@ impl StorageHandle {
         let db_path = Arc::clone(&self.db_path);
         let embedder_id = embedder_id.to_string();
         let query_vector = query_vector.to_vec();
+        let scan_cx = cx.clone();
 
         Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
             // br-ft-l1jgo: route semantic read through the storage trait path.
             pooled_backend(db_path.as_str(), |backend| {
-                search_semantic_backend(backend, &embedder_id, &query_vector, &options)
+                search_semantic_backend(
+                    backend,
+                    &embedder_id,
+                    &query_vector,
+                    &options,
+                    Some(&scan_cx),
+                )
             })
         })
         .await
@@ -9279,6 +9286,7 @@ impl StorageHandle {
         let query = query.to_string();
         let embedder_id = embedder_id.to_string();
         let query_vector = query_vector.to_vec();
+        let scan_cx = cx.clone();
 
         Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
             pooled_backend(db_path.as_str(), |backend| {
@@ -9294,6 +9302,7 @@ impl StorageHandle {
                     semantic_weight,
                     fusion_backend,
                     &semantic_budget_state,
+                    Some(&scan_cx),
                 )
             })
         })
@@ -32723,53 +32732,101 @@ fn encode_f32_embedding_blob(vector: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_f32_embedding_blob(blob: &[u8], dimension: usize) -> Result<Vec<f32>> {
-    let expected_len = dimension
-        .checked_mul(4)
-        .ok_or_else(|| StorageError::Database("Embedding dimension overflow".to_string()))?;
-    if blob.len() != expected_len {
-        return Err(StorageError::Database(format!(
-            "Invalid embedding byte length: expected {expected_len}, got {}",
-            blob.len()
-        ))
-        .into());
-    }
+/// Scores one borrowed embedding without decoding a candidate vector. The query
+/// norm is shared by the scan. f64 accumulation covers every finite f32 input,
+/// preserving the direction of large and tiny nonzero vectors alike.
+struct SemanticQueryVector<'a> {
+    values: &'a [f32],
+    norm: f64,
+}
 
-    let mut values = Vec::with_capacity(dimension);
-    let (chunks, remainder) = blob.as_chunks::<4>();
-    debug_assert_eq!(remainder, &[] as &[u8]);
-    for &bytes in chunks {
-        let value = f32::from_le_bytes(bytes);
-        if !value.is_finite() {
+impl<'a> SemanticQueryVector<'a> {
+    fn new(values: &'a [f32]) -> Result<Self> {
+        if values.is_empty() {
+            return Err(StorageError::Database("Query vector is empty".to_string()).into());
+        }
+        if values.iter().any(|value| !value.is_finite()) {
             return Err(StorageError::Database(
-                "Embedding row contains non-finite values".to_string(),
+                "Query vector contains non-finite values".to_string(),
             )
             .into());
         }
-        values.push(value);
+        let squared_norm = values.iter().fold(0.0_f64, |sum, &value| {
+            let value = f64::from(value);
+            value.mul_add(value, sum)
+        });
+        Ok(Self {
+            values,
+            norm: squared_norm.sqrt(),
+        })
     }
-    Ok(values)
+
+    fn score_blob(&self, blob: &[u8]) -> Result<Option<f64>> {
+        let expected_len = self
+            .values
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| StorageError::Database("Embedding dimension overflow".to_string()))?;
+        if blob.len() != expected_len {
+            return Err(StorageError::Database(format!(
+                "Invalid embedding byte length: expected {expected_len}, got {}",
+                blob.len()
+            ))
+            .into());
+        }
+        let mut dot = 0.0_f64;
+        let mut squared_norm = 0.0_f64;
+        let (chunks, remainder) = blob.as_chunks::<4>();
+        debug_assert!(remainder.is_empty());
+        for (&query, &bytes) in self.values.iter().zip(chunks) {
+            let candidate = f32::from_le_bytes(bytes);
+            if !candidate.is_finite() {
+                return Err(StorageError::Database(
+                    "Embedding row contains non-finite values".to_string(),
+                )
+                .into());
+            }
+            let candidate = f64::from(candidate);
+            dot = f64::from(query).mul_add(candidate, dot);
+            squared_norm = candidate.mul_add(candidate, squared_norm);
+        }
+        let denominator = self.norm * squared_norm.sqrt();
+        if denominator == 0.0 {
+            return Ok(None);
+        }
+        let score = (dot / denominator).clamp(-1.0, 1.0);
+        // Equal zero similarities must tie by segment ID, including -0.0.
+        Ok(Some(if score == 0.0 { 0.0 } else { score }))
+    }
 }
 
-fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() || a.is_empty() {
-        return None;
-    }
+/// Worst-first heap order: lower similarity, then larger segment ID. Its sorted
+/// output has the public descending-score/ascending-ID result order.
+#[derive(Debug)]
+struct SemanticTopKHit(SemanticSearchHit);
 
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot = x.mul_add(y, dot);
-        norm_a = x.mul_add(x, norm_a);
-        norm_b = y.mul_add(y, norm_b);
+impl PartialEq for SemanticTopKHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
+}
 
-    let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom <= f32::EPSILON {
-        return None;
+impl Eq for SemanticTopKHit {}
+
+impl PartialOrd for SemanticTopKHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
-    Some(dot / denom)
+}
+
+impl Ord for SemanticTopKHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.segment_id.cmp(&other.0.segment_id))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32789,9 +32846,11 @@ fn search_semantic_backend(
     embedder_id: &str,
     query_vector: &[f32],
     options: &SearchOptions,
+    cx: Option<&crate::cx::Cx>,
 ) -> Result<Vec<SemanticSearchHit>> {
-    let (hits, _) =
-        search_semantic_backend_with_scan_limit(backend, embedder_id, query_vector, options, None)?;
+    let (hits, _) = search_semantic_backend_with_scan_limit(
+        backend, embedder_id, query_vector, options, None, cx,
+    )?;
     Ok(hits)
 }
 
@@ -32801,16 +32860,12 @@ fn search_semantic_backend_with_scan_limit(
     query_vector: &[f32],
     options: &SearchOptions,
     scan_limit_rows: Option<usize>,
+    cx: Option<&crate::cx::Cx>,
 ) -> Result<(Vec<SemanticSearchHit>, usize)> {
-    if query_vector.is_empty() {
-        return Err(StorageError::Database("Query vector is empty".to_string()).into());
+    if let Some(cx) = cx {
+        StorageHandle::checkpoint_storage_operation(cx, "semantic_search")?;
     }
-    if query_vector.iter().any(|v| !v.is_finite()) {
-        return Err(
-            StorageError::Database("Query vector contains non-finite values".to_string()).into(),
-        );
-    }
-
+    let query = SemanticQueryVector::new(query_vector)?;
     let dimension = usize_to_i64(query_vector.len(), "query_vector dimension")?;
     let limit = options.limit.unwrap_or(100);
 
@@ -32828,49 +32883,61 @@ fn search_semantic_backend_with_scan_limit(
 
     append_search_filter_backend_params(&mut sql, &mut params, options)?;
 
-    // Stable base order before similarity sort.
-    sql.push_str(" ORDER BY s.id ASC");
     if let Some(scan_limit) = scan_limit_rows {
-        sql.push_str(" LIMIT ?");
+        // Preserve the existing bounded-budget candidate order. Unlimited
+        // scans need no SQL sort: the heap supplies deterministic result order
+        // without SQLite first materializing the entire embedding corpus.
+        sql.push_str(" ORDER BY s.id ASC LIMIT ?");
         params.push(ToSqlValue::Integer(usize_to_i64(
             scan_limit,
             "semantic scan limit",
         )?));
     }
 
-    let rows = backend
-        .query_map_cells(&sql, &params)
-        .map_err(|err| storage_backend_error("semantic_search query", err))?;
-
-    let mut hits = Vec::new();
-    let mut rows_scanned = 0usize;
-    for row in rows {
-        rows_scanned = rows_scanned.saturating_add(1);
-        let reader = CellRowReader::new(&row);
-        let segment_id = reader
-            .i64(0)
-            .map_err(|err| storage_backend_error("semantic_search row segment_id", err))?;
-        let vector_blob = reader
-            .blob(1)
-            .map_err(|err| storage_backend_error("semantic_search row vector", err))?;
-        let candidate = decode_f32_embedding_blob(vector_blob, query_vector.len())?;
-        let Some(score) = cosine_similarity_f32(query_vector, &candidate) else {
-            continue;
-        };
-        hits.push(SemanticSearchHit {
-            segment_id,
-            score: f64::from(score),
-        });
+    // Validate scope filters even for an empty request, so a zero result limit
+    // cannot hide an invalid authorization scope.
+    if limit == 0 || scan_limit_rows == Some(0) {
+        return Ok((Vec::new(), 0));
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.segment_id.cmp(&b.segment_id))
+    let mut hits = BinaryHeap::new();
+    let mut cancellation = None;
+    let scan_result = backend.query_visit_cells(&sql, &params, &mut |row| {
+        if let Some(cx) = cx
+            && let Err(error) = StorageHandle::checkpoint_storage_operation(cx, "semantic_search")
+        {
+            cancellation = Some(error);
+            return Err(BackendError::Query("semantic search cancelled".into()));
+        }
+        let reader = CellRowReader::new(row);
+        let segment_id = reader.i64(0)?;
+        let score = query
+            .score_blob(reader.blob(1)?)
+            .map_err(|error| BackendError::Query(error.to_string()))?;
+        if let Some(score) = score {
+            let candidate = SemanticTopKHit(SemanticSearchHit { segment_id, score });
+            if hits.len() < limit {
+                hits.push(candidate);
+            } else if let Some(mut worst) = hits.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
+            }
+        }
+        Ok(())
     });
-    hits.truncate(limit);
-    Ok((hits, rows_scanned))
+    // The backend callback uses BackendError, but the public storage contract
+    // must retain typed cancellation and discard every partially ranked hit.
+    if let Some(error) = cancellation {
+        return Err(error);
+    }
+    let rows_scanned =
+        scan_result.map_err(|err| storage_backend_error("semantic_search query", err))?;
+
+    Ok((
+        hits.into_sorted_vec().into_iter().map(|hit| hit.0).collect(),
+        rows_scanned,
+    ))
 }
 
 fn resolve_semantic_lane_backend(
@@ -32880,6 +32947,7 @@ fn resolve_semantic_lane_backend(
     query_vector: &[f32],
     requested_mode: SearchMode,
     semantic_budget_state: &Arc<Mutex<SemanticBudgetState>>,
+    cx: Option<&crate::cx::Cx>,
 ) -> Result<SemanticLaneResolution> {
     if !matches!(requested_mode, SearchMode::Hybrid | SearchMode::Semantic) {
         return Ok(SemanticLaneResolution {
@@ -32971,6 +33039,7 @@ fn resolve_semantic_lane_backend(
                 query_vector,
                 options,
                 Some(max_scan_rows),
+                cx,
             )?;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let now_after = now_ms();
@@ -33021,6 +33090,7 @@ fn hybrid_search_with_results_backend(
     semantic_weight: f32,
     fusion_backend: Option<FusionBackend>,
     semantic_budget_state: &Arc<Mutex<SemanticBudgetState>>,
+    cx: Option<&crate::cx::Cx>,
 ) -> Result<HybridSearchBundle> {
     // Validate before semantic cache lookup as well as SQL construction.
     options.validate_pane_scope()?;
@@ -33051,6 +33121,7 @@ fn hybrid_search_with_results_backend(
         query_vector,
         requested_mode,
         semantic_budget_state,
+        cx,
     )?;
     let semantic_hits = semantic_lane.hits.clone();
 
@@ -40624,6 +40695,7 @@ fn hybrid_backend_search_returns_fused_ranked_results() {
         0.5,
         Some(FusionBackend::FrankenSearchRrf),
         &backend_state,
+        None,
     ).unwrap();
 
     assert_eq!(via_backend.mode, "hybrid");
@@ -40725,7 +40797,7 @@ mod pane_scope_search_tests {
     ) -> Result<HybridSearchBundle> {
         hybrid_search_with_results_backend(
             backend, "needle", options, EMBEDDER, &[1.0, 0.0], mode,
-            60, 0.5, 0.5, Some(FusionBackend::FrankenSearchRrf), state,
+            60, 0.5, 0.5, Some(FusionBackend::FrankenSearchRrf), state, None,
         )
     }
 
@@ -40733,7 +40805,7 @@ mod pane_scope_search_tests {
     fn semantic_top_k_keeps_multiple_strong_hits_from_the_same_pane() {
         let (backend, [first, second, weak]) = fixture();
         let scope = options(&[2, 1, 2], 2);
-        let raw = search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope).unwrap();
+        let raw = search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope, None).unwrap();
         assert_eq!(raw.iter().map(|hit| hit.segment_id).collect::<Vec<_>>(), [first, second]);
         assert!(raw.iter().all(|hit| hit.score > 0.98));
 
@@ -40762,7 +40834,7 @@ mod pane_scope_search_tests {
             scope.pane_ids = None;
             scope.pane_id = Some(pane_id);
             lexical.extend(search_fts_with_snippets_backend(&backend, "needle", &scope).unwrap());
-            semantic.extend(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope).unwrap());
+            semantic.extend(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope, None).unwrap());
         }
         lexical.sort_by(|left, right| {
             left.score.total_cmp(&right.score)
@@ -40861,7 +40933,7 @@ mod pane_scope_search_tests {
         largest.pane_ids = Some(PaneIdSet::from_pane_ids(0..MAX_SEARCH_PANE_IDS));
         // A valid large scope must not consume one SQLite bind per pane.
         assert_eq!(search_fts_with_snippets_backend(&backend, "needle", &largest).unwrap().len(), 4);
-        assert_eq!(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &largest).unwrap().len(), 4);
+        assert_eq!(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &largest, None).unwrap().len(), 4);
 
         for pane_ids in [
             PaneIdSet::from_pane_ids(0..=MAX_SEARCH_PANE_IDS),
@@ -40870,12 +40942,165 @@ mod pane_scope_search_tests {
             let mut scope = options(&[], 10);
             scope.pane_ids = Some(pane_ids);
             assert!(search_fts_with_snippets_backend(&backend, "needle", &scope).is_err());
-            assert!(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope).is_err());
+            assert!(search_semantic_backend(&backend, EMBEDDER, &[1.0, 0.0], &scope, None).is_err());
             let state = budget();
             assert!(retrieve(&backend, &scope, SearchMode::Hybrid, &state).is_err());
             assert_eq!(state.lock().unwrap().metrics.total_semantic_requests, 0);
         }
     }
+}
+
+#[test]
+fn semantic_streaming_top_k_matches_full_reference_ranking() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let mut candidates = Vec::new();
+    for seq in 0_i16..257 {
+        let vector = [
+            f32::from(seq % 17 - 8),
+            f32::from(seq * 7 % 13 - 6),
+            f32::from(seq * 11 % 19 - 9),
+        ];
+        let id = seed_segment_backend(&backend, 1, i64::from(seq), "candidate", 1_000);
+        candidates.push((id, vector));
+    }
+    // Embedding insertion order must not decide which equal-scoring IDs win.
+    for (id, vector) in candidates.iter().rev() {
+        seed_segment_embedding_backend(
+            &backend, *id, "streaming", 3,
+            &encode_f32_embedding_blob(vector).unwrap(), 1_000,
+        );
+    }
+    let mut expected = candidates.iter().filter_map(|(id, vector)| {
+        let norm = vector.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
+        if norm > 0.0 { Some((*id, f64::from(vector[0]) / norm)) } else { None }
+    }).collect::<Vec<_>>();
+    expected.sort_by(|left, right| {
+        right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+    });
+
+    for limit in [1, 7, 31, 1_000] {
+        let options = SearchOptions { limit: Some(limit), ..SearchOptions::default() };
+        let (hits, scanned) = search_semantic_backend_with_scan_limit(
+            &backend, "streaming", &[1.0, 0.0, 0.0], &options, None, None,
+        ).unwrap();
+        assert_eq!(scanned, candidates.len());
+        assert_eq!(hits.len(), limit.min(expected.len()));
+        for (actual, &(id, score)) in hits.iter().zip(&expected) {
+            assert_eq!(actual.segment_id, id);
+            assert!((actual.score - score).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn semantic_streaming_scores_extreme_and_zero_vectors() {
+    for scale in [f32::MAX, f32::MIN_POSITIVE, f32::from_bits(1)] {
+        let values = [scale, scale];
+        let query = SemanticQueryVector::new(&values).unwrap();
+        for (candidate, expected) in [
+            ([scale, scale], 1.0),
+            ([-scale, -scale], -1.0),
+            ([scale, -scale], 0.0),
+        ] {
+            let score = query.score_blob(&encode_f32_embedding_blob(&candidate).unwrap())
+                .unwrap().unwrap();
+            assert!(score.is_finite());
+            assert!((score - expected).abs() < 1e-12);
+            if expected == 0.0 {
+                assert_eq!(score.to_bits(), 0.0_f64.to_bits());
+            }
+        }
+        assert_eq!(query.score_blob(&encode_f32_embedding_blob(&[0.0, 0.0]).unwrap()).unwrap(), None);
+    }
+    let zero = SemanticQueryVector::new(&[0.0, -0.0]).unwrap();
+    assert_eq!(zero.score_blob(&encode_f32_embedding_blob(&[1.0, 2.0]).unwrap()).unwrap(), None);
+    assert!(SemanticQueryVector::new(&[]).is_err());
+    assert!(SemanticQueryVector::new(&[f32::NAN]).is_err());
+    let query = SemanticQueryVector::new(&[1.0]).unwrap();
+    assert!(query.score_blob(&[0, 0, 0]).is_err());
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(query.score_blob(&invalid.to_le_bytes()).is_err());
+    }
+}
+
+#[test]
+fn semantic_streaming_rejects_corruption_after_top_k_is_full() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let first = seed_segment_backend(&backend, 1, 0, "valid", 1_000);
+    let corrupt = seed_segment_backend(&backend, 1, 1, "corrupt", 1_000);
+    seed_segment_embedding_backend(
+        &backend, first, "streaming", 2,
+        &encode_f32_embedding_blob(&[1.0, 0.0]).unwrap(), 1_000,
+    );
+    seed_segment_embedding_backend(&backend, corrupt, "streaming", 2, &[0], 1_000);
+    let options = SearchOptions { limit: Some(1), ..SearchOptions::default() };
+    let error = search_semantic_backend_with_scan_limit(
+        &backend, "streaming", &[1.0, 0.0], &options, Some(2), None,
+    ).unwrap_err();
+    assert!(error.to_string().contains("Invalid embedding byte length"));
+}
+
+#[test]
+fn semantic_streaming_zero_limit_validates_scope_without_querying() {
+    let backend = crate::storage_backend_trait::MockBackend::new();
+    let mut options = SearchOptions { limit: Some(0), ..SearchOptions::default() };
+    let (hits, scanned) = search_semantic_backend_with_scan_limit(
+        &backend, "streaming", &[1.0], &options, None, None,
+    ).unwrap();
+    assert!(hits.is_empty());
+    assert_eq!(scanned, 0);
+    options.pane_ids = Some(PaneIdSet::from_pane_ids([u64::MAX]));
+    assert!(search_semantic_backend(&backend, "streaming", &[1.0], &options, None).is_err());
+    assert!(backend.observed_queries().is_empty());
+}
+
+#[test]
+fn semantic_streaming_unlimited_query_does_not_build_sqlite_sorter() {
+    let recording = crate::storage_backend_trait::MockBackend::new();
+    search_semantic_backend(
+        &recording, "streaming", &[1.0], &SearchOptions::default(), None,
+    ).unwrap();
+    let queries = recording.observed_queries();
+    assert_eq!(queries.len(), 1);
+    let backend = memory_backend();
+    let plan = backend.query_map_cells(
+        &format!("EXPLAIN QUERY PLAN {}", queries[0].0),
+        &[ToSqlValue::Text("streaming"), ToSqlValue::Integer(1)],
+    ).unwrap();
+    assert!(!plan.is_empty());
+    for row in plan {
+        let reader = CellRowReader::new(&row);
+        assert!(!reader.string(3).unwrap().contains("TEMP B-TREE"));
+    }
+}
+
+#[test]
+fn semantic_streaming_keeps_cancellation_typed_after_query_admission() {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 1_000);
+    let id = seed_segment_backend(&backend, 1, 0, "candidate", 1_000);
+    seed_segment_embedding_backend(
+        &backend, id, "streaming", 1,
+        &encode_f32_embedding_blob(&[1.0]).unwrap(), 1_000,
+    );
+    let cx = crate::cx::for_testing();
+    let cancel_cx = cx.clone();
+    let connection = backend.into_connection().unwrap();
+    let backend = RusqliteBackend::new_with_authorizer(connection, move |context| {
+        if matches!(context.action, AuthAction::Read { table_name: "segment_embeddings", .. }) {
+            cancel_cx.cancel_with(crate::outcome::CancelKind::User, Some("cancel admitted scan"));
+        }
+        Authorization::Allow
+    }).unwrap();
+    let result = search_semantic_backend(
+        &backend, "streaming", &[1.0], &SearchOptions::default(), Some(&cx),
+    );
+    assert!(matches!(result, Err(crate::Error::Cancelled(_))));
+    assert_eq!(backend.query_scalar("SELECT 1").unwrap().as_deref(), Some("1"));
 }
 
 #[test]
@@ -40912,6 +41137,7 @@ fn semantic_backend_honors_scan_ceiling_even_below_requested_result_limit() {
         &[1.0, 0.0],
         &options,
         Some(2),
+        None,
     )
     .unwrap();
     assert_eq!(rows_scanned, 2);
@@ -40923,6 +41149,7 @@ fn semantic_backend_honors_scan_ceiling_even_below_requested_result_limit() {
         &[1.0, 0.0],
         &options,
         Some(0),
+        None,
     )
     .unwrap();
     assert_eq!(rows_scanned, 0);

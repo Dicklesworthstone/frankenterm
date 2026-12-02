@@ -368,6 +368,36 @@ pub trait StorageBackend: Send + Sync {
             .collect())
     }
 
+    /// Visit the rows of a read query in one consistent snapshot, without
+    /// collecting the complete result set. The backend retains at most one
+    /// decoded row; callers choose which cells to retain beyond the callback.
+    /// Parameters and cells have the same fidelity as the backend's cell queries.
+    ///
+    /// Returns the number of successfully visited rows only after reaching the
+    /// end of the query. A query or visitor error stops iteration immediately
+    /// and is returned instead of a partial success count. Callers must discard
+    /// any partial result they accumulated on error. A visitor may return an
+    /// error to cancel a long scan.
+    ///
+    /// The scan owns exclusive connection access until the query finishes.
+    /// Nested backend operations fail with [`BackendError::TransactionBusy`]
+    /// instead of blocking. No explicit transaction is opened or finalized.
+    /// Mutation, transaction control and PRAGMA statements are not supported.
+    ///
+    /// Backends must explicitly implement bounded iteration. Falling back to
+    /// [`Self::query_map_cells`] would silently restore corpus-sized memory use.
+    fn query_visit_cells(
+        &self,
+        _sql: &str,
+        _params: &[ToSqlValue<'_>],
+        _visitor: &mut dyn FnMut(&[SqlCell]) -> Result<(), BackendError>,
+    ) -> Result<usize, BackendError> {
+        Err(BackendError::Other(format!(
+            "{} does not support streaming cell queries",
+            self.backend_name()
+        )))
+    }
+
     // ------------------------------------------------------------------
     // br-ft-qgj81 substrate-pass slice 5: bulk-execute (the
     // `prepare_cached(sql) + loop execute(params)` migration target).
@@ -760,7 +790,7 @@ pub enum BackendError {
     SqliteBusy,
     /// Backend-specific unrecoverable transaction poison.
     TxPoisoned,
-    /// A transaction callback already owns the backend connection.
+    /// A transaction callback or read visitor already owns the connection.
     TransactionBusy,
     /// SQLite ended the callback's transaction boundary before finalization.
     TransactionBoundaryLost,
@@ -799,7 +829,7 @@ impl std::fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-/// Fail-fast admission token for a synchronous transaction callback.
+/// Fail-fast admission token for a synchronous connection-owning callback.
 ///
 /// Setting the flag before taking the connection mutex prevents both direct
 /// callback reentrancy and the callback-spawns-a-worker-then-joins deadlock.
@@ -818,6 +848,7 @@ fn callback_transaction_control_is_forbidden(context: AuthContext<'_>) -> bool {
 const AUTHORIZER_PHASE_EXTERNAL: u8 = 0;
 const AUTHORIZER_PHASE_CALLBACK: u8 = 1;
 const AUTHORIZER_PHASE_INTERNAL_CONTROL: u8 = 2;
+const AUTHORIZER_PHASE_READ_VISITOR: u8 = 3;
 
 /// Restores the authorizer phase even if a caller policy or SQLite wrapper
 /// unexpectedly unwinds while the connection is in a privileged phase.
@@ -884,6 +915,17 @@ fn install_rusqlite_backend_authorizer(
         match (phase.load(Ordering::Acquire), control) {
             (AUTHORIZER_PHASE_CALLBACK, true) => Authorization::Deny,
             (AUTHORIZER_PHASE_INTERNAL_CONTROL, true) => Authorization::Allow,
+            (AUTHORIZER_PHASE_READ_VISITOR, _)
+                if !matches!(
+                    context.action,
+                    AuthAction::Read { .. }
+                        | AuthAction::Select
+                        | AuthAction::Function { .. }
+                        | AuthAction::Recursive
+                ) =>
+            {
+                Authorization::Deny
+            }
             _ => policy(context),
         }
     }))
@@ -1612,6 +1654,32 @@ impl StorageBackend for MockBackend {
             params.iter().map(|p| (*p).to_string()).collect(),
         ));
         Ok(state.map_responses.pop_front().unwrap_or_default())
+    }
+
+    fn query_visit_cells(
+        &self,
+        sql: &str,
+        params: &[ToSqlValue<'_>],
+        visitor: &mut dyn FnMut(&[SqlCell]) -> Result<(), BackendError>,
+    ) -> Result<usize, BackendError> {
+        let _admission = TransactionAdmission::acquire(&self.transaction_active)?;
+        let responses = {
+            let mut state = self.inner.lock().map_err(|_| BackendError::TxPoisoned)?;
+            state.queries.push((
+                sql.to_string(),
+                params.iter().map(ToSqlValue::to_canonical_string).collect(),
+            ));
+            state.map_responses.pop_front().unwrap_or_default()
+        };
+        let count = responses.len();
+        for row in responses {
+            let cells: Vec<SqlCell> = row
+                .into_iter()
+                .map(|raw| SqlCell::from_canonical_string(&raw))
+                .collect();
+            visitor(&cells)?;
+        }
+        Ok(count)
     }
 
     /// MockBackend's bulk-execute override records each param row
@@ -2478,6 +2546,61 @@ impl StorageBackend for RusqliteBackend {
             timing.row_count = Some(out.len());
         }
         Ok(out)
+    }
+
+    fn query_visit_cells(
+        &self,
+        sql: &str,
+        params: &[ToSqlValue<'_>],
+        visitor: &mut dyn FnMut(&[SqlCell]) -> Result<(), BackendError>,
+    ) -> Result<usize, BackendError> {
+        let admission = TransactionAdmission::acquire(&self.transaction_active)?;
+        let conn = self.lock_connection()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _phase =
+                AuthorizerPhaseReset::enter(&self.authorizer_phase, AUTHORIZER_PHASE_READ_VISITOR)?;
+            // Some PRAGMAs mutate connection state during preparation, before
+            // readonly() can be inspected. The authorizer rejects them first.
+            // Prepare without the cache so a statement authorized in another
+            // phase cannot bypass this read-only fence.
+            let mut stmt = conn.prepare(sql).map_err(rusqlite_query_error)?;
+            let column_count = stmt.column_count();
+            if !stmt.readonly() || column_count == 0 {
+                return Err(BackendError::Query(
+                    "streaming cell queries require a read-only row-producing statement".into(),
+                ));
+            }
+            let typed_values: Vec<rusqlite::types::Value> =
+                params.iter().map(to_sqlite_value).collect();
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(typed_values.iter()))
+                .map_err(rusqlite_query_error)?;
+            let mut cells = Vec::with_capacity(column_count);
+            let mut count = 0usize;
+            while let Some(row) = rows.next().map_err(rusqlite_query_error)? {
+                cells.clear();
+                // SQLite may reprepare on the first step after a concurrent
+                // schema change. Read the resulting row's actual column count.
+                for i in 0..row.as_ref().column_count() {
+                    let value: rusqlite::types::Value = row.get(i).map_err(rusqlite_query_error)?;
+                    cells.push(rusqlite_value_to_sql_cell(value));
+                }
+                visitor(&cells)?;
+                count = count.checked_add(1).ok_or_else(|| {
+                    BackendError::Other("streaming cell query row count overflow".into())
+                })?;
+            }
+            Ok(count)
+        }));
+        drop(conn);
+        drop(admission);
+        match result {
+            Ok(result) => result,
+            // Cleanup and rethrow only: reset the statement and authorizer,
+            // then release the connection before resuming the original panic.
+            // Unwinding must not poison an otherwise reusable connection mutex.
+            Err(panic_payload) => std::panic::resume_unwind(panic_payload),
+        }
     }
 
     /// Native bulk-execute via `prepare_cached`. Locks the mutex
@@ -3904,6 +4027,10 @@ mod tests {
             Err(BackendError::TxPoisoned)
         ));
         assert!(matches!(
+            backend.query_visit_cells("SELECT id FROM t", &[], &mut |_| Ok(())),
+            Err(BackendError::TxPoisoned)
+        ));
+        assert!(matches!(
             backend.execute_many("INSERT INTO t VALUES (?1)", &[vec![ToSqlValue::Integer(2)]],),
             Err(BackendError::TxPoisoned)
         ));
@@ -4580,6 +4707,399 @@ mod tests {
         backend.execute("CREATE TABLE t (x INT)").unwrap();
         let rows = backend.query_map_cells("SELECT x FROM t", &[]).unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn query_visit_cells_default_is_explicitly_unsupported() {
+        let backend = DoubleInvokeBackend {
+            inner: MockBackend::new(),
+        };
+        let mut visited = false;
+        let result = backend.query_visit_cells("SELECT 1", &[], &mut |_| {
+            visited = true;
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(BackendError::Other(message)) if message.contains("does not support streaming cell queries"))
+        );
+        assert!(!visited);
+        assert!(backend.inner.observed_queries().is_empty());
+    }
+
+    #[test]
+    fn mock_query_visit_cells_uses_queued_rows_and_stops_on_visitor_error() {
+        let backend = MockBackend::new();
+        backend.enqueue_map_response(vec![vec!["1".into()], vec!["2".into()], vec!["3".into()]]);
+        let mut visited = Vec::new();
+        let result = backend.query_visit_cells(
+            "SELECT id WHERE id > ?1",
+            &[0i64.into()],
+            &mut |row| {
+                visited.push(row[0].clone());
+                assert!(matches!(
+                    backend.query_scalar("SELECT 1"),
+                    Err(BackendError::TransactionBusy)
+                ));
+                Err(BackendError::Other("cancelled by visitor".into()))
+            },
+        );
+        assert!(
+            matches!(result, Err(BackendError::Other(message)) if message == "cancelled by visitor")
+        );
+        assert_eq!(visited, vec![SqlCell::Integer(1)]);
+        assert_eq!(
+            backend.observed_queries(),
+            vec![("SELECT id WHERE id > ?1".into(), vec!["0".into()])]
+        );
+        assert_eq!(backend.query_scalar("SELECT 1").unwrap(), None);
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_preserves_native_values_and_dyn_dispatch() {
+        let backend: Box<dyn StorageBackend> = Box::new(open_memory());
+        let blob: Vec<u8> = (0..=u8::MAX).collect();
+        let exact = 1.0 / 3.0;
+        let expected = vec![
+            SqlCell::Null,
+            SqlCell::Text(String::new()),
+            SqlCell::Text("0042".into()),
+            SqlCell::Integer(i64::MIN),
+            SqlCell::Real(exact),
+            SqlCell::Blob(blob.clone()),
+        ];
+        let count = backend
+            .query_visit_cells(
+                "SELECT ?1, ?2, ?3, ?4, ?5, ?6",
+                &[
+                    ToSqlValue::Null,
+                    ToSqlValue::Text(""),
+                    ToSqlValue::Text("0042"),
+                    ToSqlValue::Integer(i64::MIN),
+                    ToSqlValue::Real(exact),
+                    ToSqlValue::Blob(&blob),
+                ],
+                &mut |row| {
+                    assert_eq!(row, expected.as_slice());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            backend
+                .query_visit_cells("SELECT 1 WHERE 0", &[], &mut |_| panic!("empty query"))
+                .unwrap(),
+            0
+        );
+        let mut sum = 0;
+        assert_eq!(
+            backend
+                .query_visit_cells(
+                    "WITH RECURSIVE n(x) AS \
+                     (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 4) \
+                     SELECT abs(x) FROM n",
+                    &[],
+                    &mut |row| {
+                        sum += row[0].as_i64().unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap(),
+            4
+        );
+        assert_eq!(sum, 10);
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_cancellation_does_not_evaluate_remaining_rows() {
+        let backend = open_memory();
+        backend
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3);",
+            )
+            .unwrap();
+        let sql = "SELECT id, CASE WHEN id = 3 THEN abs(-9223372036854775808) ELSE 0 END \
+                   FROM t ORDER BY id";
+        let mut visited = Vec::new();
+        let result = backend.query_visit_cells(sql, &[], &mut |row| {
+            visited.push(row[0].as_i64().unwrap());
+            if visited.len() == 2 {
+                return Err(BackendError::Other("cancelled by visitor".into()));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(BackendError::Other(message)) if message == "cancelled by visitor")
+        );
+        assert_eq!(visited, vec![1, 2]);
+
+        // Without cancellation, SQLite errors on the third row. The earlier
+        // callbacks must not turn that error into a successful partial count.
+        visited.clear();
+        let result = backend.query_visit_cells(sql, &[], &mut |row| {
+            visited.push(row[0].as_i64().unwrap());
+            Ok(())
+        });
+        assert!(matches!(result, Err(BackendError::Query(_))));
+        assert_eq!(visited, vec![1, 2]);
+        assert_eq!(
+            backend.transaction_state().unwrap(),
+            BackendTransactionState::Autocommit
+        );
+        assert_eq!(
+            backend.query_scalar("SELECT COUNT(*) FROM t").unwrap(),
+            Some("3".into())
+        );
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_rejects_mutation_before_preparation_side_effects() {
+        let backend = open_memory();
+        backend
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        backend
+            .set_busy_timeout(std::time::Duration::from_millis(1234))
+            .unwrap();
+        for sql in [
+            "INSERT INTO t VALUES (2) RETURNING id",
+            "UPDATE t SET id = 2 RETURNING id",
+            "DELETE FROM t RETURNING id",
+            "BEGIN",
+            "SAVEPOINT visitor",
+            "PRAGMA busy_timeout = 9876",
+        ] {
+            assert!(
+                backend
+                    .query_visit_cells(sql, &[], &mut |_| panic!("mutation yielded a row"))
+                    .is_err(),
+                "accepted {sql}"
+            );
+        }
+        assert_eq!(
+            backend.query_scalar("SELECT id FROM t").unwrap(),
+            Some("1".into())
+        );
+        assert_eq!(
+            backend.query_scalar("PRAGMA busy_timeout").unwrap(),
+            Some("1234".into())
+        );
+        assert_eq!(
+            backend.transaction_state().unwrap(),
+            BackendTransactionState::Autocommit
+        );
+        // The temporary read fence must be gone after every rejection.
+        backend.execute("INSERT INTO t VALUES (2)").unwrap();
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_preserves_caller_authorizer() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER, secret TEXT); INSERT INTO t VALUES (1, 'hidden');",
+        )
+        .unwrap();
+        let backend = RusqliteBackend::new_with_authorizer(conn, |context| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    column_name: "secret",
+                    ..
+                }
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        })
+        .unwrap();
+        assert!(
+            backend
+                .query_visit_cells("SELECT secret FROM t", &[], &mut |_| {
+                    panic!("denied column yielded a row")
+                })
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .query_visit_cells("SELECT id FROM t", &[], &mut |row| {
+                    assert_eq!(row, &[SqlCell::Integer(1)]);
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+        assert!(backend.query_row_cells("SELECT secret FROM t", &[]).is_err());
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_preserves_existing_transaction_on_error() {
+        let backend = open_memory();
+        backend.execute("CREATE TABLE t (id INTEGER)").unwrap();
+        backend.execute("BEGIN").unwrap();
+        backend.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(
+            backend
+                .query_visit_cells("SELECT id FROM t", &[], &mut |_| Ok(()))
+                .unwrap(),
+            1
+        );
+        assert!(
+            backend
+                .query_visit_cells("SELECT id FROM t", &[], &mut |_| {
+                    Err(BackendError::Other("cancelled".into()))
+                })
+                .is_err()
+        );
+        assert_eq!(
+            backend.transaction_state().unwrap(),
+            BackendTransactionState::Transaction
+        );
+        backend.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            backend.query_scalar("SELECT COUNT(*) FROM t").unwrap(),
+            Some("0".into())
+        );
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_keeps_snapshot_across_wal_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("visitor-snapshot.db");
+        let backend = RusqliteBackend::open_path(&path, &OpenConfig::default()).unwrap();
+        backend
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT); \
+                 INSERT INTO t VALUES (1, 'first'), (2, 'before');",
+            )
+            .unwrap();
+        assert_eq!(
+            backend.query_scalar("PRAGMA journal_mode").unwrap(),
+            Some("wal".into())
+        );
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let mut visited = Vec::new();
+        let count = backend
+            .query_visit_cells("SELECT id, value FROM t ORDER BY id", &[], &mut |row| {
+                visited.push(row.to_vec());
+                if visited.len() == 1 {
+                    // Commit on another connection while the reader's statement
+                    // remains active, before it steps to the row being updated.
+                    writer
+                        .execute_batch(
+                            "BEGIN; UPDATE t SET value = 'after' WHERE id = 2; \
+                             INSERT INTO t VALUES (3, 'new'); COMMIT;",
+                        )
+                        .map_err(rusqlite_query_error)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            visited,
+            vec![
+                vec![SqlCell::Integer(1), SqlCell::Text("first".into())],
+                vec![SqlCell::Integer(2), SqlCell::Text("before".into())],
+            ]
+        );
+        assert_eq!(
+            backend
+                .query_map_cells("SELECT id, value FROM t ORDER BY id", &[])
+                .unwrap(),
+            vec![
+                vec![SqlCell::Integer(1), SqlCell::Text("first".into())],
+                vec![SqlCell::Integer(2), SqlCell::Text("after".into())],
+                vec![SqlCell::Integer(3), SqlCell::Text("new".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_rethrows_panic_without_poisoning_connection() {
+        let backend = open_memory();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                backend.query_visit_cells("SELECT 1", &[], &mut |_| panic!("visitor panic payload"));
+        }));
+        let payload = result.expect_err("visitor panic must resume");
+        assert_eq!(
+            payload.downcast_ref::<&'static str>().copied(),
+            Some("visitor panic payload")
+        );
+        assert!(!backend.conn.is_poisoned());
+        backend
+            .execute("CREATE TABLE after_panic (id INTEGER)")
+            .unwrap();
+        assert_eq!(
+            backend
+                .query_visit_cells("SELECT 1", &[], &mut |_| Ok(()))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_rejects_reentrancy_without_deadlock() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let backend = open_memory();
+            let result = backend.query_visit_cells("SELECT 1", &[], &mut |_| {
+                if !matches!(
+                    backend.query_scalar("SELECT 2"),
+                    Err(BackendError::TransactionBusy)
+                ) {
+                    return Err(BackendError::Other("nested query was not rejected".into()));
+                }
+                if !matches!(
+                    backend.query_visit_cells("SELECT 2", &[], &mut |_| Ok(())),
+                    Err(BackendError::TransactionBusy)
+                ) {
+                    return Err(BackendError::Other("nested visitor was not rejected".into()));
+                }
+                if !matches!(
+                    backend.with_transaction(|_| Ok(())),
+                    Err(BackendError::TransactionBusy)
+                ) {
+                    return Err(BackendError::Other(
+                        "nested transaction was not rejected".into(),
+                    ));
+                }
+                Ok(())
+            });
+            let reused = backend.query_scalar("SELECT 3");
+            let _ = sender.send((result, reused));
+        });
+        let (result, reused) = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("visitor reentrancy must fail fast");
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(reused.unwrap(), Some("3".into()));
+    }
+
+    #[test]
+    fn rusqlite_query_visit_cells_rejects_joined_child_reentrancy() {
+        let backend = Arc::new(open_memory());
+        let child_backend = Arc::clone(&backend);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut child = None;
+        let result = backend.query_visit_cells("SELECT 1", &[], &mut |_| {
+            let child_backend = Arc::clone(&child_backend);
+            let sender = sender.clone();
+            child = Some(std::thread::spawn(move || {
+                let _ = sender.send(child_backend.query_scalar("SELECT 2"));
+            }));
+            match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Err(BackendError::TransactionBusy)) => Ok(()),
+                other => Err(BackendError::Other(format!(
+                    "child must fail fast, got {other:?}"
+                ))),
+            }
+        });
+        child.expect("visitor spawned child").join().unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(backend.query_scalar("SELECT 3").unwrap(), Some("3".into()));
     }
 
     #[test]
