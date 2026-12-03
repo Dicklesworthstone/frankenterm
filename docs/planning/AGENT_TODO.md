@@ -1,5 +1,26 @@
 # Agent TODO (IvoryCreek)
 
+## 2026-12-02 — Recorder retention and browser lifetime ownership
+
+Related Beads: `ft-y7x56`, `ft-mgy5t2.17`,
+`ft-browser-frankenterm-7z4il.1.3` and `.1.4`.
+
+- [x] Recheck the master plan, RC4 bridge plan, Beads descriptions/comments,
+  and production call sites before selecting work; several headline gaps
+  already have implementations and remain open for proof.
+- [x] Retire append-log idempotency receipts immediately when their sealed
+  records are pruned. Preserve receipts for failed deletions and retained
+  batches, and prevent replay-triggered maintenance from pruning the very
+  records being acknowledged.
+- [x] Add actual writer/reader regressions for retry after pruning, deferred
+  maintenance on replay, and partial prune failure; include ordinary reopen
+  and exact ordinal/data checks.
+- [ ] Run those Rust regressions, check, Clippy and committed-source formatting
+  through strict RCH. This environment reports `rch: command not found`;
+  Cargo, rustc, rustfmt, UBS and br are also unavailable. Source review and
+  diff checks do not establish Rust execution proof. Keep proof-required
+  Beads open; recorder time/sensitivity retention remains unwired.
+
 ## 2026-11-22 — Mux request settlement and configured secret policy
 
 Related Beads: `ft-interactive-systems-performance-4tenz.5.5.3.5.9` and

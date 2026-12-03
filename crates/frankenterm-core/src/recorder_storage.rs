@@ -829,7 +829,8 @@ impl Default for AppendLogStorageConfig {
 /// authority for the active log's segment and ordinal base. Rolling and deletion
 /// only happen while no consumer checkpoint is registered: path-based readers
 /// resume by byte offset within the active file, so a checkpointed consumer pins
-/// the log.
+/// the log. Deleting a segment also retires its cached batch receipts, so a retry
+/// of pruned data appends it again instead of acknowledging unavailable records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendLogRetention {
     pub roll_at_bytes: u64,
@@ -1359,6 +1360,8 @@ struct AppendLogInner {
     checkpoint_test_hook: Option<RecorderBlockingTestHook>,
     #[cfg(test)]
     flush_test_hook: Option<RecorderBlockingTestHook>,
+    #[cfg(all(test, unix))]
+    prune_test_error_segment: Option<u64>,
 }
 
 /// Logical boundary preceding a batch which never obtained a receipt. Earlier
@@ -1746,6 +1749,8 @@ impl AppendLogRecorderStorage {
             checkpoint_test_hook: None,
             #[cfg(test)]
             flush_test_hook: None,
+            #[cfg(all(test, unix))]
+            prune_test_error_segment: None,
         };
 
         Ok(Self {
@@ -1863,7 +1868,26 @@ impl AppendLogRecorderStorage {
             if total <= u128::from(retention.max_total_bytes) {
                 break;
             }
+            #[cfg(test)]
+            if inner.prune_test_error_segment == Some(oldest.segment_id) {
+                return Err(std::io::Error::other(
+                    "injected recorder segment deletion failure",
+                )
+                .into());
+            }
             directory.remove_file(&oldest.file_name)?;
+            // Retention ends the idempotency guarantee for these records.
+            // Retire receipts immediately after each successful unlink: a later
+            // deletion or directory-sync failure must not leave an earlier,
+            // already-deleted batch eligible for a false replay acknowledgement.
+            inner.idempotency_cache.retain(|_, cached| {
+                oldest.segment_id < cached.response.first_offset.segment_id
+                    || oldest.segment_id > cached.response.last_offset.segment_id
+            });
+            let retained_receipts = &inner.idempotency_cache;
+            inner
+                .idempotency_order
+                .retain(|batch_id| retained_receipts.contains_key(batch_id));
             total -= u128::from(oldest.bytes);
             removed = true;
         }
@@ -2276,9 +2300,13 @@ impl AppendLogRecorderStorage {
             Ok(response) => {
                 Self::clear_last_error(&mut inner);
                 #[cfg(unix)]
-                if let Some(retention) = self.retention {
+                if let Some(retention) = self.retention
+                    && !response.was_idempotent_replay
+                {
                     // The batch is committed; a failed roll only postpones
-                    // retention and is retried after the next append.
+                    // retention and is retried after the next fresh append.
+                    // A replay must not roll a pending backlog and prune the
+                    // very records whose cached receipt it is returning.
                     if let Err(err) = Self::roll_and_prune(&mut inner, retention) {
                         tracing::warn!(error = %err, "recorder append-log roll failed");
                         Self::record_last_error(&mut inner, "append_log_roll", &err);
@@ -7079,6 +7107,202 @@ recorder_backend = "frankensqlite"
                 assert!(last.ordinal >= newest.end_ordinal);
             }
             assert!(!dir.path().join("events.log.rolling").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_retention_retires_pruned_receipts_and_reappends_retries() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone())
+                .unwrap()
+                .with_retention(AppendLogRetention {
+                    roll_at_bytes: 1,
+                    max_total_bytes: 1,
+                });
+            let first = append_one(&storage, 0).await;
+            let retained = append_one(&storage, 1).await;
+            let sealed = storage.sealed_segments().unwrap();
+            assert_eq!(sealed.len(), 1);
+            assert_eq!(sealed[0].segment_id, retained.first_offset.segment_id);
+
+            let replay = append_one(&storage, 1).await;
+            assert!(replay.was_idempotent_replay);
+            assert_eq!(replay.first_offset, retained.first_offset);
+            assert_eq!(replay.last_offset, retained.last_offset);
+
+            // The first receipt's bytes are gone. Retrying must publish fresh
+            // records, not return its obsolete segment/ordinal as a success.
+            let retry = append_one(&storage, 0).await;
+            assert!(!retry.was_idempotent_replay);
+            assert_eq!(retry.first_offset.ordinal, 2);
+            assert_ne!(retry.first_offset, first.first_offset);
+            {
+                let inner = storage.inner.lock().await;
+                assert_eq!(inner.idempotency_cache.len(), 1);
+                assert!(inner.idempotency_cache.contains_key("roll-0"));
+                assert_eq!(
+                    inner
+                        .idempotency_order
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["roll-0"]
+                );
+            }
+
+            // Use the production reader and ordinary reopen as the data oracle,
+            // independently of the receipt cache being repaired.
+            drop(storage);
+            let reopened = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            assert_eq!(
+                reopened.health().await.latest_offset,
+                Some(retry.last_offset.clone())
+            );
+            let source =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            let rows = source
+                .open_cursor_from_start()
+                .unwrap()
+                .next_batch(8)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].offset, retry.first_offset);
+            assert_eq!(rows[0].event.event_id, "roll-0");
+            assert_eq!(source.head_offset().unwrap().ordinal, 3);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_replay_does_not_prune_its_returned_receipt_from_a_pending_backlog() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let mut storage = AppendLogRecorderStorage::open(config.clone())
+                .unwrap()
+                .with_retention(AppendLogRetention {
+                    roll_at_bytes: 1,
+                    max_total_bytes: u64::MAX,
+                });
+            let first = append_one(&storage, 0).await;
+            // Leave a full active log, as after a roll deferred before namespace
+            // mutation. A retained old receipt must not trigger that maintenance.
+            storage.retention = None;
+            append_one(&storage, 1).await;
+            let storage = storage.with_retention(AppendLogRetention {
+                roll_at_bytes: 1,
+                max_total_bytes: 1,
+            });
+
+            let replay = append_one(&storage, 0).await;
+            assert!(replay.was_idempotent_replay);
+            assert_eq!(replay.first_offset, first.first_offset);
+            let source =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            let rows = source
+                .open_cursor_from_start()
+                .unwrap()
+                .next_batch(8)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].offset, replay.first_offset);
+            assert_eq!(rows[0].event.event_id, "roll-0");
+            assert_eq!(rows[1].event.event_id, "roll-1");
+            assert_eq!(source.head_offset().unwrap().ordinal, 2);
+
+            // Fresh traffic still performs the deferred roll and reclamation.
+            let fresh = append_one(&storage, 2).await;
+            assert_eq!(fresh.first_offset.ordinal, 2);
+            let sealed = storage.sealed_segments().unwrap();
+            assert_eq!(sealed.len(), 1);
+            assert_eq!(sealed[0].first_ordinal, 1);
+            let inner = storage.inner.lock().await;
+            assert!(!inner.idempotency_cache.contains_key("roll-0"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_partial_prune_retires_only_successfully_deleted_receipts() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone())
+                .unwrap()
+                .with_retention(AppendLogRetention {
+                    roll_at_bytes: 1,
+                    max_total_bytes: u64::MAX,
+                });
+            append_one(&storage, 0).await;
+            let retained = append_one(&storage, 1).await;
+            storage.inner.lock().await.prune_test_error_segment = Some(1);
+            let storage = storage.with_retention(AppendLogRetention {
+                roll_at_bytes: 1,
+                max_total_bytes: 1,
+            });
+            let fresh = append_one(&storage, 2).await;
+            assert_eq!(fresh.first_offset.ordinal, 2);
+            {
+                let inner = storage.inner.lock().await;
+                assert!(inner.last_error.is_some());
+                assert!(!inner.idempotency_cache.contains_key("roll-0"));
+                assert!(inner.idempotency_cache.contains_key("roll-1"));
+                assert!(inner.idempotency_cache.contains_key("roll-2"));
+                assert_eq!(
+                    inner
+                        .idempotency_order
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["roll-1", "roll-2"]
+                );
+            }
+            assert_eq!(
+                storage
+                    .sealed_segments()
+                    .unwrap()
+                    .iter()
+                    .map(|segment| segment.segment_id)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+            let replay = append_one(&storage, 1).await;
+            assert!(replay.was_idempotent_replay);
+            assert_eq!(replay.first_offset, retained.first_offset);
+
+            let retry = append_one(&storage, 0).await;
+            assert!(!retry.was_idempotent_replay);
+            assert_eq!(retry.first_offset.ordinal, 3);
+            let source =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            let rows = source
+                .open_cursor_from_start()
+                .unwrap()
+                .next_batch(8)
+                .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.event.event_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["roll-1", "roll-2", "roll-0"]
+            );
+            assert_eq!(rows[2].offset, retry.first_offset);
+            let inner = storage.inner.lock().await;
+            assert_eq!(inner.idempotency_cache.len(), 3);
+            assert_eq!(
+                inner
+                    .idempotency_order
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["roll-1", "roll-2", "roll-0"]
+            );
         });
     }
 
