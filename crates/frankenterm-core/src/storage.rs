@@ -87,6 +87,7 @@ use crate::storage_telemetry::StoragePipelineSnapshot;
 #[cfg(test)]
 use crate::storage_telemetry::{SloStatus, StorageHealthTier};
 
+pub(crate) mod agent_activity;
 pub mod io_scheduler;
 pub mod mmap_store;
 

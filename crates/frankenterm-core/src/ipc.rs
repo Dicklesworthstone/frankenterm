@@ -29,6 +29,12 @@ use crate::crash::HealthSnapshot;
 use crate::events::{Event, EventBus, UserVarError, UserVarPayload};
 use crate::ingest::PaneRegistry;
 
+mod agent_activity;
+pub use agent_activity::{
+    MAX_NATIVE_ACTIVITY_TARGETS, NativePaneActivity, NativePaneActivitySnapshot,
+    NativePaneActivityTarget,
+};
+
 /// Default IPC socket filename relative to workspace .ft directory.
 pub const IPC_SOCKET_NAME: &str = "ipc.sock";
 
@@ -732,6 +738,10 @@ pub enum IpcRequest {
         /// Pane ID to inspect
         pane_id: u64,
     },
+    /// Read bounded activity evidence for exact native pane registrations.
+    NativePaneActivity {
+        targets: Vec<NativePaneActivityTarget>,
+    },
     /// Set a runtime pane capture priority override (watcher only).
     SetPanePriority {
         /// Pane ID to modify
@@ -799,7 +809,10 @@ impl IpcRequest {
     fn required_scope(&self) -> IpcScope {
         match self {
             Self::UserVar { .. } => IpcScope::Write,
-            Self::Ping | Self::Status | Self::PaneState { .. } => IpcScope::Read,
+            Self::Ping
+            | Self::Status
+            | Self::PaneState { .. }
+            | Self::NativePaneActivity { .. } => IpcScope::Read,
             Self::SubscribeEvents { .. } => IpcScope::Read,
             Self::SetPanePriority { .. }
             | Self::ClearPanePriority { .. }
@@ -3398,6 +3411,9 @@ async fn handle_request_with_context(
             IpcResponse::ok_with_data(payload)
         }
         IpcRequest::PaneState { pane_id } => handle_pane_state(pane_id, ctx).await,
+        IpcRequest::NativePaneActivity { targets } => {
+            agent_activity::handle_native_activity(cx, targets, ctx).await
+        }
         IpcRequest::SetPanePriority {
             pane_id,
             priority,
