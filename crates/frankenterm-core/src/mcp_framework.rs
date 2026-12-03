@@ -316,6 +316,82 @@ where
     }
 }
 
+/// Native Unix stdio with cancellation-aware ingress and bounded frame commits.
+///
+/// FastMCP's generic `Read`/`Write` transport cannot interrupt a silent stdin or
+/// a peer that stops reading stdout. Its descriptor-aware methods retain the
+/// same codec and partial-frame ownership while polling input readiness and
+/// bounding an admitted output commit. The writer must be exclusively owned
+/// and unbuffered: all protocol output, including notifications, goes through
+/// this adapter, never through a second stdout writer.
+#[cfg(all(feature = "mcp", unix))]
+struct FrameworkUnixStdioTransport<R, W> {
+    inner: fastmcp::StdioTransport<R, W>,
+    write_timeout: std::time::Duration,
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<R: std::io::Read, W: std::io::Write> FrameworkUnixStdioTransport<R, W> {
+    fn new(inner: fastmcp::StdioTransport<R, W>) -> Self {
+        Self {
+            inner,
+            write_timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<R, W> FrameworkTransport for FrameworkUnixStdioTransport<R, W>
+where
+    R: std::io::Read + std::os::fd::AsFd,
+    W: std::io::Write + std::os::fd::AsFd,
+{
+    fn send(
+        &mut self,
+        cx: &crate::cx::Cx,
+        message: &FrameworkJsonRpcMessage,
+    ) -> Result<(), FrameworkTransportError> {
+        // Admission checks the caller's context. Once any bytes are committed,
+        // finish this one frame within a finite bound; abandoning a prefix
+        // would make later frames ambiguous. FastMCP latches the transport
+        // closed on a partial write, deadline, or descriptor-restoration error.
+        self.inner
+            .send_until(cx, message, std::time::Instant::now() + self.write_timeout)
+    }
+
+    fn recv(
+        &mut self,
+        cx: &crate::cx::Cx,
+    ) -> Result<FrameworkJsonRpcMessage, FrameworkTransportError> {
+        // Idle connections have no artificial expiry. The exact caller's
+        // cancellation, deadline and quota remain observable while the peer
+        // is silent or has supplied only a prefix of its next NDJSON frame.
+        self.inner.recv_until(cx, None)
+    }
+
+    fn close(&mut self, cx: &crate::cx::Cx) -> Result<(), FrameworkTransportError> {
+        FrameworkTransport::close(&mut self.inner, cx)
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<R, W> FrameworkDeliveryAcknowledgingTransport for FrameworkUnixStdioTransport<R, W>
+where
+    R: std::io::Read + std::os::fd::AsFd,
+    W: std::io::Write + std::os::fd::AsFd,
+{
+    fn send_with_delivery_ack(
+        &mut self,
+        cx: &crate::cx::Cx,
+        message: &FrameworkJsonRpcMessage,
+    ) -> Result<(), FrameworkTransportError> {
+        // send_until writes every encoded byte directly to the owned native
+        // descriptor. Ok retains no sender-side buffer; a partial frame never
+        // acknowledges the durable event claims attached to this response.
+        FrameworkTransport::send(self, cx, message)
+    }
+}
+
 #[cfg(feature = "mcp")]
 impl FrameworkDeliveryAcknowledgingTransport for fastmcp::memory::MemoryTransport {
     fn send_with_delivery_ack(
@@ -548,7 +624,10 @@ pub(crate) async fn run_framework_stdio_server(
     // Await transport settlement even after cancellation: response delivery
     // and shutdown must finish before the process runtime can be torn down.
     crate::runtime_async::spawn_blocking(move || {
-        server.run_transport_returning_with_cx(&transport_cx, FrameworkStdioTransport::stdio())
+        let transport = FrameworkStdioTransport::stdio();
+        #[cfg(unix)]
+        let transport = FrameworkUnixStdioTransport::new(transport);
+        server.run_transport_returning_with_cx(&transport_cx, transport)
     })
     .await
     .map_err(|_| FrameworkMcpError::internal_error("MCP transport worker failed"))?
@@ -1119,6 +1198,245 @@ fn build_loader(settings: &McpClientConfig) -> Option<FrameworkConfigLoader> {
     }
 
     Some(loader)
+}
+
+#[cfg(all(test, feature = "mcp", unix))]
+mod unix_stdio_tests {
+    use super::*;
+    use std::io::{BufRead, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ObservedReader {
+        socket: UnixStream,
+        entered: mpsc::SyncSender<()>,
+        consumed: mpsc::SyncSender<usize>,
+        observe_wait: bool,
+    }
+
+    impl Read for ObservedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.observe_wait {
+                let _ = self.entered.try_send(());
+            }
+            let result = self.socket.read(buffer);
+            if let Ok(bytes) = &result {
+                self.observe_wait |= *bytes > 0;
+                let _ = self.consumed.try_send(*bytes);
+            }
+            result
+        }
+    }
+
+    impl AsFd for ObservedReader {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            if self.observe_wait {
+                let _ = self.entered.try_send(());
+            }
+            self.socket.as_fd()
+        }
+    }
+
+    fn assert_receive_observes_cancellation(prefix: &[u8]) {
+        let (mut peer, reader) = UnixStream::pair().expect("input socket pair");
+        let (writer, _output_peer) = UnixStream::pair().expect("output socket pair");
+        peer.write_all(prefix).expect("supply the input prefix");
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (consumed_tx, consumed_rx) = mpsc::sync_channel(1);
+        let reader = ObservedReader {
+            socket: reader,
+            entered: entered_tx,
+            consumed: consumed_tx,
+            observe_wait: prefix.is_empty(),
+        };
+        let cx = crate::cx::for_testing();
+        let receive_cx = cx.clone();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let mut transport =
+                FrameworkUnixStdioTransport::new(FrameworkStdioTransport::new(reader, writer));
+            let result = transport.recv(&receive_cx);
+            done_tx
+                .send((result, transport.inner.is_closed()))
+                .expect("receive result observer");
+        });
+
+        // This is an actual descriptor/read witness, not a scheduling sleep.
+        // For the partial-frame case, the witness is armed only after an
+        // actual read and fires when the transport waits for its next bytes.
+        // Cancellation therefore exercises an incomplete frame's blocked
+        // receive, rather than racing the first read's completion checkpoint.
+        let observed = entered_rx.recv_timeout(Duration::from_secs(5));
+        cx.set_cancel_requested(true);
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        if observed.is_err() || result.is_err() {
+            // A regression to blocking Read must fail without leaving its
+            // test worker stuck forever or depending on the client to close.
+            let _ = peer.shutdown(Shutdown::Both);
+        }
+        worker.join().expect("receive worker settles");
+        observed.expect("input readiness was observed");
+        let (result, closed) = result.expect("cancellation wakes a silent peer");
+        assert!(matches!(result, Err(FrameworkTransportError::Cancelled)));
+        if !prefix.is_empty() {
+            let consumed = consumed_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("partial frame bytes were consumed");
+            assert!(consumed > 0 && consumed <= prefix.len());
+            assert!(closed, "a cancelled consumed prefix cannot be reused");
+        }
+    }
+
+    #[test]
+    fn unix_stdio_cancellation_wakes_a_silent_peer_without_eof() {
+        assert_receive_observes_cancellation(b"");
+    }
+
+    #[test]
+    fn unix_stdio_cancellation_retires_a_partial_frame_without_eof() {
+        assert_receive_observes_cancellation(b"{");
+    }
+
+    fn response(data: &str) -> FrameworkJsonRpcMessage {
+        serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "owned-response",
+            "result": {"data": data}
+        }))
+        .expect("valid response fixture")
+    }
+
+    fn armed_delivery() -> (
+        Arc<FrameworkResponseDeliveryCoordinator>,
+        mpsc::Receiver<FrameworkResponseDeliveryOutcome>,
+    ) {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let action: FrameworkResponseDeliveryAction = Box::new(move |outcome| {
+            outcome_tx.send(outcome).expect("delivery outcome observer");
+        });
+        assert!(coordinator.try_prepare(action).is_ok());
+        assert!(coordinator.activate_prepared());
+        (coordinator, outcome_rx)
+    }
+
+    #[test]
+    fn unix_stdio_acknowledges_only_a_complete_response() {
+        let (_input_peer, reader) = UnixStream::pair().expect("input socket pair");
+        let (writer, peer) = UnixStream::pair().expect("output socket pair");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound test observation");
+        let inner = FrameworkUnixStdioTransport::new(FrameworkStdioTransport::new(reader, writer));
+        let (coordinator, outcome_rx) = armed_delivery();
+        let mut transport = FrameworkDeliveryAwareTransport::new(inner, coordinator);
+        let message = response("complete response");
+        transport
+            .send(&crate::cx::for_testing(), &message)
+            .expect("complete native write");
+        assert_eq!(
+            outcome_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("delivery acknowledged"),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged
+        );
+        let mut line = String::new();
+        std::io::BufReader::new(peer)
+            .read_line(&mut line)
+            .expect("observe the actual NDJSON response");
+        assert!(line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).expect("response JSON"),
+            serde_json::to_value(message).expect("expected response")
+        );
+        drop(transport);
+        assert!(outcome_rx.try_recv().is_err(), "delivery completes once");
+    }
+
+    #[test]
+    fn unix_stdio_cancel_before_output_fails_delivery_without_writing() {
+        let (_input_peer, reader) = UnixStream::pair().expect("input socket pair");
+        let (writer, mut peer) = UnixStream::pair().expect("output socket pair");
+        peer.set_nonblocking(true)
+            .expect("nonblocking byte observation");
+        let inner = FrameworkUnixStdioTransport::new(FrameworkStdioTransport::new(reader, writer));
+        let (coordinator, outcome_rx) = armed_delivery();
+        let mut transport = FrameworkDeliveryAwareTransport::new(inner, coordinator);
+        let cx = crate::cx::for_testing();
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            transport.send(&cx, &response("must not be delivered")),
+            Err(FrameworkTransportError::Cancelled)
+        ));
+        assert_eq!(
+            outcome_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("delivery failed"),
+            FrameworkResponseDeliveryOutcome::Failed
+        );
+        let mut byte = [0];
+        assert_eq!(
+            peer.read(&mut byte)
+                .expect_err("no bytes were admitted")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(transport);
+        assert!(outcome_rx.try_recv().is_err(), "failure completes once");
+    }
+
+    #[test]
+    fn unix_stdio_blocked_output_fails_claim_and_closes_partial_frame() {
+        let (_input_peer, reader) = UnixStream::pair().expect("input socket pair");
+        let (writer, mut peer) = UnixStream::pair().expect("output socket pair");
+        rustix::net::sockopt::set_socket_send_buffer_size(&writer, 4096)
+            .expect("bound native socket capacity");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound observation after the writer settles");
+        let mut inner =
+            FrameworkUnixStdioTransport::new(FrameworkStdioTransport::new(reader, writer));
+        inner.write_timeout = Duration::from_millis(250);
+        let (coordinator, outcome_rx) = armed_delivery();
+        let mut transport = FrameworkDeliveryAwareTransport::new(inner, coordinator);
+        let message = response(&"x".repeat(1024 * 1024));
+        let expected_bytes = serde_json::to_vec(&message).expect("frame size").len() + 1;
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let cx = crate::cx::for_testing();
+            let first = transport.send(&cx, &message);
+            let retry = transport.send(&cx, &response("must not follow a partial frame"));
+            done_tx.send((first, retry)).expect("write result observer");
+        });
+        // Keep the peer open and unread until the production commit bound
+        // fires. On an unbounded-write regression, close it only to join the
+        // worker before reporting the failed assertion.
+        let result = done_rx.recv_timeout(Duration::from_secs(3));
+        if result.is_err() {
+            let _ = peer.shutdown(Shutdown::Both);
+        }
+        worker.join().expect("writer worker settles");
+        let (first, retry) = result.expect("a blocked write has a finite commit bound");
+        assert!(matches!(first, Err(FrameworkTransportError::Timeout)));
+        assert!(matches!(retry, Err(FrameworkTransportError::Closed)));
+        assert_eq!(
+            outcome_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("partial delivery failed"),
+            FrameworkResponseDeliveryOutcome::Failed
+        );
+        assert!(outcome_rx.try_recv().is_err(), "failed claim completes once");
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received)
+            .expect("read the committed prefix");
+        assert!(!received.is_empty(), "the test exercised a partial write");
+        assert!(received.len() < expected_bytes);
+        assert!(
+            !received.contains(&b'\n'),
+            "no complete frame was acknowledged"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "mcp"))]
