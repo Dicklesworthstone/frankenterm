@@ -74,6 +74,8 @@ pub(crate) enum GatherStop {
     MaxWait,
     ParserIdle,
     Eof,
+    /// A failed read or readiness wait ended the batch.
+    IoError,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,26 +87,47 @@ pub(crate) struct GatherStats {
     pub(crate) stop: GatherStop,
 }
 
+/// An I/O failure and the prefix that was already consumed from the PTY.
+/// The caller must deliver `stats.bytes` before retiring the reader; those
+/// bytes cannot be recovered by retrying the failing read or readiness wait.
+#[derive(Debug)]
+pub(crate) struct GatherError {
+    pub(crate) stats: GatherStats,
+    pub(crate) error: std::io::Error,
+}
+
+impl GatherError {
+    fn new(error: std::io::Error, mut stats: GatherStats, waited: Duration) -> Self {
+        stats.stop = GatherStop::IoError;
+        stats.waited = waited;
+        Self { stats, error }
+    }
+}
+
 /// Fills `buf` with one batch of output under `policy`. `bytes == 0` with
 /// `stop == Eof` means the PTY closed before any byte of this batch.
+/// On error, `buf[..error.stats.bytes]` is still a valid consumed prefix.
 pub(crate) fn gather(
     source: &mut impl GatherSource,
     policy: &GatherPolicy,
     buf: &mut [u8],
-) -> std::io::Result<GatherStats> {
-    let first = loop {
-        match source.read(buf) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            result => break result?,
-        }
-    };
+) -> Result<GatherStats, GatherError> {
     let mut stats = GatherStats {
-        bytes: first,
-        reads: 1,
+        bytes: 0,
+        reads: 0,
         waits: 0,
         waited: Duration::ZERO,
         stop: GatherStop::Small,
     };
+    let first = loop {
+        match source.read(buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(GatherError::new(error, stats, Duration::ZERO)),
+            Ok(read) => break read,
+        }
+    };
+    stats.bytes = first;
+    stats.reads = 1;
     if first == 0 {
         stats.stop = GatherStop::Eof;
         return Ok(stats);
@@ -118,7 +141,7 @@ pub(crate) fn gather(
     }
     let started = source.now();
     let mut empty_checks = 0_u32;
-    stats.stop = loop {
+    stats.stop = 'gather: loop {
         if stats.bytes >= buf.len() {
             break GatherStop::FullSlot;
         }
@@ -135,13 +158,34 @@ pub(crate) fn gather(
             policy.poll_wait.min(policy.max_wait - elapsed)
         };
         stats.waits += 1;
-        match source.wait(timeout)? {
+        let ready = match source.wait(timeout) {
+            Ok(ready) => ready,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(GatherError::new(
+                    error,
+                    stats,
+                    source.now().saturating_duration_since(started),
+                ));
+            }
+        };
+        match ready {
             GatherWait::Readable => {
-                let read = loop {
-                    match source.read(&mut buf[stats.bytes..]) {
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                        result => break result?,
+                let read = match source.read(&mut buf[stats.bytes..]) {
+                    // Recheck the gather deadline and parser demand before
+                    // retrying; a stream of signals must not hold this prefix
+                    // beyond the bounded gather window.
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        continue 'gather;
                     }
+                    Err(error) => {
+                        return Err(GatherError::new(
+                            error,
+                            stats,
+                            source.now().saturating_duration_since(started),
+                        ));
+                    }
+                    Ok(read) => read,
                 };
                 stats.reads += 1;
                 if read == 0 {
@@ -269,6 +313,55 @@ impl GatherSource for PtyGatherSource<'_> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::io::ErrorKind;
+
+    struct ScriptedSource {
+        now: Instant,
+        reads: VecDeque<Result<&'static [u8], ErrorKind>>,
+        waits: VecDeque<Result<GatherWait, ErrorKind>>,
+    }
+
+    impl ScriptedSource {
+        fn new(
+            reads: &[Result<&'static [u8], ErrorKind>],
+            waits: &[Result<GatherWait, ErrorKind>],
+        ) -> Self {
+            Self {
+                now: Instant::now(),
+                reads: reads.iter().copied().collect(),
+                waits: waits.iter().copied().collect(),
+            }
+        }
+    }
+
+    impl GatherSource for ScriptedSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.now += Duration::from_micros(10);
+            let bytes = self
+                .reads
+                .pop_front()
+                .expect("unexpected read after the scripted output")
+                .map_err(std::io::Error::from)?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn wait(&mut self, _timeout: Duration) -> std::io::Result<GatherWait> {
+            self.now += Duration::from_micros(10);
+            self.waits
+                .pop_front()
+                .unwrap_or(Ok(GatherWait::Readable))
+                .map_err(std::io::Error::from)
+        }
+
+        fn now(&mut self) -> Instant {
+            self.now
+        }
+
+        fn parser_idle(&mut self) -> bool {
+            false
+        }
+    }
 
     /// A scripted PTY: chunks become readable at fixed times on a fake clock,
     /// and a read returns at most `read_max` bytes (macOS: about 1 KiB).
@@ -475,6 +568,119 @@ mod tests {
         assert_eq!(stats.stop, GatherStop::Eof);
         let after = gather(&mut pty, &policy(), &mut buf).unwrap();
         assert_eq!((after.bytes, after.stop), (0, GatherStop::Eof));
+    }
+
+    #[test]
+    fn a_failed_first_read_has_no_prefix_to_deliver() {
+        let mut source = ScriptedSource::new(&[Err(ErrorKind::BrokenPipe)], &[]);
+        let mut buf = [0; 64];
+        let failure = gather(&mut source, &policy(), &mut buf).unwrap_err();
+
+        assert_eq!(failure.error.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(failure.stats.stop, GatherStop::IoError);
+        assert_eq!(failure.stats.bytes, 0);
+        assert_eq!(failure.stats.reads, 0);
+        assert_eq!(failure.stats.waits, 0);
+        assert_eq!(failure.stats.waited, Duration::ZERO);
+        assert_eq!(buf, [0; 64]);
+    }
+
+    #[test]
+    fn a_read_failure_preserves_every_byte_already_gathered() {
+        let mut source = ScriptedSource::new(
+            &[Ok(b"first"), Ok(b"second"), Err(ErrorKind::BrokenPipe)],
+            &[],
+        );
+        let mut buf = [0; 64];
+        let policy = GatherPolicy {
+            min_bytes: 1,
+            ..policy()
+        };
+        let failure = gather(&mut source, &policy, &mut buf).unwrap_err();
+
+        assert_eq!(failure.error.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(failure.stats.stop, GatherStop::IoError);
+        assert_eq!(&buf[..failure.stats.bytes], b"firstsecond");
+        assert_eq!(failure.stats.reads, 2);
+        assert_eq!(failure.stats.waits, 2);
+        assert_eq!(failure.stats.waited, Duration::from_micros(40));
+    }
+
+    #[test]
+    fn a_wait_failure_preserves_the_consumed_prefix_without_another_read() {
+        let mut source = ScriptedSource::new(
+            &[Ok(b"already read"), Ok(b"still in the pty")],
+            &[Err(ErrorKind::Other)],
+        );
+        let mut buf = [0; 64];
+        let policy = GatherPolicy {
+            min_bytes: 1,
+            ..policy()
+        };
+        let failure = gather(&mut source, &policy, &mut buf).unwrap_err();
+
+        assert_eq!(failure.error.kind(), ErrorKind::Other);
+        assert_eq!(failure.stats.stop, GatherStop::IoError);
+        assert_eq!(&buf[..failure.stats.bytes], b"already read");
+        assert_eq!(failure.stats.reads, 1);
+        assert_eq!(failure.stats.waits, 1);
+        assert_eq!(failure.stats.waited, Duration::from_micros(10));
+        assert_eq!(source.reads.len(), 1, "unread bytes remain in the source");
+    }
+
+    #[test]
+    fn interrupted_reads_and_waits_preserve_output_order() {
+        let mut source = ScriptedSource::new(
+            &[
+                Err(ErrorKind::Interrupted),
+                Ok(b"first"),
+                Err(ErrorKind::Interrupted),
+                Ok(b"second"),
+                Ok(b""),
+            ],
+            &[Err(ErrorKind::Interrupted)],
+        );
+        let mut buf = [0; 64];
+        let policy = GatherPolicy {
+            min_bytes: 1,
+            ..policy()
+        };
+        let stats = gather(&mut source, &policy, &mut buf).unwrap();
+
+        assert_eq!(stats.stop, GatherStop::Eof);
+        assert_eq!(&buf[..stats.bytes], b"firstsecond");
+        assert_eq!(stats.reads, 3, "successful reads include the final EOF");
+        assert_eq!(stats.waits, 4);
+    }
+
+    #[test]
+    fn repeated_interruptions_cannot_hold_the_prefix_past_the_gather_budget() {
+        let mut source = ScriptedSource::new(
+            &[
+                Ok(b"prefix"),
+                Err(ErrorKind::Interrupted),
+                Ok(b"tail"),
+                Ok(b""),
+            ],
+            &[Ok(GatherWait::Readable), Err(ErrorKind::Interrupted)],
+        );
+        let mut buf = [0; 64];
+        let policy = GatherPolicy {
+            min_bytes: 1,
+            max_wait: Duration::from_micros(25),
+            ..policy()
+        };
+        let stats = gather(&mut source, &policy, &mut buf).unwrap();
+
+        assert_eq!(stats.stop, GatherStop::MaxWait);
+        assert_eq!(&buf[..stats.bytes], b"prefix");
+        assert_eq!(stats.waited, Duration::from_micros(30));
+        assert_eq!(stats.reads, 1);
+        assert_eq!(stats.waits, 2);
+
+        let next = gather(&mut source, &policy, &mut buf).unwrap();
+        assert_eq!(next.stop, GatherStop::Eof);
+        assert_eq!(&buf[..next.bytes], b"tail");
     }
 
     /// The real source on a real descriptor (a socketpair standing in for the

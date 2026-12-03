@@ -14048,6 +14048,7 @@ fn deliver_blocking_pty_output(
                 log::trace!("read_pty EOF: pane_id {}", pane_id);
                 break;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 error!("read_pty failed: pane {} {:?}", pane_id, err);
                 break;
@@ -14120,12 +14121,9 @@ fn deliver_gathered_pty_output(
                 pane_gather::PtyGatherSource::new(reader.as_mut(), &mut interrupt_rx, &ring);
             pane_gather::gather(&mut source, &policy, &mut buf)
         };
-        let stats = match gathered {
-            Ok(stats) => stats,
-            Err(err) => {
-                error!("read_pty failed: pane {} {:?}", pane_id, err);
-                break;
-            }
+        let (stats, read_error) = match gathered {
+            Ok(stats) => (stats, None),
+            Err(failure) => (failure.stats, Some(failure.error)),
         };
         log::trace!(
             "read_pty pane {} gathered {} bytes in {} reads, {} waits, {:?} ({:?})",
@@ -14145,6 +14143,13 @@ fn deliver_gathered_pty_output(
                 );
                 break;
             }
+        }
+        // A failing read or readiness wait may follow successful reads in
+        // the same batch. Publish that consumed prefix before closing the
+        // parser stream, just as we do for a batch ending in EOF.
+        if let Some(err) = read_error {
+            error!("read_pty failed: pane {} {:?}", pane_id, err);
+            break;
         }
         if stats.stop == pane_gather::GatherStop::Eof {
             log::trace!("read_pty EOF: pane_id {}", pane_id);
@@ -35911,6 +35916,47 @@ mod tests {
 
         executor.run_until(Duration::from_secs(30), || removed_rx.try_recv().is_ok());
         assert!(mux.get_pane(122).is_none());
+        Mux::shutdown();
+    }
+
+    #[test]
+    fn interrupted_blocking_reads_do_not_retire_the_pane_or_drop_output() {
+        struct InterruptedReader(Arc<AtomicUsize>);
+
+        impl std::io::Read for InterruptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 | 2 => Err(std::io::ErrorKind::Interrupted.into()),
+                    1 => {
+                        buf[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        let _guard = global_test_lock();
+        Mux::shutdown();
+        let executor = BoundedTestExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = InterruptedReader(Arc::clone(&reads));
+        let (pane, _) =
+            KillCountingPane::new_with_reader(123, test_size(), Some(Box::new(reader)), false);
+        let actions = Arc::clone(
+            &pane
+                .downcast_ref::<KillCountingPane>()
+                .expect("test pane concrete type")
+                .actions,
+        );
+
+        mux.add_pane(&pane)
+            .expect("register interrupted blocking reader");
+        executor.run_until(Duration::from_secs(30), || mux.get_pane(123).is_none());
+
+        assert_eq!(reads.load(Ordering::SeqCst), 4, "reader reaches true EOF");
+        assert_eq!(actions.load(Ordering::SeqCst), 1, "output reaches the parser");
         Mux::shutdown();
     }
 
