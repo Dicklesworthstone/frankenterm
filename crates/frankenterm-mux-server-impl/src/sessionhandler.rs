@@ -98,9 +98,8 @@ const RELIABLE_INPUT_RETRY_AFTER_NS: u64 = 1_000_000;
 /// mux main thread, so it is not the 1 ms retry of a scheduling refusal.
 const RELIABLE_PANE_WRITE_REFUSED_RETRY_AFTER_NS: u64 = 100_000_000;
 
-/// What a client is told about a reliable pane write whose single writer call
-/// took no byte and answered `WouldBlock` or `TimedOut`, so that it resends the
-/// identical request.
+/// What a client is told about a reliable pane write that can try again on
+/// this mux without changing its exact request identity.
 ///
 /// Only the lease's own hold on new input proves that the bytes went nowhere:
 /// it refuses them before any guardian call. Any other such refusal may
@@ -147,6 +146,16 @@ fn guardian_write_is_unsettled(error: &std::io::Error) -> bool {
 
 #[cfg(not(unix))]
 fn guardian_write_is_unsettled(_error: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn guardian_write_can_retry_same_mux(error: &std::io::Error) -> bool {
+    crate::guardian_proxy::pane_write_can_retry_same_mux(error)
+}
+
+#[cfg(not(unix))]
+fn guardian_write_can_retry_same_mux(_error: &std::io::Error) -> bool {
     false
 }
 
@@ -9924,12 +9933,15 @@ impl SessionHandler {
                                 // cannot overwrite the eventual result. A
                                 // settlement racing this callback takes
                                 // precedence over the transient refusal.
+                                // Recoverable guardian setup/transport loss
+                                // has the same exact-request recovery path;
+                                // it never grants a zero-effect restart retry.
                                 Ok(Err(error))
                                     if matches!(
                                         error.kind(),
                                         std::io::ErrorKind::WouldBlock
                                             | std::io::ErrorKind::TimedOut
-                                    ) =>
+                                    ) || guardian_write_can_retry_same_mux(&error) =>
                                 {
                                     match permit.commit_pane_write_retryable() {
                                         ReliablePaneWriteRetryCommit::Retry => {
@@ -15674,7 +15686,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reliable_guardian_unsettled_errors_refuse_replay_without_claiming_zero_effect() {
+    fn reliable_guardian_errors_distinguish_recovery_from_terminal_uncertainty() {
         use std::io::Write as _;
 
         let _lock = crate::GLOBAL_STATE_TEST_LOCK
@@ -15733,14 +15745,23 @@ mod tests {
             if terminal_indeterminate {
                 assert!(matches!(send(0, 2), ReliablePaneWriteOutcomeV1::Retry(_)));
             }
-            assert_eq!(send(0, 3), ReliablePaneWriteOutcomeV1::Indeterminate);
+            let expected = if terminal_indeterminate {
+                ReliablePaneWriteOutcomeV1::Indeterminate
+            } else {
+                ReliablePaneWriteOutcomeV1::Retry(ReliablePaneWriteRetryV1::Input(
+                    ReliableKeyEventRetryV1::DuplicatePending {
+                        retry_after_ns: RELIABLE_PANE_WRITE_REFUSED_RETRY_AFTER_NS,
+                    },
+                ))
+            };
+            assert_eq!(send(0, 3), expected);
             let writer_calls = pane.writer_calls();
             assert_eq!(input_calls(), 1);
-            assert_eq!(send(0, 4), ReliablePaneWriteOutcomeV1::Indeterminate);
+            assert_eq!(send(0, 4), expected);
             assert_eq!(
                 pane.writer_calls(),
-                writer_calls,
-                "an unknown exact identity must stop at the canonical ledger"
+                writer_calls + if terminal_indeterminate { 0 } else { 1 },
+                "only a recoverable exact request may re-enter its writer"
             );
 
             // Equal bytes from another client cannot enter its own effect
@@ -15762,6 +15783,106 @@ mod tests {
                 assert_eq!(input_calls(), 1, "recovery never resends a proven effect");
             }
             drain_simple_executor(&executor);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reliable_guardian_recoverable_errors_are_settled_by_the_clients_exact_retry() {
+        use mux::guardian_protocol::InputEffectState;
+
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for setup_loss in [false, true] {
+            for recovered in [
+                InputEffectState::DurableFull,
+                InputEffectState::DurablePrefix { applied_bytes: 2 },
+                InputEffectState::NotSeen,
+            ] {
+                let executor = SimpleExecutor::new();
+                let mux = Arc::new(Mux::new(None));
+                let _mux_guard = ScopedMux::install(&mux);
+                let pane = Arc::new(FakePane::new_with_id(7_130, None));
+                let (_staging, guardian, input_identities) =
+                    crate::guardian_proxy::reliable_pane_write_recovery_fixture(
+                        setup_loss,
+                        recovered,
+                    );
+                pane.writer_sink.lock().guardian = Some(guardian);
+                let pane_for_mux: Arc<dyn Pane> = pane.clone();
+                mux.add_pane(&pane_for_mux).unwrap();
+                let registration = mux.capture_pane_registration(&pane_for_mux).unwrap();
+                let (sender, captured) = capturing_sender();
+                let mut handler = SessionHandler::new_for_mux(sender, Arc::clone(&mux)).unwrap();
+                handler.process_one(DecodedPdu {
+                    serial: 1,
+                    pdu: Pdu::SetClientId(SetClientId {
+                        client_id: test_client_id("recoverable-guardian-input", 41_133),
+                        is_proxy: false,
+                    }),
+                });
+                take_response(&captured);
+                let request = ReliablePaneWriteV1 {
+                    pane_id: pane.pane_id(),
+                    pane_registration: Some(ReliablePaneRegistrationIdentityV1::from_bytes(
+                        registration.wire_identity(),
+                    )),
+                    input_serial: InputSerial::from_millis_since_epoch(1),
+                    data: b"held".to_vec(),
+                };
+                let mut send = |serial| {
+                    handler.process_one(DecodedPdu {
+                        serial,
+                        pdu: Pdu::ReliablePaneWriteV1(request.clone()),
+                    });
+                    tick_until_response(&executor, &captured, 1);
+                    captured.lock().unwrap().retain(|response| response.serial != 0);
+                    let response = take_response(&captured);
+                    assert_eq!(response.serial, serial);
+                    let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
+                        panic!("expected reliable pane-write response");
+                    };
+                    response.outcome
+                };
+                assert_eq!(
+                    send(2),
+                    ReliablePaneWriteOutcomeV1::Retry(ReliablePaneWriteRetryV1::Input(
+                        ReliableKeyEventRetryV1::DuplicatePending {
+                            retry_after_ns: RELIABLE_PANE_WRITE_REFUSED_RETRY_AFTER_NS,
+                        },
+                    )),
+                    "recoverable loss must not promise zero effect or drop the input"
+                );
+                let original = input_identities();
+                assert_eq!(original.len(), 1);
+                let bytes = if matches!(recovered, InputEffectState::DurablePrefix { .. }) {
+                    2
+                } else {
+                    4
+                };
+                // No unrelated writer, flush, resize or capture is needed.
+                // The client's exact retry drives the actor's recovery query.
+                assert_eq!(send(3), ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes });
+                let calls = input_identities();
+                let expected_calls = if matches!(recovered, InputEffectState::NotSeen) {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(calls.len(), expected_calls);
+                assert!(
+                    calls.iter().all(|identity| identity == &original[0]),
+                    "NotSeen may resend only the original sequence, request and effect"
+                );
+                assert_eq!(
+                    send(4),
+                    ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes }
+                );
+                assert_eq!(pane.writer_calls(), 2);
+                assert_eq!(input_identities(), calls, "durable input is never resubmitted");
+                drain_simple_executor(&executor);
+            }
         }
     }
 

@@ -55,7 +55,8 @@ use uuid::Uuid;
 use wezterm_term::InertTerminal;
 #[cfg(test)]
 pub(crate) use tests::{
-    reliable_pane_write_settlement_fixture, reliable_pane_write_unsettled_fixture,
+    reliable_pane_write_recovery_fixture, reliable_pane_write_settlement_fixture,
+    reliable_pane_write_unsettled_fixture,
 };
 use wezterm_term::terminalstate::checkpoint::{TerminalCheckpointError, TerminalCheckpointLimits};
 use wezterm_term::{InertTerminalError, Terminal, TerminalConfiguration};
@@ -1280,12 +1281,22 @@ impl From<GuardianProxyError> for io::Error {
 struct UnsettledGuardianPaneWriteError {
     #[source]
     source: io::Error,
+    /// Positive permission to retry this identity only through the same mux.
+    /// This is never evidence that the original input had zero effect.
+    retry_same_mux: bool,
 }
 
 pub(crate) fn pane_write_outcome_is_unsettled(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|cause| cause.is::<UnsettledGuardianPaneWriteError>())
+}
+
+pub(crate) fn pane_write_can_retry_same_mux(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<UnsettledGuardianPaneWriteError>())
+        .is_some_and(|cause| cause.retry_same_mux)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8649,10 +8660,17 @@ impl Write for GuardianProxyWriter {
     fn write(&mut self, payload: &[u8]) -> io::Result<usize> {
         let resender = self.writer.resender();
         let mut actor = self.actor.lock();
-        let mut error = match actor.write_input_from(self.writer, resender.as_ref(), payload) {
-            Ok(written) => return Ok(written),
-            Err(error) => io::Error::from(error),
-        };
+        let (mut error, recoverable) =
+            match actor.write_input_from(self.writer, resender.as_ref(), payload) {
+                Ok(written) => return Ok(written),
+                Err(error) => {
+                    // Conversion preserves I/O kinds but erases the guardian's
+                    // distinction between recoverable setup/transport loss and
+                    // terminal uncertainty. Retain that positive evidence now.
+                    let recoverable = error.input_can_still_settle();
+                    (io::Error::from(error), recoverable)
+                }
+            };
         let retryable = matches!(
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -8674,7 +8692,11 @@ impl Write for GuardianProxyWriter {
             // one recovers has not entered its own effect and remains zero.
             error = io::Error::new(
                 error.kind(),
-                UnsettledGuardianPaneWriteError { source: error },
+                UnsettledGuardianPaneWriteError {
+                    source: error,
+                    retry_same_mux: recoverable
+                        && actor.ensure_pending_recovery_permitted().is_ok(),
+                },
             );
         }
         // The terminal's writer thread and a reliable pane write's client
@@ -9910,6 +9932,7 @@ mod tests {
     enum FakeDirective {
         Auto,
         Io,
+        Setup,
         Query(InputEffectState),
         Reject(GuardianRejectionCode),
         Observe(ObservedChildState),
@@ -13152,6 +13175,11 @@ mod tests {
                         "injected lost reply",
                     )),
                 ))),
+                FakeDirective::Setup => Some(Err(GuardianMutationTransportError::Client(
+                    GuardianClientError::Setup(
+                        frankenterm_pty_guardian::GuardianServiceError::OutputInitialization,
+                    ),
+                ))),
                 FakeDirective::Reject(code) => Some(Err(GuardianMutationTransportError::Client(
                     GuardianClientError::Rejected(code),
                 ))),
@@ -13221,6 +13249,11 @@ mod tests {
                         io::ErrorKind::ConnectionReset,
                         "injected lost query reply",
                     )),
+                )),
+                FakeDirective::Setup => Err(GuardianMutationTransportError::Client(
+                    GuardianClientError::Setup(
+                        frankenterm_pty_guardian::GuardianServiceError::OutputInitialization,
+                    ),
                 )),
                 FakeDirective::Reject(code) => Err(GuardianMutationTransportError::Client(
                     GuardianClientError::Rejected(code),
@@ -13367,6 +13400,11 @@ mod tests {
                         io::ErrorKind::ConnectionReset,
                         "injected census failure",
                     )),
+                )),
+                FakeDirective::Setup => Err(GuardianMutationTransportError::Client(
+                    GuardianClientError::Setup(
+                        frankenterm_pty_guardian::GuardianServiceError::OutputInitialization,
+                    ),
                 )),
                 FakeDirective::Reject(code) => Err(GuardianMutationTransportError::Client(
                     GuardianClientError::Rejected(code),
@@ -18447,16 +18485,45 @@ mod tests {
                 FakeDirective::Query(InputEffectState::DispositionUnavailable),
             ]
         } else {
-            vec![
+            let mut directives = vec![
                 FakeDirective::Io,
                 recovered_prefix.map_or(FakeDirective::Io, |applied_bytes| {
                     FakeDirective::Query(InputEffectState::DurablePrefix { applied_bytes })
                 }),
-            ]
+            ];
+            if recovered_prefix.is_none() {
+                // The owner retries once before the unrelated writer probes
+                // recovery; both attempts still observe the same outage.
+                directives.push(FakeDirective::Io);
+            }
+            directives
         };
         let (staging, state) = fake_staging(directives, 111);
         let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
         (staging, writer, move || input_call_count(&state.lock()))
+    }
+
+    /// A lost reply or setup failure recovers solely through the client's
+    /// identical retry. Retained input identities let the caller distinguish
+    /// a permitted NotSeen resend from a newly allocated duplicate effect.
+    pub(crate) fn reliable_pane_write_recovery_fixture(
+        setup_loss: bool,
+        recovered: InputEffectState,
+    ) -> (
+        GuardianProxyStaging,
+        GuardianProxyWriter,
+        impl Fn() -> Vec<(u64, Uuid, Uuid)>,
+    ) {
+        let failure = if setup_loss {
+            FakeDirective::Setup
+        } else {
+            FakeDirective::Io
+        };
+        let (staging, state) = fake_staging([failure, FakeDirective::Query(recovered)], 121);
+        let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
+        (staging, writer, move || {
+            sent_inputs(&state.lock()).iter().filter_map(call_ids).collect()
+        })
     }
 
     #[test]
@@ -18467,6 +18534,7 @@ mod tests {
         let error = resending_pane_write(request, || writer.write(b"same")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(pane_write_outcome_is_unsettled(&error));
+        assert!(pane_write_can_retry_same_mux(&error));
         assert_eq!(
             error.to_string(),
             "guardian pane write has an unresolved effect"
@@ -18485,6 +18553,7 @@ mod tests {
         let refused = resending_pane_write(unrelated, || writer.write(b"same")).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::ConnectionReset);
         assert!(!pane_write_outcome_is_unsettled(&refused));
+        assert!(!pane_write_can_retry_same_mux(&refused));
         assert_eq!(input_calls(), 1);
     }
 
