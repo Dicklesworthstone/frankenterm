@@ -2560,6 +2560,8 @@ pub struct TermWindow {
     image_poll_due: Cell<Option<Instant>>,
     config_subscription: Option<config::ConfigSubscription>,
 
+    /// Fresh watcher evidence tied to exact native pane registrations.
+    watcher_activity: crate::dashboard::agent_activity::AgentActivityPoll,
     /// Advisory title/activity hints, never authority for a pane mutation.
     agent_activity: crate::dashboard::LiveAgentActivity,
     /// Exact output counters survive repaint coalescing and Metal's direct wake.
@@ -4983,6 +4985,7 @@ impl TermWindow {
             key_table_state: KeyTableState::default(),
             modal: RefCell::new(None),
             opengl_info: None,
+            watcher_activity: crate::dashboard::agent_activity::AgentActivityPoll::default(),
             agent_activity: crate::dashboard::LiveAgentActivity::default(),
             agent_output: Arc::new(crate::dashboard::AgentOutputObservations::default()),
         };
@@ -6648,6 +6651,8 @@ impl TermWindow {
         self.forget_terminal_state_buffer_for_pane(terminal_pane_id_to_u64(pane_id));
         self.forget_sync_output_state_for_pane(pane_id);
         self.semantic_zones.remove(&pane_id);
+        self.watcher_activity
+            .retire_pane(terminal_pane_id_to_u64(pane_id));
         self.agent_activity.remove(pane_id);
         self.line_quad_cache
             .borrow_mut()
@@ -6797,7 +6802,8 @@ impl TermWindow {
 
     fn handle_status_update(&mut self) {
         let _ = self.poll_idle_scheduler();
-        if self.refresh_agent_activity() {
+        let watcher_changed = self.refresh_watcher_activity();
+        if self.refresh_agent_activity() || watcher_changed {
             self.invalidate_modal();
             if let Some(window) = self.window.as_ref() {
                 window.invalidate();
@@ -6813,6 +6819,42 @@ impl TermWindow {
         // the status cadence. This is a no-op during resize or before the
         // configured idle threshold has elapsed.
         self.tick_quad_buffer_shrink();
+    }
+
+    fn agent_activity_target(
+        pane: &Arc<dyn Pane>,
+    ) -> Option<frankenterm_core::ipc::NativePaneActivityTarget> {
+        let mux = Mux::try_get()?;
+        let registration = mux.capture_pane_registration(pane)?;
+        Some(frankenterm_core::ipc::NativePaneActivityTarget {
+            pane_id: terminal_pane_id_to_u64(registration.pane_id()),
+            session_incarnation: mux.session_incarnation().as_bytes(),
+            pane_registration: registration.wire_identity(),
+        })
+    }
+
+    fn watcher_state_for(
+        &self,
+        pane: &Arc<dyn Pane>,
+    ) -> Option<frankenterm_core::agent_pane_state::AgentPaneState> {
+        let target = Self::agent_activity_target(pane)?;
+        self.watcher_activity
+            .state(&target, &self.agent_detection_config())
+    }
+
+    fn refresh_watcher_activity(&mut self) -> bool {
+        let targets = Mux::try_get()
+            .and_then(|mux| mux.get_active_tab_for_window(self.mux_window_id))
+            .map(|tab| {
+                tab.iter_panes_ignoring_zoom()
+                    .into_iter()
+                    .take(frankenterm_core::ipc::MAX_NATIVE_ACTIVITY_TARGETS)
+                    .filter_map(|pos| Self::agent_activity_target(&pos.pane))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let config = self.agent_detection_config();
+        self.watcher_activity.refresh_and_publish(targets, &config)
     }
 
     /// Keep local overlays usable while terminal input waits for saved layout
@@ -7721,6 +7763,7 @@ impl TermWindow {
                     .and_then(|hint| hint.state)
             })
             .flatten()
+            .or_else(|| self.watcher_state_for(pane))
     }
 
     fn agent_input_observation(

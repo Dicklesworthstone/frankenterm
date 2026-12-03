@@ -4932,7 +4932,7 @@ fn background_alert_refusal(
         } if requested <= capacity => PaneActionAdmissionRefusal::Capacity,
         BackgroundSpawnError::EstimatedByteCapacityExhausted { .. }
         | BackgroundSpawnError::ZeroEstimatedBytes => PaneActionAdmissionRefusal::SizeOverflow,
-        BackgroundSpawnError::WorkerUnavailable(_) => {
+        BackgroundSpawnError::WorkerUnavailable(_) | BackgroundSpawnError::IoTaskRejected(_) => {
             PaneActionAdmissionRefusal::SchedulerUnavailable
         }
     }
@@ -9532,6 +9532,10 @@ mod tests {
             background_alert_refusal(BackgroundSpawnError::WorkerUnavailable(
                 "unavailable".into()
             )),
+            PaneActionAdmissionRefusal::SchedulerUnavailable,
+        );
+        assert_eq!(
+            background_alert_refusal(BackgroundSpawnError::IoTaskRejected("closed".into())),
             PaneActionAdmissionRefusal::SchedulerUnavailable,
         );
         assert_eq!(

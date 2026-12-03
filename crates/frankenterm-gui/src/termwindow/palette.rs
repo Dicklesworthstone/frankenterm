@@ -744,6 +744,7 @@ impl PaneDashboard {
 
     fn refresh(&self, term_window: &mut TermWindow) {
         term_window.refresh_agent_activity();
+        term_window.refresh_watcher_activity();
         let mut rows = Vec::new();
         let mut targets = HashMap::new();
         let mut truncated = false;
@@ -791,6 +792,7 @@ impl PaneDashboard {
                         .unwrap_or_else(|| "Domain unavailable".into());
                     let identity = registration.wire_identity();
                     rows.push(LiveDashboardPane {
+                        watcher_state: term_window.watcher_state_for(&pane),
                         pane_id: registration.pane_id(),
                         registration: identity,
                         tab_id: tab.tab_id(),

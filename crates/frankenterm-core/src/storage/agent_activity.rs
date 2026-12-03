@@ -29,6 +29,8 @@ pub(crate) struct PaneActivityScope {
 // old in-flight send, so this exact-lifetime surface must omit that evidence.
 // Event ownership comes from its retained source segment's immutable capture,
 // never from terminal-controlled extracted JSON or a reused numeric pane ID.
+// The discovery millisecond is inclusive; exact capture ownership separates
+// concurrent retired evidence without dropping the first current detection.
 // The event predicates exactly match the canonical partial index, so LIMIT 64
 // bounds provenance checks without scanning unrelated/unknown event types.
 const QUERY_ACTIVITY_SQL: &str = r"
@@ -51,7 +53,7 @@ SELECT requested.pane_id,
     (SELECT candidate.agent_type FROM (
         SELECT agent_type, segment_id, detected_at, id
         FROM events INDEXED BY idx_events_snapshot_agent_latest
-        WHERE pane_id = requested.pane_id AND detected_at > requested.first_seen_at
+        WHERE pane_id = requested.pane_id AND detected_at >= requested.first_seen_at
           AND typeof(pane_id) = 'integer' AND typeof(detected_at) = 'integer'
           AND typeof(rule_id) = 'text'
           AND length(CAST(rule_id AS BLOB)) BETWEEN 1 AND 1024
@@ -388,6 +390,63 @@ mod tests {
                 first_seen_at: 100,
             },
         )
+    }
+
+    #[test]
+    fn first_discovery_millisecond_requires_exact_capture_provenance() {
+        let (backend, mut scope) = capture_fixture();
+        scope.first_seen_at = 200;
+        let previous = "b".repeat(32);
+        execute_typed(
+            &backend,
+            "INSERT INTO pane_capture_bindings (capture_uuid, pane_id, created_at) VALUES (?1, 1, 1)",
+            &[ToSqlValue::Text(&previous)],
+        )
+        .unwrap();
+        backend
+            .execute_batch(
+                "INSERT INTO output_segments (id, pane_id, seq, content, content_len, captured_at)
+                 VALUES (3, 1, 2, 'retired', 7, 200);",
+            )
+            .unwrap();
+        execute_typed(
+            &backend,
+            "INSERT INTO output_segment_captures (segment_id, capture_uuid) VALUES (3, ?1)",
+            &[ToSqlValue::Text(&previous)],
+        )
+        .unwrap();
+        backend
+            .execute_batch(
+                "INSERT INTO events (id, pane_id, rule_id, agent_type, event_type, severity, confidence, detected_at, segment_id)
+                 VALUES (1, 1, 'rule', 'gemini', 'session.start', 'info', 1.0, 300, 3),
+                        (2, 1, 'rule', 'claude_code', 'session.start', 'info', 1.0, 400, 2),
+                        (3, 1, 'rule', 'gemini', 'session.start', 'info', 1.0, 500, NULL);",
+            )
+            .unwrap();
+        assert_eq!(
+            query_activity(&backend, std::slice::from_ref(&scope)).unwrap()[&1].detected_agent_type,
+            None,
+            "newer retired or unbound events cannot establish current identity"
+        );
+        backend
+            .execute_batch(
+                "INSERT INTO events (id, pane_id, rule_id, agent_type, event_type, severity, confidence, detected_at, segment_id)
+                 VALUES (4, 1, 'rule', 'codex', 'session.start', 'info', 1.0, 200, 1);",
+            )
+            .unwrap();
+        assert_eq!(
+            query_activity(&backend, std::slice::from_ref(&scope)).unwrap()[&1],
+            PaneAgentActivity {
+                last_output_at: Some(200),
+                last_input_at: None,
+                detected_agent_type: Some("codex".into()),
+            }
+        );
+        scope.first_seen_at = 201;
+        assert_eq!(
+            query_activity(&backend, &[scope]).unwrap()[&1],
+            PaneAgentActivity::default()
+        );
     }
 
     #[test]

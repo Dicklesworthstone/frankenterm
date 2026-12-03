@@ -4,7 +4,8 @@
 //! registrations, text filtering, and exact focus selection. The older agent
 //! panel models below remain available for the future watcher integration.
 //! Live activity hints use observed GUI input/output and terminal title hints;
-//! they are not agent identity, health, or authorization evidence.
+//! fresh, exact watcher captures supplement panes without local observations.
+//! Neither source grants mutation authority or proves process health.
 #![allow(dead_code)]
 
 use frankenterm_core::agent_pane_state::{
@@ -16,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub(crate) mod agent_activity;
 
 /// Bound the operator's pane picker independently of the mux's fleet limit.
 pub const MAX_LIVE_DASHBOARD_PANES: usize = 4096;
@@ -32,6 +35,7 @@ pub struct LiveDashboardPane {
     pub domain: String,
     pub title: String,
     pub is_focused: bool,
+    pub watcher_state: Option<AgentPaneState>,
     pub activity: Option<AgentActivityHint>,
 }
 
@@ -341,7 +345,17 @@ impl LiveDashboardPane {
             self.title,
             self.activity
                 .as_ref()
+                .filter(|hint| hint.state.is_some())
                 .map(|hint| format!(" · {}", hint.label()))
+                .or_else(|| {
+                    self.watcher_state
+                        .map(|state| format!(" · captured agent · {}", state.as_token()))
+                })
+                .or_else(|| {
+                    self.activity
+                        .as_ref()
+                        .map(|hint| format!(" · {}", hint.label()))
+                })
                 .unwrap_or_default(),
         )
     }
@@ -680,6 +694,7 @@ mod tests {
 
     fn live_pane(pane_id: PaneId, generation: u8, title: &str) -> LiveDashboardPane {
         LiveDashboardPane {
+            watcher_state: None,
             pane_id,
             registration: [generation; 16],
             tab_id: 7,
@@ -689,6 +704,27 @@ mod tests {
             is_focused: false,
             activity: None,
         }
+    }
+
+    #[test]
+    fn watcher_labels_fill_unknown_state_without_overriding_local_observations() {
+        let mut pane = live_pane(1, 1, "agent");
+        pane.watcher_state = Some(AgentPaneState::Idle);
+        assert!(pane.label().ends_with("captured agent · idle"));
+        pane.activity = Some(AgentActivityHint {
+            provider: AgentProvider::Claude,
+            state: None,
+            recent_output: false,
+            awaiting_output: false,
+        });
+        assert!(pane.label().ends_with("captured agent · idle"));
+        let hint = pane.activity.as_mut().unwrap();
+        hint.state = Some(AgentPaneState::Active);
+        hint.recent_output = true;
+        assert!(pane.label().ends_with("claude? · recent output"));
+        pane.activity.as_mut().unwrap().state = None;
+        pane.watcher_state = None;
+        assert!(pane.label().ends_with("claude? · observing"));
     }
 
     #[test]

@@ -2264,7 +2264,8 @@ impl FundedPaneAlertDispatch {
                 } if requested <= capacity => Refusal::Capacity,
                 BackgroundSpawnError::EstimatedByteCapacityExhausted { .. }
                 | BackgroundSpawnError::ZeroEstimatedBytes => Refusal::SizeOverflow,
-                BackgroundSpawnError::WorkerUnavailable(_) => Refusal::SchedulerUnavailable,
+                BackgroundSpawnError::WorkerUnavailable(_)
+                | BackgroundSpawnError::IoTaskRejected(_) => Refusal::SchedulerUnavailable,
             })?;
         let main = match promise::spawn::try_reserve_main_thread(
             promise::spawn::MainThreadServiceClass::Interactive,

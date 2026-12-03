@@ -1,13 +1,14 @@
 //! Property-based tests for the `ipc` module.
 //!
-//! Covers `IpcRequest` tagged enum serde roundtrips (all 10 variants),
+//! Covers `IpcRequest` tagged enum serde roundtrips (all 11 variants),
 //! `IpcResponse` serde roundtrips, constructor invariants, and
 //! skip_serializing_if behavior for optional fields.
 
 #![cfg(unix)]
 
 use frankenterm_core::ipc::{
-    IpcRequest, IpcResponse, WatcherControlAction, WatcherControlRequest, WorkflowAbortRequest,
+    IpcRequest, IpcResponse, NativePaneActivityTarget, WatcherControlAction, WatcherControlRequest,
+    WorkflowAbortRequest,
 };
 use proptest::prelude::*;
 
@@ -27,6 +28,15 @@ fn arb_ipc_request() -> impl Strategy<Value = IpcRequest> {
         Just(IpcRequest::Ping),
         Just(IpcRequest::Status),
         (0_u64..100_000).prop_map(|pane_id| IpcRequest::PaneState { pane_id }),
+        (0_u64..100_000, 1_u8..=255, 1_u8..=255).prop_map(|(pane_id, session, registration)| {
+            IpcRequest::NativePaneActivity {
+                targets: vec![NativePaneActivityTarget {
+                    pane_id,
+                    session_incarnation: [session; 16],
+                    pane_registration: [registration; 16],
+                }],
+            }
+        }),
         (
             0_u64..100_000,
             0_u32..100,
@@ -144,6 +154,7 @@ proptest! {
             IpcRequest::Ping => "ping",
             IpcRequest::Status => "status",
             IpcRequest::PaneState { .. } => "pane_state",
+            IpcRequest::NativePaneActivity { .. } => "native_pane_activity",
             IpcRequest::SetPanePriority { .. } => "set_pane_priority",
             IpcRequest::ClearPanePriority { .. } => "clear_pane_priority",
             IpcRequest::WatcherControl { .. } => "watcher_control",

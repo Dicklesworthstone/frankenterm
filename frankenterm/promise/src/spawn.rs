@@ -1107,6 +1107,8 @@ pub enum BackgroundSpawnError {
     },
     #[error("background executor worker could not start: {0}")]
     WorkerUnavailable(String),
+    #[error("background I/O runtime rejected the task: {0}")]
+    IoTaskRejected(String),
 }
 
 #[derive(Debug)]
@@ -1148,6 +1150,34 @@ impl BackgroundSpawnReservation {
                 future.await;
             })
             .detach();
+    }
+
+    /// Poll reactor-backed I/O as an owned runtime task, retaining admission
+    /// until that task settles. Polling socket futures directly on the outer
+    /// async executor cannot drive delayed asupersync readiness (the same
+    /// distinction documented by `block_on_io`), and blocking that executor
+    /// would stall every other background owner.
+    pub fn spawn_io<F>(self, future: F) -> std::result::Result<(), BackgroundSpawnError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        #[cfg(feature = "async-asupersync")]
+        {
+            let Self { executor, permit } = self;
+            let task = ASUPERSYNC_RUNTIME
+                .handle()
+                .try_spawn_checked(future)
+                .map_err(|error| BackgroundSpawnError::IoTaskRejected(error.to_string()))?;
+            executor
+                .spawn(async move {
+                    let _permit = permit;
+                    let _settlement = task.await;
+                })
+                .detach();
+        }
+        #[cfg(not(feature = "async-asupersync"))]
+        self.spawn(future);
+        Ok(())
     }
 }
 
@@ -2851,6 +2881,77 @@ impl Drop for ScopedExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "async-asupersync"))]
+    #[test]
+    fn admitted_background_io_wakes_on_delayed_socket_readiness() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        super::try_reserve_background_task(1024)
+            .unwrap()
+            .spawn_io(async move {
+                let mut registration = None;
+                let mut armed_tx = Some(armed_tx);
+                std::future::poll_fn(|task_cx| {
+                    let mut byte = [0];
+                    match reader.read(&mut byte) {
+                        Ok(1) => {
+                            assert_eq!(byte, [b'x']);
+                            registration.take();
+                            Poll::Ready(())
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if registration.is_none() {
+                                let cx =
+                                    asupersync::Cx::current().expect("managed I/O task context");
+                                registration = Some(
+                                    cx.register_io(
+                                        &reader,
+                                        asupersync::runtime::Interest::READABLE,
+                                    )
+                                    .unwrap(),
+                                );
+                            }
+                            assert!(
+                                registration
+                                    .as_ref()
+                                    .unwrap()
+                                    .update_waker(task_cx.waker().clone())
+                            );
+                            if let Some(sender) = armed_tx.take() {
+                                sender.send(()).unwrap();
+                            }
+                            Poll::Pending
+                        }
+                        other => panic!("unexpected delayed socket read: {other:?}"),
+                    }
+                })
+                .await;
+                done_tx.send(()).unwrap();
+            })
+            .unwrap();
+        armed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background task registered real readiness");
+        assert!(matches!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        writer.write_all(b"x").unwrap();
+        // There is no caller polling loop or timer wake: the runtime reactor
+        // must resume the admitted task after it has returned Pending.
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reactor resumed background I/O");
+    }
+
     use super::*;
     use proptest::prelude::*;
     use std::sync::atomic::AtomicUsize;
