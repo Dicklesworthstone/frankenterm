@@ -1240,6 +1240,9 @@ pub struct WorkflowRunner {
     /// When unset, the first workflow whose `handles` accepts the detection
     /// runs.
     rule_workflows: Option<Arc<crate::runtime_async::RwLock<crate::patterns::PatternEngine>>>,
+    /// Optional descriptive step entries in `audit_actions`. Durable step
+    /// logs and policy/effect audit records are always retained.
+    audit_steps: bool,
     /// Configuration
     config: WorkflowRunnerConfig,
 }
@@ -1276,8 +1279,18 @@ impl WorkflowRunner {
             replay_capture: None,
             external_signals: None,
             rule_workflows: None,
+            audit_steps: true,
             config,
         }
+    }
+
+    /// Configure descriptive step audit entries without weakening execution
+    /// recovery or effect auditing. `workflow_step_logs`, workflow lifecycle
+    /// records and terminal-input policy decisions remain unconditional.
+    #[must_use]
+    pub fn with_step_auditing(mut self, enabled: bool) -> Self {
+        self.audit_steps = enabled;
+        self
     }
 
     /// Start a detection's workflow only if its rule declares it (ft-frujlz).
@@ -2793,32 +2806,36 @@ impl WorkflowRunner {
             // Persist step log for non-SendText steps
             // SendText steps are logged after injection to capture the audit_action_id (wa-nu4.1.1.11)
             if !matches!(&step_result, StepResult::SendText { .. }) {
-                let step_audit_action_id = match record_workflow_step_action_with_cx(
-                    cx,
-                    &self.storage,
-                    WorkflowStepActionInput {
-                        workflow_name: &workflow_name,
-                        execution_id,
-                        pane_id,
-                        step_index: current_step,
-                        step_name,
-                        step_id: step_id.clone(),
-                        step_kind: step_kind.clone(),
-                        result_type,
-                        parent_action_id: start_action_id,
-                    },
-                )
-                .await
-                {
-                    Ok(action_id) => action_id,
-                    Err(error) => {
-                        let reason =
-                            format!("Workflow step audit failed at step {current_step}: {error}");
-                        let error = self
-                            .persist_failure_with_fresh_cx(execution_id, &reason, "error")
-                            .await;
-                        return workflow_execution_error(execution_id, error);
+                let step_audit_action_id = if self.audit_steps {
+                    match record_workflow_step_action_with_cx(
+                        cx,
+                        &self.storage,
+                        WorkflowStepActionInput {
+                            workflow_name: &workflow_name,
+                            execution_id,
+                            pane_id,
+                            step_index: current_step,
+                            step_name,
+                            step_id: step_id.clone(),
+                            step_kind: step_kind.clone(),
+                            result_type,
+                            parent_action_id: start_action_id,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(action_id) => Some(action_id),
+                        Err(error) => {
+                            let reason =
+                                format!("Workflow step audit failed at step {current_step}: {error}");
+                            let error = self
+                                .persist_failure_with_fresh_cx(execution_id, &reason, "error")
+                                .await;
+                            return workflow_execution_error(execution_id, error);
+                        }
                     }
+                } else {
+                    None
                 };
 
                 if let Err(error) = self
@@ -2826,7 +2843,7 @@ impl WorkflowRunner {
                     .insert_step_log_with_cx(
                         cx,
                         execution_id,
-                        Some(step_audit_action_id),
+                        step_audit_action_id,
                         current_step,
                         step_name,
                         step_id.clone(),
@@ -4596,6 +4613,7 @@ impl WorkflowRunner {
             storage: Arc::clone(&self.storage),
             source_registry: self.source_registry.clone(),
             injector: self.injector.clone(),
+            audit_steps: self.audit_steps,
             config: self.config.clone(),
             replay_capture: self.replay_capture.clone(),
             external_signals: self.external_signals.clone(),
@@ -5984,6 +6002,175 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn workflow_step_auditing_preserves_durable_steps_and_lifecycle() {
+        run_async_test(async {
+            for audit_steps in [true, false] {
+                let temp_dir = tempfile::TempDir::new().unwrap();
+                let db_path = temp_dir
+                    .path()
+                    .join("optional_step_audit.db")
+                    .to_string_lossy()
+                    .to_string();
+                let storage =
+                    Arc::new(crate::storage::StorageHandle::new(&db_path).await.unwrap());
+                seed_test_pane(&storage, 77, now_ms()).await;
+                let handle: crate::wezterm::WeztermHandle =
+                    Arc::new(crate::wezterm::MockWezterm::new());
+                let injector = CxPolicyInjector::new(crate::policy::PolicyGatedInjector::new(
+                    crate::policy::PolicyEngine::permissive(),
+                    handle,
+                ));
+                let runner = WorkflowRunner::new(
+                    WorkflowEngine::default(),
+                    Arc::new(PaneWorkflowLockManager::new()),
+                    Arc::clone(&storage),
+                    injector,
+                    WorkflowRunnerConfig::default(),
+                );
+                assert!(runner.audit_steps, "default retains descriptive step audits");
+                let runner = runner.with_step_auditing(audit_steps);
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let workflow: Arc<dyn Workflow> = Arc::new(CompletionPersistenceProbeWorkflow {
+                    calls: Arc::clone(&calls),
+                });
+                // Automatic detections execute through a child runner. The
+                // configured choice must survive that production clone path.
+                let child = runner.runner_for_workflow(Arc::clone(&workflow));
+                let cx = crate::cx::for_testing();
+                let execution_id = "optional-step-audit";
+                let result = child
+                    .run_workflow_manual_with_cx(&cx, 77, workflow, execution_id, None)
+                    .await;
+                assert!(
+                    matches!(
+                        result,
+                        ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
+                    ),
+                    "audit_steps={audit_steps}: {result:?}"
+                );
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                let record = storage
+                    .get_workflow_with_cx(&cx, execution_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(record.status, "completed");
+                assert!(record.completed_at.is_some());
+                let logs = storage
+                    .get_step_logs_with_cx(&cx, execution_id)
+                    .await
+                    .unwrap();
+                assert_eq!(logs.len(), 1, "recovery journal is mandatory in both modes");
+                assert_eq!(logs[0].result_type, "done");
+                assert!(logs[0].result_data.is_some());
+                assert_eq!(logs[0].audit_action_id.is_some(), audit_steps);
+                let audit = storage
+                    .get_audit_actions_with_cx(
+                        &cx,
+                        crate::storage::AuditQuery {
+                            actor_id: Some(execution_id.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(audit.iter().any(|row| row.action_kind == "workflow_start"));
+                assert!(audit.iter().any(|row| row.action_kind == "workflow_completed"));
+                assert_eq!(
+                    audit
+                        .iter()
+                        .filter(|row| row.action_kind == "workflow_step")
+                        .count(),
+                    usize::from(audit_steps)
+                );
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn disabling_workflow_step_audits_preserves_input_policy_denial_evidence() {
+        run_async_test(async {
+            let temp_dir = tempfile::TempDir::new().unwrap();
+            let db_path = temp_dir
+                .path()
+                .join("mandatory_policy_audit.db")
+                .to_string_lossy()
+                .to_string();
+            let storage = Arc::new(crate::storage::StorageHandle::new(&db_path).await.unwrap());
+            seed_test_pane(&storage, 77, now_ms()).await;
+            let handle: crate::wezterm::WeztermHandle =
+                Arc::new(crate::wezterm::MockWezterm::new());
+            let injector = CxPolicyInjector::new(crate::policy::PolicyGatedInjector::with_storage(
+                crate::policy::PolicyEngine::strict(),
+                handle,
+                storage.as_ref().clone(),
+            ));
+            let runner = WorkflowRunner::new(
+                WorkflowEngine::default(),
+                Arc::new(PaneWorkflowLockManager::new()),
+                Arc::clone(&storage),
+                injector,
+                WorkflowRunnerConfig::default(),
+            )
+            .with_step_auditing(false);
+            let descriptor = WorkflowDescriptor::from_yaml_str(
+                r#"
+workflow_schema_version: 1
+name: "mandatory_policy_audit"
+steps:
+  - type: send_text
+    id: send_cmd
+    text: "echo hello"
+"#,
+            )
+            .unwrap();
+            let workflow: Arc<dyn Workflow> = Arc::new(DescriptorWorkflow::new(descriptor));
+            let cx = crate::cx::for_testing();
+            let execution_id = "mandatory-policy-audit";
+            let result = runner
+                .run_workflow_manual_with_cx(&cx, 77, workflow, execution_id, None)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
+                ),
+                "unknown prompt authority must still deny the input: {result:?}"
+            );
+            let logs = storage
+                .get_step_logs_with_cx(&cx, execution_id)
+                .await
+                .unwrap();
+            assert_eq!(logs.len(), 1);
+            let summary = WorkflowStepPolicySummary::parse(
+                logs[0]
+                    .policy_summary
+                    .as_deref()
+                    .expect("policy evidence retained"),
+            )
+            .unwrap();
+            assert!(!summary.is_allowed());
+            assert_eq!(summary.action, Some(crate::policy::ActionKind::SendText));
+            let audit = storage
+                .get_audit_actions_with_cx(
+                    &cx,
+                    crate::storage::AuditQuery {
+                        pane_id: Some(77),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(audit.iter().any(|row| row.action_kind == "send_text"));
+            assert!(audit.iter().any(|row| row.action_kind == "workflow_start"));
+            assert!(audit.iter().any(|row| row.action_kind == "workflow_aborted"));
+            assert!(!audit.iter().any(|row| row.action_kind == "workflow_step"));
+            storage.shutdown().await.unwrap();
+        });
     }
 
     #[test]

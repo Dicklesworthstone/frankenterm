@@ -410,7 +410,8 @@ impl McpWorkflowAssembly {
             Arc::clone(&self.storage),
             injector,
             WorkflowRunnerConfig::default(),
-        );
+        )
+        .with_step_auditing(self.config.workflows.audit_steps);
         let runner = match self.config.workspace_layout(None) {
             Ok(layout) => runner.with_watcher_socket(layout.ipc_socket_path),
             Err(_) => {

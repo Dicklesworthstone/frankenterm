@@ -49532,6 +49532,7 @@ async fn run_watcher(
             injector,
             runner_config,
         )
+        .with_step_auditing(config.workflows.audit_steps)
         .with_watcher_registry_and_mux(runtime.pane_registry(), wezterm_handle.clone())
         .with_rule_workflow_gate(workflow_rule_gate);
 
@@ -57782,6 +57783,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         injector,
                                         runner_config,
                                     )
+                                    .with_step_auditing(config.workflows.audit_steps)
                                     .with_watcher_socket(layout.ipc_socket_path.clone());
                                     register_builtin_workflows(&runner, &config.workflows);
 
@@ -64574,6 +64576,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             injector,
                             runner_config,
                         )
+                        .with_step_auditing(config.workflows.audit_steps)
                         .with_watcher_socket(layout.ipc_socket_path.clone());
 
                         register_builtin_workflows(&runner, &config.workflows);
@@ -68406,6 +68409,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         injector,
                         runner_config,
                     )
+                    .with_step_auditing(config.workflows.audit_steps)
                     .with_watcher_socket(layout.ipc_socket_path.clone());
 
                     register_builtin_workflows(&runner, &config.workflows);

@@ -25,10 +25,10 @@
     {
       "key": "search.daemon.enabled",
       "status": "consumed",
-      "consumer": "crate::ipc::build_search_status_payload",
-      "evidence": "ipc.rs reads search.daemon.enabled to flip background_job_status between idle and paused",
+      "consumer": "crate::runtime::ObservationRuntime::spawn_search_embedding_repair_task",
+      "evidence": "the watcher owns a cancellable default-hash embedding repair task only when enabled",
       "tracking_bead": "ft-v46vj",
-      "validation": "accepted for both true and false"
+      "validation": "accepted for both true and false; changing worker settings requires watcher restart"
     },
     {
       "key": "search.daemon.socket_path",
@@ -48,19 +48,19 @@
     },
     {
       "key": "search.daemon.worker_scan_interval_secs",
-      "status": "parsed_but_unconsumed",
-      "consumer": "none",
-      "evidence": "no daemon worker loop scans for embedding work; the frankensearch coalescer uses its own batch-wait config",
+      "status": "consumed",
+      "consumer": "crate::runtime::ObservationRuntime::spawn_search_embedding_repair_task",
+      "evidence": "the watcher waits this interval after a complete repair scan; bounded backlog pages yield cooperatively and shutdown wakes parked scans",
       "tracking_bead": "ft-v46vj",
-      "validation": "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect"
+      "validation": "SearchDaemonConfig::validate accepts 1..=86400 seconds; restart required"
     },
     {
       "key": "search.daemon.worker_batch_size",
-      "status": "parsed_but_unconsumed",
-      "consumer": "none",
-      "evidence": "no daemon worker batches embedding jobs; frankensearch batching uses its own independently-defaulted max/min_batch_size",
+      "status": "consumed",
+      "consumer": "crate::storage::StorageHandle::repair_hash_embeddings_with_cx",
+      "evidence": "each repair turn scans at most this many segment IDs, loads one bounded text at a time, and yields between rows after 50 ms",
       "tracking_bead": "ft-v46vj",
-      "validation": "SearchDaemonConfig::validate rejects non-default values as parsed but no-effect"
+      "validation": "SearchDaemonConfig::validate accepts 1..=256 segments; restart required"
     },
     {
       "key": "search.reranker_enabled",
@@ -72,11 +72,11 @@
     },
     {
       "key": "workflows.audit_steps",
-      "status": "parsed_but_unconsumed",
-      "consumer": "none",
-      "evidence": "no workflow engine/runner path reads it; workflow execution state persists to workflow_executions unconditionally and there is no step-level audit toggle",
-      "tracking_bead": "ft-7h5da.5.7",
-      "validation": "Config::validate rejects non-default values as parsed but no-effect"
+      "status": "consumed",
+      "consumer": "crate::workflows::WorkflowRunner::with_step_auditing",
+      "evidence": "workflow runners honor the configured optional step audit setting while retaining durable step logs, lifecycle records, and policy/effect audit entries in both modes",
+      "tracking_bead": "ft-mgy5t2.17",
+      "validation": "accepted for true and false; changing the watcher-owned runner's step audit setting requires restart"
     },
     {
       "key": "general.workspace",

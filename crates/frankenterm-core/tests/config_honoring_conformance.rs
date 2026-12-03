@@ -192,15 +192,26 @@ fn ingest_fields_are_not_silently_ignored() {
 
 #[test]
 fn workflows_audit_steps_is_not_silently_ignored() {
-    // ft-7h5da.5.7: workflows.audit_steps is documented as "Enable step-level
-    // audit logging" but no workflow engine/runner path reads it — workflow
-    // execution recording is unconditional and there is no step-level audit
-    // toggle. A customized value must fail closed instead of silently taking
-    // no effect (an operator "disabling" audit logging must not believe it
-    // was ever on in that form).
-    assert_rejects("workflows", "workflows.audit_steps", |c| {
-        c.workflows.audit_steps = !c.workflows.audit_steps;
-    });
+    // The runner's behavioral tests check actual audit and recovery rows.
+    // Both settings must load, and a running watcher must not acknowledge a
+    // reload that its already-constructed workflow runner cannot apply.
+    for enabled in [false, true] {
+        let config = Config::from_toml(&format!("[workflows]\naudit_steps = {enabled}\n"))
+            .expect("optional workflow step audits support both settings");
+        assert_eq!(config.workflows.audit_steps, enabled);
+        assert!(config.diff_for_hot_reload(&config).allowed);
+
+        let mut changed = config.clone();
+        changed.workflows.audit_steps = !enabled;
+        let reload = config.diff_for_hot_reload(&changed);
+        assert!(!reload.allowed);
+        assert!(
+            reload
+                .forbidden
+                .iter()
+                .any(|entry| entry.name == "workflows.audit_steps")
+        );
+    }
 }
 
 #[test]

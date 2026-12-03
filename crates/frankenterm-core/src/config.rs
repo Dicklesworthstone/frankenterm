@@ -884,11 +884,11 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     },
     ConfigKeyWiringRecord {
         key: "workflows.audit_steps",
-        status: ConfigKeyWiringStatus::ParsedButUnconsumed,
-        consumer: "none",
-        evidence: "no workflow engine/runner path reads it; workflow execution state persists to workflow_executions unconditionally and there is no step-level audit toggle",
-        tracking_bead: "ft-7h5da.5.7",
-        validation: "Config::validate rejects non-default values as parsed but no-effect",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "crate::workflows::WorkflowRunner::with_step_auditing",
+        evidence: "workflow runners honor the configured optional step audit setting while retaining durable step logs, lifecycle records, and policy/effect audit entries in both modes",
+        tracking_bead: "ft-mgy5t2.17",
+        validation: "accepted for true and false; changing the watcher-owned runner's step audit setting requires restart",
     },
     ConfigKeyWiringRecord {
         key: "general.workspace",
@@ -3162,7 +3162,9 @@ pub struct WorkflowsConfig {
     /// Default step timeout in milliseconds
     pub default_step_timeout_ms: u64,
 
-    /// Enable step-level audit logging
+    /// Record optional step-level entries in the action audit log. Durable
+    /// workflow step logs and lifecycle/policy/effect audits remain mandatory.
+    /// Changes require a watcher restart.
     pub audit_steps: bool,
 
     /// Prompt templates for handle_compaction
@@ -5338,6 +5340,14 @@ impl Config {
             });
         }
 
+        if self.workflows.audit_steps != new_config.workflows.audit_steps {
+            forbidden.push(ForbiddenChange {
+                name: "workflows.audit_steps".to_string(),
+                reason: "Workflow step auditing is captured by the runner; requires restart"
+                    .to_string(),
+            });
+        }
+
         if self.general.data_dir != new_config.general.data_dir {
             forbidden.push(ForbiddenChange {
                 name: "general.data_dir".to_string(),
@@ -6474,25 +6484,6 @@ impl Config {
                  wired to their runtime consumers.",
                 unhonored_ingest.join("; ")
             ))
-            .into());
-        }
-
-        // ft-7h5da.5.7 [dead-wire][workflows]: workflows.audit_steps is parsed,
-        // defaulted (true), and documented as "Enable step-level audit logging"
-        // but has ZERO production consumers — no workflow engine/runner path
-        // reads it (execution state persists to workflow_executions
-        // unconditionally; there is no step-level audit toggle). Fail closed on
-        // a customized value so an operator disabling — or relying on — step
-        // audit gets a clear error instead of a silent no-op. The default is
-        // honored (no rejection).
-        if self.workflows.audit_steps != WorkflowsConfig::default().audit_steps {
-            return Err(crate::error::ConfigError::ValidationError(
-                parsed_but_unconsumed_config_key_message(
-                    "workflows.audit_steps",
-                    "no workflow engine/runner path reads it — step execution recording is \
-                     unconditional and there is no step-level audit toggle",
-                ),
-            )
             .into());
         }
 
