@@ -1396,9 +1396,14 @@ struct PendingInput {
     submitted: bool,
     /// The writer that sent this input.
     writer: GuardianInputWriter,
-    /// Who sends these bytes again, once that writer was refused them for now
-    /// (`WouldBlock` or `TimedOut`).
-    resender: Option<InputResender>,
+    /// The caller identity captured when this input was admitted. Equal
+    /// bytes from another writer or pane-write request are a new input,
+    /// never evidence that this input's caller is resending it.
+    sender: Option<InputResender>,
+    /// Whether the original caller was refused for now (`WouldBlock` or
+    /// `TimedOut`) and will resend its input after another operation settles
+    /// it. Only that caller may establish this expectation.
+    resend_expected: bool,
 }
 
 impl fmt::Debug for PendingInput {
@@ -1412,7 +1417,8 @@ impl fmt::Debug for PendingInput {
             .field("recovery_query_request_id", &self.recovery_query_request_id)
             .field("submitted", &self.submitted)
             .field("writer", &self.writer)
-            .field("resender", &self.resender)
+            .field("sender", &self.sender)
+            .field("resend_expected", &self.resend_expected)
             .finish_non_exhaustive()
     }
 }
@@ -1482,8 +1488,17 @@ impl PendingMutation {
         matches!(self, Self::Generic(pending) if pending.kind == kind)
     }
 
-    fn matches_input(&self, payload: &[u8]) -> bool {
-        matches!(self, Self::Input(pending) if pending.matches_payload(payload))
+    fn matches_input(
+        &self,
+        writer: GuardianInputWriter,
+        sender: Option<&InputResender>,
+        payload: &[u8],
+    ) -> bool {
+        matches!(self, Self::Input(pending)
+            if pending.writer == writer
+                && sender.is_some()
+                && pending.sender.as_ref() == sender
+                && pending.matches_payload(payload))
     }
 
     fn matches_checkpoint(&self, intent: GuardianCheckpointIntent) -> bool {
@@ -3790,6 +3805,7 @@ impl GuardianPaneLeaseActor {
     fn begin_input(
         &mut self,
         writer: GuardianInputWriter,
+        sender: Option<&InputResender>,
         payload: &[u8],
     ) -> Result<(), GuardianProxyError> {
         self.ensure_attached()?;
@@ -3811,7 +3827,8 @@ impl GuardianPaneLeaseActor {
             recovery_query_request_id: None,
             submitted: false,
             writer,
-            resender: None,
+            sender: sender.cloned(),
+            resend_expected: false,
         }));
         Ok(())
     }
@@ -4230,8 +4247,8 @@ impl GuardianPaneLeaseActor {
         // Another operation settling the input is not its resend. Whoever
         // sends it again must not have it written twice (ft-jrhpr).
         let unresent_input = match &self.pending {
-            Some(PendingMutation::Input(pending)) if !resend => {
-                pending.resender.clone().map(|resender| {
+            Some(PendingMutation::Input(pending)) if !resend && pending.resend_expected => {
+                pending.sender.clone().map(|resender| {
                     (
                         pending.writer,
                         resender,
@@ -4300,9 +4317,10 @@ impl GuardianPaneLeaseActor {
         let payload = guardian_input_payload(payload);
         if let Some(PendingMutation::Input(pending)) = self.pending.as_mut()
             && pending.writer == writer
+            && pending.sender.as_ref() == Some(&resender)
             && pending.matches_payload(payload)
         {
-            pending.resender = Some(resender);
+            pending.resend_expected = true;
         }
     }
 
@@ -4339,7 +4357,7 @@ impl GuardianPaneLeaseActor {
             let same_input = self
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.matches_input(payload));
+                .is_some_and(|pending| pending.matches_input(writer, resender, payload));
             let recovered = self.reconcile_before_new_operation(same_input)?;
             match recovered {
                 Some(RecoveredPendingMutation::InputApplied {
@@ -4371,7 +4389,7 @@ impl GuardianPaneLeaseActor {
             }
         }
         self.ensure_input_ready()?;
-        self.begin_input(writer, payload)?;
+        self.begin_input(writer, resender, payload)?;
         match self.settle_new_input()? {
             RecoveredPendingMutation::InputApplied { applied_bytes, .. } => {
                 usize::try_from(applied_bytes)
@@ -18410,6 +18428,158 @@ mod tests {
         assert_eq!(terminal.write(b"abc").unwrap(), 3);
         assert_eq!(input_call_count(&state.lock()), 6);
         assert_eq!(actor.lock().next_sequence(), 101);
+    }
+
+    /// Identical bytes are not a resend when they arrive through the pane's
+    /// other writer. Settle the original input, retain its caller's receipt,
+    /// and apply the other writer's input under a new effect identity.
+    #[test]
+    fn equal_pending_bytes_from_another_writer_are_distinct_input() {
+        for (first_writer, second_writer) in [
+            (GuardianInputWriter::Terminal, GuardianInputWriter::Pane),
+            (GuardianInputWriter::Pane, GuardianInputWriter::Terminal),
+        ] {
+            let (staging, state) = fake_staging(
+                [
+                    REFUSED_FOR_NOW,
+                    FakeDirective::Query(InputEffectState::DurableFull),
+                    FakeDirective::Auto,
+                ],
+                101,
+            );
+            let actor = staging.shared_actor();
+            let mut first = proxy_writer(&actor, first_writer);
+            let mut second = proxy_writer(&actor, second_writer);
+            let request = PaneWriteRequest::new(Arc::new(ClientId::new()), 1);
+            let refused =
+                resending_pane_write(request.clone(), || first.write(b"keys")).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+
+            assert_eq!(second.write(b"keys").unwrap(), 4);
+            assert_eq!(
+                input_call_count(&state.lock()),
+                2,
+                "the other writer's equal bytes need their own input"
+            );
+            assert_eq!(
+                resending_pane_write(request, || first.write(b"keys")).unwrap(),
+                4
+            );
+            assert_eq!(
+                input_call_count(&state.lock()),
+                2,
+                "the original is not repeated"
+            );
+            assert_eq!(actor.lock().next_sequence(), 103);
+            let inputs = sent_inputs(&state.lock());
+            assert_ne!(call_ids(&inputs[0]), call_ids(&inputs[1]));
+        }
+    }
+
+    #[test]
+    fn equal_pending_pane_bytes_require_the_same_client_and_input_serial() {
+        for same_client in [false, true] {
+            let (staging, state) = fake_staging(
+                [
+                    REFUSED_FOR_NOW,
+                    FakeDirective::Query(InputEffectState::DurableFull),
+                    FakeDirective::Auto,
+                ],
+                111,
+            );
+            let actor = staging.shared_actor();
+            let mut pane = proxy_writer(&actor, GuardianInputWriter::Pane);
+            let client = Arc::new(ClientId::new());
+            let first = PaneWriteRequest::new(Arc::clone(&client), 1);
+            let other = if same_client {
+                PaneWriteRequest::new(client, 2)
+            } else {
+                PaneWriteRequest::new(Arc::new(ClientId::new()), 1)
+            };
+            assert!(resending_pane_write(first.clone(), || pane.write(b"keys")).is_err());
+
+            assert_eq!(
+                resending_pane_write(other, || pane.write(b"keys")).unwrap(),
+                4
+            );
+            assert_eq!(
+                input_call_count(&state.lock()),
+                2,
+                "another client or serial is new input even when its bytes match"
+            );
+            assert_eq!(
+                resending_pane_write(first, || pane.write(b"keys")).unwrap(),
+                4
+            );
+            assert_eq!(
+                input_call_count(&state.lock()),
+                2,
+                "the original resend uses its receipt"
+            );
+            assert_eq!(actor.lock().next_sequence(), 113);
+        }
+    }
+
+    #[test]
+    fn an_equal_pending_write_cannot_transfer_resend_authority_to_another_request() {
+        let (staging, state) = fake_staging(
+            [
+                REFUSED_FOR_NOW,
+                FakeDirective::Query(InputEffectState::AcceptedNotDurable),
+                FakeDirective::Query(InputEffectState::DurableFull),
+                FakeDirective::Auto,
+            ],
+            121,
+        );
+        let actor = staging.shared_actor();
+        let mut pane = proxy_writer(&actor, GuardianInputWriter::Pane);
+        let first = PaneWriteRequest::new(Arc::new(ClientId::new()), 1);
+        let other = PaneWriteRequest::new(Arc::new(ClientId::new()), 1);
+        assert!(resending_pane_write(first.clone(), || pane.write(b"keys")).is_err());
+        let refused = resending_pane_write(other.clone(), || pane.write(b"keys")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        pane.flush()
+            .expect("only the first request has a pending effect");
+
+        assert_eq!(
+            resending_pane_write(first, || pane.write(b"keys")).unwrap(),
+            4
+        );
+        assert_eq!(
+            input_call_count(&state.lock()),
+            1,
+            "the original caller keeps its receipt"
+        );
+        assert_eq!(
+            resending_pane_write(other, || pane.write(b"keys")).unwrap(),
+            4
+        );
+        assert_eq!(
+            input_call_count(&state.lock()),
+            2,
+            "the other caller still needs its own input"
+        );
+        assert_eq!(actor.lock().next_sequence(), 123);
+    }
+
+    #[test]
+    fn an_unidentified_pane_write_cannot_claim_an_equal_pending_input() {
+        let (staging, state) = fake_staging(
+            [
+                REFUSED_FOR_NOW,
+                FakeDirective::Query(InputEffectState::DurableFull),
+                FakeDirective::Auto,
+            ],
+            131,
+        );
+        let actor = staging.shared_actor();
+        let mut pane = proxy_writer(&actor, GuardianInputWriter::Pane);
+        assert!(pane.write(b"list-windows\n").is_err());
+        // Direct callers do not promise a resend. Their next equal command
+        // must run separately even if it reconciles the previous command.
+        assert_eq!(pane.write(b"list-windows\n").unwrap(), 13);
+        assert_eq!(input_call_count(&state.lock()), 2);
+        assert_eq!(actor.lock().next_sequence(), 133);
     }
 
     #[test]
