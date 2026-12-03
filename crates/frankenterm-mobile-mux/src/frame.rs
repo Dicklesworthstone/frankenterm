@@ -12,6 +12,11 @@ const COMPRESSED: u64 = 1 << 63;
 /// only the request it answers fails (a search matching nearly every cell).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bound zstd's history allocation independently of the decoded output cap.
+/// The mux's default-level encoder fits within this window; a tiny hostile
+/// frame must not request the decoder's default 128 MiB history on the phone.
+const MAX_ZSTD_WINDOW_LOG: u32 = MAX_BODY_BYTES.ilog2();
+
 /// Consumed bytes the reader keeps before moving the rest to the front.
 const COMPACT_AFTER: usize = 64 * 1024;
 
@@ -115,7 +120,13 @@ impl FrameReader {
 /// abandoned once it passes [`MAX_BODY_BYTES`].
 fn expand(packed: &[u8]) -> Result<(Vec<u8>, bool), Error> {
     let undecodable = |_| Error::Frame("undecodable compressed body");
-    let decoder = zstd::stream::read::Decoder::with_buffer(packed).map_err(undecodable)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(packed).map_err(undecodable)?;
+    // Read::take only limits returned bytes. zstd can allocate its advertised
+    // history window before producing even the first byte, so enforce this
+    // bound before the first read as well.
+    decoder
+        .window_log_max(MAX_ZSTD_WINDOW_LOG)
+        .map_err(undecodable)?;
     let mut body = Vec::new();
     decoder
         .take(MAX_BODY_BYTES as u64 + 1)
@@ -130,6 +141,55 @@ fn expand(packed: &[u8]) -> Result<(Vec<u8>, bool), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compressed_frame(packed: &[u8]) -> Vec<u8> {
+        let mut ids = Vec::new();
+        write_leb(&mut ids, 5);
+        write_leb(&mut ids, 25);
+        let mut frame = Vec::new();
+        write_leb(&mut frame, (ids.len() + packed.len()) as u64 | COMPRESSED);
+        frame.extend_from_slice(&ids);
+        frame.extend_from_slice(packed);
+        frame
+    }
+
+    #[test]
+    fn a_tiny_body_cannot_request_an_oversized_zstd_history_window() {
+        // Independent Zstandard wire fixtures: magic, no content-size or
+        // dictionary, a window descriptor, then a final one-byte raw block.
+        // 0x71 is the first representable window above 16 MiB (18 MiB),
+        // followed by 32 MiB and the decoder's default 128 MiB ceiling.
+        for descriptor in [0x71, 0x78, 0x88] {
+            let packed = [0x28, 0xb5, 0x2f, 0xfd, 0, descriptor, 9, 0, 0, b'x'];
+            // The one-shot decoder uses its caller-sized output buffer, so
+            // prove these frames are valid without allocating their history.
+            assert_eq!(zstd::bulk::decompress(&packed, 1).unwrap(), b"x");
+            let mut reader = FrameReader::default();
+            reader.push(&compressed_frame(&packed));
+            assert_eq!(
+                reader.next_frame(),
+                Err(Error::Frame("undecodable compressed body")),
+                "window descriptor {descriptor:#x} bypassed the mobile memory limit"
+            );
+        }
+    }
+
+    #[test]
+    fn the_maximum_zstd_window_is_accepted_and_the_stream_continues() {
+        let packed = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 9, 0, 0, b'x'];
+        let mut bytes = compressed_frame(&packed);
+        bytes.extend_from_slice(&encode(10, 6, &[]));
+        let mut reader = FrameReader::default();
+        reader.push(&bytes);
+        let got = reader.next_frame().unwrap().unwrap();
+        assert_eq!(
+            (got.serial, got.ident, got.body, got.oversized),
+            (5, 25, b"x".to_vec(), false)
+        );
+        let next = reader.next_frame().unwrap().unwrap();
+        assert_eq!((next.serial, next.ident, next.oversized), (6, 10, false));
+        assert!(reader.next_frame().unwrap().is_none());
+    }
 
     #[test]
     fn frames_round_trip_and_wait_for_their_last_byte() {
@@ -155,7 +215,9 @@ mod tests {
     #[test]
     fn a_compressed_body_is_expanded() {
         let body = vec![b'x'; 4096];
-        let packed = zstd::bulk::compress(&body, 3).expect("compress");
+        // Match the production mux codec's compression profile.
+        let packed = zstd::stream::encode_all(body.as_slice(), zstd::DEFAULT_COMPRESSION_LEVEL)
+            .expect("compress");
         let mut ids = Vec::new();
         write_leb(&mut ids, 5);
         write_leb(&mut ids, 25);
