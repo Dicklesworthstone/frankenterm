@@ -725,6 +725,12 @@ const COMPRESSED_MASK: u64 = 1 << 63;
 /// Maximum allowed PDU payload size (256 MB). Prevents allocation bombs from
 /// malformed or malicious length fields.
 const MAX_PDU_SIZE: usize = 256 * 1024 * 1024;
+/// Limit zstd's history allocation separately from decoded payload bytes.
+/// Current and codec-46 encoders use the default profile (at most 2 MiB), so
+/// 16 MiB leaves headroom without accepting the default decoder's 128 MiB
+/// allocation for a tiny frame. Deliberately larger-window encoders are not
+/// supported, even when their decoded payload would fit the outer PDU cap.
+const MAX_PDU_ZSTD_WINDOW_LOG: u32 = 24;
 
 /// Maximum decoded pixel bytes admitted for one ordinary image-hydration
 /// batch. The client also uses this as the per-image encoded-byte ceiling.
@@ -2459,13 +2465,22 @@ fn serialize_with_mode<T: serde::Serialize>(
     Ok((serialized.data, serialized.is_compressed))
 }
 
+fn bounded_zstd_decoder<'a, R: std::io::BufRead>(
+    mut decoder: zstd::Decoder<'a, R>,
+) -> std::io::Result<zstd::Decoder<'a, R>> {
+    // Read::take bounds returned bytes, but zstd may allocate its advertised
+    // history before returning any output. Apply this before the first read.
+    decoder.window_log_max(MAX_PDU_ZSTD_WINDOW_LOG)?;
+    Ok(decoder)
+}
+
 fn deserialize<T: serde::de::DeserializeOwned, R: std::io::Read>(
     r: R,
     is_compressed: bool,
 ) -> Result<T, Error> {
     let read_limit = max_pdu_read_limit()?;
     if is_compressed {
-        let mut decompress = zstd::Decoder::new(r)?.take(read_limit);
+        let mut decompress = bounded_zstd_decoder(zstd::Decoder::new(r)?)?.take(read_limit);
         bounded_varbincode::deserialize(&mut decompress).map_err(Into::into)
     } else {
         let mut limited = r.take(read_limit);
@@ -2486,7 +2501,7 @@ fn deserialize_with_retention_payload_len<T: serde::de::DeserializeOwned>(
     // same bounded reader validates the complete compressed payload and counts
     // compatible additive tails without allocating a second full payload.
     let read_limit = max_pdu_read_limit()?;
-    let decoder = zstd::Decoder::with_buffer(data)?;
+    let decoder = bounded_zstd_decoder(zstd::Decoder::with_buffer(data)?)?;
     let recommended_output_size =
         zstd::Decoder::<&[u8]>::recommended_output_size().max(MIN_EXACT_ZSTD_DECODE_BUFFER_SIZE);
     let output_buffer_size = data
@@ -7036,7 +7051,7 @@ fn materialize_uncompressed_payload<'a>(
     }
 
     let mut decompressed = Vec::new();
-    let mut decoder = zstd::Decoder::new(data)?.take(max_pdu_read_limit()?);
+    let mut decoder = bounded_zstd_decoder(zstd::Decoder::new(data)?)?.take(max_pdu_read_limit()?);
     decoder.read_to_end(&mut decompressed)?;
     if decompressed.len() > MAX_PDU_SIZE {
         bail!(
@@ -7074,7 +7089,7 @@ fn materialize_exact_payload_with_limit<'a>(
         .with_context(|| format!("{payload_name} payload limit does not fit in u64"))?
         .checked_add(1)
         .with_context(|| format!("{payload_name} payload read limit overflow"))?;
-    let decoder = zstd::Decoder::with_buffer(data)?.single_frame();
+    let decoder = bounded_zstd_decoder(zstd::Decoder::with_buffer(data)?)?.single_frame();
     let mut limited = decoder.take(read_limit);
     let mut decompressed = Vec::with_capacity(data.len().min(max_payload_bytes));
     limited.read_to_end(&mut decompressed)?;
@@ -7148,7 +7163,7 @@ fn deserialize_exact_payload_with_limit<T: serde::de::DeserializeOwned>(
         .with_context(|| format!("{payload_name} payload read limit overflow"))?;
     // `data` is already a `BufRead`; using it directly avoids allocating a
     // fresh zstd-sized `BufReader` for every compressed authority PDU.
-    let decoder = zstd::Decoder::with_buffer(data)?.single_frame();
+    let decoder = bounded_zstd_decoder(zstd::Decoder::with_buffer(data)?)?.single_frame();
     // The already-materialized, outer-frame-bounded compressed length is only
     // a performance hint. Both ends are clamped, so hostile input cannot pick
     // an unbounded output allocation and small topology events stay small.
@@ -18111,6 +18126,135 @@ mod test {
         InteractionTraceId, InteractionTraceRunId,
     };
     use proptest::prelude::*;
+
+    fn one_byte_zstd_frame_with_window(window_descriptor: u8) -> [u8; 10] {
+        // A complete zstd frame with unknown content size and one final raw
+        // block. Window descriptors 0x70/0x71/0x78/0x88 request respectively
+        // 16/18/32/128 MiB of history while the output is just the byte 'x'.
+        [
+            0x28,
+            0xb5,
+            0x2f,
+            0xfd,
+            0,
+            window_descriptor,
+            9,
+            0,
+            0,
+            b'x',
+        ]
+    }
+
+    #[test]
+    fn compressed_payload_decoders_reject_oversized_zstd_history() {
+        for window_descriptor in [0x71, 0x78, 0x88] {
+            let packed = one_byte_zstd_frame_with_window(window_descriptor);
+            // One-shot decompression uses the supplied output buffer instead
+            // of allocating the advertised streaming history. This proves the
+            // fixture is valid and its decoded body fits even a one-byte cap.
+            assert_eq!(zstd::bulk::decompress(&packed, 1).unwrap(), b"x");
+
+            let errors = [
+                (
+                    "typed",
+                    deserialize::<u8, _>(packed.as_slice(), true).unwrap_err(),
+                ),
+                (
+                    "retention",
+                    deserialize_with_retention_payload_len::<u8>(&packed, true).unwrap_err(),
+                ),
+                (
+                    "materialized",
+                    materialize_uncompressed_payload(&packed, true).unwrap_err(),
+                ),
+                (
+                    "exact materialized",
+                    materialize_exact_payload_with_limit(&packed, true, "window test", 1)
+                        .unwrap_err(),
+                ),
+                (
+                    "exact typed",
+                    deserialize_exact_payload_with_limit::<u8>(&packed, true, "window test", 1)
+                        .unwrap_err(),
+                ),
+            ];
+            for (path, error) in errors {
+                assert!(
+                    format!("{error:#}").contains("Frame requires too much memory"),
+                    "{path} rejected valid window {window_descriptor:#x} for the wrong reason: {error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_payload_decoders_accept_the_zstd_history_boundary() {
+        let packed = one_byte_zstd_frame_with_window(0x70);
+        assert_eq!(deserialize::<u8, _>(packed.as_slice(), true).unwrap(), b'x');
+        assert_eq!(
+            deserialize_with_retention_payload_len::<u8>(&packed, true).unwrap(),
+            (b'x', 1)
+        );
+        assert_eq!(
+            materialize_uncompressed_payload(&packed, true).unwrap().as_ref(),
+            b"x"
+        );
+        assert_eq!(
+            materialize_exact_payload_with_limit(&packed, true, "window test", 1)
+                .unwrap()
+                .as_ref(),
+            b"x"
+        );
+        assert_eq!(
+            deserialize_exact_payload_with_limit::<u8>(&packed, true, "window test", 1).unwrap(),
+            b'x'
+        );
+    }
+
+    #[test]
+    fn default_zstd_profiles_accept_payloads_larger_than_the_history_limit() {
+        // Two individually legal strings make a payload larger than the
+        // history budget. A window cap must not become an output-size cap.
+        let value = ("x".repeat(8 * 1024 * 1024), "y".repeat(8 * 1024 * 1024));
+        let uncompressed = serialize_uncompressed(&value).unwrap();
+        assert!(uncompressed.len() > (1_usize << MAX_PDU_ZSTD_WINDOW_LOG));
+        let (current, is_compressed) =
+            serialize_with_mode(&value, CompressionMode::Always).unwrap();
+        assert!(is_compressed);
+
+        // Codec 46 serializes directly into the default-level zstd writer.
+        // Keep that unknown-content-size streaming profile compatible too.
+        let mut legacy_encoder =
+            zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+        value
+            .serialize(&mut varbincode::Serializer::new(&mut legacy_encoder))
+            .unwrap();
+        let legacy = legacy_encoder.finish().unwrap();
+
+        for packed in [current, legacy] {
+            assert_eq!(
+                materialize_exact_payload_with_limit(
+                    &packed,
+                    true,
+                    "window test",
+                    uncompressed.len(),
+                )
+                .unwrap()
+                .as_ref(),
+                uncompressed.as_slice()
+            );
+            assert_eq!(
+                deserialize_exact_payload_with_limit::<(String, String)>(
+                    &packed,
+                    true,
+                    "window test",
+                    uncompressed.len(),
+                )
+                .unwrap(),
+                value
+            );
+        }
+    }
 
     fn sampled_key_trace_context() -> SampledTraceContextV1 {
         SampledTraceContextV1 {
