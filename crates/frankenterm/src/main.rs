@@ -33889,6 +33889,25 @@ fn register_builtin_workflows(
     }
 }
 
+fn load_workflow_wait_pattern_engine(
+    config: &frankenterm_core::config::Config,
+    config_path: Option<&Path>,
+) -> frankenterm_core::Result<
+    std::sync::Arc<
+        frankenterm_core::runtime_async::RwLock<frankenterm_core::patterns::PatternEngine>,
+    >,
+> {
+    // Manual workflows must resolve the same packs (including relative user
+    // pack paths) as detection and transaction waits.
+    frankenterm_core::patterns::PatternEngine::from_config_with_root(
+        &config.patterns,
+        config_path.and_then(Path::parent),
+    )
+    .map(|engine| {
+        std::sync::Arc::new(frankenterm_core::runtime_async::RwLock::new(engine))
+    })
+}
+
 /// Map a plan `StepAction` to the dry-run `ActionType`.
 ///
 /// For `Custom` actions (the default from `steps_to_plans()`), infer the type
@@ -57955,6 +57974,24 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         }
                                     }
 
+                                    let wait_pattern_engine = match load_workflow_wait_pattern_engine(
+                                        &config,
+                                        resolved_config_path.as_deref(),
+                                    ) {
+                                        Ok(engine) => engine,
+                                        Err(error) => {
+                                            let response =
+                                                RobotResponse::<RobotWorkflowData>::error_with_code(
+                                                    "robot.workflow_patterns_unavailable",
+                                                    format!("Failed to load workflow wait patterns: {error}"),
+                                                    Some("Check configured pattern packs before retrying the workflow.".to_string()),
+                                                    elapsed_ms(start),
+                                                );
+                                            print_robot_response(&response, format, stats)?;
+                                            return Ok(());
+                                        }
+                                    };
+
                                     // Set up workflow infrastructure
                                     let db_path = &ctx.effective.paths.db_path;
                                     // ft-xbnl0.2.3 tick 302: cx-first storage open.
@@ -58024,6 +58061,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         runner_config,
                                     )
                                     .with_step_auditing(config.workflows.audit_steps)
+                                    .with_wait_pattern_engine(wait_pattern_engine)
                                     .with_watcher_socket(layout.ipc_socket_path.clone());
                                     register_builtin_workflows(&runner, &config.workflows);
 
@@ -64799,6 +64837,14 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             }
                         }
 
+                        let wait_pattern_engine = load_workflow_wait_pattern_engine(
+                            &config,
+                            resolved_config_path.as_deref(),
+                        )
+                        .map_err(|error| {
+                            anyhow::anyhow!("Failed to load workflow wait patterns: {error}")
+                        })?;
+
                         // Set up workflow infrastructure
                         let db_path = layout.db_path.to_string_lossy();
                         // ft-xbnl0.2.3 tick 302: cx-first storage open.
@@ -64845,6 +64891,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             runner_config,
                         )
                         .with_step_auditing(config.workflows.audit_steps)
+                        .with_wait_pattern_engine(wait_pattern_engine)
                         .with_watcher_socket(layout.ipc_socket_path.clone());
 
                         register_builtin_workflows(&runner, &config.workflows);
@@ -68538,6 +68585,16 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         std::process::exit(1);
                     };
 
+                    // Resolve wait capabilities before consuming the prepared
+                    // plan or its one-use approval.
+                    let wait_pattern_engine = load_workflow_wait_pattern_engine(
+                        &config,
+                        resolved_config_path.as_deref(),
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("Failed to load workflow wait patterns: {error}")
+                    })?;
+
                     let execution_id = format!("commit-{workflow_name}-{now}");
                     let plan = generate_workflow_plan(
                         &storage,
@@ -68678,6 +68735,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         runner_config,
                     )
                     .with_step_auditing(config.workflows.audit_steps)
+                    .with_wait_pattern_engine(wait_pattern_engine)
                     .with_watcher_socket(layout.ipc_socket_path.clone());
 
                     register_builtin_workflows(&runner, &config.workflows);
@@ -75697,7 +75755,14 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
 
         #[cfg(feature = "mcp")]
         Some(Commands::Mcp { command }) => {
-            mcp::run_mcp(cx, command, &config, &workspace_root).await?;
+            mcp::run_mcp(
+                cx,
+                command,
+                &config,
+                &workspace_root,
+                resolved_config_path.as_deref(),
+            )
+            .await?;
         }
 
         Some(Commands::Attestation { command }) => {

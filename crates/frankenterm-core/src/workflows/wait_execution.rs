@@ -148,7 +148,7 @@ fn wait_clock_now(cx: &crate::cx::Cx) -> RuntimeTime {
     timer_now_with_cx(cx)
 }
 
-fn wait_deadline_after(
+pub(super) fn wait_deadline_after(
     start: RuntimeTime,
     timeout: Duration,
     label: &str,
@@ -166,7 +166,7 @@ fn wait_deadline_after(
     Ok(RuntimeTime::from_nanos(deadline_nanos))
 }
 
-fn wait_timed_out(deadline: RuntimeTime, now: RuntimeTime) -> bool {
+pub(super) fn wait_timed_out(deadline: RuntimeTime, now: RuntimeTime) -> bool {
     now >= deadline
 }
 
@@ -179,7 +179,7 @@ fn wait_poll_forbidden(
     wait_timed_out(deadline, now) || polls >= max_polls
 }
 
-fn wait_remaining(deadline: RuntimeTime, now: RuntimeTime) -> Duration {
+pub(super) fn wait_remaining(deadline: RuntimeTime, now: RuntimeTime) -> Duration {
     Duration::from_nanos(deadline.duration_since(now))
 }
 
@@ -290,6 +290,19 @@ enum WaitPatternEngine<'a> {
     Shared(&'a RwLock<PatternEngine>),
 }
 
+/// A fresh idle observation for the exact pane a wait is bound to.
+///
+/// Implementations must reject unavailable or changed source identity rather
+/// than converting an elapsed timer or an old prompt snapshot into success.
+pub trait PaneIdleSource: Sync {
+    /// Read current shell-idle evidence and a bounded description for this pane.
+    fn observe_idle_with_cx<'a>(
+        &'a self,
+        cx: &'a crate::cx::Cx,
+        pane_id: u64,
+    ) -> BoxFuture<'a, crate::Result<(bool, String)>>;
+}
+
 struct CountingWaitSource<'a, S: PaneTextSource + Sync + ?Sized> {
     source: &'a S,
     polls: &'a AtomicUsize,
@@ -358,6 +371,7 @@ pub struct WaitConditionExecutor<'a, S: PaneTextSource + Sync + ?Sized> {
     source: &'a S,
     pattern_engine: WaitPatternEngine<'a>,
     osc_state: Option<&'a Osc133State>,
+    idle_source: Option<&'a dyn PaneIdleSource>,
     options: WaitConditionOptions,
     external_signals: Option<&'a ExternalSignalRegistry>,
 }
@@ -370,6 +384,7 @@ impl<'a, S: PaneTextSource + Sync + ?Sized> WaitConditionExecutor<'a, S> {
             source,
             pattern_engine: WaitPatternEngine::Borrowed(pattern_engine),
             osc_state: None,
+            idle_source: None,
             options: WaitConditionOptions::default(),
             external_signals: None,
         }
@@ -393,6 +408,7 @@ impl<'a, S: PaneTextSource + Sync + ?Sized> WaitConditionExecutor<'a, S> {
             source,
             pattern_engine: WaitPatternEngine::Unavailable,
             osc_state: None,
+            idle_source: None,
             options: WaitConditionOptions::default(),
             external_signals: None,
         }
@@ -402,6 +418,14 @@ impl<'a, S: PaneTextSource + Sync + ?Sized> WaitConditionExecutor<'a, S> {
     #[must_use]
     pub fn with_osc_state(mut self, osc_state: &'a Osc133State) -> Self {
         self.osc_state = Some(osc_state);
+        self
+    }
+
+    /// Prefer a fresh, identity-checked idle observation on every poll over a
+    /// caller-supplied OSC snapshot or heuristic prompt matching.
+    #[must_use]
+    pub fn with_idle_source(mut self, source: &'a dyn PaneIdleSource) -> Self {
+        self.idle_source = Some(source);
         self
     }
 
@@ -903,6 +927,9 @@ impl<'a, S: PaneTextSource + Sync + ?Sized> WaitConditionExecutor<'a, S> {
         cx: &crate::cx::Cx,
         pane_id: u64,
     ) -> crate::Result<(bool, String)> {
+        if let Some(source) = self.idle_source {
+            return source.observe_idle_with_cx(cx, pane_id).await;
+        }
         // Primary: Use OSC 133 state if available
         if let Some(osc_state) = self.osc_state {
             let shell_state = &osc_state.state;
@@ -1306,6 +1333,36 @@ mod tests {
                 texts.last().cloned().unwrap_or_default()
             };
             Box::pin(async move { Ok(text) })
+        }
+    }
+
+    struct ScriptedIdleSource {
+        observations: Vec<Option<bool>>,
+        calls: AtomicUsize,
+    }
+
+    impl PaneIdleSource for ScriptedIdleSource {
+        fn observe_idle_with_cx<'a>(
+            &'a self,
+            _cx: &'a crate::cx::Cx,
+            _pane_id: u64,
+        ) -> BoxFuture<'a, crate::Result<(bool, String)>> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let observation = self
+                .observations
+                .get(call)
+                .or_else(|| self.observations.last())
+                .copied()
+                .flatten();
+            Box::pin(async move {
+                observation
+                    .map(|idle| (idle, "fresh semantic observation".to_string()))
+                    .ok_or_else(|| {
+                        crate::Error::Wezterm(crate::error::WeztermError::CommandFailed(
+                            "live semantic source unavailable".to_string(),
+                        ))
+                    })
+            })
         }
     }
 
@@ -2678,9 +2735,82 @@ mod tests {
         assert!(result.is_timed_out());
     }
 
+    #[test]
+    fn changing_tail_resets_stability_even_after_threshold_has_elapsed() {
+        let rt = test_runtime();
+        let source = MockPaneSource::new((0..6).map(|i| format!("changed {i}")).collect());
+        let executor = WaitConditionExecutor::new_without_patterns(&source).with_options(
+            WaitConditionOptions {
+                poll_initial: Duration::from_millis(5),
+                poll_max: Duration::from_millis(5),
+                max_polls: 6,
+                ..WaitConditionOptions::default()
+            },
+        );
+        let result = rt
+            .block_on(executor.execute(&WaitCondition::stable_tail(1), 1, Duration::from_secs(1)))
+            .unwrap();
+        assert!(
+            result.is_timed_out(),
+            "elapsed time cannot replace unchanged observations: {result:?}"
+        );
+        assert_eq!(source.call_count.load(Ordering::Relaxed), 6);
+    }
+
     // ========================================================================
     // execute() dispatch: PaneIdle with OSC 133
     // ========================================================================
+
+    #[test]
+    fn live_idle_source_overrides_stale_prompt_and_never_falls_back_on_error() {
+        let rt = test_runtime();
+        rt.block_on(async {
+            let source = MockPaneSource::new(vec!["$ ".to_string()]);
+            let mut stale_prompt = Osc133State::new();
+            stale_prompt.state = ShellState::PromptActive;
+            for (observations, expected) in [
+                (vec![Some(false), Some(false)], "timeout"),
+                (vec![Some(false), Some(true)], "satisfied"),
+                (vec![None], "unavailable"),
+            ] {
+                let live = ScriptedIdleSource {
+                    observations,
+                    calls: AtomicUsize::new(0),
+                };
+                let executor = WaitConditionExecutor::new_without_patterns(&source)
+                    .with_osc_state(&stale_prompt)
+                    .with_idle_source(&live)
+                    .with_options(WaitConditionOptions {
+                        poll_initial: Duration::from_millis(1),
+                        poll_max: Duration::from_millis(1),
+                        max_polls: 2,
+                        allow_idle_heuristics: true,
+                        ..WaitConditionOptions::default()
+                    });
+                let result = executor
+                    .execute(&WaitCondition::pane_idle(0), 77, Duration::from_secs(1))
+                    .await;
+                match expected {
+                    "timeout" => assert!(result.unwrap().is_timed_out()),
+                    "satisfied" => {
+                        assert!(result.unwrap().is_satisfied());
+                        assert_eq!(live.calls.load(Ordering::Relaxed), 2);
+                    }
+                    _ => assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("live semantic source unavailable")
+                    ),
+                }
+            }
+            assert_eq!(
+                source.call_count.load(Ordering::Relaxed),
+                0,
+                "live idle evidence must not consult prompt heuristics"
+            );
+        });
+    }
 
     #[test]
     fn execute_pane_idle_with_osc133_prompt_active() {

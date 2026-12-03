@@ -23,6 +23,9 @@ const WORKFLOW_RECOVERY_PAGE_SIZE: usize = 64;
 const WORKFLOW_RECOVERY_MAX_CHILDREN: usize = 32;
 const WORKFLOW_ABORT_SETTLEMENT_WAIT: Duration = Duration::from_secs(1);
 const WORKFLOW_ABORT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WORKFLOW_WAIT_TAIL_LINES: usize = 200;
+const WORKFLOW_WAIT_MAX_TEXT_BYTES: usize = 256 * 1024;
+const WORKFLOW_WAIT_MAX_SEMANTIC_ZONES: usize = 4096;
 
 /// Authority belongs to one live invocation, not to a stored row or a cloned
 /// parent Cx. In particular, cancelling that Cx would also cancel siblings.
@@ -112,6 +115,308 @@ impl Drop for LiveWorkflowExecutionGuard {
         {
             executions.remove(&self.execution_id);
         }
+    }
+}
+
+/// Observation authority for one wait. Numeric pane IDs are reusable: both
+/// the native registration and any watcher UUID must survive each read.
+struct WorkflowWaitSource<'a> {
+    runner: &'a WorkflowRunner,
+    execution_pane_id: u64,
+    execution_source_uuid: Option<&'a str>,
+    execution_native_identity: crate::wezterm::MuxPaneIdentity,
+    pane_id: u64,
+    pane_uuid: Option<String>,
+    native_identity: crate::wezterm::MuxPaneIdentity,
+}
+
+impl<'a> WorkflowWaitSource<'a> {
+    async fn bind(
+        runner: &'a WorkflowRunner,
+        cx: &crate::cx::Cx,
+        execution_pane_id: u64,
+        execution_source_uuid: Option<&'a str>,
+        pane_id: u64,
+    ) -> crate::Result<Self> {
+        drop(
+            runner
+                .attempt_source_guard(cx, execution_pane_id, execution_source_uuid)
+                .await
+                .map_err(workflow_budget_error)?,
+        );
+        let pane_uuid = if let Some(registry) = &runner.source_registry {
+            let registry = registry
+                .read_with_cx(cx)
+                .await
+                .map_err(|_| workflow_budget_error("workflow_wait_source_unavailable"))?;
+            let entry = registry
+                .get_entry(pane_id)
+                .filter(|entry| entry.should_observe())
+                .ok_or_else(|| workflow_budget_error("workflow_wait_source_inactive"))?;
+            Some(entry.pane_uuid.clone())
+        } else {
+            None
+        };
+        let native_identity = runner
+            .injector
+            .client()
+            .pane_native_identity_with_cx(cx, pane_id)
+            .await?
+            .filter(|identity| identity.is_valid())
+            .ok_or_else(|| workflow_budget_error("workflow_wait_native_identity_unavailable"))?;
+        let execution_native_identity = if execution_pane_id == pane_id {
+            native_identity
+        } else {
+            runner
+                .injector
+                .client()
+                .pane_native_identity_with_cx(cx, execution_pane_id)
+                .await?
+                .filter(|identity| identity.is_valid())
+                .ok_or_else(|| workflow_budget_error("workflow_wait_native_identity_unavailable"))?
+        };
+        let source = Self {
+            runner,
+            execution_pane_id,
+            execution_source_uuid,
+            execution_native_identity,
+            pane_id,
+            pane_uuid,
+            native_identity,
+        };
+        source.check_identity(cx, pane_id).await?;
+        Ok(source)
+    }
+
+    async fn check_registry(&self, cx: &crate::cx::Cx) -> crate::Result<()> {
+        drop(
+            self.runner
+                .attempt_source_guard(cx, self.execution_pane_id, self.execution_source_uuid)
+                .await
+                .map_err(workflow_budget_error)?,
+        );
+        if let Some(expected) = &self.pane_uuid {
+            let registry = self
+                .runner
+                .source_registry
+                .as_ref()
+                .ok_or_else(|| workflow_budget_error("workflow_wait_source_unavailable"))?
+                .read_with_cx(cx)
+                .await
+                .map_err(|_| workflow_budget_error("workflow_wait_source_unavailable"))?;
+            if !registry.get_entry(self.pane_id).is_some_and(|entry| {
+                entry.should_observe() && entry.pane_uuid == *expected
+            }) {
+                return Err(workflow_budget_error("workflow_wait_source_changed"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_identity(&self, cx: &crate::cx::Cx, pane_id: u64) -> crate::Result<()> {
+        cx.checkpoint()
+            .map_err(|error| workflow_wait_aborted("workflow observation", error))?;
+        if pane_id != self.pane_id {
+            return Err(workflow_budget_error("workflow_wait_target_mismatch"));
+        }
+        self.check_registry(cx).await?;
+        let current = self
+            .runner
+            .injector
+            .client()
+            .pane_native_identity_with_cx(cx, pane_id)
+            .await?;
+        if current != Some(self.native_identity) {
+            return Err(workflow_budget_error("workflow_wait_native_identity_changed"));
+        }
+        if self.execution_pane_id != pane_id {
+            let execution_identity = self
+                .runner
+                .injector
+                .client()
+                .pane_native_identity_with_cx(cx, self.execution_pane_id)
+                .await?;
+            if execution_identity != Some(self.execution_native_identity) {
+                return Err(workflow_budget_error("workflow_wait_native_identity_changed"));
+            }
+        }
+        self.check_registry(cx).await
+    }
+}
+
+fn terminal_wait_pane(condition: &WaitCondition, execution_pane_id: u64) -> Option<u64> {
+    match condition {
+        WaitCondition::Pattern { pane_id, .. }
+        | WaitCondition::TextMatch { pane_id, .. }
+        | WaitCondition::StableTail { pane_id, .. }
+        | WaitCondition::PaneIdle { pane_id, .. } => Some(pane_id.unwrap_or(execution_pane_id)),
+        WaitCondition::Sleep { .. } | WaitCondition::External { .. } => None,
+    }
+}
+
+/// Only read-only observation work may enter this race. In particular, never
+/// pass a workflow callback or a terminal effect: those must settle in full.
+async fn bounded_workflow_observation<T>(
+    cx: &crate::cx::Cx,
+    timeout: Duration,
+    label: &str,
+    owner: Option<&LiveWorkflowExecution>,
+    observation: impl std::future::Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    use super::wait_execution::{wait_deadline_after, wait_timed_out};
+
+    cx.checkpoint()
+        .map_err(|error| workflow_wait_aborted(label, error))?;
+    if owner.is_some_and(|owner| owner.stop_reason().is_some()) {
+        return Err(workflow_budget_error("workflow_stop_requested"));
+    }
+    if timeout.is_zero() {
+        return Err(workflow_budget_error("workflow_wait_timed_out"));
+    }
+    let deadline = wait_deadline_after(
+        crate::runtime_async::timer_now_with_cx(cx),
+        timeout,
+        label,
+    )?;
+    let bounded = async {
+        let result = match crate::runtime_async::until_cancelled(
+            cx,
+            crate::runtime_async::timeout_with_cx(cx, timeout, observation),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(workflow_budget_error("workflow_wait_timed_out")),
+            Err(error) => Err(workflow_wait_aborted(label, error.as_ref())),
+        };
+        cx.checkpoint()
+            .map_err(|error| workflow_wait_aborted(label, error))?;
+        if owner.is_some_and(|owner| owner.stop_reason().is_some()) {
+            return Err(workflow_budget_error("workflow_stop_requested"));
+        }
+        if result.is_ok()
+            && wait_timed_out(deadline, crate::runtime_async::timer_now_with_cx(cx))
+        {
+            return Err(workflow_budget_error("workflow_wait_timed_out"));
+        }
+        result
+    };
+    let Some(owner) = owner else {
+        return bounded.await;
+    };
+    let stopped = async {
+        loop {
+            if owner.stop_reason().is_some() {
+                return Err(workflow_budget_error("workflow_stop_requested"));
+            }
+            wait_duration_with_cx(cx, WORKFLOW_ABORT_POLL_INTERVAL, label).await?;
+        }
+    };
+    match futures::future::select(Box::pin(bounded), Box::pin(stopped)).await {
+        futures::future::Either::Left((result, _))
+        | futures::future::Either::Right((result, _)) => result,
+    }
+}
+
+impl PaneTextSource for WorkflowWaitSource<'_> {
+    type Fut<'a>
+        = BoxFuture<'a, crate::Result<String>>
+    where
+        Self: 'a;
+
+    fn get_text(&self, pane_id: u64, escapes: bool) -> Self::Fut<'_> {
+        Box::pin(async move {
+            let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+            self.get_text_tail_with_cx(&cx, pane_id, escapes, WORKFLOW_WAIT_TAIL_LINES)
+                .await
+        })
+    }
+
+    fn get_text_with_cx<'a>(
+        &'a self,
+        cx: &'a crate::cx::Cx,
+        pane_id: u64,
+        escapes: bool,
+    ) -> BoxFuture<'a, crate::Result<String>>
+    where
+        Self: 'a + Sync,
+    {
+        self.get_text_tail_with_cx(cx, pane_id, escapes, WORKFLOW_WAIT_TAIL_LINES)
+    }
+
+    fn get_text_tail_with_cx<'a>(
+        &'a self,
+        cx: &'a crate::cx::Cx,
+        pane_id: u64,
+        escapes: bool,
+        tail_lines: usize,
+    ) -> BoxFuture<'a, crate::Result<String>>
+    where
+        Self: 'a + Sync,
+    {
+        Box::pin(async move {
+            self.check_identity(cx, pane_id).await?;
+            if tail_lines == 0 {
+                return Ok(String::new());
+            }
+            let text = self
+                .runner
+                .injector
+                .client()
+                .get_text_tail_with_cx(
+                    cx,
+                    pane_id,
+                    escapes,
+                    Some(tail_lines.min(WORKFLOW_WAIT_TAIL_LINES)),
+                )
+                .await?;
+            self.check_identity(cx, pane_id).await?;
+            if text.text.len() > WORKFLOW_WAIT_MAX_TEXT_BYTES {
+                return Err(workflow_budget_error("workflow_wait_observation_too_large"));
+            }
+            Ok(text.text)
+        })
+    }
+}
+
+impl PaneIdleSource for WorkflowWaitSource<'_> {
+    fn observe_idle_with_cx<'a>(
+        &'a self,
+        cx: &'a crate::cx::Cx,
+        pane_id: u64,
+    ) -> BoxFuture<'a, crate::Result<(bool, String)>> {
+        Box::pin(async move {
+            use crate::pane_capability_resolution::{LivePromptEvidence, LiveShellState};
+
+            self.check_identity(cx, pane_id).await?;
+            let mux = self.runner.injector.client();
+            let snapshot = mux.get_semantic_zones_with_cx(cx, pane_id).await?;
+            if snapshot.zones.len() > WORKFLOW_WAIT_MAX_SEMANTIC_ZONES
+                || snapshot
+                    .zones
+                    .iter()
+                    .try_fold(0usize, |bytes, zone| bytes.checked_add(zone.text.len()))
+                    .is_none_or(|bytes| bytes > WORKFLOW_WAIT_MAX_TEXT_BYTES)
+            {
+                return Err(workflow_budget_error("workflow_wait_observation_too_large"));
+            }
+            let pane = mux.get_pane_with_cx(cx, pane_id).await?;
+            let cursor_row = pane
+                .cursor_y
+                .ok_or_else(|| workflow_budget_error("workflow_wait_cursor_unavailable"))?;
+            let evidence = LivePromptEvidence::from_semantic_zones(
+                &snapshot,
+                Some(i64::from(cursor_row)),
+            );
+            self.check_identity(cx, pane_id).await?;
+            match evidence.shell_state {
+                LiveShellState::Prompt | LiveShellState::Input => {
+                    Ok((true, format!("live_osc133:{:?}", evidence.shell_state)))
+                }
+                LiveShellState::CommandRunning => Ok((false, "live_osc133:running".to_string())),
+                _ => Err(workflow_budget_error("workflow_wait_prompt_evidence_unavailable")),
+            }
+        })
     }
 }
 
@@ -983,19 +1288,9 @@ async fn wait_condition_pause_with_stop(
     owner: Option<&LiveWorkflowExecution>,
 ) -> Result<(), crate::Error> {
     match condition {
-        WaitCondition::PaneIdle {
-            idle_threshold_ms, ..
-        } => {
-            wait_required_duration_with_stop(
-                cx,
-                Duration::from_millis(*idle_threshold_ms),
-                timeout,
-                label,
-                "pane idle wait",
-                owner,
-            )
-            .await
-        }
+        WaitCondition::PaneIdle { .. } => Err(workflow_budget_error(
+            "pane idle wait requires a live observation source",
+        )),
         WaitCondition::Pattern { rule_id, .. } => Err(crate::Error::Workflow(
             crate::error::WorkflowError::Aborted(format!(
                 "{label}: pattern wait '{rule_id}' requires a pane text source; use \
@@ -1027,17 +1322,9 @@ async fn wait_condition_pause_with_stop(
             };
             wait_external_signal_with_stop(cx, registry, key, timeout, label, owner).await
         }
-        WaitCondition::StableTail { stable_for_ms, .. } => {
-            wait_required_duration_with_stop(
-                cx,
-                Duration::from_millis(*stable_for_ms),
-                timeout,
-                label,
-                "stable tail wait",
-                owner,
-            )
-            .await
-        }
+        WaitCondition::StableTail { .. } => Err(workflow_budget_error(
+            "stable tail wait requires a live observation source",
+        )),
         WaitCondition::Sleep { duration_ms } => {
             wait_required_duration_with_stop(
                 cx,
@@ -1380,6 +1667,9 @@ pub struct WorkflowRunner {
     /// When unset, the first workflow whose `handles` accepts the detection
     /// runs.
     rule_workflows: Option<Arc<crate::runtime_async::RwLock<crate::patterns::PatternEngine>>>,
+    /// Configured rule registry used by terminal pattern waits. Never replaced
+    /// with unrelated default packs when a caller has not supplied one.
+    wait_patterns: Option<Arc<crate::runtime_async::RwLock<crate::patterns::PatternEngine>>>,
     /// Optional descriptive step entries in `audit_actions`. Durable step
     /// logs and policy/effect audit records are always retained.
     audit_steps: bool,
@@ -1420,6 +1710,7 @@ impl WorkflowRunner {
             replay_capture: None,
             external_signals: None,
             rule_workflows: None,
+            wait_patterns: None,
             audit_steps: true,
             config,
         }
@@ -1442,8 +1733,171 @@ impl WorkflowRunner {
         mut self,
         patterns: Arc<crate::runtime_async::RwLock<crate::patterns::PatternEngine>>,
     ) -> Self {
+        self.wait_patterns = Some(Arc::clone(&patterns));
         self.rule_workflows = Some(patterns);
         self
+    }
+
+    /// Evaluate pattern waits against the same configured packs as the caller.
+    /// Text and stability waits do not require a pattern registry. All terminal
+    /// observation waits require native pane identity; PaneIdle additionally
+    /// requires live semantic prompt and cursor evidence. Missing evidence is
+    /// an explicit error, never an elapsed-time success.
+    #[must_use]
+    pub fn with_wait_pattern_engine(
+        mut self,
+        patterns: Arc<crate::runtime_async::RwLock<crate::patterns::PatternEngine>>,
+    ) -> Self {
+        self.wait_patterns = Some(patterns);
+        self
+    }
+
+    /// Bind verification authority before a send, so output from a replacement
+    /// pane cannot verify an effect sent to the previous registration. This is
+    /// read-only preparation and may safely stop before injection begins.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_wait_source_with_cx<'a>(
+        &'a self,
+        cx: &crate::cx::Cx,
+        condition: &WaitCondition,
+        execution_pane_id: u64,
+        execution_source_uuid: Option<&'a str>,
+        timeout: Duration,
+        label: &str,
+        owner: Option<&LiveWorkflowExecution>,
+    ) -> crate::Result<Option<WorkflowWaitSource<'a>>> {
+        let Some(target_pane_id) = terminal_wait_pane(condition, execution_pane_id) else {
+            return Ok(None);
+        };
+        bounded_workflow_observation(cx, timeout, label, owner, async {
+            match condition {
+                WaitCondition::Pattern { rule_id, .. } => {
+                    let patterns = self.wait_patterns.as_ref().ok_or_else(|| {
+                        workflow_budget_error("workflow_wait_pattern_engine_unavailable")
+                    })?;
+                    let patterns = patterns.read_with_cx(cx).await.map_err(|_| {
+                        workflow_budget_error("workflow_wait_pattern_engine_unavailable")
+                    })?;
+                    if !patterns.rules().iter().any(|rule| rule.id == *rule_id) {
+                        return Err(workflow_budget_error("workflow_wait_pattern_rule_unavailable"));
+                    }
+                }
+                WaitCondition::TextMatch { matcher, .. } => {
+                    matcher.to_wait_matcher()?;
+                }
+                _ => {}
+            }
+            WorkflowWaitSource::bind(
+                self,
+                cx,
+                execution_pane_id,
+                execution_source_uuid,
+                target_pane_id,
+            )
+            .await
+            .map(Some)
+        })
+        .await
+    }
+
+    /// Only observation futures enter the stop/deadline race below. Workflow
+    /// callbacks and terminal sends have already settled before this method.
+    /// A verified send must pass its pre-send binding; a standalone wait binds
+    /// at entry instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_condition_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        condition: &WaitCondition,
+        execution_pane_id: u64,
+        execution_source_uuid: Option<&str>,
+        timeout: Duration,
+        label: &str,
+        owner: Option<&LiveWorkflowExecution>,
+        prepared_source: Option<&WorkflowWaitSource<'_>>,
+    ) -> crate::Result<()> {
+        use super::wait_execution::{wait_deadline_after, wait_remaining, wait_timed_out};
+
+        let Some(target_pane_id) = terminal_wait_pane(condition, execution_pane_id) else {
+            return wait_condition_pause_with_stop(
+                cx,
+                condition,
+                timeout,
+                self.external_signals.as_deref(),
+                label,
+                owner,
+            )
+            .await;
+        };
+        cx.checkpoint()
+            .map_err(|error| workflow_wait_aborted(label, error))?;
+        if matches!(condition, WaitCondition::Pattern { .. }) && self.wait_patterns.is_none() {
+            return Err(workflow_budget_error("workflow_wait_pattern_engine_unavailable"));
+        }
+        if timeout.is_zero() {
+            return Err(workflow_budget_error("workflow_wait_timed_out"));
+        }
+        let deadline = wait_deadline_after(
+            crate::runtime_async::timer_now_with_cx(cx),
+            timeout,
+            label,
+        )?;
+        let observe = async {
+            let bound_source = if prepared_source.is_none() {
+                self.prepare_wait_source_with_cx(
+                    cx,
+                    condition,
+                    execution_pane_id,
+                    execution_source_uuid,
+                    wait_remaining(deadline, crate::runtime_async::timer_now_with_cx(cx)),
+                    label,
+                    owner,
+                )
+                .await?
+            } else {
+                None
+            };
+            let source = prepared_source
+                .or(bound_source.as_ref())
+                .ok_or_else(|| workflow_budget_error("workflow_wait_source_unavailable"))?;
+            if source.execution_pane_id != execution_pane_id
+                || source.execution_source_uuid != execution_source_uuid
+                || !std::ptr::eq(source.runner, self)
+            {
+                return Err(workflow_budget_error("workflow_wait_target_mismatch"));
+            }
+            source.check_identity(cx, target_pane_id).await?;
+            let executor = match &self.wait_patterns {
+                Some(patterns) => WaitConditionExecutor::new_shared(source, patterns),
+                None => WaitConditionExecutor::new_without_patterns(source),
+            }
+            .with_idle_source(source)
+            .with_options(WaitConditionOptions {
+                tail_lines: WORKFLOW_WAIT_TAIL_LINES,
+                allow_idle_heuristics: false,
+                ..WaitConditionOptions::default()
+            });
+            let remaining = wait_remaining(deadline, crate::runtime_async::timer_now_with_cx(cx));
+            match executor
+                .execute_with_cx(cx, condition, execution_pane_id, remaining)
+                .await?
+            {
+                WaitConditionResult::Satisfied { .. } => {
+                    source.check_identity(cx, target_pane_id).await?;
+                    if wait_timed_out(deadline, crate::runtime_async::timer_now_with_cx(cx)) {
+                        return Err(workflow_budget_error("workflow_wait_timed_out"));
+                    }
+                    Ok(())
+                }
+                WaitConditionResult::TimedOut { .. } => {
+                    Err(workflow_budget_error("workflow_wait_timed_out"))
+                }
+                WaitConditionResult::Unsupported { reason } => {
+                    Err(crate::Error::Workflow(crate::error::WorkflowError::Aborted(reason)))
+                }
+            }
+        };
+        bounded_workflow_observation(cx, timeout, label, owner, observe).await
     }
 
     /// Use the workspace watcher for live shell and capture-continuity evidence.
@@ -3476,13 +3930,15 @@ impl WorkflowRunner {
                     let timeout =
                         cap_wait_by_workflow_deadline(timeout, &budget, budget_observed_at);
 
-                    if let Err(e) = wait_condition_pause_with_stop(
+                    if let Err(e) = self.wait_for_condition_with_cx(
                         cx,
                         &condition,
+                        pane_id,
+                        source_uuid.as_deref(),
                         timeout,
-                        self.external_signals.as_deref(),
                         "workflow wait condition",
                         Some(owner),
+                        None,
                     )
                     .await
                     {
@@ -3526,10 +3982,27 @@ impl WorkflowRunner {
                             };
                         }
 
-                        return WorkflowExecutionResult::Error {
-                            execution_id: Some(execution_id.to_string()),
-                            error: e.to_string(),
-                        };
+                        let reason = format!("Workflow observation failed: {e}");
+                        let mut reported_error = reason.clone();
+                        if let Err(cleanup_error) = self
+                            .persist_terminal_failure_with_fresh_cx(
+                                &workflow_name,
+                                execution_id,
+                                pane_id,
+                                &reason,
+                                current_step,
+                                start_action_id,
+                                "error",
+                                "workflow_error",
+                                "error",
+                            )
+                            .await
+                        {
+                            reported_error.push_str(&format!(
+                                "; independent failure cleanup also failed: {cleanup_error}"
+                            ));
+                        }
+                        return workflow_execution_error(execution_id, reported_error);
                     }
 
                     // Continue to next step after wait
@@ -3592,6 +4065,79 @@ impl WorkflowRunner {
                     wait_for,
                     wait_timeout_ms,
                 } => {
+                    let verification_source = if let Some(condition) = wait_for.as_ref() {
+                        let timeout = wait_timeout_ms.map_or_else(
+                            || Duration::from_millis(self.config.step_timeout_ms),
+                            Duration::from_millis,
+                        );
+                        let timeout = cap_wait_by_workflow_deadline(
+                            timeout,
+                            &budget,
+                            budget_observed_at,
+                        );
+                        let prepared = self
+                            .prepare_wait_source_with_cx(
+                                cx,
+                                condition,
+                                pane_id,
+                                source_uuid.as_deref(),
+                                timeout,
+                                "workflow send-text verification preparation",
+                                Some(owner),
+                            )
+                            .await;
+                        match prepared.and_then(|source| {
+                            if cap_wait_by_workflow_deadline(
+                                Duration::from_millis(1),
+                                &budget,
+                                budget_observed_at,
+                            )
+                            .is_zero()
+                            {
+                                Err(workflow_budget_error("workflow_wait_timed_out"))
+                            } else {
+                                Ok(source)
+                            }
+                        }) {
+                            Ok(source) => source,
+                            Err(error) => {
+                                if let Some(reason) = owner.stop_reason() {
+                                    operator_stop = Some(reason);
+                                    break 'steps;
+                                }
+                                let reason = format!(
+                                    "Workflow verification preparation failed before text injection: {error}"
+                                );
+                                let mut reported_error = reason.clone();
+                                if let Err(cleanup_error) = self
+                                    .persist_terminal_failure_with_fresh_cx(
+                                        &workflow_name,
+                                        execution_id,
+                                        pane_id,
+                                        &reason,
+                                        current_step,
+                                        start_action_id,
+                                        "error",
+                                        "workflow_error",
+                                        "error",
+                                    )
+                                    .await
+                                {
+                                    reported_error.push_str(&format!(
+                                        "; independent failure cleanup also failed: {cleanup_error}"
+                                    ));
+                                }
+                                return workflow_execution_error(execution_id, reported_error);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = owner.stop_reason() {
+                        operator_stop = Some(reason);
+                        break 'steps;
+                    }
+
                     // Attempt to send text via policy-gated injector
                     tracing::info!(
                         pane_id,
@@ -3705,13 +4251,15 @@ impl WorkflowRunner {
                                     budget_observed_at,
                                 );
 
-                                if let Err(e) = wait_condition_pause_with_stop(
+                                if let Err(e) = self.wait_for_condition_with_cx(
                                     cx,
                                     &condition,
+                                    pane_id,
+                                    source_uuid.as_deref(),
                                     timeout,
-                                    self.external_signals.as_deref(),
                                     "workflow send-text verification wait",
                                     Some(owner),
+                                    verification_source.as_ref(),
                                 )
                                 .await
                                 {
@@ -3755,10 +4303,27 @@ impl WorkflowRunner {
                                         };
                                     }
 
-                                    return WorkflowExecutionResult::Error {
-                                        execution_id: Some(execution_id.to_string()),
-                                        error: e.to_string(),
-                                    };
+                                    let reason = format!("Workflow verification observation failed: {e}");
+                                    let mut reported_error = reason.clone();
+                                    if let Err(cleanup_error) = self
+                                        .persist_terminal_failure_with_fresh_cx(
+                                            &workflow_name,
+                                            execution_id,
+                                            pane_id,
+                                            &reason,
+                                            current_step,
+                                            start_action_id,
+                                            "error",
+                                            "workflow_error",
+                                            "error",
+                                        )
+                                        .await
+                                    {
+                                        reported_error.push_str(&format!(
+                                            "; independent failure cleanup also failed: {cleanup_error}"
+                                        ));
+                                    }
+                                    return workflow_execution_error(execution_id, reported_error);
                                 }
                             }
 
@@ -4870,6 +5435,7 @@ impl WorkflowRunner {
             replay_capture: self.replay_capture.clone(),
             external_signals: self.external_signals.clone(),
             rule_workflows: self.rule_workflows.clone(),
+            wait_patterns: self.wait_patterns.clone(),
         }
     }
 
@@ -5935,6 +6501,385 @@ mod tests {
                 self.cleanups.fetch_add(1, Ordering::SeqCst);
             })
         }
+    }
+
+    fn wait_test_identity(pane_id: u8, registration: u8) -> crate::wezterm::MuxPaneIdentity {
+        crate::wezterm::MuxPaneIdentity {
+            session_incarnation: [1; 16],
+            durable_pane_id: [pane_id; 16],
+            pane_registration: [registration; 16],
+        }
+    }
+
+    async fn native_wait_runner(
+        db_path: &str,
+    ) -> (
+        Arc<crate::storage::StorageHandle>,
+        WorkflowRunner,
+        Arc<crate::wezterm::MockWezterm>,
+    ) {
+        let (storage, mut runner, _) = unlimited_gate_runner(db_path).await;
+        let mock = Arc::new(crate::wezterm::MockWezterm::new());
+        let cx = crate::cx::for_testing();
+        for pane_id in [77u8, 78] {
+            mock.add_default_pane_with_cx(&cx, u64::from(pane_id))
+                .await
+                .unwrap();
+            mock.set_pane_native_identity_with_cx(
+                &cx,
+                u64::from(pane_id),
+                Some(wait_test_identity(pane_id, 1)),
+            )
+            .await
+            .unwrap();
+            seed_test_pane(&storage, u64::from(pane_id), now_ms()).await;
+        }
+        let mux: crate::wezterm::WeztermHandle = mock.clone();
+        runner.injector = CxPolicyInjector::new(crate::policy::PolicyGatedInjector::new(
+            crate::policy::PolicyEngine::permissive(),
+            mux,
+        ))
+        .with_capability_source(Arc::clone(&storage), None);
+        (storage, runner, mock)
+    }
+
+    fn wait_test_prompt() -> crate::wezterm::MuxSemanticSnapshot {
+        crate::wezterm::MuxSemanticSnapshot {
+            zones: vec![crate::wezterm::MuxSemanticZone {
+                start_y: 0,
+                start_x: 0,
+                end_y: 0,
+                end_x: 1,
+                semantic_type: crate::wezterm::MuxSemanticZoneKind::Prompt,
+                text: "$ ".to_string(),
+            }],
+            last_exit_code: Some(0),
+        }
+    }
+
+    #[test]
+    fn runner_terminal_waits_observe_native_output_and_configured_rules() {
+        run_async_test(async {
+            use crate::patterns::{AgentType, PatternEngine, PatternPack, RuleDef, Severity};
+
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("native-observation-waits.db");
+            let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
+            let patterns = PatternEngine::with_packs(vec![PatternPack::new(
+                "workspace:wait-test",
+                "1",
+                vec![RuleDef {
+                    id: "wezterm.workspace.ready".to_string(),
+                    zone: None,
+                    agent_type: AgentType::Wezterm,
+                    event_type: "ready".to_string(),
+                    severity: Severity::Info,
+                    anchors: vec!["WORKSPACE_READY".to_string()],
+                    regex: None,
+                    description: "Configured workspace wait".to_string(),
+                    remediation: None,
+                    workflow: None,
+                    manual_fix: None,
+                    preview_command: None,
+                    learn_more_url: None,
+                }],
+            )])
+            .unwrap();
+            let runner = runner.with_wait_pattern_engine(Arc::new(
+                crate::runtime_async::RwLock::new(patterns),
+            ));
+            mock.inject_output(77, "WORKSPACE_READY\n").await.unwrap();
+            mock.set_semantic_observation_for_test(77, Some((wait_test_prompt(), Some(0))));
+            let cx = crate::cx::for_testing();
+            for (index, condition) in [
+                WaitCondition::text_match(TextMatch::substring("WORKSPACE_READY")),
+                WaitCondition::text_match(TextMatch::regex("WORKSPACE_[A-Z]+")),
+                WaitCondition::pattern("wezterm.workspace.ready"),
+                WaitCondition::stable_tail(1),
+                WaitCondition::pane_idle(0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let execution_id = format!("observed-wait-{index}");
+                let probe = Arc::new(LiveStopProbeWorkflow::new(StepResult::WaitFor {
+                    condition,
+                    timeout_ms: Some(1_000),
+                }));
+                probe.release();
+                let workflow: Arc<dyn Workflow> = probe.clone();
+                let outcome = crate::runtime_async::timeout_with_cx(
+                    &cx,
+                    Duration::from_secs(5),
+                    runner.run_workflow_manual_with_cx(&cx, 77, workflow, &execution_id, None),
+                )
+                .await
+                .expect("observed wait must settle");
+                assert!(matches!(
+                    outcome,
+                    ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
+                ), "{outcome:?}");
+                assert_eq!(probe.later_steps.load(Ordering::SeqCst), 1);
+                let record = storage.get_workflow(&execution_id).await.unwrap().unwrap();
+                assert_eq!(record.status, "completed");
+                assert!(runner.lock_manager.is_locked(77).is_none());
+            }
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn native_idle_wait_reobserves_prompt_running_and_missing_evidence() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("live-idle-observations.db");
+            let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
+            let cx = crate::cx::for_testing();
+            let source = WorkflowWaitSource::bind(&runner, &cx, 77, None, 77)
+                .await
+                .unwrap();
+            mock.set_semantic_observation_for_test(77, Some((wait_test_prompt(), Some(0))));
+            assert!(source.observe_idle_with_cx(&cx, 77).await.unwrap().0);
+
+            // A submitted, silent command retains its old prompt zone while
+            // the live cursor moves below it. The same bound source must
+            // observe running state instead of reusing its prior idle result.
+            mock.set_semantic_observation_for_test(77, Some((wait_test_prompt(), Some(1))));
+            assert!(!source.observe_idle_with_cx(&cx, 77).await.unwrap().0);
+            mock.set_semantic_observation_for_test(77, Some((wait_test_prompt(), Some(0))));
+            assert!(source.observe_idle_with_cx(&cx, 77).await.unwrap().0);
+            mock.set_semantic_observation_for_test(77, None);
+            assert!(source.observe_idle_with_cx(&cx, 77).await.is_err());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn runner_observation_failures_settle_without_advancing_or_sending() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            for (index, result, expected) in [
+                (
+                    StepResult::WaitFor {
+                        condition: WaitCondition::text_match(TextMatch::substring("MISSING")),
+                        timeout_ms: Some(10),
+                    },
+                    "workflow_wait_timed_out",
+                ),
+                (
+                    StepResult::WaitFor {
+                        condition: WaitCondition::pane_idle(0),
+                        timeout_ms: Some(1_000),
+                    },
+                    "semantic data unavailable",
+                ),
+                (
+                    StepResult::SendText {
+                        text: "MUST_NOT_SEND".to_string(),
+                        wait_for: Some(WaitCondition::pattern("wezterm.workspace.ready")),
+                        wait_timeout_ms: Some(1_000),
+                    },
+                    "workflow_wait_pattern_engine_unavailable",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (result, expected))| (index, result, expected))
+            {
+                let path = directory.path().join(format!("failed-observation-{index}.db"));
+                let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
+                let probe = Arc::new(LiveStopProbeWorkflow::new(result));
+                probe.release();
+                let workflow: Arc<dyn Workflow> = probe.clone();
+                let cx = crate::cx::for_testing();
+                let outcome = crate::runtime_async::timeout_with_cx(
+                    &cx,
+                    Duration::from_secs(5),
+                    runner.run_workflow_manual_with_cx(&cx, 77, workflow, "failed-wait", None),
+                )
+                .await
+                .expect("a failed observation must settle");
+                assert!(matches!(
+                    outcome,
+                    ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. }
+                        | WorkflowExecutionResult::Error { .. })
+                ), "{outcome:?}");
+                let record = storage.get_workflow("failed-wait").await.unwrap().unwrap();
+                assert_eq!(record.status, "failed");
+                assert!(record.error.as_deref().unwrap_or_default().contains(expected), "{record:?}");
+                assert!(record.completed_at.is_some());
+                assert_eq!(probe.later_steps.load(Ordering::SeqCst), 0);
+                assert!(runner.lock_manager.is_locked(77).is_none());
+                assert!(mock.pane_state(77).await.unwrap().content.is_empty());
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn send_verification_binding_rejects_successor_native_output() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("retained-verification-identity.db");
+            let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
+            let cx = crate::cx::for_testing();
+            for (target, replaced) in [(77u8, 77u8), (78, 78), (78, 77)] {
+                for pane_id in [77u8, 78] {
+                    mock.set_pane_native_identity_with_cx(
+                        &cx,
+                        u64::from(pane_id),
+                        Some(wait_test_identity(pane_id, 1)),
+                    )
+                    .await
+                    .unwrap();
+                }
+                let condition = WaitCondition::TextMatch {
+                    pane_id: Some(u64::from(target)),
+                    matcher: TextMatch::substring("SUCCESSOR_READY"),
+                };
+                let source = runner
+                    .prepare_wait_source_with_cx(
+                        &cx, &condition, 77, None, Duration::from_secs(1), "pre-send", None,
+                    )
+                    .await
+                    .unwrap();
+                // The effect and verification are separated by a native pane
+                // replacement. The retained pre-send binding must survive
+                // this boundary, including a distinct execution pane.
+                mock.set_pane_native_identity_with_cx(
+                    &cx,
+                    u64::from(replaced),
+                    Some(wait_test_identity(replaced, 2)),
+                )
+                .await
+                .unwrap();
+                mock.inject_output(u64::from(target), "SUCCESSOR_READY\n")
+                    .await
+                    .unwrap();
+                let error = runner
+                    .wait_for_condition_with_cx(
+                        &cx, &condition, 77, None, Duration::from_secs(1),
+                        "post-send", None, source.as_ref(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("workflow_wait_native_identity_changed"));
+                // The text really matches on the successor. A standalone
+                // newly bound wait may succeed; the old send may not use it.
+                runner
+                    .wait_for_condition_with_cx(
+                        &cx, &condition, 77, None, Duration::from_secs(1),
+                        "new wait", None, None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn runner_waits_reject_unidentified_inactive_or_replaced_sources() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("wait-source-authority.db");
+            let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
+            let cx = crate::cx::for_testing();
+            let condition = WaitCondition::text_match(TextMatch::substring("READY"));
+            mock.inject_output(77, "READY").await.unwrap();
+            mock.set_pane_native_identity_with_cx(&cx, 77, None).await.unwrap();
+            let error = runner
+                .wait_for_condition_with_cx(
+                    &cx, &condition, 77, None, Duration::from_secs(1),
+                    "missing identity", None, None,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("workflow_wait_native_identity_unavailable"));
+            mock.set_pane_native_identity_with_cx(&cx, 77, Some(wait_test_identity(77, 1)))
+                .await
+                .unwrap();
+            let registry = durable_ingress_registry(&storage, &[77]).await;
+            let runner = runner.with_watcher_registry(Arc::clone(&registry));
+            let source = runner
+                .prepare_wait_source_with_cx(
+                    &cx, &condition, 77, Some("pane-77"), Duration::from_secs(1),
+                    "watcher source", None,
+                )
+                .await
+                .unwrap();
+            registry.write_with_cx(&cx).await.unwrap()
+                .get_entry_mut(77).unwrap().pane_uuid = "replacement".to_string();
+            assert!(runner
+                .wait_for_condition_with_cx(
+                    &cx, &condition, 77, Some("pane-77"), Duration::from_secs(1),
+                    "stale watcher", None, source.as_ref(),
+                )
+                .await
+                .is_err());
+            registry.write_with_cx(&cx).await.unwrap().update(Vec::new());
+            assert!(runner
+                .wait_for_condition_with_cx(
+                    &cx, &condition, 77, None, Duration::from_secs(1),
+                    "inactive watcher", None, None,
+                )
+                .await
+                .is_err());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn terminal_waits_honor_cooperative_stop_and_caller_cancellation() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("terminal-wait-cancellation.db");
+            let (storage, runner, _) = native_wait_runner(path.to_str().unwrap()).await;
+            for cancel_caller in [false, true] {
+                let cx = crate::cx::for_testing();
+                let control_cx = crate::cx::for_testing();
+                let owner = LiveWorkflowExecution {
+                    pane_id: 77,
+                    workflow_name: "wait-test".to_string(),
+                    locked_at_ms: None,
+                    state: Mutex::new(LiveWorkflowState::default()),
+                };
+                let condition = WaitCondition::text_match(TextMatch::substring("MISSING"));
+                let control = async {
+                    wait_duration_with_cx(&control_cx, Duration::from_millis(10), "test control")
+                        .await
+                        .unwrap();
+                    if cancel_caller {
+                        cx.cancel_with(crate::outcome::CancelKind::User, Some("cancel wait"));
+                    } else {
+                        owner.state.lock().unwrap().stop_reason = Some("stop only this wait".to_string());
+                    }
+                };
+                let (result, ()) = crate::runtime_async::timeout_with_cx(
+                    &control_cx,
+                    Duration::from_secs(1),
+                    async {
+                        futures::join!(
+                            runner.wait_for_condition_with_cx(
+                                &cx, &condition, 77, None, Duration::from_secs(60),
+                                "terminal wait", Some(&owner), None,
+                            ),
+                            control,
+                        )
+                    },
+                )
+                .await
+                .expect("observation cancellation must not consume the full timeout");
+                let error = result.unwrap_err().to_string();
+                if cancel_caller {
+                    assert!(error.contains("cancel"), "{error}");
+                } else {
+                    assert!(error.contains("workflow_stop_requested"), "{error}");
+                    assert!(cx.checkpoint().is_ok(), "cooperative stop must not cancel its parent");
+                }
+            }
+            storage.shutdown().await.unwrap();
+        });
     }
 
     #[test]
@@ -10657,7 +11602,7 @@ steps:
             });
         }
 
-        /// wait_condition_pause_with_cx dispatches PaneIdle correctly.
+        /// A timer without pane observations cannot certify idleness.
         #[test]
         fn wait_condition_pane_idle_with_cx() {
             run_async_test(async {
@@ -10671,11 +11616,11 @@ steps:
                     "test-idle",
                 )
                 .await;
-                assert!(result.is_ok());
+                assert!(result.unwrap_err().to_string().contains("requires a live observation source"));
             });
         }
 
-        /// wait_condition_pause_with_cx dispatches StableTail correctly.
+        /// A timer without pane observations cannot certify tail stability.
         #[test]
         fn wait_condition_stable_tail_with_cx() {
             run_async_test(async {
@@ -10689,17 +11634,17 @@ steps:
                     "test-tail",
                 )
                 .await;
-                assert!(result.is_ok());
+                assert!(result.unwrap_err().to_string().contains("requires a live observation source"));
             });
         }
 
         #[test]
-        fn wait_condition_duration_variants_abort_when_timeout_expires() {
+        fn observation_conditions_refuse_timer_only_waits_even_with_short_timeout() {
             run_async_test(async {
                 let cx = crate::cx::for_testing();
                 for (condition, expected_reason) in [
-                    (WaitCondition::pane_idle(60), "pane idle wait timed out"),
-                    (WaitCondition::stable_tail(60), "stable tail wait timed out"),
+                    (WaitCondition::pane_idle(60), "pane idle wait requires a live observation source"),
+                    (WaitCondition::stable_tail(60), "stable tail wait requires a live observation source"),
                 ] {
                     let start = std::time::Instant::now();
                     let err = wait_condition_pause_with_cx(
@@ -10710,7 +11655,7 @@ steps:
                         "test-duration",
                     )
                     .await
-                    .expect_err("duration wait longer than timeout must abort");
+                    .expect_err("a timer alone cannot observe the pane");
                     let elapsed = start.elapsed();
 
                     match err {
@@ -10724,7 +11669,7 @@ steps:
                     }
                     assert!(
                         elapsed < Duration::from_secs(1),
-                        "timeout abort should not wait for full duration: {elapsed:?}"
+                        "missing source must be refused immediately: {elapsed:?}"
                     );
                 }
             });

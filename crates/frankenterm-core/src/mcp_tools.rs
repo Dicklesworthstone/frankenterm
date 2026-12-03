@@ -11266,6 +11266,7 @@ pub(super) struct WaWorkflowRunTool {
     config: Arc<Config>,
     db_path: Arc<PathBuf>,
     policy_rate_limiter: SharedRateLimiter,
+    patterns_root: Option<Arc<PathBuf>>,
 }
 
 impl WaWorkflowRunTool {
@@ -11284,7 +11285,13 @@ impl WaWorkflowRunTool {
             config,
             db_path,
             policy_rate_limiter,
+            patterns_root: None,
         }
+    }
+
+    pub(super) fn with_patterns_root(mut self, root: Option<PathBuf>) -> Self {
+        self.patterns_root = root.map(Arc::new);
+        self
     }
 }
 
@@ -11367,6 +11374,7 @@ impl ToolHandler for WaWorkflowRunTool {
         let config = Arc::clone(&self.config);
         let db_path = Arc::clone(&self.db_path);
         let policy_rate_limiter = Arc::clone(&self.policy_rate_limiter);
+        let patterns_root = self.patterns_root.clone();
         let runtime = CompatRuntimeBuilder::current_thread()
             .build()
             .map_err(|e| McpError::internal_error(format!("MCP runtime init failed: {e}")))?;
@@ -11403,7 +11411,12 @@ impl ToolHandler for WaWorkflowRunTool {
                     Arc::clone(&storage),
                     Arc::clone(&wezterm),
                     Arc::clone(&policy_rate_limiter),
+                    patterns_root,
                 );
+                // Resolve configured patterns before charging the policy limiter
+                // or issuing approval metadata. An invalid pack cannot strand a
+                // valid run request after authorization has been consumed.
+                let runner = workflow_assembly.runner().map_err(McpToolError::from_error)?;
                 let mut policy_engine = workflow_assembly.policy_engine();
                 let summary = format!("workflow run {}", params.name);
 
@@ -11473,7 +11486,6 @@ impl ToolHandler for WaWorkflowRunTool {
                     return Err(McpToolError::new(MCP_ERR_POLICY, reason, hint));
                 }
 
-                let runner = workflow_assembly.runner();
                 let workflow = runner.find_workflow_by_name(&params.name).ok_or_else(|| {
                     McpToolError::new(
                         MCP_ERR_WORKFLOW,

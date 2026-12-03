@@ -218,7 +218,7 @@ fn record_mcp_bridge_degraded_startup() {
 /// [`mcp_bridge_degraded_mode_skipped_entries`] and emits a structured
 /// `tracing::warn!` listing the absent registrations.
 pub async fn build_server_degraded(cx: &crate::cx::Cx, config: &Config) -> Result<Server> {
-    build_server_inner(cx, config, None).await
+    build_server_inner(cx, config, None, None).await
 }
 
 /// Build the MCP server with tools that have robot parity.
@@ -260,7 +260,7 @@ pub async fn build_server_with_db(
             )),
         });
     }
-    build_server_inner(cx, config, db_path).await
+    build_server_inner(cx, config, db_path, None).await
 }
 
 /// Internal implementation shared by [`build_server_with_db`]
@@ -287,6 +287,7 @@ async fn build_server_inner(
     cx: &crate::cx::Cx,
     config: &Config,
     db_path: Option<PathBuf>,
+    patterns_root: Option<&std::path::Path>,
 ) -> Result<Server> {
     cx.checkpoint()
         .map_err(|_| crate::error::Error::RuntimeOperation {
@@ -514,7 +515,8 @@ async fn build_server_inner(
                     Arc::clone(&config),
                     Arc::clone(db_path),
                     Arc::clone(&shared_rate_limiter),
-                ),
+                )
+                .with_patterns_root(patterns_root.map(std::path::Path::to_path_buf)),
                 "wa.workflow_run",
                 Arc::clone(db_path),
             )))
@@ -690,14 +692,25 @@ pub async fn run_stdio_server(
     config: &Config,
     db_path: Option<PathBuf>,
 ) -> Result<()> {
+    run_stdio_server_with_patterns_root(cx, config, db_path, None).await
+}
+
+/// Run stdio with the same config-relative pack resolution and discovery root
+/// as the CLI workflow runner. The path is the resolved config file's parent.
+pub async fn run_stdio_server_with_patterns_root(
+    cx: &crate::cx::Cx,
+    config: &Config,
+    db_path: Option<PathBuf>,
+    patterns_root: Option<&std::path::Path>,
+) -> Result<()> {
     // br-ft-647cj: route db_path=None through the explicit
     // degraded-mode entry rather than the now-erroring
     // build_server_with_db(_, None) path. Operators invoking
     // `ft mcp` without --db get the same legacy behavior; the
     // build_server_with_db surface stays strict.
     let server = match db_path {
-        Some(path) => build_server_with_db(cx, config, Some(path)).await?,
-        None => build_server_degraded(cx, config).await?,
+        Some(path) => build_server_inner(cx, config, Some(path), patterns_root).await?,
+        None => build_server_inner(cx, config, None, patterns_root).await?,
     };
     run_framework_stdio_server(cx, server).await.map_err(|err| {
         crate::error::Error::RuntimeOperation {

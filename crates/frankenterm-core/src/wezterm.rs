@@ -13157,6 +13157,10 @@ pub struct MockWezterm {
     /// When set, pane listing fails like an unreachable backend.
     #[cfg(test)]
     list_panes_error: Mutex<Option<String>>,
+    /// Explicit live semantic/cursor observations for workflow wait tests.
+    #[cfg(test)]
+    semantic_observations:
+        Mutex<std::collections::HashMap<u64, (MuxSemanticSnapshot, Option<u32>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -13316,6 +13320,8 @@ impl MockWezterm {
             tiered_scrollback_cancel_after_bulk_calls: AtomicU64::new(0),
             #[cfg(test)]
             list_panes_error: Mutex::new(None),
+            #[cfg(test)]
+            semantic_observations: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -13326,6 +13332,25 @@ impl MockWezterm {
             .list_panes_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    /// Supply or remove semantic/cursor evidence without changing the default
+    /// unsupported mock behavior. Native registration changes clear evidence.
+    #[cfg(test)]
+    pub(crate) fn set_semantic_observation_for_test(
+        &self,
+        pane_id: u64,
+        observation: Option<(MuxSemanticSnapshot, Option<u32>)>,
+    ) {
+        let mut observations = self
+            .semantic_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(observation) = observation {
+            observations.insert(pane_id, observation);
+        } else {
+            observations.remove(&pane_id);
+        }
     }
 
     #[cfg(test)]
@@ -13420,6 +13445,10 @@ impl MockWezterm {
             .await
             .map_err(|error| mock_lock_error(cx, "mock set pane identity", error))?;
         mock_checkpoint(cx, "mock set pane identity")?;
+        #[cfg(test)]
+        if identities.get(&pane_id).copied() != identity {
+            self.set_semantic_observation_for_test(pane_id, None);
+        }
         if let Some(identity) = identity {
             identities.insert(pane_id, identity);
         } else {
@@ -13994,10 +14023,24 @@ impl WeztermInterface for MockWezterm {
                 .await
                 .map_err(|error| mock_lock_error(cx, "mock get pane", error))?;
             mock_checkpoint(cx, "mock get pane")?;
-            panes
+            let pane = panes
                 .get(&pane_id)
                 .map(MockPane::to_pane_info)
-                .ok_or(crate::Error::Wezterm(WeztermError::PaneNotFound(pane_id)))
+                .ok_or(crate::Error::Wezterm(WeztermError::PaneNotFound(pane_id)))?;
+            #[cfg(test)]
+            let pane = {
+                let mut pane = pane;
+                if let Some((_, cursor_y)) = self
+                    .semantic_observations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&pane_id)
+                {
+                    pane.cursor_y = *cursor_y;
+                }
+                pane
+            };
+            Ok(pane)
         })
     }
 
@@ -14052,6 +14095,15 @@ impl WeztermInterface for MockWezterm {
     ) -> WeztermFuture<'a, MuxSemanticSnapshot> {
         Box::pin(async move {
             mock_checkpoint(cx, "mock semantic zones")?;
+            #[cfg(test)]
+            if let Some((snapshot, _)) = self
+                .semantic_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&pane_id)
+            {
+                return Ok(snapshot.clone());
+            }
             Err(WeztermError::CommandFailed(format!(
                 "semantic data unavailable for pane {pane_id}: mock backend does not expose SemanticZone data"
             ))

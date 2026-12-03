@@ -94,7 +94,7 @@ use crate::pane_capability_resolution::{CapabilityResolution, resolve_alt_screen
 use crate::runtime_async::{CompatRuntime, RuntimeBuilder as CompatRuntimeBuilder};
 pub use mcp_bridge::{
     build_server, build_server_degraded, build_server_with_db,
-    mcp_bridge_tools_skipped_no_db_count, run_stdio_server,
+    mcp_bridge_tools_skipped_no_db_count, run_stdio_server, run_stdio_server_with_patterns_root,
 };
 #[cfg(test)]
 use mcp_middleware::AuditedToolHandler;
@@ -382,6 +382,7 @@ pub(crate) struct McpWorkflowAssembly {
     storage: Arc<StorageHandle>,
     wezterm: crate::wezterm::WeztermHandle,
     shared_rate_limiter: SharedRateLimiter,
+    patterns_root: Option<Arc<std::path::PathBuf>>,
 }
 
 impl McpWorkflowAssembly {
@@ -393,7 +394,11 @@ impl McpWorkflowAssembly {
         )
     }
 
-    pub(crate) fn runner(&self) -> WorkflowRunner {
+    pub(crate) fn runner(&self) -> Result<WorkflowRunner> {
+        let patterns = PatternEngine::from_config_with_root(
+            &self.config.patterns,
+            self.patterns_root.as_deref().map(std::path::PathBuf::as_path),
+        )?;
         let injector_engine = build_policy_engine_with_shared_rate_limiter(
             &self.config,
             self.config.safety.require_prompt_active,
@@ -411,7 +416,8 @@ impl McpWorkflowAssembly {
             injector,
             WorkflowRunnerConfig::default(),
         )
-        .with_step_auditing(self.config.workflows.audit_steps);
+        .with_step_auditing(self.config.workflows.audit_steps)
+        .with_wait_pattern_engine(Arc::new(crate::runtime_async::RwLock::new(patterns)));
         let runner = match self.config.workspace_layout(None) {
             Ok(layout) => runner.with_watcher_socket(layout.ipc_socket_path),
             Err(_) => {
@@ -420,7 +426,7 @@ impl McpWorkflowAssembly {
             }
         };
         register_builtin_workflows(&runner, &self.config);
-        runner
+        Ok(runner)
     }
 }
 
@@ -429,12 +435,14 @@ pub(crate) fn build_mcp_workflow_assembly(
     storage: Arc<StorageHandle>,
     wezterm: crate::wezterm::WeztermHandle,
     shared_rate_limiter: SharedRateLimiter,
+    patterns_root: Option<Arc<std::path::PathBuf>>,
 ) -> McpWorkflowAssembly {
     McpWorkflowAssembly {
         config,
         storage,
         wezterm,
         shared_rate_limiter,
+        patterns_root,
     }
 }
 
