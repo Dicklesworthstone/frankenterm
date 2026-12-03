@@ -736,10 +736,18 @@ impl PaneDashboard {
         }
     }
 
-    fn refresh(&self, term_window: &TermWindow) {
+    pub fn attention() -> Self {
+        let dashboard = Self::new();
+        dashboard.model.borrow_mut().set_attention_only(true);
+        dashboard
+    }
+
+    fn refresh(&self, term_window: &mut TermWindow) {
+        term_window.refresh_agent_activity();
         let mut rows = Vec::new();
         let mut targets = HashMap::new();
         let mut truncated = false;
+        let mut remaining = MAX_LIVE_DASHBOARD_PANES;
         if let Some(mux) = Mux::try_get() {
             // Never invoke pane callbacks while holding the window registry.
             let tabs: Vec<_> = mux
@@ -758,10 +766,11 @@ impl PaneDashboard {
                 .and_then(|tab| tab.get_active_pane());
             'tabs: for (tab_position, tab) in tabs.iter().enumerate() {
                 for pane in tab.iter_all_panes() {
-                    if rows.len() == MAX_LIVE_DASHBOARD_PANES {
+                    if remaining == 0 {
                         truncated = true;
                         break 'tabs;
                     }
+                    remaining -= 1;
                     let Some(registration) = mux.capture_pane_registration(&pane) else {
                         continue;
                     };
@@ -791,6 +800,7 @@ impl PaneDashboard {
                         is_focused: focused
                             .as_ref()
                             .is_some_and(|focused| Arc::ptr_eq(focused, &pane)),
+                        activity: term_window.agent_activity_hint(registration.pane_id(), identity),
                     });
                     targets.insert(identity, registration);
                 }
@@ -945,8 +955,21 @@ impl Modal for PaneDashboard {
             let selected = model.selected_row(&matches.matches);
             let top = selected.unwrap_or(0).saturating_sub(visible_rows - 1);
             let status = self.notice.borrow();
+            let title = if model.attention_only() {
+                "Quiet agent hints"
+            } else {
+                "Pane dashboard"
+            };
+            let activity_status = if !term_window.config.agent_detection_enabled {
+                "Activity hints disabled"
+            } else if model.attention_only() {
+                "No output after local input; silence is not an error diagnosis"
+            } else {
+                "Provider? is a title hint; activity is observed, ownership unverified"
+            };
             let heading = format!(
-                "Pane dashboard · {}{} panes · Agent state unavailable\n{}",
+                "{title} · {}/{}{} panes · {activity_status}\n{}",
+                matches.matches.len(),
                 model.panes().len(),
                 if model.truncated { "+" } else { "" },
                 status.unwrap_or(

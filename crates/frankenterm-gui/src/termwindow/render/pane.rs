@@ -1019,7 +1019,7 @@ impl crate::TermWindow {
 
         // Agent state border overlay: draw colored border around agent panes.
         if self.config.agent_detection_enabled {
-            if let Some(agent_state) = self.agent_pane_states.get(&pane_id) {
+            if let Some(agent_state) = self.agent_state_for_pane(&pos.pane) {
                 if let Some((r, g, b, a)) = agent_state.border_color_rgba() {
                     let border_w = self.config.agent_border_width.max(1) as f32;
                     let color = LinearRgba::with_components(

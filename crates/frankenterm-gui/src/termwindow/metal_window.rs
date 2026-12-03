@@ -362,8 +362,7 @@ impl TermWindow {
             let background = palette.background;
             if self.config.agent_detection_enabled {
                 let agent = self
-                    .agent_pane_states
-                    .get(&pane_id)
+                    .agent_state_for_pane(&pos.pane)
                     .and_then(|state| state.border_color_rgba());
                 if let Some((red, green, blue, alpha)) = agent {
                     let color = LinearRgba::with_components(

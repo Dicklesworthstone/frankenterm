@@ -1057,14 +1057,16 @@ fn write_metal_render_snapshot(
 /// Sends a paste to `pane`. A refused paste (for example one over the
 /// terminal's paste size limit) is never truncated, so tell the user instead
 /// of failing silently (ft-yccm0.2.2.5).
-pub(crate) fn send_paste_or_notify(pane: &dyn Pane, text: &str) {
+pub(crate) fn send_paste_or_notify(pane: &dyn Pane, text: &str) -> bool {
     if let Err(err) = pane.send_paste(text) {
         log::warn!("paste into pane {} refused: {err:#}", pane.pane_id());
         frankenterm_toast_notification::persistent_toast_notification(
             "Paste was not sent",
             &format!("{err:#}"),
         );
+        return false;
     }
+    true
 }
 
 pub fn set_window_position(pos: GuiPosition) {
@@ -2558,8 +2560,10 @@ pub struct TermWindow {
     image_poll_due: Cell<Option<Instant>>,
     config_subscription: Option<config::ConfigSubscription>,
 
-    /// Per-pane agent state classification, updated each render tick.
-    agent_pane_states: HashMap<PaneId, frankenterm_core::agent_pane_state::AgentPaneState>,
+    /// Advisory title/activity hints, never authority for a pane mutation.
+    agent_activity: crate::dashboard::LiveAgentActivity,
+    /// Exact output counters survive repaint coalescing and Metal's direct wake.
+    agent_output: Arc<crate::dashboard::AgentOutputObservations>,
 }
 
 /// Pure predicate used only to classify a successful cached-quad hit as clean
@@ -4979,7 +4983,8 @@ impl TermWindow {
             key_table_state: KeyTableState::default(),
             modal: RefCell::new(None),
             opengl_info: None,
-            agent_pane_states: HashMap::new(),
+            agent_activity: crate::dashboard::LiveAgentActivity::default(),
+            agent_output: Arc::new(crate::dashboard::AgentOutputObservations::default()),
         };
 
         let tw = Rc::new(RefCell::new(myself));
@@ -5319,7 +5324,10 @@ impl TermWindow {
                     None => return Ok(true),
                 };
                 if self.pane_input_ready(&pane) {
-                    send_paste_or_notify(&*pane, text.as_str());
+                    let observation = self.agent_input_observation(&pane);
+                    if send_paste_or_notify(&*pane, text.as_str()) && !text.is_empty() {
+                        self.record_agent_input(observation);
+                    }
                 }
                 Ok(true)
             }
@@ -5335,7 +5343,10 @@ impl TermWindow {
                     .join(" ")
                     + " ";
                 if self.pane_input_ready(&pane) {
-                    send_paste_or_notify(&*pane, urls.as_str());
+                    let observation = self.agent_input_observation(&pane);
+                    if send_paste_or_notify(&*pane, urls.as_str()) && !urls.is_empty() {
+                        self.record_agent_input(observation);
+                    }
                 }
                 Ok(true)
             }
@@ -5355,7 +5366,10 @@ impl TermWindow {
                     .join(" ")
                     + " ";
                 if self.pane_input_ready(&pane) {
-                    send_paste_or_notify(&*pane, &paths);
+                    let observation = self.agent_input_observation(&pane);
+                    if send_paste_or_notify(&*pane, &paths) && !paths.is_empty() {
+                        self.record_agent_input(observation);
+                    }
                 }
                 Ok(true)
             }
@@ -6634,7 +6648,7 @@ impl TermWindow {
         self.forget_terminal_state_buffer_for_pane(terminal_pane_id_to_u64(pane_id));
         self.forget_sync_output_state_for_pane(pane_id);
         self.semantic_zones.remove(&pane_id);
-        self.agent_pane_states.remove(&pane_id);
+        self.agent_activity.remove(pane_id);
         self.line_quad_cache
             .borrow_mut()
             .remove_keys_where(|key| key.pane_id == pane_id);
@@ -6783,6 +6797,12 @@ impl TermWindow {
 
     fn handle_status_update(&mut self) {
         let _ = self.poll_idle_scheduler();
+        if self.refresh_agent_activity() {
+            self.invalidate_modal();
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
+        }
         self.emit_status_event();
         // Lua callbacks may intentionally leave unchanged status text alone.
         // Their setters must not be responsible for keeping the periodic event
@@ -7220,6 +7240,7 @@ impl TermWindow {
         let cleanup_mux = Arc::downgrade(&mux);
         let cleanup_sync_state = Arc::clone(&self.sync_output_state);
         let cleanup_window_id = Arc::clone(&mux_window_id);
+        let agent_output = Arc::clone(&self.agent_output);
         let cleanup_id = mux
             .subscribe_with_pane_removal_cleanup(move |notification, lease| {
                 if cleanup_callback_dead.load(Ordering::Acquire) {
@@ -7230,6 +7251,17 @@ impl TermWindow {
                 let window_id = *subscribed_window_id;
                 if !Self::mux_notification_targets_window(&notification, window_id) {
                     return true;
+                }
+                if let MuxNotification::PaneOutput(pane_id) = &notification {
+                    // Record exact registrations before retained paint-interest
+                    // coalescing (which aliases IDs modulo 4096). This also runs
+                    // when Metal renders output without a main-thread wake.
+                    if let Some(owner) = cleanup_mux.upgrade()
+                        && let Some(pane) = owner.get_pane(*pane_id)
+                        && let Some(registration) = owner.capture_pane_registration(&pane)
+                    {
+                        agent_output.record(*pane_id, registration.wire_identity());
+                    }
                 }
                 if RetainedMuxRefresh::handles(&notification, window_id) {
                     return retained_refresh.record(&notification, window_id);
@@ -7582,12 +7614,134 @@ impl TermWindow {
                 let _ = mux.unsubscribe(sub_id);
             }
         }
+        self.refresh_agent_activity();
         Ok(())
     }
 
     fn emit_status_event(&mut self) {
         self.emit_window_event("update-right-status", None);
         self.emit_window_event("update-status", None);
+    }
+
+    fn agent_observation_ms(&self) -> u64 {
+        u64::try_from(self.created.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    fn agent_detection_config(&self) -> frankenterm_core::agent_pane_state::AgentDetectionConfig {
+        frankenterm_core::agent_pane_state::AgentDetectionConfig {
+            enabled: self.config.agent_detection_enabled,
+            active_output_threshold_ms: self.config.agent_active_threshold_ms,
+            thinking_silence_ms: self.config.agent_thinking_threshold_ms,
+            stuck_silence_ms: self.config.agent_stuck_threshold_ms,
+            idle_silence_ms: self.config.agent_idle_threshold_ms,
+            ..Default::default()
+        }
+    }
+
+    /// Sample bounded published metadata on the existing status cadence. No
+    /// foreground-process probe, database read, or terminal-history lock.
+    /// Returns whether the display changed, so idle ticks need no new repaint.
+    fn refresh_agent_activity(&mut self) -> bool {
+        let mut observations = Vec::new();
+        if self.config.agent_detection_enabled
+            && let Some(mux) = Mux::try_get()
+        {
+            // Release the window registry before calling pane methods.
+            let tabs: Vec<_> = mux
+                .get_window(self.mux_window_id)
+                .map(|window| {
+                    window
+                        .iter()
+                        .take(crate::dashboard::MAX_LIVE_DASHBOARD_PANES)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut remaining = crate::dashboard::MAX_LIVE_DASHBOARD_PANES;
+            'tabs: for tab in tabs {
+                for pane in tab.iter_all_panes() {
+                    if remaining == 0 {
+                        break 'tabs;
+                    }
+                    remaining -= 1;
+                    let Some(registration) = mux.capture_pane_registration(&pane) else {
+                        continue;
+                    };
+                    let Some(Some(facts)) =
+                        registration.try_with_current(|current| current.coherent_render_facts())
+                    else {
+                        continue;
+                    };
+                    observations.push((
+                        pane.pane_id(),
+                        registration.wire_identity(),
+                        Arc::clone(&facts.title),
+                    ));
+                }
+            }
+        }
+        let live: HashSet<_> = observations
+            .iter()
+            .map(|(_, identity, _)| *identity)
+            .collect();
+        self.agent_activity.retain(&live);
+        let now_ms = self.agent_observation_ms();
+        for (pane_id, identity, title) in observations {
+            self.agent_activity.observe(pane_id, identity, &title, now_ms);
+        }
+        self.agent_output.replace_tracked(&self.agent_activity);
+        let config = self.agent_detection_config();
+        self.agent_activity.publish(now_ms, &config)
+    }
+
+    fn agent_activity_hint(
+        &self,
+        pane_id: PaneId,
+        registration: [u8; 16],
+    ) -> Option<crate::dashboard::AgentActivityHint> {
+        self.agent_activity.hint(
+            pane_id,
+            registration,
+            self.agent_observation_ms(),
+            &self.agent_detection_config(),
+        )
+    }
+
+    fn agent_state_for_pane(
+        &self,
+        pane: &Arc<dyn Pane>,
+    ) -> Option<frankenterm_core::agent_pane_state::AgentPaneState> {
+        let mux = Mux::try_get()?;
+        let registration = mux.capture_pane_registration(pane)?;
+        registration
+            .try_with_current(|_| {
+                self.agent_activity_hint(pane.pane_id(), registration.wire_identity())
+                    .and_then(|hint| hint.state)
+            })
+            .flatten()
+    }
+
+    fn agent_input_observation(
+        &self,
+        pane: &Arc<dyn Pane>,
+    ) -> Option<crate::dashboard::AgentInputObservation> {
+        let mux = Mux::try_get()?;
+        let registration = mux.capture_pane_registration(pane)?;
+        registration
+            .try_with_current(|_| {
+                self.agent_activity
+                    .input_observation(pane.pane_id(), registration.wire_identity())
+            })
+            .flatten()
+    }
+
+    fn record_agent_input(&mut self, observation: Option<crate::dashboard::AgentInputObservation>) {
+        if let Some(observation) = observation {
+            let now_ms = self.agent_observation_ms();
+            self.agent_activity.record_input(observation, now_ms);
+        }
     }
 
     fn schedule_window_event(&mut self, name: &str, pane_id: Option<PaneId>) -> bool {
@@ -8035,6 +8189,7 @@ impl TermWindow {
         };
         let config = config_with_accessibility_palette(config);
         self.config = config.clone();
+        self.refresh_agent_activity();
         self.pane_cleanup
             .update_capacity(config.gui_retained_pane_state_limit);
         self.refresh_frame_budget_reduce_motion_state();
@@ -9762,7 +9917,11 @@ impl TermWindow {
             }
             SendString(s) => {
                 if self.pane_input_ready(pane) {
+                    let observation = self.agent_input_observation(pane);
                     pane.writer().write_all(s.as_bytes())?;
+                    if !s.is_empty() {
+                        self.record_agent_input(observation);
+                    }
                 }
             }
             SendKey(key) => {
@@ -9774,7 +9933,11 @@ impl TermWindow {
                 if let Key::Code(key) = self.win_key_code_to_termwiz_key_code(
                     &key.key.resolve(self.config.key_map_preference),
                 ) {
+                    let observation = self.agent_input_observation(pane);
                     pane.key_down(key, mods)?;
+                    if !key.is_modifier() {
+                        self.record_agent_input(observation);
+                    }
                 }
             }
             Hide => {
@@ -10555,71 +10718,27 @@ impl TermWindow {
                 }
             }
             KillStuckAgents => {
-                // Kill all panes classified as Stuck by agent detection.
-                let Some(mux) = self.mux_or_log("kill stuck agents") else {
-                    return Ok(PerformAssignmentResult::Handled);
-                };
-                let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-                    Some(tab) => tab,
-                    None => return Ok(PerformAssignmentResult::Handled),
-                };
-                let mut killed = 0u32;
-                for pos in tab.iter_panes_ignoring_zoom() {
-                    if let Some(state) = self.agent_pane_states.get(&pos.pane.pane_id()) {
-                        if *state == frankenterm_core::agent_pane_state::AgentPaneState::Stuck {
-                            pos.pane.kill();
-                            killed += 1;
-                        }
-                    }
-                }
-                log::info!("KillStuckAgents: killed {killed} stuck agent pane(s)");
+                persistent_toast_notification(
+                    "Bulk termination unavailable",
+                    "Activity hints do not prove that an agent is stuck. Inspect a pane in the dashboard, then use its normal close confirmation.",
+                );
             }
             PauseAllAgents => {
-                // Toggle pause on all agent panes via backpressure manager.
-                let Some(mux) = self.mux_or_log("pause all agents") else {
-                    return Ok(PerformAssignmentResult::Handled);
-                };
-                let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-                    Some(tab) => tab,
-                    None => return Ok(PerformAssignmentResult::Handled),
-                };
-                let mut paused = 0u32;
-                for pos in tab.iter_panes_ignoring_zoom() {
-                    let pid = pos.pane.pane_id();
-                    if self.agent_pane_states.contains_key(&pid) {
-                        // Toggle: if already paused in our tracking set, skip
-                        // (actual pause/resume would go through BackpressureManager)
-                        paused += 1;
-                    }
-                }
-                log::info!("PauseAllAgents: toggled pause on {paused} agent pane(s)");
+                persistent_toast_notification(
+                    "Bulk pause unavailable",
+                    "No agent was paused. This GUI has no policy-gated bulk pause controller; use the agent's own controls.",
+                );
             }
             FocusErrorPanes => {
-                // Filter view to panes with Stuck state (errors).
-                let Some(mux) = self.mux_or_log("focus error panes") else {
-                    return Ok(PerformAssignmentResult::Handled);
-                };
-                let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-                    Some(tab) => tab,
-                    None => return Ok(PerformAssignmentResult::Handled),
-                };
-                // Find first stuck pane and activate it
-                for pos in tab.iter_panes_ignoring_zoom() {
-                    if let Some(state) = self.agent_pane_states.get(&pos.pane.pane_id()) {
-                        if *state == frankenterm_core::agent_pane_state::AgentPaneState::Stuck {
-                            tab.set_active_idx(pos.index);
-                            log::info!(
-                                "FocusErrorPanes: focused pane {} (stuck)",
-                                pos.pane.pane_id()
-                            );
-                            break;
-                        }
-                    }
-                }
+                // Inspect, then explicitly focus an exact registration. Silence
+                // is not an error diagnosis and never authorizes intervention.
+                self.set_modal(Rc::new(palette::PaneDashboard::attention()));
             }
             CycleAgentAutoLayout => {
-                // Cycle through auto-layout policies
-                log::info!("CycleAgentAutoLayout: cycling agent auto-layout policy");
+                persistent_toast_notification(
+                    "Agent auto-layout unavailable",
+                    "The pane layout was not changed. Use the pane dashboard to find and focus a pane.",
+                );
             }
             ToggleDashboard => {
                 self.set_modal(Rc::new(palette::PaneDashboard::new()));

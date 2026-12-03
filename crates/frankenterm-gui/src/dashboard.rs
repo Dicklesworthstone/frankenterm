@@ -2,22 +2,27 @@
 //!
 //! `LivePaneDashboard` powers the visible pane dashboard with current mux
 //! registrations, text filtering, and exact focus selection. The older agent
-//! panel models below remain available for the future watcher integration;
-//! agent activity, health, and events are not yet live GUI data sources.
+//! panel models below remain available for the future watcher integration.
+//! Live activity hints use observed GUI input/output and terminal title hints;
+//! they are not agent identity, health, or authorization evidence.
 #![allow(dead_code)]
 
-use frankenterm_core::agent_pane_state::{AgentPaneState, AutoLayoutPolicy};
+use frankenterm_core::agent_pane_state::{
+    AgentDetectionConfig, AgentPaneState, AutoLayoutPolicy, PaneActivityTimestamps,
+};
+use frankenterm_core::agent_provider::AgentProvider;
 use mux::pane::PaneId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Bound the operator's pane picker independently of the mux's fleet limit.
 pub const MAX_LIVE_DASHBOARD_PANES: usize = 4096;
 const MAX_DASHBOARD_TEXT_CHARS: usize = 256;
 
-/// Display metadata from one exact, live mux registration. Agent state is
-/// deliberately absent: the watcher has not yet published an identity-bound
-/// activity snapshot to the GUI (ft-7h5da.7.10).
+/// Display metadata from one exact, live mux registration. Activity is an
+/// advisory GUI observation, not watcher-confirmed agent ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveDashboardPane {
     pub pane_id: PaneId,
@@ -27,26 +32,317 @@ pub struct LiveDashboardPane {
     pub domain: String,
     pub title: String,
     pub is_focused: bool,
+    pub activity: Option<AgentActivityHint>,
+}
+
+/// A title may suggest a provider; silence after local input warrants inspection.
+/// Neither observation authorizes an intervention (ft-7h5da.7.10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentActivityHint {
+    pub provider: AgentProvider,
+    pub state: Option<AgentPaneState>,
+    pub recent_output: bool,
+    pub awaiting_output: bool,
+}
+
+impl AgentActivityHint {
+    pub fn label(&self) -> String {
+        let activity = match self.state {
+            Some(AgentPaneState::Active) if self.recent_output => "recent output",
+            Some(AgentPaneState::Active) if self.awaiting_output => "waiting for output",
+            Some(AgentPaneState::Active) => "observing",
+            Some(AgentPaneState::Thinking) => "waiting for output",
+            Some(AgentPaneState::Stuck) => "no response observed",
+            Some(AgentPaneState::Idle) => "quiet",
+            Some(AgentPaneState::Human) | None => "observing",
+        };
+        format!("{}? · {activity}", self.provider)
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.state == Some(AgentPaneState::Stuck)
+    }
+}
+
+#[derive(Debug)]
+struct AgentOutputCounter {
+    registration: [u8; 16],
+    count: AtomicU64,
+}
+
+/// Captured before an input attempt and committed only after a successful write.
+/// Keeping the exact counter also rejects a completion after pane/provider reuse.
+pub struct AgentInputObservation {
+    pane_id: PaneId,
+    output: Arc<AgentOutputCounter>,
+    before_output: u64,
+}
+
+/// Exact output observations, independent of the lossy/aliased repaint bitmap.
+/// The lock only swaps or clones a bounded immutable index; pane callbacks and
+/// destruction of the old index happen outside it. Output needs no GUI task.
+#[derive(Default)]
+pub struct AgentOutputObservations {
+    tracked: Mutex<Arc<HashMap<PaneId, Arc<AgentOutputCounter>>>>,
+}
+
+impl AgentOutputObservations {
+    pub fn replace_tracked(&self, activity: &LiveAgentActivity) {
+        let next = Arc::new(
+            activity
+                .panes
+                .iter()
+                .map(|(&id, pane)| (id, Arc::clone(&pane.output)))
+                .collect(),
+        );
+        let previous = {
+            let mut tracked = self.tracked.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *tracked, next)
+        };
+        drop(previous);
+    }
+
+    pub fn record(&self, pane_id: PaneId, registration: [u8; 16]) {
+        let tracked = Arc::clone(&self.tracked.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(output) = tracked.get(&pane_id)
+            && output.registration == registration
+        {
+            let _ = output
+                .count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_add(1)
+                });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ObservedPaneActivity {
+    output: Arc<AgentOutputCounter>,
+    observed_output: u64,
+    title: String,
+    provider: Option<AgentProvider>,
+    first_observed_ms: u64,
+    last_output_ms: Option<u64>,
+    last_input_ms: Option<u64>,
+    awaiting_output: bool,
+}
+
+impl ObservedPaneActivity {
+    fn synchronize_output(&mut self, now_ms: u64) {
+        let count = self.output.count.load(Ordering::Relaxed);
+        if self.observed_output != count {
+            self.observed_output = count;
+            self.last_output_ms = Some(now_ms);
+            self.awaiting_output = false;
+        }
+    }
+}
+
+/// Bounded GUI-only observations fenced against numeric pane-ID reuse.
+/// Retains no command text, terminal output, process queries, or storage reads.
+#[derive(Default)]
+pub struct LiveAgentActivity {
+    panes: HashMap<PaneId, ObservedPaneActivity>,
+    published: HashMap<[u8; 16], AgentActivityHint>,
+}
+
+impl LiveAgentActivity {
+    pub fn observe(
+        &mut self,
+        pane_id: PaneId,
+        registration: [u8; 16],
+        title: &str,
+        now_ms: u64,
+    ) {
+        if !self.panes.contains_key(&pane_id) && self.panes.len() >= MAX_LIVE_DASHBOARD_PANES {
+            return;
+        }
+        let title = dashboard_text(title);
+        let pane = self
+            .panes
+            .entry(pane_id)
+            .or_insert_with(|| ObservedPaneActivity {
+                output: Arc::new(AgentOutputCounter {
+                    registration,
+                    count: AtomicU64::new(0),
+                }),
+                observed_output: 0,
+                title: String::new(),
+                provider: None,
+                first_observed_ms: now_ms,
+                last_output_ms: None,
+                last_input_ms: None,
+                awaiting_output: false,
+            });
+        if pane.output.registration != registration || pane.title != title {
+            let diagnostics = AgentProvider::diagnostics_from_process_name(&title);
+            let provider = if diagnostics.ambiguous || diagnostics.is_unknown() {
+                None
+            } else {
+                diagnostics.selected
+            };
+            if pane.output.registration != registration || pane.provider != provider {
+                // Replace the counter too: a delayed source callback holding an
+                // old index cannot update a replacement pane or provider hint.
+                pane.output = Arc::new(AgentOutputCounter {
+                    registration,
+                    count: AtomicU64::new(0),
+                });
+                pane.observed_output = 0;
+                pane.first_observed_ms = now_ms;
+                pane.last_output_ms = None;
+                pane.last_input_ms = None;
+                pane.awaiting_output = false;
+            }
+            pane.title = title;
+            pane.provider = provider;
+        }
+        pane.synchronize_output(now_ms);
+    }
+
+    pub fn input_observation(
+        &self,
+        pane_id: PaneId,
+        registration: [u8; 16],
+    ) -> Option<AgentInputObservation> {
+        let pane = self.panes.get(&pane_id)?;
+        if pane.output.registration != registration {
+            return None;
+        }
+        Some(AgentInputObservation {
+            pane_id,
+            output: Arc::clone(&pane.output),
+            before_output: pane.output.count.load(Ordering::Relaxed),
+        })
+    }
+
+    pub fn record_input(&mut self, observation: AgentInputObservation, now_ms: u64) {
+        if let Some(pane) = self.panes.get_mut(&observation.pane_id)
+            && Arc::ptr_eq(&pane.output, &observation.output)
+        {
+            pane.synchronize_output(now_ms);
+            pane.last_input_ms = Some(now_ms);
+            // Output can arrive while the write completes. Do not discard that
+            // response and later accuse the pane of failing to produce output.
+            pane.awaiting_output = pane.observed_output == observation.before_output;
+        }
+    }
+
+    pub fn hint(
+        &self,
+        pane_id: PaneId,
+        registration: [u8; 16],
+        now_ms: u64,
+        config: &AgentDetectionConfig,
+    ) -> Option<AgentActivityHint> {
+        if !config.enabled {
+            return None;
+        }
+        let pane = self.panes.get(&pane_id)?;
+        if pane.output.registration != registration || now_ms < pane.first_observed_ms {
+            return None;
+        }
+        let provider = pane.provider.clone()?;
+        let new_output = pane.output.count.load(Ordering::Relaxed) != pane.observed_output;
+        let last_output_ms = if new_output {
+            Some(now_ms)
+        } else {
+            pane.last_output_ms
+        };
+        let state = if last_output_ms.is_none()
+            && pane.last_input_ms.is_none()
+            && now_ms.saturating_sub(pane.first_observed_ms) < config.idle_silence_ms
+        {
+            // Observing a quiet pane is not evidence that it just emitted output.
+            None
+        } else {
+            let mut last_output_ms = last_output_ms.unwrap_or(pane.first_observed_ms);
+            if pane.awaiting_output && !new_output {
+                // Input after output within the same millisecond still starts
+                // a response grace period. The window's clock starts at 1 ms.
+                last_output_ms = last_output_ms.min(
+                    pane.last_input_ms
+                        .unwrap_or(pane.first_observed_ms)
+                        .saturating_sub(1),
+                );
+            }
+            Some(
+                PaneActivityTimestamps {
+                    last_output_ms,
+                    last_input_ms: pane.last_input_ms.unwrap_or(pane.first_observed_ms),
+                    is_agent: true,
+                    flagged_stuck: false,
+                }
+                .classify(now_ms, config),
+            )
+        };
+        Some(AgentActivityHint {
+            provider,
+            state,
+            recent_output: last_output_ms.is_some_and(|output| {
+                now_ms.saturating_sub(output) < config.active_output_threshold_ms
+            }),
+            awaiting_output: pane.awaiting_output && !new_output,
+        })
+    }
+
+    /// Returns true only when the visible hints changed, not on every status
+    /// tick. Quiet windows must not acquire an unconditional repaint loop.
+    pub fn publish(&mut self, now_ms: u64, config: &AgentDetectionConfig) -> bool {
+        let next = self
+            .panes
+            .iter()
+            .filter_map(|(&id, pane)| {
+                let registration = pane.output.registration;
+                self.hint(id, registration, now_ms, config)
+                    .map(|hint| (registration, hint))
+            })
+            .collect();
+        if self.published == next {
+            false
+        } else {
+            self.published = next;
+            true
+        }
+    }
+
+    pub fn retain(&mut self, registrations: &HashSet<[u8; 16]>) {
+        self.panes
+            .retain(|_, pane| registrations.contains(&pane.output.registration));
+    }
+
+    pub fn remove(&mut self, pane_id: PaneId) {
+        self.panes.remove(&pane_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.panes.clear();
+    }
 }
 
 /// Keep terminal-controlled titles out of the dashboard's control syntax and
 /// bound their contribution to filtering and layout.
 pub fn dashboard_text(text: &str) -> String {
     text.chars()
-        .filter(|ch| !ch.is_control())
         .take(MAX_DASHBOARD_TEXT_CHARS)
+        .filter(|ch| !ch.is_control())
         .collect()
 }
 
 impl LiveDashboardPane {
     pub fn label(&self) -> String {
         format!(
-            "{}Tab {} / pane {} · {} · {}",
+            "{}Tab {} / pane {} · {} · {}{}",
             if self.is_focused { "● " } else { "" },
             self.tab_position.saturating_add(1),
             self.pane_id,
             self.domain,
             self.title,
+            self.activity
+                .as_ref()
+                .map(|hint| format!(" · {}", hint.label()))
+                .unwrap_or_default(),
         )
     }
 
@@ -64,6 +360,7 @@ pub struct LivePaneDashboard {
     query: String,
     selected: Option<[u8; 16]>,
     initialized: bool,
+    attention_only: bool,
     pub truncated: bool,
 }
 
@@ -96,6 +393,18 @@ impl LivePaneDashboard {
         &self.query
     }
 
+    pub fn attention_only(&self) -> bool {
+        self.attention_only
+    }
+
+    pub fn set_attention_only(&mut self, enabled: bool) {
+        self.attention_only = enabled;
+        self.selected = self
+            .matching_indices()
+            .first()
+            .map(|&index| self.panes[index].registration);
+    }
+
     pub fn set_query(&mut self, query: String) {
         self.query = dashboard_text(&query);
         self.selected = self
@@ -109,7 +418,15 @@ impl LivePaneDashboard {
         self.panes
             .iter()
             .enumerate()
-            .filter_map(|(index, pane)| pane.matches(&query).then_some(index))
+            .filter_map(|(index, pane)| {
+                (pane.matches(&query)
+                    && (!self.attention_only
+                        || pane
+                            .activity
+                            .as_ref()
+                            .is_some_and(AgentActivityHint::needs_attention)))
+                    .then_some(index)
+            })
             .collect()
     }
 
@@ -370,6 +687,7 @@ mod tests {
             domain: "build-host".into(),
             title: title.into(),
             is_focused: false,
+            activity: None,
         }
     }
 
@@ -428,6 +746,231 @@ mod tests {
         assert!(panel.truncated);
         assert_eq!(dashboard_text("a\nb\rc\t\u{1b}"), "abc");
         assert_eq!(dashboard_text(&"λ".repeat(1024)).chars().count(), 256);
+        assert!(dashboard_text(&format!("{}claude", "\n".repeat(256))).is_empty());
+    }
+
+    fn input(activity: &mut LiveAgentActivity, pane_id: PaneId, generation: u8, now_ms: u64) {
+        let observation = activity
+            .input_observation(pane_id, [generation; 16])
+            .expect("exact tracked input target");
+        activity.record_input(observation, now_ms);
+    }
+
+    #[test]
+    fn live_activity_observes_response_and_quiet_transitions() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "claude", 1);
+        output.replace_tracked(&activity);
+        let initial = activity.hint(1, [1; 16], 1, &config).unwrap();
+        assert_eq!(initial.state, None);
+        assert_eq!(initial.label(), "claude? · observing");
+
+        output.record(1, [1; 16]);
+        activity.observe(1, [1; 16], "claude", 10);
+        assert!(activity.hint(1, [1; 16], 10, &config).unwrap().recent_output);
+        input(&mut activity, 1, 1, 11);
+        assert_eq!(
+            activity.hint(1, [1; 16], 5_011, &config).unwrap().state,
+            Some(AgentPaneState::Thinking),
+        );
+        let quiet = activity.hint(1, [1; 16], 30_011, &config).unwrap();
+        assert!(quiet.needs_attention());
+        assert_eq!(quiet.label(), "claude? · no response observed");
+
+        // A renderer can see published output immediately, before a status tick.
+        output.record(1, [1; 16]);
+        let resumed = activity.hint(1, [1; 16], 30_012, &config).unwrap();
+        assert_eq!(resumed.state, Some(AgentPaneState::Active));
+        assert!(resumed.recent_output);
+        assert!(!resumed.awaiting_output);
+        activity.observe(1, [1; 16], "claude", 30_012);
+        assert_eq!(
+            activity.hint(1, [1; 16], 90_012, &config).unwrap().state,
+            Some(AgentPaneState::Idle),
+        );
+    }
+
+    #[test]
+    fn input_only_and_classifier_fallback_do_not_claim_recent_output() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 1);
+        output.replace_tracked(&activity);
+        input(&mut activity, 1, 1, 2);
+        let waiting = activity.hint(1, [1; 16], 2, &config).unwrap();
+        assert_eq!(waiting.state, Some(AgentPaneState::Active));
+        assert!(!waiting.recent_output);
+        assert_eq!(waiting.label(), "codex? · waiting for output");
+
+        output.record(1, [1; 16]);
+        activity.observe(1, [1; 16], "codex", 3);
+        let fallback = activity.hint(1, [1; 16], 5_003, &config).unwrap();
+        assert_eq!(fallback.state, Some(AgentPaneState::Active));
+        assert!(!fallback.recent_output);
+        assert!(!fallback.awaiting_output);
+        assert_eq!(fallback.label(), "codex? · observing");
+    }
+
+    #[test]
+    fn output_during_input_write_counts_as_observed_response() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 1);
+        output.replace_tracked(&activity);
+        let pending = activity.input_observation(1, [1; 16]).unwrap();
+        output.record(1, [1; 16]);
+        activity.record_input(pending, 2);
+        let hint = activity.hint(1, [1; 16], 30_002, &config).unwrap();
+        assert!(!hint.awaiting_output);
+        assert!(!hint.needs_attention());
+    }
+
+    #[test]
+    fn same_millisecond_input_after_output_starts_a_response_grace_period() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 1);
+        output.replace_tracked(&activity);
+        output.record(1, [1; 16]);
+        activity.observe(1, [1; 16], "codex", 10);
+        input(&mut activity, 1, 1, 10);
+        assert_eq!(
+            activity.hint(1, [1; 16], 5_010, &config).unwrap().state,
+            Some(AgentPaneState::Thinking),
+        );
+        assert!(activity.hint(1, [1; 16], 30_010, &config).unwrap().needs_attention());
+    }
+
+    #[test]
+    fn stale_input_and_output_cannot_cross_registration_reuse() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(7, [1; 16], "codex", 1);
+        output.replace_tracked(&activity);
+        let pending_input = activity.input_observation(7, [1; 16]).unwrap();
+        let old_index = Arc::clone(&output.tracked.lock().unwrap());
+
+        activity.observe(7, [2; 16], "codex", 2);
+        output.replace_tracked(&activity);
+        activity.record_input(pending_input, 3);
+        output.record(7, [1; 16]);
+        // Also cover an already-running callback that retained the prior index.
+        old_index.get(&7).unwrap().count.fetch_add(1, Ordering::Relaxed);
+        assert!(activity.input_observation(7, [1; 16]).is_none());
+        assert!(activity.hint(7, [1; 16], 30_002, &config).is_none());
+        let replacement = activity.hint(7, [2; 16], 30_002, &config).unwrap();
+        assert_eq!(replacement.state, None);
+        assert!(!replacement.recent_output);
+        assert!(!replacement.awaiting_output);
+    }
+
+    #[test]
+    fn exact_output_does_not_alias_repaint_bitmap_ids() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 1);
+        activity.observe(4097, [2; 16], "claude", 1);
+        output.replace_tracked(&activity);
+        output.record(1, [1; 16]);
+        assert!(activity.hint(1, [1; 16], 2, &config).unwrap().recent_output);
+        let other = activity.hint(4097, [2; 16], 2, &config).unwrap();
+        assert_eq!(other.state, None);
+        assert!(!other.recent_output);
+    }
+
+    #[test]
+    fn title_hints_reset_when_provider_changes_and_reject_ambiguity() {
+        let config = AgentDetectionConfig::default();
+        let output = AgentOutputObservations::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 1);
+        output.replace_tracked(&activity);
+        let pending = activity.input_observation(1, [1; 16]).unwrap();
+        input(&mut activity, 1, 1, 2);
+        activity.observe(1, [1; 16], "claude", 3);
+        activity.record_input(pending, 4);
+        output.record(1, [1; 16]);
+        let changed = activity.hint(1, [1; 16], 30_003, &config).unwrap();
+        assert_eq!(changed.provider, AgentProvider::Claude);
+        assert_eq!(changed.state, None);
+        assert!(!changed.awaiting_output);
+        assert!(!changed.recent_output);
+        activity.observe(1, [1; 16], "claude codex", 30_004);
+        assert!(activity.hint(1, [1; 16], 30_004, &config).is_none());
+        activity.observe(1, [1; 16], "ordinary shell", 30_005);
+        assert!(activity.hint(1, [1; 16], 30_005, &config).is_none());
+    }
+
+    #[test]
+    fn observer_is_bounded_and_prunes_closed_registrations() {
+        let mut activity = LiveAgentActivity::default();
+        for id in 0..MAX_LIVE_DASHBOARD_PANES + 1 {
+            let mut registration = [0; 16];
+            registration[..8].copy_from_slice(&(id as u64).to_le_bytes());
+            activity.observe(id, registration, "codex", 1);
+        }
+        assert_eq!(activity.panes.len(), MAX_LIVE_DASHBOARD_PANES);
+        assert!(!activity.panes.contains_key(&MAX_LIVE_DASHBOARD_PANES));
+        activity.retain(&HashSet::from([[0; 16]]));
+        assert_eq!(activity.panes.len(), 1);
+        activity.observe(MAX_LIVE_DASHBOARD_PANES, [9; 16], "codex", 2);
+        let output = AgentOutputObservations::default();
+        output.replace_tracked(&activity);
+        assert_eq!(output.tracked.lock().unwrap().len(), 2);
+        activity.remove(0);
+        assert_eq!(activity.panes.len(), 1);
+    }
+
+    #[test]
+    fn hints_respect_disable_clock_origin_and_change_only_publication() {
+        let config = AgentDetectionConfig::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(1, [1; 16], "codex", 10);
+        assert!(activity.hint(1, [1; 16], 9, &config).is_none());
+        assert!(activity.publish(10, &config));
+        assert!(!activity.publish(11, &config));
+        assert!(activity.publish(60_010, &config));
+        assert!(!activity.publish(60_011, &config));
+        let disabled = AgentDetectionConfig {
+            enabled: false,
+            ..config
+        };
+        assert!(activity.hint(1, [1; 16], 60_012, &disabled).is_none());
+        assert!(activity.publish(60_012, &disabled));
+        assert!(!activity.publish(60_013, &disabled));
+        activity.clear();
+        assert!(!activity.publish(60_014, &disabled));
+    }
+
+    #[test]
+    fn attention_filter_uses_observed_state_and_preserves_exact_selection() {
+        let config = AgentDetectionConfig::default();
+        let mut activity = LiveAgentActivity::default();
+        activity.observe(2, [2; 16], "codex", 1);
+        input(&mut activity, 2, 2, 2);
+        let mut quiet = live_pane(2, 2, "codex");
+        quiet.activity = activity.hint(2, [2; 16], 30_002, &config);
+        let spoofed = live_pane(1, 1, "codex? · no response observed");
+        let mut panel = LivePaneDashboard::default();
+        panel.set_attention_only(true);
+        panel.replace_panes(vec![spoofed.clone(), quiet.clone()], false);
+        assert!(panel.attention_only());
+        assert_eq!(panel.matching_indices(), vec![1]);
+        assert_eq!(panel.selected_registration(), Some([2; 16]));
+        assert!(panel.panes()[1].label().contains("codex? · no response observed"));
+        quiet.activity = None;
+        panel.replace_panes(vec![spoofed, quiet], false);
+        assert!(panel.matching_indices().is_empty());
+        assert_eq!(panel.selected_registration(), None);
+        panel.set_attention_only(false);
+        assert_eq!(panel.matching_indices(), vec![0, 1]);
     }
 
     #[test]

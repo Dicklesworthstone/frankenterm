@@ -467,47 +467,32 @@ impl super::TermWindow {
                     }
                     let tw_raw_modifiers = raw_modifiers;
 
-                    let mut did_encode = false;
-                    if let Some(key_event) = key_event {
-                        if let Some(encoded) = self.encode_win32_input(&pane, &key_event) {
-                            if self.config.debug_key_events {
-                                log::info!("win32: Encoded input as {:?}", encoded);
-                            }
-                            pane.send_user_input(encoded.as_bytes())
-                                .context("sending win32-input-mode encoded data")
-                                .ok();
-                            did_encode = true;
-                        } else if let Some(encoded) = self.encode_kitty_input(&pane, &key_event) {
-                            if self.config.debug_key_events {
-                                log::info!("kitty: Encoded input as {:?}", encoded);
-                            }
-                            pane.send_user_input(encoded.as_bytes())
-                                .context("sending kitty encoded data")
-                                .ok();
-                            did_encode = true;
-                        }
-                    };
-                    if !did_encode {
+                    let encoded = key_event.and_then(|event| {
+                        self.encode_win32_input(pane, event)
+                            .map(|text| (text, "win32-input-mode"))
+                            .or_else(|| {
+                                self.encode_kitty_input(pane, event)
+                                    .map(|text| (text, "kitty"))
+                            })
+                    });
+                    let observation = self.agent_input_observation(pane);
+                    let sent = if let Some((text, encoding)) = encoded {
                         if self.config.debug_key_events {
-                            log::info!(
-                                "{:?} {:?} -> send to pane {:?} {:?}",
-                                keycode,
-                                raw_modifiers,
-                                term_key,
-                                tw_raw_modifiers
-                            );
+                            log::info!("{encoding}: Encoded input as {text:?}");
                         }
-
-                        let sent = if is_down {
-                            pane.key_down(term_key, tw_raw_modifiers)
-                        } else {
-                            pane.key_up(term_key, tw_raw_modifiers)
-                        };
-                        note_key_input_result(pane, &sent);
-                        did_encode = sent.is_ok();
+                        pane.send_user_input(text.as_bytes())
+                            .with_context(|| format!("sending {encoding} encoded data"))
+                    } else if is_down {
+                        pane.key_down(term_key, tw_raw_modifiers)
+                    } else {
+                        pane.key_up(term_key, tw_raw_modifiers)
                     };
+                    note_key_input_result(pane, &sent);
 
-                    if did_encode {
+                    if sent.is_ok() {
+                        if is_down && !keycode.is_modifier() {
+                            self.record_agent_input(observation);
+                        }
                         if is_down
                             && !keycode.is_modifier()
                             && self
@@ -525,9 +510,10 @@ impl super::TermWindow {
                         if !keycode.is_modifier() {
                             context.invalidate();
                         }
-
-                        return true;
                     }
+                    // A failed/partial encoded write must not fall through and
+                    // send the same physical key again through another path.
+                    return true;
                 }
             }
         }
@@ -788,6 +774,7 @@ impl super::TermWindow {
                 if !self.typed_input_ready(&pane) {
                     return;
                 }
+                let observation = self.agent_input_observation(&pane);
                 let res = if let Some(encoded) = self.encode_win32_input(&pane, &window_key) {
                     if self.config.debug_key_events {
                         log::info!("win32: Encoded input as {:?}", encoded);
@@ -819,6 +806,9 @@ impl super::TermWindow {
                 note_key_input_result(&pane, &res);
 
                 if res.is_ok() {
+                    if window_key.key_is_down && !key.is_modifier() {
+                        self.record_agent_input(observation);
+                    }
                     if window_key.key_is_down
                         && !key.is_modifier()
                         && self
@@ -856,9 +846,13 @@ impl super::TermWindow {
                 if !self.typed_input_ready(&pane) {
                     return;
                 }
+                let observation = self.agent_input_observation(&pane);
                 let sent = pane.send_user_input(s.as_bytes());
                 note_key_input_result(&pane, &sent);
-                self.maybe_scroll_to_bottom_for_input(&pane);
+                if sent.is_ok() && !s.is_empty() {
+                    self.record_agent_input(observation);
+                    self.maybe_scroll_to_bottom_for_input(&pane);
+                }
                 context.invalidate();
             }
             Key::None => {}

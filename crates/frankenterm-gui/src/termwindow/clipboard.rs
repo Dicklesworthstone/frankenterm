@@ -348,7 +348,10 @@ impl TermWindow {
                         if myself.mux_window_id == expected_window
                             && myself.pane_input_ready(&expected_pane)
                         {
-                            super::send_paste_or_notify(&*expected_pane, &clip);
+                            let observation = myself.agent_input_observation(&expected_pane);
+                            if super::send_paste_or_notify(&*expected_pane, &clip) && !clip.is_empty() {
+                                myself.record_agent_input(observation);
+                            }
                         }
                     })));
                 }
