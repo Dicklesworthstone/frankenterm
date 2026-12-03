@@ -29,6 +29,7 @@
   <button id="fleet-detection-capture" type="button" disabled>Open selected detection’s triggering output</button>
   <span id="fleet-detection-capture-status" role="status"></span>
   <button id="pane-output-open" type="button" disabled>Inspect selected pane (Enter)</button>
+  <button id="native-observer-open" type="button" disabled title="Requires an authenticated operator session and an explicit raw-screen grant.">View native screen</button>
   <form id="pane-output-form">
     <label for="pane-output-id">Pane ID</label>
     <input id="pane-output-id" type="text" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" autocomplete="off" required disabled>
@@ -121,6 +122,23 @@
     <div id="pinned-output-grid"></div>
   </section>
 </main>
+<dialog id="native-observer" aria-labelledby="native-observer-title" aria-describedby="native-observer-help">
+  <div class="output-toolbar">
+    <h1 id="native-observer-title">Native screen observer</h1>
+    <button id="native-observer-close" type="button">Close</button>
+  </div>
+  <p id="native-observer-help">View the current raw screen of an explicitly authorized native pane. This view can contain sensitive output. It refreshes bounded snapshots while visible. Keyboard input and window resizing stay local; the native pane keeps running when this view closes.</p>
+  <div class="output-toolbar">
+    <button id="native-observer-load" type="button" disabled>Load available panes</button>
+    <label for="native-observer-panes">Native pane</label>
+    <select id="native-observer-panes" disabled></select>
+    <button id="native-observer-attach" type="button" disabled>Attach read-only</button>
+    <button id="native-observer-detach" type="button" disabled>Detach</button>
+  </div>
+  <p id="native-observer-status" role="status" aria-live="polite"></p>
+  <p id="native-observer-details"></p>
+  <div id="native-observer-screen" tabindex="0" role="region" aria-label="Current native terminal screen, read-only" aria-describedby="native-observer-status native-observer-details" hidden></div>
+</dialog>
 <dialog id="pane-directory" aria-labelledby="pane-directory-title">
   <div class="output-toolbar">
     <h1 id="pane-directory-title">Find a recorded pane</h1>

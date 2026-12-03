@@ -235,6 +235,26 @@ test("a data endpoint refusal immediately locks the active viewer", async (t) =>
   assert.equal(f.get("web-auth-form").hidden, false);
 });
 
+test("raw-screen grant denial preserves capture access while expired native sessions retire the viewer", async (t) => {
+  const f = fixture(t, authorized()); await f.gate.ready;
+  const options = f.apps[0].options;
+  assert.equal(options.nativeSessionEpoch, authorized().session_epoch);
+  f.respond(async () => new Response("", { status: 403 }));
+  const denied = await options.fetchImpl(new URL("http://127.0.0.1:9999/terminal/panes"));
+  assert.equal(denied.status, 403); assert.equal(f.apps[0].disposals, 0);
+  assert.equal(f.get("workspace").hidden, false);
+  f.respond(async () => new Response("", { status: 401 }));
+  await options.fetchImpl(new URL("http://127.0.0.1:9999/terminal/snapshot?pane_id=7"));
+  assert.equal(f.apps[0].disposals, 1); assert.equal(f.get("workspace").hidden, true);
+});
+
+test("raw-screen refusal exemption does not widen other endpoint authorization", async (t) => {
+  const f = fixture(t, authorized()); await f.gate.ready;
+  f.respond(async () => new Response("", { status: 403 }));
+  await f.apps[0].options.fetchImpl(new URL("http://127.0.0.1:9999/terminal/other"));
+  assert.equal(f.apps[0].disposals, 1); assert.equal(f.get("workspace").hidden, true);
+});
+
 test("cookie rotation cannot carry an existing model or stream cursor into a new grant", async (t) => {
   const f = fixture(t, authorized()); await f.gate.ready;
   f.respond(async () => reply({ ...authorized(), session_epoch: "abcdef0123456789abcdef0123456789" }));

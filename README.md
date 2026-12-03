@@ -372,7 +372,7 @@ Honest status of every shipped surface, without migration-era hand-waving.
 | Reality-check + attestation | **Supported** | `ft attestation verify` / `show` ship as a thin Rust wrapper over `scripts/attestation-verify.sh`. Signed bundles live in `docs/attestations/` |
 | Deferred proof queue | **Supported with fail-closed proof prerequisite** | `ft proof queue/status/replay/attach` and `ft robot proof status` expose source-landed proof intents. Replay executes only through remote-required RCH when admission is explicitly `admitted`; local Cargo is never substituted. Release-slot evidence stays under `docs/attestations/proofs/deferred-proof-replay.json`; current W8.2 remote proof remains blocked on RCH admission. |
 | Web API / SSE | **Supported (`web` feature, on by default)** | `/health`, `/panes`, `/events`, `/search`, `/stream/events`, `/stream/deltas` |
-| Browser fleet viewer | **Preview: read-only, local or HTTPS proxy** | `ft web --ui-dir <package>` serves a FrankenTUI WASM viewer of panes and live detections at `/ui/` ([Browser fleet viewer](#browser-fleet-viewer-preview)). Operator-token sign-in protects HTTP reads and live streams; `FT_WEB_HTTPS_ORIGIN` enables exact-origin authentication behind a trusted HTTPS proxy. Live tailnet qualification, terminal attach and DSR-packaged assets remain under `ft-browser-frankenterm-7z4il` |
+| Browser fleet viewer | **Preview: read-only, local or HTTPS proxy** | `ft web --ui-dir <package>` serves a FrankenTUI WASM viewer of panes and live detections at `/ui/` ([Browser fleet viewer](#browser-fleet-viewer-preview)). Operator-token sign-in protects HTTP reads and live streams; `FT_WEB_HTTPS_ORIGIN` enables exact-origin authentication behind a trusted HTTPS proxy. Explicitly granted native panes also support bounded live screen snapshots. Live tailnet qualification, terminal WebSocket transport, controller leases and DSR-packaged assets remain under `ft-browser-frankenterm-7z4il` |
 | Distributed mode | **Supported (`distributed` feature, on by default)** | Remote panes persist into the same DB and surface through status/search/state; live `get-text` for distributed panes is intentionally unavailable |
 | MCP server | **Supported (`mcp` feature, on by default)** | stdio tool surface; per-family Robot parity is scoped in [`docs/robot-contracts/mcp-robot-surface-matrix.md`](docs/robot-contracts/mcp-robot-surface-matrix.md) |
 | Semantic search | **Supported (hash embeddings)** | Hybrid mode fuses FTS5 with a built-in FNV-1a hash-embedding lane via RRF; fastembed/ML models and a Tantivy index are not on the production path |
@@ -1206,9 +1206,66 @@ The same setting applies to `ft watch --web --web-auth-token-env FT_BROWSER_TOKE
 
 This is one operator's read-only session authority over the existing data routes, not per-user or per-pane sharing. Tailnet access rules control who can reach the sign-in page; the operator token is still required to read captured output, history and live streams. Omitting both token authentication and `FT_WEB_HTTPS_ORIGIN` preserves the unauthenticated local mode. That mode refuses a proxy that preserves the browser's hostname, as the HTTPS setup above requires; use token authentication for access from other devices. Do not use `tailscale funnel` to publish the viewer to the internet.
 
-The backend socket tests exercise authenticated proxy requests and stream revocation; they do not establish live TLS/Tailscale or device qualification. The pinned HTTP substrate still collapses duplicate raw header lines and does not provide a cancellation deadline for a blocked socket write; those transport requirements remain part of `ft-xxfwy.55.3`. Live tailnet qualification, terminal attach, controller leases and DSR packaging remain open in the browser campaign.
+The backend socket tests exercise authenticated proxy requests and stream revocation; they do not establish live TLS/Tailscale or device qualification. The pinned HTTP substrate still collapses duplicate raw header lines and does not provide a cancellation deadline for a blocked socket write; those transport requirements remain part of `ft-xxfwy.55.3`. Live tailnet qualification, terminal WebSocket transport, controller leases and DSR packaging remain open in the browser campaign.
 
 `ft web` runs no capture pipeline of its own. Its storage tail follows newly persisted `events` rows written by the watcher and republishes wakeups on its in-process bus. Subscriptions always obtain detection content and ordering from storage, so a delayed or reordered wakeup cannot skip an earlier row. The tail starts after existing history; explicit subscription cursors control replay. Embedders that publish to the same bus in-process can disable the extra wakeup tail with `WebServerConfig::with_storage_event_tail(false)`.
+
+#### Observe an existing native screen
+
+On Unix builds with the `vendored` feature, the browser can display the current
+screen of explicitly granted native panes. This reads coherent cells, styles,
+cursor and screen modes from the existing mux. The ordinary capture-viewer
+credential does not enable raw screen access by itself.
+
+Create a configuration file containing a stable UUID for this local mux route,
+its explicit absolute socket path, and one to eight native pane IDs. Replace
+these example values with the route and panes you intend to share:
+
+```json
+{
+  "host_id": "e5a0473d-17b2-4370-a110-5d74ddcf21a3",
+  "mux_socket": "/absolute/path/to/native-mux.sock",
+  "pane_ids": [7, 12]
+}
+```
+
+```bash
+export FT_WEB_NATIVE_OBSERVER_CONFIG=/absolute/path/to/native-observer.json
+ft web --ui-dir /tmp/ft-ui/site --auth-token-env FT_BROWSER_TOKEN
+# The same setting works with ft watch --web and its --web-* options.
+```
+
+The setting requires both operator authentication and a verified UI package.
+Startup connects only to the specified mux and pins each pane's durable ID, mux
+incarnation and registration before opening the HTTP listener. Every session
+authenticated with this operator's token can view these selected raw screens.
+The configured `host_id` identifies this explicit local route; it does not
+establish general remote-host enrollment or multi-user permissions.
+
+After signing in, open **Native screen**, choose **Load available panes**, select
+a pane, and choose **Attach read-only**. The viewer applies a complete native
+snapshot through the shared Rust/WASM terminal model before replacing the
+display. Native widths and complete graphemes are preserved, including wide
+characters and combining marks. Detaching, closing the dialog, hiding the page,
+or signing out clears the raw display. Returning to the page requires an
+explicit attachment. The native pane continues running throughout.
+
+This preview uses finite HTTP snapshots, refreshing 500 ms after each successful
+read. Viewers share bounded captures and a cache reused for at most 500 ms after
+publication preparation; a native capture has its own three-second deadline.
+At most two captures run simultaneously, cached frame bytes total at most
+16 MiB, and queued response storage is limited to 64 MiB across the server.
+The existing eight-per-session and 64-per-server stream admission limits also
+cover these responses. Slow clients retain their capacity until their bodies
+finish or are disposed; logout, expiry and shutdown fence queued response chunks.
+
+The native projection explicitly refuses unsupported features such as inline
+images and screens exceeding the snapshot limits. A detected registration
+change ends the grant; restarting the observer with an intentional new grant is
+required. Numeric pane reuse cannot redirect an existing grant. This observer
+provides no input, PTY resizing, controller takeover or server-side applied-ACK
+claim. The interactive WebSocket and unified controller features remain separate
+work in the browser campaign.
 
 ### Session persistence
 

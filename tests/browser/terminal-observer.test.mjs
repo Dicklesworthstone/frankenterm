@@ -1,0 +1,402 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createNativeObserver, applyNativeSnapshot, renderNativeScreen, mountNativeObserver, NATIVE_RESPONSE_MAX_BYTES }
+  from "../../crates/frankenterm-browser-ui/web/terminal-observer.mjs";
+
+const asset = "a".repeat(64);
+const epoch = "1234567890abcdef1234567890abcdef";
+const identity = { host: "host-a", pane: "durable-pane-a", incarnation: "mux-a.registration-a" };
+const target = { pane_id: "9007199254740993", identity };
+const scope = { identity, epoch: "9007199254740995" };
+const dimensions = { columns: 4, rows: 1, pixel_width: 32, pixel_height: 16 };
+const cursor = { row: 0, column: 2, visible: true, blink: false, shape: "bar" };
+const sequence = "9007199254740997";
+const style = { foreground: { kind: "rgb", value: [1, 2, 3] }, background: { kind: "default" },
+  underline_color: { kind: "default" }, underline: "none", attributes: 0 };
+const cells = [
+  { column: 0, text: "é", width: 1, style },
+  { column: 1, text: "👩‍💻", width: 2, style },
+  { column: 2, text: "", width: 0, style },
+  { column: 3, text: "界", width: 1, style },
+];
+const row = { row: 0, stable_row: "9007199254740999", cells };
+const metadata = { scope, dimensions, applied_sequence: sequence, recovery: null, pending_chunks: 0,
+  cursor, modes: { alternate_screen: true, mouse_tracking: false, bracketed_paste: true } };
+const bootstrap = () => ({ schema: "ft.native-observer.v1", host: identity.host, asset,
+  panes: [target], refresh_ms: 500, max_response_bytes: NATIVE_RESPONSE_MAX_BYTES });
+const frame = (type, payload) => JSON.stringify({ protocol: "ft.terminal.v1", session: "publication-a", message: { type, payload } });
+const publication = helloId => ({ schema: "ft.native-observer.v1", frames: [
+  frame("welcome", { hello_id: helloId }),
+  frame("subscribed", { scope, dimensions, sequence: "0", request_id: helloId }),
+  frame("snapshot_start", { scope }), frame("snapshot_chunk", { scope }), frame("snapshot_end", { scope }),
+] });
+const reply = data => new Response(JSON.stringify({ ok: true, data }), { headers: { "content-type": "application/json" } });
+const flush = async () => { for (let n = 0; n < 100; n++) await Promise.resolve(); };
+const deferred = () => {
+  let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve };
+};
+
+// This is a host-boundary fake, not a second wire/model implementation. Tests
+// assert how the JS owner uses the WASM API; native wire validation has its own
+// Rust tests and still requires a compiled WASM/native integration run.
+function modelFactory(models, { rejectAt, screenMetadata = metadata, screenRow = row } = {}) {
+  return class {
+    constructor(bytes) {
+      this.hello = JSON.parse(new TextDecoder().decode(bytes));
+      this.calls = ["new"]; this.freed = 0; models.push(this);
+    }
+    helloFrame() { this.calls.push("hello"); return new TextEncoder().encode(JSON.stringify(this.hello)); }
+    acceptWelcome(bytes) {
+      assert.equal(JSON.parse(new TextDecoder().decode(bytes)).message.type, "welcome");
+      this.calls.push("welcome");
+      if (rejectAt === "welcome") throw new Error("private backend detail");
+    }
+    decodeServer(bytes) { return new TextDecoder().decode(bytes); }
+    bindScope(scopeJson, dimsJson, minimum) {
+      assert.deepEqual(JSON.parse(scopeJson), scope);
+      assert.deepEqual(JSON.parse(dimsJson), dimensions);
+      assert.equal(minimum, "0"); this.calls.push("bind");
+    }
+    applyServer(bytes, time) {
+      assert.ok(Number.isFinite(time));
+      const type = JSON.parse(new TextDecoder().decode(bytes)).message.type;
+      this.calls.push(type);
+      if (rejectAt === type) throw new Error("secret snapshot rejected");
+      return JSON.stringify(type === "snapshot_end" ? { type: "applied", scope, sequence }
+        : { type: "staged", scope });
+    }
+    screenMetadata() { this.calls.push("metadata"); return JSON.stringify(screenMetadata); }
+    screenRow() { this.calls.push("row"); return JSON.stringify({ scope, sequence, line: screenRow }); }
+    free() { this.freed++; this.calls.push("free"); }
+    takeAppliedAck() { throw new Error("finite snapshot endpoint has no ACK transport"); }
+    encodeRequest() { throw new Error("native observer must never generate mutation requests"); }
+  };
+}
+
+function fixture(t, options = {}) {
+  const requests = [], models = [], screens = [], statuses = [], inventories = [], timers = new Map();
+  let id = 0, time = 10, clears = 0, hello = 0;
+  let responder = async request => request.url.pathname.endsWith("/panes") ? reply(bootstrap())
+    : reply(publication(JSON.parse(new TextDecoder().decode(request.body)).message.payload.hello_id));
+  const observer = createNativeObserver({
+    apiRoot: new URL("https://example.test/prefix/"), asset, sessionEpoch: epoch,
+    fetchImpl: async (url, init) => {
+      const request = { url: new URL(url), ...init }; requests.push(request); return responder(request);
+    },
+    makeId: () => `hello-${++hello}`,
+    now: () => time,
+    loadClient: async () => modelFactory(models, options),
+    setTimer(fn, delay) { const handle = ++id; timers.set(handle, { fn, delay }); return handle; },
+    clearTimer(handle) { timers.delete(handle); },
+    onScreen: screen => screens.push(screen), onStatus: status => statuses.push(status),
+    onClear: () => { clears++; }, onInventory: panes => inventories.push(panes),
+    ...options,
+  });
+  t.after(() => observer.dispose());
+  const timer = delay => {
+    const entry = [...timers].find(([, item]) => item.delay === delay);
+    assert.ok(entry, `timer ${delay} exists`);
+    timers.delete(entry[0]); entry[1].fn(); return entry[1].fn;
+  };
+  return { observer, requests, models, screens, statuses, inventories, timers, timer,
+    clears: () => clears, setTime(value) { time = value; }, respond(fn) { responder = fn; },
+    async list() { observer.resume(); await observer.list(); },
+    async attach() { observer.attach(target.pane_id); await flush(); },
+  };
+}
+
+test("native observation requires an explicit authenticated list and attach, with exact IDs and only Hello POSTs", async t => {
+  const f = fixture(t);
+  f.observer.resume();
+  assert.equal(f.requests.length, 0);
+  f.observer.attach(target.pane_id); await flush();
+  assert.equal(f.requests.length, 0, "a guessed pane ID cannot attach");
+  await f.observer.list();
+  assert.equal(f.screens.length, 0, "inventory is not raw screen admission");
+  await f.attach();
+  assert.equal(f.requests.length, 2);
+  const read = f.requests[1];
+  assert.equal(read.method, "POST");
+  assert.equal(read.url.searchParams.get("pane_id"), "9007199254740993");
+  assert.equal(read.url.searchParams.get("incarnation"), identity.incarnation);
+  assert.equal(read.headers["x-ft-session-epoch"], epoch);
+  assert.equal(read.headers["content-type"], "application/json");
+  assert.equal(read.credentials, "same-origin"); assert.equal(read.redirect, "error");
+  const hello = JSON.parse(new TextDecoder().decode(read.body));
+  assert.deepEqual(hello.message.payload.required, ["terminal_state", "resource_references"]);
+  assert.deepEqual(hello.message.payload.optional, []);
+  assert.equal(hello.message.payload.asset, asset); assert.equal(hello.session, null);
+  assert.equal(f.screens.length, 1); assert.deepEqual(f.screens[0].rows, [row]);
+  assert.deepEqual(f.models[0].calls, ["new", "hello", "welcome", "bind", "snapshot_start", "snapshot_chunk", "snapshot_end", "metadata", "row", "free"]);
+  assert.match(f.statuses.at(-1).message, /Live native snapshot · read only/);
+  assert.equal(f.models[0].freed, 1);
+  f.timer(500); await flush();
+  assert.equal(f.models.length, 2); assert.equal(f.models[1].freed, 1);
+  assert.notEqual(f.models[0].hello.message.payload.hello_id, f.models[1].hello.message.payload.hello_id);
+  assert.equal(f.requests.filter(request => request.method === "POST").length, 2);
+});
+
+test("unauthenticated capture access cannot start a raw native request", async t => {
+  for (const sessionEpoch of [null, "", "bad", "0".repeat(31)]) {
+    const f = fixture(t, { sessionEpoch });
+    await f.list(); await f.attach();
+    assert.equal(f.observer.enabled, false); assert.equal(f.requests.length, 0);
+    assert.equal(f.screens.length, 0);
+  }
+});
+
+test("raw inventory rejects stale assets, rounded IDs, foreign hosts and ambiguous registrations", async t => {
+  for (const change of [
+    value => { value.asset = "b".repeat(64); },
+    value => { value.panes = [{ ...target, pane_id: Number(target.pane_id) }]; },
+    value => { value.panes = [{ ...target, identity: { ...identity, host: "foreign" } }]; },
+    value => { value.panes = [target, target]; },
+    value => { value.panes = [{ ...target, pane_id: "18446744073709551616" }]; },
+    value => { value.max_response_bytes = NATIVE_RESPONSE_MAX_BYTES + 1; },
+  ]) {
+    const f = fixture(t); const data = bootstrap(); change(data);
+    f.respond(async () => reply(data)); await f.list(); await f.attach();
+    assert.equal(f.requests.length, 1); assert.equal(f.models.length, 0); assert.equal(f.screens.length, 0);
+    assert.equal(f.statuses.at(-1).state, "stopped");
+  }
+});
+
+test("partial, wrong identity, wrong correlation, reordered and Rust-rejected snapshots never reach presentation", async t => {
+  const mutations = [
+    value => { value.frames.pop(); },
+    value => { const sub = JSON.parse(value.frames[1]); sub.message.payload.scope = { ...scope, identity: { ...identity, incarnation: "replacement" } }; value.frames[1] = JSON.stringify(sub); },
+    value => { const sub = JSON.parse(value.frames[1]); sub.message.payload.request_id = "wrong-hello"; value.frames[1] = JSON.stringify(sub); },
+    value => { [value.frames[2], value.frames[3]] = [value.frames[3], value.frames[2]]; },
+    value => { value.frames.push(frame("snapshot_chunk", { scope })); },
+  ];
+  for (const mutate of mutations) {
+    const f = fixture(t); await f.list();
+    f.respond(async request => {
+      const data = publication(JSON.parse(new TextDecoder().decode(request.body)).message.payload.hello_id);
+      mutate(data); return reply(data);
+    });
+    await f.attach();
+    assert.equal(f.screens.length, 0); assert.equal(f.models[0].freed, 1);
+    assert.equal(f.statuses.at(-1).state, "stopped"); assert.equal(f.timers.size, 0);
+  }
+  for (const rejectAt of ["welcome", "snapshot_chunk", "snapshot_end"]) {
+    const f = fixture(t, { rejectAt }); await f.list(); await f.attach();
+    assert.equal(f.screens.length, 0); assert.equal(f.models[0].freed, 1);
+    assert.ok(!JSON.stringify(f.statuses).includes("secret"));
+  }
+});
+
+test("model metadata must confirm complete application and exact row identity before rendering", () => {
+  for (const altered of [
+    { ...metadata, applied_sequence: "0" }, { ...metadata, recovery: "gap" },
+    { ...metadata, pending_chunks: 1 }, { ...metadata, dimensions: { columns: 512, rows: 512 } },
+  ]) {
+    const Model = modelFactory([], { screenMetadata: altered });
+    const client = new Model(new TextEncoder().encode("{}"));
+    assert.throws(() => applyNativeSnapshot(client, publication("hello"), target, "hello"));
+  }
+  const Model = modelFactory([], { screenRow: { ...row, row: 1 } });
+  assert.throws(() => applyNativeSnapshot(new Model(new TextEncoder().encode("{}")), publication("hello"), target, "hello"));
+});
+
+test("detach, hidden page and disposal abort finite reads, erase raw state and fence late responses", async t => {
+  for (const action of ["detach", "suspend", "dispose"]) {
+    const f = fixture(t); await f.list();
+    const held = deferred(); f.respond(() => held.promise);
+    f.observer.attach(target.pane_id); await flush();
+    const request = f.requests.at(-1), clearBefore = f.clears();
+    f.observer[action](); assert.equal(request.signal.aborted, true); assert.ok(f.clears() > clearBefore);
+    held.resolve(reply(publication("hello-1"))); await flush();
+    assert.equal(f.screens.length, 0); assert.equal(f.models[0].freed, 1); assert.equal(f.timers.size, 0);
+    const count = f.requests.length; f.observer.resume(); await flush();
+    assert.equal(f.requests.length, count, "returning never silently reattaches raw data");
+  }
+});
+
+test("late WASM initialization cannot create a model or request after retirement", async t => {
+  const held = deferred(), models = [];
+  const f = fixture(t, { loadClient: () => held.promise }); await f.list();
+  f.observer.attach(target.pane_id); await flush(); f.observer.suspend();
+  held.resolve(modelFactory(models)); await flush();
+  assert.equal(models.length, 0); assert.equal(f.requests.length, 1); assert.equal(f.screens.length, 0);
+});
+
+test("a failed WASM load can recover through explicit listing and attachment without automatic retries", async t => {
+  let loads = 0;
+  const models = [];
+  const f = fixture(t, { loadClient: async () => {
+    if (++loads === 1) throw new Error("transient module load failure");
+    return modelFactory(models);
+  } });
+  await f.list(); await f.attach();
+  assert.equal(loads, 1); assert.equal(f.requests.length, 1);
+  assert.equal(f.screens.length, 0); assert.equal(f.timers.size, 0);
+  assert.equal(f.statuses.at(-1).state, "stopped");
+  await f.observer.list(); await f.attach();
+  assert.equal(loads, 2); assert.equal(f.requests.length, 3);
+  assert.equal(f.screens.length, 1); assert.equal(f.statuses.at(-1).state, "live");
+  assert.equal(models.length, 1); assert.equal(models[0].freed, 1);
+});
+
+test("refresh is serial and each capacity retry is bounded and visibly attached to the same identity", async t => {
+  const f = fixture(t); await f.list(); await f.attach();
+  const held = deferred(); f.respond(() => held.promise);
+  f.timer(500); await flush();
+  assert.equal(f.timers.size, 1, "only the request deadline remains while a read waits");
+  const count = f.requests.length;
+  f.observer.attach(target.pane_id); await flush(); assert.equal(f.requests.length, count);
+  held.resolve(new Response("sensitive overload body", { status: 503 })); await flush();
+  assert.equal(f.statuses.at(-1).state, "waiting");
+  f.respond(async () => new Response("private", { status: 429 }));
+  for (const delay of [1000, 2000, 3000]) { f.timer(delay); await flush(); }
+  assert.equal(f.statuses.at(-1).state, "stopped"); assert.equal(f.timers.size, 0);
+  assert.ok(f.requests.slice(1).every(request => request.url.searchParams.get("incarnation") === identity.incarnation));
+  assert.ok(!JSON.stringify(f.statuses).includes("private"));
+  assert.ok(f.models.every(model => model.freed === 1));
+});
+
+test("request deadline and monotonic regression stop a read without a late screen or retry", async t => {
+  for (const regress of [false, true]) {
+    const f = fixture(t); await f.list(); const held = deferred();
+    f.respond(() => held.promise); f.observer.attach(target.pane_id); await flush();
+    if (regress) f.setTime(9); else f.timer(5000);
+    held.resolve(reply(publication("hello-1"))); await flush();
+    assert.equal(f.screens.length, 0); assert.equal(f.timers.size, 0);
+    assert.equal(f.models[0].freed, 1); assert.equal(f.statuses.at(-1).state, "stopped");
+  }
+});
+
+test("response bounds apply before JSON or WASM decoding, with stream cancellation and finite diagnostics", async t => {
+  for (const advertised of [true, false]) {
+    const f = fixture(t); await f.list(); let cancelled = 0;
+    f.respond(async () => new Response(new ReadableStream({
+      start(controller) { if (!advertised) controller.enqueue(new Uint8Array(NATIVE_RESPONSE_MAX_BYTES + 1)); },
+      cancel() { cancelled++; },
+    }), { headers: advertised ? { "content-length": String(NATIVE_RESPONSE_MAX_BYTES + 1) } : {} }));
+    await f.attach();
+    assert.equal(f.screens.length, 0); assert.equal(cancelled, 1);
+    assert.equal(f.models[0].calls.includes("welcome"), false); assert.equal(f.models[0].freed, 1);
+    assert.match(f.statuses.at(-1).message, /bounded snapshot limit/);
+  }
+});
+
+test("raw view refusal and pane replacement clear the prior screen without probing another pane", async t => {
+  for (const status of [401, 403, 404, 409, 410, 422]) {
+    const f = fixture(t); await f.list(); await f.attach(); const before = f.clears();
+    f.respond(async () => new Response("token or terminal detail", { status })); f.timer(500); await flush();
+    assert.ok(f.clears() > before); assert.equal(f.screens.length, 1);
+    assert.equal(f.timers.size, 0); assert.deepEqual(f.inventories.at(-1), []);
+    assert.ok(!JSON.stringify(f.statuses).includes("terminal detail"));
+    assert.equal(f.requests.length, 3);
+    if (status === 410) assert.match(f.statuses.at(-1).message, /operator must restart/);
+    if (status === 422) assert.match(f.statuses.at(-1).message, /supported features or finite limits/);
+  }
+});
+
+class Element {
+  constructor(tag) {
+    this.tag = tag; this.style = {}; this.children = []; this.textContent = "";
+    this.listeners = new Map(); this.value = ""; this.open = false;
+  }
+  append(child) { this.children.push(child); }
+  replaceChildren(...children) { this.children = children; }
+  addEventListener(type, listener) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(listener);
+  }
+  removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
+  emit(type) { for (const listener of this.listeners.get(type) ?? []) listener({ preventDefault() {} }); }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.emit("close"); }
+  focus() { this.focused = true; }
+  set innerHTML(_) { throw new Error("raw screen data must remain text"); }
+}
+const doc = { createElement: tag => new Element(tag) };
+
+test("native presentation preserves full graphemes and server widths, masks concealment and never follows resource links", () => {
+  const screen = new Element("div");
+  const hidden = { ...cells[3], text: "<", hyperlink: "9", image: "10", style: { ...style, attributes: 32 } };
+  renderNativeScreen(doc, screen, { metadata, rows: [{ ...row, cells: [...cells.slice(0, 3), hidden] }] });
+  assert.equal(screen.children.length, 1);
+  const spans = screen.children[0].children;
+  assert.equal(spans.length, 3);
+  assert.deepEqual(spans.map(span => span.textContent), ["é", "👩‍💻", " "]);
+  assert.match(spans[1].className, /width-2/);
+  assert.match(spans[1].className, /cursor-bar/);
+  assert.equal(spans[0].style.color, "rgb(1,2,3)");
+  assert.ok(spans.every(span => span.tag === "span" && span.href === undefined && span.src === undefined));
+  const before = screen.children;
+  assert.throws(() => renderNativeScreen(doc, screen, { metadata, rows: [{ ...row, cells: [
+    { ...cells[0], text: "\u001b]52;secret" }, ...cells.slice(1),
+  ] }] }));
+  assert.equal(screen.children, before, "an invalid candidate cannot partially replace a screen");
+});
+
+test("styled cells preserve reverse, underline, decorations and custom RGB through text-only spans", () => {
+  const screen = new Element("div");
+  renderNativeScreen(doc, screen, { metadata: { ...metadata, cursor: { ...cursor, visible: false } }, rows: [{ ...row,
+    cells: cells.map(cell => ({ ...cell, style: { ...style, attributes: 1 | 2 | 4 | 16 | 64 | 128,
+      background: { kind: "rgb", value: [4, 5, 6] }, underline: "curly" } })),
+  }] });
+  const span = screen.children[0].children[0];
+  assert.equal(span.style.color, "rgb(4,5,6)"); assert.equal(span.style.backgroundColor, "rgb(1,2,3)");
+  assert.equal(span.style.fontWeight, "bold"); assert.equal(span.style.fontStyle, "italic");
+  assert.equal(span.style.textDecorationLine, "underline line-through overline");
+  assert.equal(span.style.textDecorationStyle, "wavy");
+});
+
+test("mounted native controls require selection, render only after Attach, and clear on close or session disposal", async t => {
+  const nodes = new Map(), models = [], requests = [], timers = new Map();
+  let timerId = 0;
+  const document = { createElement: tag => new Element(tag), getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Element("div"));
+    return nodes.get(id);
+  } };
+  const get = document.getElementById;
+  const mounted = mountNativeObserver({ document, asset, sessionEpoch: epoch,
+    apiRoot: new URL("https://example.test/prefix/"), makeId: () => "mounted-hello",
+    now: () => 10, loadClient: async () => modelFactory(models),
+    setTimer(fn, delay) { const handle = ++timerId; timers.set(handle, { fn, delay }); return handle; },
+    clearTimer(handle) { timers.delete(handle); },
+    fetchImpl: async (url, init) => {
+      requests.push({ url: new URL(url), ...init });
+      return reply(new URL(url).pathname.endsWith("/panes") ? bootstrap() : publication("mounted-hello"));
+    },
+  });
+  t.after(() => mounted.dispose());
+  assert.equal(get("native-observer-open").disabled, true);
+  mounted.resume(); get("native-observer-open").emit("click");
+  assert.equal(get("native-observer").open, true); assert.equal(requests.length, 0);
+  get("native-observer-load").emit("click"); await flush();
+  assert.equal(requests.length, 1); assert.equal(get("native-observer-attach").disabled, true);
+  get("native-observer-panes").value = target.pane_id; get("native-observer-panes").emit("change");
+  assert.equal(get("native-observer-attach").disabled, false);
+  get("native-observer-attach").emit("click"); await flush();
+  assert.equal(requests.length, 2); assert.equal(get("native-observer-screen").hidden, false);
+  assert.equal(get("native-observer-screen").children[0].children[1].textContent, "👩‍💻");
+  assert.match(get("native-observer-details").textContent, /Alternate screen · cursor row 1, column 3/);
+  get("native-observer-close").emit("click");
+  assert.equal(get("native-observer").open, false); assert.equal(get("native-observer-screen").children.length, 0);
+  assert.equal(timers.size, 0);
+  get("native-observer-open").emit("click");
+  assert.equal(requests.length, 2, "reopening does not reattach");
+  mounted.suspend(); mounted.resume();
+  assert.equal(get("native-observer-panes").children.length, 0);
+  mounted.dispose();
+  assert.equal(get("native-observer-status").textContent, "");
+  assert.ok([...nodes.values()].every(node => [...node.listeners.values()].every(set => set.size === 0)));
+  get("native-observer-open").emit("click"); assert.equal(get("native-observer").open, false);
+});
+
+test("the actual viewer imports and packages the observer, with explicit controls and no raw auto-attach URL", () => {
+  const root = new URL("../../", import.meta.url);
+  const app = readFileSync(new URL("crates/frankenterm-browser-ui/web/app.mjs", root), "utf8");
+  const html = readFileSync(new URL("crates/frankenterm-browser-ui/web/index.html", root), "utf8");
+  const build = readFileSync(new URL("scripts/build-browser-ui.sh", root), "utf8");
+  assert.match(app, /import \{ mountNativeObserver \} from "\.\/terminal-observer\.mjs"/);
+  assert.match(app, /nativeSessionEpoch: appEpoch/);
+  for (const lifecycle of ["resume", "suspend", "dispose"]) assert.ok(app.includes(`nativeObserver.${lifecycle}()`));
+  assert.match(html, /id="native-observer-attach"[^>]*>Attach read-only/);
+  assert.match(build, /cp "\$crate_dir\/web\/terminal-observer\.mjs" "\$out\/site\/"/);
+});

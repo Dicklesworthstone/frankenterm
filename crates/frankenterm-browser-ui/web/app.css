@@ -71,6 +71,39 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, #terminal:foc
   unicode-bidi: plaintext;
 }
 #terminal { display: block; width: 100%; height: 100%; }
+#native-observer {
+  box-sizing: border-box;
+  width: min(96vw, 100em);
+  max-height: 92vh;
+  padding: 14px;
+  color: #cccccc;
+  background: #0a0a0a;
+  border: 1px solid #808080;
+  overflow: auto;
+}
+#native-observer::backdrop { background: #000a; }
+#native-observer h1 { flex: 1; font-size: 18px; margin: 0; }
+#native-observer-help, #native-observer-status, #native-observer-details { font-size: 12px; }
+#native-observer-panes { max-width: 24em; font: inherit; }
+#native-observer-screen {
+  box-sizing: border-box;
+  max-height: 65vh;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid #555;
+  font: 14px/1.4 "Pragmasevka NF", ui-monospace, monospace;
+  font-variant-ligatures: none;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+#native-observer-screen:focus-visible { outline: 2px solid #5fafff; outline-offset: -2px; }
+.native-terminal-row { white-space: nowrap; height: 1.4em; min-width: max-content; }
+.native-terminal-cell { display: inline-block; height: 1.4em; white-space: pre; vertical-align: top; overflow: hidden; unicode-bidi: isolate; }
+.native-terminal-width-1 { width: 1ch; }
+.native-terminal-width-2 { width: 2ch; }
+.native-terminal-cursor-block { outline: 1px solid currentColor; outline-offset: -1px; }
+.native-terminal-cursor-bar { box-shadow: inset 2px 0 currentColor; }
+.native-terminal-cursor-underline { box-shadow: inset 0 -2px currentColor; }
 #pane-output {
   display: flex;
   flex-direction: column;

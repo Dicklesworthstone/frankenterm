@@ -6,6 +6,7 @@
 import { createListenerScope, createPaneOutput, decodeFrame, mountPaneOutput, mountPinnedOutputs } from "./pane-output.mjs";
 import { mountHistorySearch } from "./history-panel.mjs";
 import { captureSearchScope } from "./history-search.mjs";
+import { mountNativeObserver } from "./terminal-observer.mjs";
 
 const REFRESH_MS = 15_000;
 const CLOCK_MS = 1_000;
@@ -1051,6 +1052,7 @@ export function mountFleetApp({
   loadViewer = () => import("./pkg/ft_fleet_viewer.js"),
   loadRenderer = () => import("./pkg/FrankenTerm.js"),
   fetchImpl = globalThis.fetch,
+  nativeSessionEpoch = null,
   EventSourceImpl = globalThis.EventSource,
   NotificationImpl = host.Notification,
   notificationStorage,
@@ -1302,6 +1304,15 @@ export function mountFleetApp({
       element("pane-output-form").requestSubmit();
     },
   });
+  const nativeObserver = mountNativeObserver({
+    document: doc, apiRoot, fetchImpl, sessionEpoch: nativeSessionEpoch,
+    setTimer, clearTimer,
+    loadClient: async () => {
+      const module = await loadViewer();
+      await module.default();
+      return module.TerminalWireClient;
+    },
+  });
   listeners.listen(captureSearchButton, "click", () => {
     if (!active || disposed || !viewer) return;
     // Drain navigation first, then freeze both identities. Later fleet updates
@@ -1551,6 +1562,7 @@ export function mountFleetApp({
     openPaneLink();
     inspector.restore();
     pinnedOutputs.restore();
+    nativeObserver.resume();
     updateMode();
     resize();
     startFleet();
@@ -1567,6 +1579,7 @@ export function mountFleetApp({
     pinnedOutputs.suspend();
     paneDirectory.close();
     historySearch.suspend();
+    nativeObserver.suspend();
     if (frameHandle !== null) cancelFrame(frameHandle);
     frameHandle = null;
     updateMode();
@@ -1584,6 +1597,7 @@ export function mountFleetApp({
     inspector.dispose();
     pinnedOutputs.dispose();
     historySearch.dispose();
+    nativeObserver.dispose();
     paneDirectory.dispose();
     resizeObserver?.disconnect?.();
     clearTextSelection();
@@ -1897,7 +1911,11 @@ export function mountAuthenticatedFleet({
             void response.body?.cancel().catch(() => {});
             throw new Error("viewer session retired");
           }
-          if (response.status === 401 || response.status === 403) {
+          // Raw native view has a separate operator grant. Its 403 must not
+          // revoke an otherwise valid session's redacted capture access.
+          const nativeRead = ["terminal/panes", "terminal/snapshot"].some(path =>
+            new URL(url, apiRoot).pathname === new URL(path, apiRoot).pathname);
+          if (response.status === 401 || (response.status === 403 && !nativeRead)) {
             lock("Your session is no longer authorized. Sign in again to reconnect.");
           }
           return response;
@@ -1918,6 +1936,7 @@ export function mountAuthenticatedFleet({
         }
         SessionEventSource.CLOSED = EventSourceImpl?.CLOSED ?? 2;
         app = mountApp({ document: doc, window: host, apiRoot, fetchImpl: guardedFetch,
+          nativeSessionEpoch: appEpoch,
           EventSourceImpl: SessionEventSource, managePageLifecycle: false,
           notificationScope: apiRoot.origin + apiRoot.pathname + "|" + (appEpoch ?? "local"),
           onNotificationsChanged(enabled) {
