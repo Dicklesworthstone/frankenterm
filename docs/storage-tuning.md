@@ -130,6 +130,44 @@ CLI calls.
 
 ## Maintenance Commands
 
+### Recorder byte retention
+
+The watcher records a separate event stream under `.ft/recorder-log`. Its
+retention budget is independent of `ft.db` event-retention days and tiers.
+Configure the recorder in `ft.toml`:
+
+```toml
+[storage]
+recorder_max_total_mb = 2048
+recorder_roll_mb = 256
+```
+
+Both values are binary MiB (1,048,576 bytes), must be positive, and
+`recorder_roll_mb` must not exceed `recorder_max_total_mb`. The defaults preserve
+the previous 2 GiB budget and 256 MiB append-log segment threshold. A running
+watcher requires a restart to adopt changed limits; hot reload reports that
+requirement rather than silently keeping the previous policy.
+
+The append-log backend rolls the active file at `recorder_roll_mb` and prunes
+old sealed segments toward the total budget. Registered consumer checkpoints
+prevent rolling and pruning, and the newest sealed recovery anchor is retained
+even if it exceeds the budget. The rusqlite backend uses only
+`recorder_max_total_mb`: it prunes old events according to database pages in use,
+retains unacknowledged consumer data and the newest appended batch, and performs
+bounded reclamation after appends. A pre-retention database may reuse freed
+pages without shrinking its file. These protections make the byte budget soft;
+a checkpoint hold or oversized newest batch can exceed it.
+
+`ft doctor` reports the resolved budget for each recorder backend whose files
+exist. It warns when their total file size reaches the configured budget plus
+the greater of one segment threshold or half the budget (3 GiB with defaults).
+Changing recorder limits does not change the independent free-disk-space
+warning reserve. Stop the watcher before archiving recorder files, and inspect
+consumer checkpoints if retention cannot reclaim space.
+
+This configures byte retention only. The separate `RetentionManager` hot,
+warm, cold, time-window and sensitivity policies remain unwired (`ft-y7x56`).
+
 ### Checkpoint and optimize (routine)
 
 Under normal operation, SQLite checkpoints the WAL automatically. ft

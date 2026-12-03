@@ -45046,7 +45046,7 @@ fn recorder_startup_health_failure_reason(
 
 async fn bootstrap_recorder_backend_with_probe(
     cx: &frankenterm_core::cx::Cx,
-    requested_backend: frankenterm_core::recorder_storage::RecorderBackendKind,
+    storage_config: &frankenterm_core::config::StorageConfig,
     append_log: frankenterm_core::recorder_storage::AppendLogStorageConfig,
     rusqlite: frankenterm_core::recorder_storage::RusqliteStorageConfig,
 ) -> std::result::Result<frankenterm_core::recorder_storage::RecorderStorageInstance, anyhow::Error>
@@ -45055,6 +45055,10 @@ async fn bootstrap_recorder_backend_with_probe(
         RecorderStorage, RecorderStorageConfig, bootstrap_recorder_storage,
     };
 
+    let requested_backend = storage_config.recorder_backend;
+    let (append_log_retention, rusqlite_retention) = storage_config
+        .recorder_retention_policies()
+        .map_err(|error| anyhow::anyhow!("non-retryable: invalid recorder retention: {error}"))?;
     let recorder_config = RecorderStorageConfig {
         backend: requested_backend,
         append_log,
@@ -45073,15 +45077,11 @@ async fn bootstrap_recorder_backend_with_probe(
         })
     })
     .await?;
-    // ft-w1nas: roll the append log into sealed segments and keep a 2 GiB budget.
-    // ft-pod45o: keep the rusqlite recorder (the default off Unix) to the same.
+    // Apply the validated operator budget to either selected backend. Retain
+    // each backend's checkpoint and newest-recovery-anchor protections.
     let storage = storage
-        .with_append_log_retention(
-            frankenterm_core::recorder_storage::AppendLogRetention::WATCHER_DEFAULT,
-        )
-        .with_rusqlite_retention(
-            frankenterm_core::recorder_storage::RusqliteRetention::WATCHER_DEFAULT,
-        );
+        .with_append_log_retention(append_log_retention)
+        .with_rusqlite_retention(rusqlite_retention);
 
     let health = storage.health_with_cx(cx).await;
     if let Some(reason) = recorder_startup_health_failure_reason(&health) {
@@ -49076,7 +49076,7 @@ async fn run_watcher(
     let recorder_storage = Arc::new(
         bootstrap_recorder_backend_with_probe(
             cx,
-            requested_recorder_backend,
+            &config.storage,
             recorder_append_log_config,
             recorder_rusqlite_config,
         )
@@ -70340,6 +70340,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             all_checks.push(distributed_readiness_diagnostic_check(&config.distributed));
             all_checks.push(recorder_storage_diagnostic_check(
                 &layout.ft_dir.join("recorder-log"),
+                &config.storage,
             ));
             all_checks.push(disk_space_diagnostic_check(&layout.ft_dir));
 
@@ -102471,15 +102472,16 @@ const DISK_FREE_URGENT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Absolute bytes, not a usage percentage: a large volume can be 90% used and
 /// still hold hundreds of GiB. See [`disk_free_warn_bytes`] for small volumes.
 const DISK_FREE_WARN_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Minimum free-space warning reserve, independent of recorder configuration.
+const DISK_FREE_MIN_WARN_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 /// The warning threshold for a volume of `total` bytes: a fifth of it, so a
 /// small, mostly empty volume (a VM, a container) does not warn on every run;
-/// at least [`RECORDER_STORAGE_WARN_BYTES`], the recorder's own retention
-/// budget plus a margin; at most [`DISK_FREE_WARN_BYTES`]. A volume smaller
-/// than that floor always warns, correctly: it cannot hold what the recorder
-/// may write.
+/// at least [`DISK_FREE_MIN_WARN_BYTES`], a reserve for recorder and database
+/// writes; at most [`DISK_FREE_WARN_BYTES`]. A volume smaller than that floor
+/// always warns.
 fn disk_free_warn_bytes(total: u64) -> u64 {
-    (total / 5).clamp(RECORDER_STORAGE_WARN_BYTES, DISK_FREE_WARN_BYTES)
+    (total / 5).clamp(DISK_FREE_MIN_WARN_BYTES, DISK_FREE_WARN_BYTES)
 }
 
 /// `ft doctor` row for free space on the volume holding `.ft`, probed at its
@@ -102525,16 +102527,30 @@ fn disk_space_diagnostic_check_from(probe: &Path, space: Option<(u64, u64)>) -> 
     DiagnosticCheck::warning("disk space", detail, recommendation)
 }
 
-/// Recorder files larger than this get a doctor warning (ft-w1nas).
-/// Past the append-log budget plus an active segment and a margin.
-const RECORDER_STORAGE_WARN_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-
 /// `ft doctor` row for recorder disk usage. Every captured segment is also
 /// written to the recorder. The append log rolls within a budget (ft-w1nas)
 /// and the rusqlite recorder is pruned to one (ft-pod45o), but a checkpointed
 /// consumer can hold space in either, and a rusqlite database created before
 /// its retention does not shrink. Surface both before they fill a disk.
-fn recorder_storage_diagnostic_check(recorder_dir: &Path) -> DiagnosticCheck {
+fn recorder_storage_diagnostic_check(
+    recorder_dir: &Path,
+    storage_config: &frankenterm_core::config::StorageConfig,
+) -> DiagnosticCheck {
+    let (append_log_retention, rusqlite_retention) =
+        match storage_config.recorder_retention_policies() {
+            Ok(policies) => policies,
+            Err(error) => {
+                return DiagnosticCheck::warning(
+                    "recorder storage",
+                    error,
+                    "Correct the recorder retention limits in [storage] before starting the watcher",
+                );
+            }
+        };
+    let warn_bytes = append_log_retention.max_total_bytes
+        + append_log_retention
+            .roll_at_bytes
+            .max(append_log_retention.max_total_bytes / 2);
     const FILES: [&str; 4] = [
         "events.log",
         "events.sqlite3",
@@ -102583,15 +102599,9 @@ fn recorder_storage_diagnostic_check(recorder_dir: &Path) -> DiagnosticCheck {
     let mut retention = Vec::new();
     if sealed_count > 0 || sizes.iter().any(|(name, _)| *name == "events.log") {
         retention.push(format!(
-            "the watcher rolls events.log every {} and keeps {} of sealed segments",
-            format_bytes_human(
-                frankenterm_core::recorder_storage::AppendLogRetention::WATCHER_DEFAULT
-                    .roll_at_bytes
-            ),
-            format_bytes_human(
-                frankenterm_core::recorder_storage::AppendLogRetention::WATCHER_DEFAULT
-                    .max_total_bytes
-            ),
+            "the watcher rolls events.log every {} with a {} append-log budget",
+            format_bytes_human(append_log_retention.roll_at_bytes),
+            format_bytes_human(append_log_retention.max_total_bytes),
         ));
     }
     if sizes
@@ -102600,10 +102610,7 @@ fn recorder_storage_diagnostic_check(recorder_dir: &Path) -> DiagnosticCheck {
     {
         retention.push(format!(
             "the watcher prunes events.sqlite3 to {} in use",
-            format_bytes_human(
-                frankenterm_core::recorder_storage::RusqliteRetention::WATCHER_DEFAULT
-                    .max_total_bytes
-            ),
+            format_bytes_human(rusqlite_retention.max_total_bytes),
         ));
     }
     let detail = format!(
@@ -102611,7 +102618,7 @@ fn recorder_storage_diagnostic_check(recorder_dir: &Path) -> DiagnosticCheck {
         format_bytes_human(total),
         retention.join("; ")
     );
-    if total >= RECORDER_STORAGE_WARN_BYTES {
+    if total >= warn_bytes {
         DiagnosticCheck::warning(
             "recorder storage",
             detail,
@@ -109866,12 +109873,13 @@ mod tests {
     #[test]
     fn recorder_storage_row_reports_sizes_and_warns_when_large() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let empty = recorder_storage_diagnostic_check(dir.path());
+        let config = frankenterm_core::config::StorageConfig::default();
+        let empty = recorder_storage_diagnostic_check(dir.path(), &config);
         assert!(matches!(empty.status, DiagnosticStatus::Ok));
         assert_eq!(empty.detail.as_deref(), Some("no recorder files yet"));
 
         std::fs::write(dir.path().join("events.log"), vec![0_u8; 3 * 1024]).unwrap();
-        let small = recorder_storage_diagnostic_check(dir.path());
+        let small = recorder_storage_diagnostic_check(dir.path(), &config);
         assert!(matches!(small.status, DiagnosticStatus::Ok));
         let detail = small.detail.unwrap_or_default();
         assert!(detail.contains("events.log 3.0 KiB"), "{detail}");
@@ -109882,7 +109890,7 @@ mod tests {
 
         let sealed = "events.log.00000000000000000000.00000000000000000000-00000000000000000009";
         std::fs::write(dir.path().join(sealed), vec![0_u8; 2 * 1024]).unwrap();
-        let rolled = recorder_storage_diagnostic_check(dir.path());
+        let rolled = recorder_storage_diagnostic_check(dir.path(), &config);
         let detail = rolled.detail.unwrap_or_default();
         assert!(detail.contains("sealed segments 2.0 KiB"), "{detail}");
         assert!(detail.starts_with("5.0 KiB total"), "{detail}");
@@ -109890,8 +109898,8 @@ mod tests {
 
         // A sparse file reports its logical length without using real disk.
         let big = std::fs::File::create(dir.path().join("events.sqlite3")).unwrap();
-        big.set_len(RECORDER_STORAGE_WARN_BYTES).unwrap();
-        let large = recorder_storage_diagnostic_check(dir.path());
+        big.set_len(3 * 1024 * 1024 * 1024).unwrap();
+        let large = recorder_storage_diagnostic_check(dir.path(), &config);
         assert!(matches!(large.status, DiagnosticStatus::Warning));
         let detail = large.detail.unwrap_or_default();
         assert!(detail.contains("rolls events.log every"), "{detail}");
@@ -109903,7 +109911,7 @@ mod tests {
         // A rusqlite-only recorder (the default off Unix) claims no rolling.
         let sqlite_only = tempfile::tempdir().expect("tempdir");
         std::fs::write(sqlite_only.path().join("events.sqlite3"), vec![0_u8; 1024]).unwrap();
-        let detail = recorder_storage_diagnostic_check(sqlite_only.path())
+        let detail = recorder_storage_diagnostic_check(sqlite_only.path(), &config)
             .detail
             .unwrap_or_default();
         assert_eq!(
@@ -109915,6 +109923,46 @@ mod tests {
     }
 
     #[test]
+    fn recorder_storage_row_uses_configured_budget_and_roll_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage_config = frankenterm_core::config::StorageConfig {
+            recorder_max_total_mb: 8,
+            recorder_roll_mb: 2,
+            ..frankenterm_core::config::StorageConfig::default()
+        };
+        let log = std::fs::File::create(dir.path().join("events.log")).unwrap();
+        log.set_len(11 * 1024 * 1024).unwrap();
+        let row = recorder_storage_diagnostic_check(dir.path(), &storage_config);
+        assert!(matches!(row.status, DiagnosticStatus::Ok));
+        let detail = row.detail.unwrap();
+        assert!(detail.contains("rolls events.log every 2.0 MiB"), "{detail}");
+        assert!(detail.contains("8.0 MiB append-log budget"), "{detail}");
+
+        // The configured budget plus its 50% margin, not a fixed 3 GiB gate.
+        log.set_len(12 * 1024 * 1024).unwrap();
+        assert!(matches!(
+            recorder_storage_diagnostic_check(dir.path(), &storage_config).status,
+            DiagnosticStatus::Warning
+        ));
+        let wider_budget = frankenterm_core::config::StorageConfig {
+            recorder_max_total_mb: 64,
+            ..storage_config.clone()
+        };
+        assert!(matches!(
+            recorder_storage_diagnostic_check(dir.path(), &wider_budget).status,
+            DiagnosticStatus::Ok
+        ));
+
+        let invalid = frankenterm_core::config::StorageConfig {
+            recorder_max_total_mb: 0,
+            ..storage_config
+        };
+        let row = recorder_storage_diagnostic_check(dir.path(), &invalid);
+        assert!(matches!(row.status, DiagnosticStatus::Warning));
+        assert!(row.detail.unwrap().contains("recorder_max_total_mb"));
+    }
+
+    #[test]
     fn disk_space_row_classifies_by_free_bytes_scaled_down_for_small_volumes() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let probe = Path::new("/vol");
@@ -109923,8 +109971,8 @@ mod tests {
         assert_eq!(disk_free_warn_bytes(4096 * GIB), 10 * GIB);
         assert_eq!(disk_free_warn_bytes(50 * GIB), 10 * GIB);
         assert_eq!(disk_free_warn_bytes(30 * GIB), 6 * GIB);
-        assert_eq!(disk_free_warn_bytes(8 * GIB), RECORDER_STORAGE_WARN_BYTES);
-        assert_eq!(disk_free_warn_bytes(0), RECORDER_STORAGE_WARN_BYTES);
+        assert_eq!(disk_free_warn_bytes(8 * GIB), DISK_FREE_MIN_WARN_BYTES);
+        assert_eq!(disk_free_warn_bytes(0), DISK_FREE_MIN_WARN_BYTES);
 
         // A mostly empty 8 GiB volume is fine; one below the recorder budget warns.
         let small_empty = disk_space_diagnostic_check_from(probe, Some((7 * GIB, 8 * GIB)));
@@ -117630,7 +117678,11 @@ recorder_backend = "rusqlite"
 
             let error = bootstrap_recorder_backend_with_probe(
                 &frankenterm_core::cx::for_request(),
-                frankenterm_core::recorder_storage::RecorderBackendKind::FrankenSqlite,
+                &frankenterm_core::config::StorageConfig {
+                    recorder_backend:
+                        frankenterm_core::recorder_storage::RecorderBackendKind::FrankenSqlite,
+                    ..frankenterm_core::config::StorageConfig::default()
+                },
                 append_log,
                 rusqlite,
             )
@@ -117684,10 +117736,18 @@ recorder_backend = "rusqlite"
                     frankenterm_core::outcome::CancelKind::User,
                     Some("private-bootstrap-cancellation"),
                 );
-                let error =
-                    bootstrap_recorder_backend_with_probe(&cx, backend, append_log, rusqlite)
-                        .await
-                        .unwrap_err();
+                let storage_config = frankenterm_core::config::StorageConfig {
+                    recorder_backend: backend,
+                    ..frankenterm_core::config::StorageConfig::default()
+                };
+                let error = bootstrap_recorder_backend_with_probe(
+                    &cx,
+                    &storage_config,
+                    append_log,
+                    rusqlite,
+                )
+                .await
+                .unwrap_err();
                 assert!(error.to_string().contains("cancelled"));
                 assert!(!error.to_string().contains("private-bootstrap-cancellation"));
                 assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
@@ -117711,7 +117771,11 @@ recorder_backend = "rusqlite"
 
             let storage = bootstrap_recorder_backend_with_probe(
                 &frankenterm_core::cx::for_request(),
-                frankenterm_core::recorder_storage::RecorderBackendKind::Rusqlite,
+                &frankenterm_core::config::StorageConfig {
+                    recorder_backend:
+                        frankenterm_core::recorder_storage::RecorderBackendKind::Rusqlite,
+                    ..frankenterm_core::config::StorageConfig::default()
+                },
                 append_log,
                 rusqlite,
             )
@@ -117723,6 +117787,169 @@ recorder_backend = "rusqlite"
                 storage.backend_kind(),
                 frankenterm_core::recorder_storage::RecorderBackendKind::Rusqlite
             );
+        });
+    }
+
+    #[test]
+    fn watcher_startup_invalid_retention_creates_no_backend_files() {
+        run_async_test(async {
+            use frankenterm_core::recorder_storage::{
+                AppendLogStorageConfig, RecorderBackendKind, RusqliteStorageConfig,
+            };
+            for (total_mb, roll_mb) in [(0, 1), (1, 0), (1, 2)] {
+                let root = tempfile::tempdir().unwrap();
+                let storage_config = frankenterm_core::config::StorageConfig {
+                    recorder_backend: RecorderBackendKind::Rusqlite,
+                    recorder_max_total_mb: total_mb,
+                    recorder_roll_mb: roll_mb,
+                    ..frankenterm_core::config::StorageConfig::default()
+                };
+                let error = bootstrap_recorder_backend_with_probe(
+                    &frankenterm_core::cx::for_testing(),
+                    &storage_config,
+                    AppendLogStorageConfig {
+                        data_path: root.path().join("append/events.log"),
+                        state_path: root.path().join("append/state.json"),
+                        ..AppendLogStorageConfig::default()
+                    },
+                    RusqliteStorageConfig {
+                        db_path: root.path().join("sqlite/recorder.db"),
+                        ..RusqliteStorageConfig::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains("non-retryable"));
+                assert!(error.to_string().contains("recorder retention"));
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn watcher_startup_configured_retention_prunes_both_backends() {
+        run_async_test(async {
+            use frankenterm_core::recorder_storage::{
+                AppendLogEventReader, AppendLogReadLimits, AppendLogStorageConfig, AppendRequest,
+                DurabilityLevel, RecorderBackendKind, RecorderEventReader, RecorderStorage,
+                RecorderStorageInstance, RusqliteStorageConfig,
+            };
+            for backend in [
+                #[cfg(unix)]
+                RecorderBackendKind::AppendLog,
+                RecorderBackendKind::Rusqlite,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let storage_config = frankenterm_core::config::StorageConfig {
+                    recorder_backend: backend,
+                    recorder_max_total_mb: 2,
+                    recorder_roll_mb: 1,
+                    ..frankenterm_core::config::StorageConfig::default()
+                };
+                let append_log = AppendLogStorageConfig {
+                    data_path: root.path().join("append/events.log"),
+                    state_path: root.path().join("append/state.json"),
+                    ..AppendLogStorageConfig::default()
+                };
+                let rusqlite = RusqliteStorageConfig {
+                    db_path: root.path().join("sqlite/recorder.db"),
+                    ..RusqliteStorageConfig::default()
+                };
+                let cx = frankenterm_core::cx::for_testing();
+                let storage = bootstrap_recorder_backend_with_probe(
+                    &cx,
+                    &storage_config,
+                    append_log.clone(),
+                    rusqlite.clone(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(storage.backend_kind(), backend);
+                let selection = RecorderBackendStartupSelection {
+                    requested_backend: backend,
+                    selected_backend: backend,
+                };
+                for sequence in 0..40 {
+                    let mut event = recorder_backend_lifecycle_event(&selection, sequence, sequence);
+                    if let frankenterm_core::recording::RecorderEventPayload::LifecycleMarker {
+                        details,
+                        ..
+                    } = &mut event.payload
+                    {
+                        *details = serde_json::json!({"payload": "x".repeat(128 * 1024)});
+                    }
+                    event.event_id = frankenterm_core::event_id::generate_event_id_v1(&event);
+                    let receipt = storage
+                        .append_batch_with_cx(
+                            &cx,
+                            AppendRequest {
+                                batch_id: format!("configured-retention-{sequence}"),
+                                events: vec![event],
+                                required_durability: DurabilityLevel::Fsync,
+                                producer_ts_ms: sequence,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(receipt.last_offset.ordinal, sequence);
+                }
+
+                let reader: Box<dyn RecorderEventReader> = match &storage {
+                    RecorderStorageInstance::AppendLog(_) => {
+                        assert!(!rusqlite.db_path.exists());
+                        assert!(
+                            std::fs::read_dir(append_log.data_path.parent().unwrap())
+                                .unwrap()
+                                .filter_map(|entry| entry.ok())
+                                .any(|entry| {
+                                    entry.file_name().to_string_lossy().starts_with("events.log.")
+                                })
+                        );
+                        Box::new(
+                            AppendLogEventReader::open(
+                                &append_log.data_path,
+                                AppendLogReadLimits::default(),
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    RecorderStorageInstance::Rusqlite(sqlite) => {
+                        assert!(!append_log.data_path.exists());
+                        let connection = rusqlite::Connection::open_with_flags(
+                            &rusqlite.db_path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )
+                        .unwrap();
+                        let in_use_bytes: u64 = connection
+                            .query_row(
+                                "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        assert!(in_use_bytes <= 2 * 1024 * 1024, "{in_use_bytes}");
+                        Box::new(sqlite.event_reader())
+                    }
+                };
+                let mut cursor = reader.open_cursor_from_start().unwrap();
+                let mut retained = Vec::new();
+                // Readers may return fewer than requested when their byte cap
+                // is reached. Bound the test without mistaking that for EOF.
+                for _ in 0..40 {
+                    let batch = cursor.next_batch(40).unwrap();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    retained.extend(batch);
+                }
+                assert!(!retained.is_empty());
+                assert!(retained.len() < 40, "{backend} did not prune");
+                assert!(retained[0].offset.ordinal > 0);
+                assert_eq!(retained.last().unwrap().offset.ordinal, 39);
+                assert_eq!(retained.last().unwrap().event.sequence, 39);
+                assert!(cursor.next_batch(1).unwrap().is_empty());
+                assert!(!storage.health_with_cx(&cx).await.degraded);
+            }
         });
     }
 

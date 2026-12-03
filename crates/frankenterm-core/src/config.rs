@@ -819,6 +819,22 @@ pub struct ConfigKeyWiringRecord {
 /// Parsed config keys audited for dead-wire honesty by ft-7h5da.5.7.
 pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
     ConfigKeyWiringRecord {
+        key: "storage.recorder_max_total_mb",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "ft watch -> bootstrap_recorder_backend_with_probe -> recorder backend retention",
+        evidence: "watcher_startup_configured_retention_prunes_both_backends exercises configured pruning through actual watcher bootstrap; doctor reports the same resolved budget",
+        tracking_bead: "ft-y7x56",
+        validation: "positive u32 MiB budget; widened to u64 before conversion; watcher restart required",
+    },
+    ConfigKeyWiringRecord {
+        key: "storage.recorder_roll_mb",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "ft watch -> bootstrap_recorder_backend_with_probe -> append-log retention",
+        evidence: "watcher_startup_configured_retention_prunes_both_backends observes real append-log rolling and pruning at the configured threshold; rusqlite uses only the total budget",
+        tracking_bead: "ft-y7x56",
+        validation: "positive u32 MiB threshold no greater than recorder_max_total_mb; watcher restart required",
+    },
+    ConfigKeyWiringRecord {
         key: "search.models_dir",
         status: ConfigKeyWiringStatus::Consumed,
         consumer: "crate::search::daemon::worker::EmbedWorker::with_search_config",
@@ -1746,6 +1762,14 @@ pub struct StorageConfig {
     /// [`RecorderBackendKind::platform_default`](crate::recorder_storage::RecorderBackendKind::platform_default).
     pub recorder_backend: crate::recorder_storage::RecorderBackendKind,
 
+    /// Recorder byte-retention budget in MiB. Must be positive. Checkpoint
+    /// holds and the newest recovery anchor can temporarily exceed this budget.
+    pub recorder_max_total_mb: u32,
+
+    /// Append-log segment rollover threshold in MiB. Must be positive and no
+    /// larger than `recorder_max_total_mb`; the rusqlite backend does not roll.
+    pub recorder_roll_mb: u32,
+
     /// Retention period in days (0 = no retention, keep forever).
     /// This is the global fallback; tier-specific overrides take precedence.
     pub retention_days: u32,
@@ -1815,6 +1839,8 @@ impl Default for StorageConfig {
         Self {
             db_path: "ft.db".to_string(),
             recorder_backend: crate::recorder_storage::RecorderBackendKind::platform_default(),
+            recorder_max_total_mb: 2048,
+            recorder_roll_mb: 256,
             retention_days: 30,
             retention_max_mb: 0, // No size limit by default
             checkpoint_interval_secs: 60,
@@ -2321,6 +2347,41 @@ pub(crate) fn compile_retention_policy_tiers(
 }
 
 impl StorageConfig {
+    /// Validate recorder limits and resolve the policies used by watcher
+    /// startup and diagnostics, without opening either storage backend.
+    pub fn recorder_retention_policies(
+        &self,
+    ) -> Result<
+        (
+            crate::recorder_storage::AppendLogRetention,
+            crate::recorder_storage::RusqliteRetention,
+        ),
+        String,
+    > {
+        if self.recorder_max_total_mb == 0 {
+            return Err("storage.recorder_max_total_mb must be >= 1 MiB".to_string());
+        }
+        if self.recorder_roll_mb == 0 {
+            return Err("storage.recorder_roll_mb must be >= 1 MiB".to_string());
+        }
+        if self.recorder_roll_mb > self.recorder_max_total_mb {
+            return Err(
+                "storage.recorder_roll_mb must be <= storage.recorder_max_total_mb".to_string(),
+            );
+        }
+
+        // Widen before converting units: every u32 MiB value fits in u64 bytes.
+        let max_total_bytes = u64::from(self.recorder_max_total_mb) * 1024 * 1024;
+        let roll_at_bytes = u64::from(self.recorder_roll_mb) * 1024 * 1024;
+        Ok((
+            crate::recorder_storage::AppendLogRetention {
+                max_total_bytes,
+                roll_at_bytes,
+            },
+            crate::recorder_storage::RusqliteRetention { max_total_bytes },
+        ))
+    }
+
     /// Resolve the configured recorder backend without performing any I/O.
     pub fn recorder_backend_selection(
         &self,
@@ -2351,6 +2412,7 @@ impl StorageConfig {
 
         self.recorder_backend_selection()
             .map_err(|error| error.to_string())?;
+        self.recorder_retention_policies()?;
 
         // br-ft-at5kq: reject db_path that can redirect runtime state
         // outside the workspace .ft directory. The env var override is
@@ -5331,6 +5393,26 @@ impl Config {
                 reason: "Recorder backend cannot be changed at runtime; requires restart"
                     .to_string(),
             });
+        }
+
+        for (name, current, updated) in [
+            (
+                "storage.recorder_max_total_mb",
+                self.storage.recorder_max_total_mb,
+                new_config.storage.recorder_max_total_mb,
+            ),
+            (
+                "storage.recorder_roll_mb",
+                self.storage.recorder_roll_mb,
+                new_config.storage.recorder_roll_mb,
+            ),
+        ] {
+            if current != updated {
+                forbidden.push(ForbiddenChange {
+                    name: name.to_string(),
+                    reason: "Recorder retention changes require a watcher restart".to_string(),
+                });
+            }
         }
 
         if self.alerts != new_config.alerts {
@@ -10282,6 +10364,78 @@ recorder_backend = "rusqlite"
             config.recorder_backend_selection().unwrap(),
             crate::recorder_storage::RecorderBackendSelection::Rusqlite
         );
+    }
+
+    #[test]
+    fn storage_recorder_retention_defaults_preserve_watcher_limits() {
+        let storage = StorageConfig::default();
+        let (append_log, rusqlite) = storage.recorder_retention_policies().unwrap();
+        assert_eq!(
+            append_log,
+            crate::recorder_storage::AppendLogRetention::WATCHER_DEFAULT
+        );
+        assert_eq!(
+            rusqlite,
+            crate::recorder_storage::RusqliteRetention::WATCHER_DEFAULT
+        );
+        storage.validate().unwrap();
+    }
+
+    #[test]
+    fn storage_recorder_retention_toml_resolves_custom_and_maximum_limits() {
+        for (total_mb, roll_mb) in [(8_u32, 2_u32), (u32::MAX, u32::MAX)] {
+            let config = Config::from_toml(&format!(
+                "[storage]\nrecorder_max_total_mb = {total_mb}\nrecorder_roll_mb = {roll_mb}\n"
+            ))
+            .unwrap();
+            let (append_log, rusqlite) = config.storage.recorder_retention_policies().unwrap();
+            assert_eq!(append_log.max_total_bytes, u64::from(total_mb) * 1024 * 1024);
+            assert_eq!(append_log.roll_at_bytes, u64::from(roll_mb) * 1024 * 1024);
+            assert_eq!(rusqlite.max_total_bytes, append_log.max_total_bytes);
+            let roundtrip = Config::from_toml(&config.to_toml().unwrap()).unwrap();
+            assert_eq!(roundtrip.storage.recorder_max_total_mb, total_mb);
+            assert_eq!(roundtrip.storage.recorder_roll_mb, roll_mb);
+        }
+    }
+
+    #[test]
+    fn storage_recorder_retention_rejects_zero_reversed_and_out_of_range_limits() {
+        for (values, expected_key) in [
+            ("recorder_max_total_mb = 0", "recorder_max_total_mb"),
+            ("recorder_roll_mb = 0", "recorder_roll_mb"),
+            (
+                "recorder_max_total_mb = 1\nrecorder_roll_mb = 2",
+                "recorder_roll_mb",
+            ),
+            ("recorder_max_total_mb = 4294967296", "recorder_max_total_mb"),
+            ("recorder_roll_mb = -1", "recorder_roll_mb"),
+        ] {
+            let error = Config::from_toml(&format!("[storage]\n{values}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected_key), "{values}: {error}");
+        }
+    }
+
+    #[test]
+    fn storage_recorder_retention_changes_require_watcher_restart() {
+        let original = Config::default();
+        assert!(original.diff_for_hot_reload(&original).allowed);
+        for key in ["storage.recorder_max_total_mb", "storage.recorder_roll_mb"] {
+            let mut changed = original.clone();
+            if key == "storage.recorder_max_total_mb" {
+                changed.storage.recorder_max_total_mb = 4096;
+            } else {
+                changed.storage.recorder_roll_mb = 512;
+            }
+            let diff = original.diff_for_hot_reload(&changed);
+            assert!(!diff.allowed);
+            assert!(
+                diff.forbidden
+                    .iter()
+                    .any(|change| change.name == key && change.reason.contains("restart"))
+            );
+        }
     }
 
     #[test]

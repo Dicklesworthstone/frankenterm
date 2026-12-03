@@ -7,6 +7,22 @@
   "note": "Inventory of parsed config keys audited for dead-wire honesty (W4.6). 'consumed' keys have a named production consumer; 'parsed_but_unconsumed' keys are inert at their defaults and REJECTED by validate when customized, so no parsed-but-ignored key ships silently.",
   "records": [
     {
+      "key": "storage.recorder_max_total_mb",
+      "status": "consumed",
+      "consumer": "ft watch -> bootstrap_recorder_backend_with_probe -> recorder backend retention",
+      "evidence": "watcher_startup_configured_retention_prunes_both_backends exercises configured pruning through actual watcher bootstrap; doctor reports the same resolved budget",
+      "tracking_bead": "ft-y7x56",
+      "validation": "positive u32 MiB budget; widened to u64 before conversion; watcher restart required"
+    },
+    {
+      "key": "storage.recorder_roll_mb",
+      "status": "consumed",
+      "consumer": "ft watch -> bootstrap_recorder_backend_with_probe -> append-log retention",
+      "evidence": "watcher_startup_configured_retention_prunes_both_backends observes real append-log rolling and pruning at the configured threshold; rusqlite uses only the total budget",
+      "tracking_bead": "ft-y7x56",
+      "validation": "positive u32 MiB threshold no greater than recorder_max_total_mb; watcher restart required"
+    },
+    {
       "key": "search.models_dir",
       "status": "consumed",
       "consumer": "crate::search::daemon::worker::EmbedWorker::with_search_config",
