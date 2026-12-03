@@ -552,9 +552,9 @@ impl AuxiliaryRetentionTable {
 // `storage/types.rs`. All pure-data with serde derives, no
 // private-helper deps from this module.
 pub use self::types::{
-    CaptureSearchResult, EmbeddingStats, FtsCatchUpResult, FtsIndexState, FtsPaneProgress, FtsSyncResult,
-    HybridSearchBundle, HybridSearchResult, IndexingHealthReport, PaneIndexingStats, SearchResult,
-    SemanticSearchHit,
+    CaptureSearchResult, EmbeddingStats, FtsBackgroundState, FtsBackgroundStatus, FtsCatchUpResult,
+    FtsIndexState, FtsPaneProgress, FtsSyncResult, HybridSearchBundle, HybridSearchResult,
+    IndexingHealthReport, PaneIndexingStats, SearchResult, SemanticSearchHit,
 };
 
 // br-ft-bbhwz: Gap + FtsSyncConfig (+ Default impl) moved to
@@ -1304,6 +1304,12 @@ enum WriteCommand {
         caller_cx: crate::cx::Cx,
         respond: oneshot::Sender<Result<FtsSyncTurn>>,
     },
+    /// Internal writer-owned maintenance; never retains a channel sender or
+    /// starts an executor. The synchronous receipt has one reserved slot.
+    BackgroundFts {
+        action: BackgroundFtsAction,
+        respond: std::sync::mpsc::SyncSender<Result<FtsSyncTurn>>,
+    },
     /// Run a full FTS rebuild on the writer connection.
     RebuildFts {
         config: FtsSyncConfig,
@@ -1599,6 +1605,7 @@ impl std::fmt::Debug for WriteCommand {
             Self::UpdateSavedSearchSchedule { .. } => "UpdateSavedSearchSchedule",
             Self::DeleteSavedSearch { .. } => "DeleteSavedSearch",
             Self::SyncFts { .. } => "SyncFts",
+            Self::BackgroundFts { .. } => "BackgroundFts",
             Self::RebuildFts { .. } => "RebuildFts",
             Self::PruneSegments { .. } => "PruneSegments",
             Self::EnforceSizeLimit { .. } => "EnforceSizeLimit",
@@ -1736,6 +1743,9 @@ pub struct StorageConfig {
     /// search-freshness lag equal to the tick interval. See ft-wk5fo for
     /// the full deferred-indexing rollout plan.
     pub defer_fts_triggers: bool,
+    /// Production deferred indexing, with maintenance owned by the writer.
+    /// Mutually exclusive with the manually managed `defer_fts_triggers` flag.
+    pub background_fts: crate::config::StorageFtsConfig,
     /// [round-4 Q2] Coalesce consecutive `RecordEvent`/`RecordGap` writer
     /// commands into a single explicit SQLite transaction (group-commit
     /// widen). Default `false` keeps every event/gap on its own implicit
@@ -1772,6 +1782,7 @@ impl Default for StorageConfig {
             reservation_config: PaneReservationConfig::default(),
             redaction_config: crate::config::RedactionConfig::default(),
             defer_fts_triggers: false,
+            background_fts: crate::config::StorageFtsConfig::default(),
             group_commit_events: false,
             group_commit_adaptive: false,
         }
@@ -1792,7 +1803,7 @@ impl From<&crate::config::StorageConfig> for StorageConfig {
         Self {
             write_queue_size: (app.writer_queue_size as usize).max(1),
             read_pool_size: (app.read_pool_size as usize).max(1),
-            // `defer_fts_triggers` is not exposed via `[storage]`; keep default.
+            background_fts: app.fts.clone(),
             ..StorageConfig::default()
         }
     }
@@ -1932,6 +1943,32 @@ impl WriterWakeup {
                 .condvar
                 .wait(guard)
                 .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    /// Only an explicitly enabled maintenance owner uses an idle deadline.
+    /// Work and last-sender notifications still wake this wait immediately.
+    fn park_for_work_until(&self, queued_depth: &AtomicUsize, deadline: Instant) {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        self.parks.fetch_add(1, AtomicOrdering::Relaxed);
+        while queued_depth.load(AtomicOrdering::Acquire) == 0
+            && !self.senders_gone.load(AtomicOrdering::Acquire)
+        {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_guard, timeout) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if timeout.timed_out() {
+                break;
+            }
         }
     }
 
@@ -3056,6 +3093,14 @@ impl StorageBackendProvider for RusqliteStorageBackendProvider {
             StorageHandle::checkpoint_storage_open(cx, "after foreign key setup")?;
         }
 
+        // Persist interrupted deferral before initialization can recreate
+        // triggers. Cancellation/crash after restoration must not let the next
+        // open bless an index whose backlog never finished recovering.
+        let had_deferred_fts = run_writer_transaction(
+            &backend, WriterTransactionBeginMode::Immediate,
+            "fence interrupted FTS before schema initialization",
+            || fence_interrupted_fts_backend(&backend),
+        )?;
         backend.with_connection(initialize_schema).map_err(|err| {
             storage_backend_error("Failed to borrow database for schema initialization", err)
         })??;
@@ -3096,9 +3141,20 @@ impl StorageBackendProvider for RusqliteStorageBackendProvider {
                 "Failed to re-create FTS triggers after deferred indexing was disabled (ft-ih4tm)",
             )
         };
-        backend
-            .execute_batch(trigger_sql)
-            .map_err(|e| StorageError::Database(format!("{trigger_error_context}: {e}")))?;
+        run_writer_transaction(
+            &backend, WriterTransactionBeginMode::Immediate,
+            "configure startup FTS trigger authority", || {
+                // Recheck under the same lock as restoration: another writer
+                // may have activated deferral after the schema check above.
+                fence_interrupted_fts_backend(&backend)?;
+                if request.defer_fts_triggers {
+                    mark_fts_incremental_recovery_pending_backend(&backend)?;
+                }
+                backend.execute_batch(trigger_sql)
+                    .map_err(|e| StorageError::Database(format!("{trigger_error_context}: {e}")))?;
+                Ok(())
+            },
+        )?;
 
         if let Some(cx) = request.cx.as_ref() {
             StorageHandle::checkpoint_storage_open(cx, "after FTS trigger setup")?;
@@ -3115,10 +3171,15 @@ impl StorageBackendProvider for RusqliteStorageBackendProvider {
         let requires_version_repair = fts_state
             .as_ref()
             .is_none_or(|state| state.index_version != FTS_INDEX_VERSION);
-        if requires_version_repair || request.defer_fts_triggers {
+        if requires_version_repair || request.defer_fts_triggers || had_deferred_fts
+            || fts_incremental_recovery_pending_backend(&backend)?
+        {
             let result = sync_fts_on_startup_backend(&backend, &FtsSyncConfig::default())?;
             for warning in result.warnings {
                 tracing::warn!(warning, "FTS startup synchronization warning");
+            }
+            if !result.caught_up {
+                tracing::warn!("FTS startup recovery is incomplete; durable catch-up remains pending");
             }
         }
 
@@ -3368,6 +3429,7 @@ pub struct StorageHandle {
     semantic_budget_state: Arc<Mutex<SemanticBudgetState>>,
     /// Round-robin position shared across invocations and handle clones.
     fts_sync_cursor: Arc<Mutex<Option<u64>>>,
+    fts_background_status: Arc<Mutex<FtsBackgroundStatus>>,
     /// Deterministic unit-test cancellation at the exact boundary after one
     /// durable writer batch and before continuation is enqueued.
     #[cfg(test)]
@@ -3379,6 +3441,15 @@ pub struct StorageHandle {
 }
 
 impl StorageHandle {
+    /// Latest finite receipt from this handle's writer-owned FTS maintenance.
+    #[must_use]
+    pub fn fts_background_status(&self) -> FtsBackgroundStatus {
+        self.fts_background_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// The storage writer's IO scheduler summary as of its latest batch
     /// boundary; `None` until the writer has processed a batch.
     #[must_use]
@@ -4161,6 +4232,15 @@ impl StorageHandle {
         backend_provider: Arc<dyn StorageBackendProvider>,
     ) -> Result<Self> {
         config.reservation_config.validate()?;
+        config
+            .background_fts
+            .validate()
+            .map_err(StorageError::Database)?;
+        if config.defer_fts_triggers && config.background_fts.deferred {
+            return Err(StorageError::Database(
+                "manual and writer-owned deferred FTS modes cannot both be enabled".to_string(),
+            ).into());
+        }
         let redactor = Arc::new(config.redaction_config.build_redactor()?);
         if let Some(cx) = cx {
             Self::checkpoint_storage_open(cx, "before parent directory setup")?;
@@ -4217,6 +4297,20 @@ impl StorageHandle {
         let terminal_state_for_writer = Arc::clone(&write_tx.terminal_state);
         let terminal_admission_gate_for_writer = Arc::clone(&write_tx.terminal_admission_gate);
         let io_summary_for_writer = Arc::clone(&write_tx.io_summary);
+        let fts_background_status = Arc::new(Mutex::new(FtsBackgroundStatus {
+            state: if config.background_fts.deferred {
+                FtsBackgroundState::Starting
+            } else {
+                FtsBackgroundState::Disabled
+            },
+            ..FtsBackgroundStatus::default()
+        }));
+        let background_fts = config.background_fts.deferred.then(|| {
+            BackgroundFtsOwner::new(
+                config.background_fts.clone(),
+                Arc::clone(&fts_background_status),
+            )
+        });
         let mmap_runtime_for_writer = mmap_runtime.clone();
         let semantic_budget_state = Arc::new(Mutex::new(SemanticBudgetState::new(
             SemanticBudgetConfig::default(),
@@ -4260,6 +4354,7 @@ impl StorageHandle {
                     group_commit_adaptive,
                     Some(&io_summary_for_writer),
                     segment_redactors_for_writer,
+                    background_fts,
                 );
             })
             .map_err(|e| {
@@ -4278,6 +4373,7 @@ impl StorageHandle {
             writer_join_state: Arc::new(WriterJoinAuthority::new(writer_handle)),
             semantic_budget_state,
             fts_sync_cursor: Arc::new(Mutex::new(None)),
+            fts_background_status,
             #[cfg(test)]
             test_cancel_after_batch: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -7787,11 +7883,27 @@ impl StorageHandle {
     ) -> Result<IndexingHealthReport> {
         Self::checkpoint_storage_operation(cx, "get_indexing_health")?;
         let db_path = Arc::clone(&self.db_path);
+        let background_sync = self.fts_background_status();
         Self::spawn_blocking_storage_with_cx(cx, move || {
             pooled_backend(db_path.as_str(), |backend| {
                 let stats = get_pane_indexing_stats_backend(backend)?;
                 let fts_ok = check_fts_integrity_backend(backend)?;
-                Ok(build_indexing_health_report(stats, fts_ok))
+                let mut report = build_indexing_health_report(stats, fts_ok);
+                report.rebuild_required = !fts_ok || get_fts_index_state_backend(backend)?
+                    .is_none_or(|state| state.index_version != FTS_INDEX_VERSION);
+                // Dirty panes are conservative work hints, including rows
+                // already posted by inline triggers. Docsize existence is the
+                // same authoritative row-membership test used by catch-up.
+                report.caught_up = !backend.query_row_cells(
+                    "SELECT 1 FROM output_segments AS segment
+                     WHERE NOT EXISTS (SELECT 1 FROM output_segments_fts_docsize AS indexed WHERE indexed.id = segment.id)
+                     LIMIT 1", &[],
+                ).map_err(|error| storage_backend_error("inspect FTS posting backlog", error))?.is_some();
+                report.caught_up &= !(fts_incremental_recovery_pending_backend(backend)?
+                    && fts_inline_triggers_present_backend(backend)?);
+                report.healthy &= report.caught_up && !report.rebuild_required;
+                report.background_sync = background_sync;
+                Ok(report)
             })
         })
         .await
@@ -13673,7 +13785,11 @@ impl StorageIoWriterGate {
                 StorageIoClass::PolicyAudit,
                 storage_io_policy_denial_bytes(record),
             )),
-            WriteCommand::SyncFts { config, .. } => Some(StorageIoWorkItem::new(
+            WriteCommand::SyncFts { config, .. }
+            | WriteCommand::BackgroundFts {
+                action: BackgroundFtsAction::CatchUp { config, .. },
+                ..
+            } => Some(StorageIoWorkItem::new(
                 self.next_work_id(),
                 StorageIoClass::FtsIncremental,
                 storage_io_fts_sync_bytes(config),
@@ -14759,6 +14875,9 @@ fn fail_undispatched_write_command(cmd: WriteCommand, failure: &WriterFailure) -
         WriteCommand::SyncFts { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
+        WriteCommand::BackgroundFts { respond, .. } => {
+            let _ = respond.send(failure.result());
+        }
         WriteCommand::RebuildFts { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
@@ -14899,6 +15018,7 @@ fn storage_io_command_name(cmd: &WriteCommand) -> &'static str {
         WriteCommand::UpdateAuditActionSubmitReceipt { .. } => "UpdateAuditActionSubmitReceipt",
         WriteCommand::RecordPolicyDenialAudit { .. } => "RecordPolicyDenialAudit",
         WriteCommand::SyncFts { .. } => "SyncFts",
+        WriteCommand::BackgroundFts { .. } => "BackgroundFts",
         WriteCommand::RebuildFts { .. } => "RebuildFts",
         _ => "WriteCommand",
     }
@@ -14947,6 +15067,9 @@ fn respond_storage_io_rejection(cmd: WriteCommand, message: String) {
         }
         WriteCommand::SyncFts { respond, .. } => {
             respond_oneshot_best_effort(respond, Err(StorageError::Database(message).into()));
+        }
+        WriteCommand::BackgroundFts { respond, .. } => {
+            let _ = respond.send(Err(StorageError::Database(message).into()));
         }
         WriteCommand::RebuildFts { respond, .. } => {
             respond_oneshot_best_effort(respond, Err(StorageError::Database(message).into()));
@@ -15154,6 +15277,246 @@ std::thread_local! {
 /// storage IO scheduler; non-routed commands act as barriers and every routed
 /// command is durable, failed, or explicitly rejected before its caller receives
 /// a response.
+#[derive(Debug)]
+enum BackgroundFtsAction {
+    CatchUp {
+        config: FtsSyncConfig,
+        cursor: Arc<Mutex<Option<u64>>>,
+        check_integrity: bool,
+    },
+    /// Restoration is a shutdown/recovery barrier, never scheduler-throttled.
+    RestoreInline,
+}
+
+/// The writer owns both the deadline and catch-up validation lifecycle. It
+/// retains no sender, task, or handle, so last-handle drop still stops it.
+struct BackgroundFtsOwner {
+    config: crate::config::StorageFtsConfig,
+    cursor: Arc<Mutex<Option<u64>>>,
+    status: Arc<Mutex<FtsBackgroundStatus>>,
+    next_turn: Instant,
+    last_integrity_check: Option<Instant>,
+    triggers_deferred: bool,
+}
+
+impl BackgroundFtsOwner {
+    fn new(
+        config: crate::config::StorageFtsConfig,
+        status: Arc<Mutex<FtsBackgroundStatus>>,
+    ) -> Self {
+        Self {
+            config,
+            cursor: Arc::new(Mutex::new(None)),
+            status,
+            next_turn: Instant::now(),
+            last_integrity_check: None,
+            triggers_deferred: false,
+        }
+    }
+
+    fn integrity_check_due(&self, now: Instant) -> bool {
+        self.last_integrity_check.is_none_or(|checked| {
+            now.saturating_duration_since(checked)
+                >= std::time::Duration::from_secs(self.config.integrity_interval_secs)
+        })
+    }
+
+    fn record_error(&mut self, error: &crate::Error) {
+        self.last_integrity_check = None;
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let message: String = error.to_string().chars().take(512).collect();
+        if status.last_error.as_ref() != Some(&message) {
+            tracing::warn!(error = %message, "writer-owned FTS maintenance paused; inline indexing restored when possible");
+        }
+        status.state = FtsBackgroundState::Paused;
+        status.caught_up = false;
+        status.last_error = Some(message);
+    }
+
+    /// Synchronous dispatch still uses the normal IO admission, transaction,
+    /// and epoch recovery boundaries. The one-slot receipt cannot block.
+    fn dispatch(
+        action: BackgroundFtsAction,
+        backend: &dyn StorageBackend,
+        mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        segment_redactors: &mut SegmentRedactionState,
+        io_gate: &mut StorageIoWriterGate,
+    ) -> (Result<FtsSyncTurn>, Option<WriterDispatchInterruption>) {
+        let (respond, receive) = std::sync::mpsc::sync_channel(1);
+        let mut should_break = false;
+        let interruption = dispatch_write_command_batch(
+            backend,
+            VecDeque::from([WriteCommand::BackgroundFts { action, respond }]),
+            &mut should_break,
+            mmap_mirror,
+            segment_redactors,
+            io_gate,
+            false,
+        );
+        let result = receive.try_recv().unwrap_or_else(|_| {
+            Err(StorageError::Database(
+                "FTS maintenance ended without a durable receipt".to_string(),
+            )
+            .into())
+        });
+        (result, interruption)
+    }
+
+    fn turn(
+        &mut self,
+        backend: &dyn StorageBackend,
+        mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        segment_redactors: &mut SegmentRedactionState,
+        io_gate: &mut StorageIoWriterGate,
+    ) -> Option<WriterDispatchInterruption> {
+        let check_integrity = self.integrity_check_due(Instant::now());
+        let (result, interruption) = Self::dispatch(
+            BackgroundFtsAction::CatchUp {
+                config: self.config.sync_config(),
+                cursor: Arc::clone(&self.cursor),
+                check_integrity,
+            },
+            backend,
+            mmap_mirror,
+            segment_redactors,
+            io_gate,
+        );
+        // Use completion time, so neither slow verification nor a busy writer
+        // produces a burst of overdue maintenance turns.
+        self.next_turn = Instant::now()
+            + std::time::Duration::from_millis(self.config.sync_interval_ms);
+        if interruption
+            .as_ref()
+            .is_some_and(|failure| failure.terminate_epoch)
+        {
+            self.record_error(&StorageError::WriterBackendEpochPoisoned.into());
+            return interruption;
+        }
+        let restore_inline = match result {
+            Ok(turn) => {
+                if !turn.rebuild_required {
+                    self.triggers_deferred = true;
+                }
+                let mut status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.completed_turns = status.completed_turns.saturating_add(1);
+                status.rows_indexed = status.rows_indexed.saturating_add(turn.rows_indexed);
+                status.bytes_indexed = status.bytes_indexed.saturating_add(turn.bytes_indexed);
+                status.caught_up = turn.caught_up;
+                status.rebuild_required = turn.rebuild_required;
+                status.recovery_pending = false;
+                status.last_completed_at = Some(now_ms());
+                status.last_error = None;
+                status.state = if turn.rebuild_required {
+                    if status.state != FtsBackgroundState::RebuildRequired {
+                        tracing::warn!("deferred FTS needs an explicit rebuild; restoring inline triggers");
+                    }
+                    FtsBackgroundState::RebuildRequired
+                } else if turn.caught_up {
+                    FtsBackgroundState::CaughtUp
+                } else {
+                    FtsBackgroundState::CatchingUp
+                };
+                if check_integrity && !turn.rebuild_required {
+                    self.last_integrity_check = Some(Instant::now());
+                    status.last_integrity_check_at = Some(now_ms());
+                }
+                if turn.rebuild_required {
+                    self.last_integrity_check = None;
+                }
+                turn.rebuild_required
+            }
+            Err(error) => {
+                self.record_error(&error);
+                true
+            }
+        };
+        if restore_inline {
+            // Keep the owner alive to observe a subsequent explicit rebuild.
+            // New appends use inline triggers while catch-up cannot proceed.
+            return self.restore_inline(
+                backend,
+                mmap_mirror,
+                segment_redactors,
+                io_gate,
+                false,
+            );
+        }
+        interruption
+    }
+
+    fn restore_inline(
+        &mut self,
+        backend: &dyn StorageBackend,
+        mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        segment_redactors: &mut SegmentRedactionState,
+        io_gate: &mut StorageIoWriterGate,
+        stopping: bool,
+    ) -> Option<WriterDispatchInterruption> {
+        // A short-lived handle may shut down before its first maintenance
+        // turn. It never assumed deferral authority and must not manufacture
+        // a recovery marker for rows already indexed by inline triggers.
+        if !self.triggers_deferred {
+            if stopping {
+                self.status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state = FtsBackgroundState::Stopped;
+            }
+            return None;
+        }
+        let (result, interruption) = Self::dispatch(
+            BackgroundFtsAction::RestoreInline,
+            backend,
+            mmap_mirror,
+            segment_redactors,
+            io_gate,
+        );
+        if interruption
+            .as_ref()
+            .is_some_and(|failure| failure.terminate_epoch)
+        {
+            self.record_error(&StorageError::WriterBackendEpochPoisoned.into());
+            return interruption;
+        }
+        match result {
+            Ok(turn) if stopping => {
+                self.triggers_deferred = false;
+                let mut status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.state = FtsBackgroundState::Stopped;
+                status.caught_up = turn.caught_up;
+                status.rebuild_required = turn.rebuild_required;
+                status.recovery_pending = !turn.caught_up && !turn.rebuild_required;
+                status.last_completed_at = Some(now_ms());
+            }
+            Ok(turn) => {
+                self.triggers_deferred = false;
+                let mut status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.rebuild_required = turn.rebuild_required;
+                status.recovery_pending = !turn.caught_up && !turn.rebuild_required;
+            }
+            Err(error) => {
+                self.record_error(&error);
+                // The writer cannot safely keep accepting unindexed appends
+                // when it cannot restore the inline authority.
+                return Some(WriterDispatchInterruption::backend_epoch_poisoned());
+            }
+        }
+        interruption
+    }
+}
+
 fn writer_loop(
     backend: &dyn StorageBackend,
     rx: &mut mpsc::Receiver<WriteCommand>,
@@ -15167,6 +15530,7 @@ fn writer_loop(
     group_commit_adaptive: bool,
     io_summary: Option<&Arc<Mutex<Option<StorageIoOperatorSummary>>>>,
     mut segment_redactors: SegmentRedactionState,
+    mut background_fts: Option<BackgroundFtsOwner>,
 ) {
     let mut io_gate = StorageIoWriterGate::default();
     io_gate.summary_slot = io_summary.cloned();
@@ -15347,7 +15711,11 @@ fn writer_loop(
                 // Park until a sender signals fresh work or the last sender
                 // drops. Sticky state under the notification lock makes this
                 // wait safe without a periodic idle wakeup.
-                writer_wakeup.park_for_work(queued_depth);
+                if let Some(owner) = background_fts.as_ref() {
+                    writer_wakeup.park_for_work_until(queued_depth, owner.next_turn);
+                } else {
+                    writer_wakeup.park_for_work(queued_depth);
+                }
             }
             Err(mpsc::RecvError::Disconnected | mpsc::RecvError::Cancelled) => {
                 #[cfg(test)]
@@ -15355,10 +15723,41 @@ fn writer_loop(
                 break 'main;
             }
         }
+        // At most one bounded maintenance turn between ordinary command
+        // batches. A continuously nonempty queue cannot starve catch-up, and
+        // catch-up always returns to the command queue before continuing.
+        if let Some(owner) = background_fts.as_mut()
+            && Instant::now() >= owner.next_turn
+            && !writer_wakeup.senders_gone.load(AtomicOrdering::Acquire)
+            && let Some(interruption) = owner.turn(
+                backend, mmap_mirror, &mut segment_redactors, &mut io_gate,
+            )
+            && interruption.terminate_epoch
+        {
+            terminal_state.store(WRITER_TERMINAL_BACKEND_EPOCH_POISONED, AtomicOrdering::Release);
+            close_writer_terminal_admissions(terminal_admission_gate, terminal_drain_wakeup);
+            *mmap_mirror = None;
+            segment_redactors.panes.clear();
+            close_and_drain_writer_queue(
+                rx, queued_depth, terminal_drain_wakeup, terminal_admission_gate,
+                &interruption.failure,
+            );
+            break 'main;
+        }
     }
 
     if terminal_state.load(AtomicOrdering::Acquire) != WRITER_TERMINAL_BACKEND_EPOCH_POISONED {
         flush_segment_redactors(backend, mmap_mirror, &mut segment_redactors);
+        if let Some(owner) = background_fts.as_mut()
+            && owner.restore_inline(
+                backend, mmap_mirror, &mut segment_redactors, &mut io_gate, true,
+            ).is_some_and(|failure| failure.terminate_epoch)
+        {
+            terminal_state.store(WRITER_TERMINAL_BACKEND_EPOCH_POISONED, AtomicOrdering::Release);
+        }
+    } else if let Some(owner) = background_fts.as_mut() {
+        // No backend calls after epoch poison, including trigger restoration.
+        owner.record_error(&StorageError::WriterBackendEpochPoisoned.into());
     }
 }
 
@@ -16321,6 +16720,7 @@ mod writer_epoch_transaction_tests {
                 true,
                 None,
                 SegmentRedactionState::default(),
+                None,
             );
 
             let first = crate::runtime_async::oneshot_recv(first_rx)
@@ -16411,6 +16811,7 @@ mod writer_epoch_transaction_tests {
                 false,
                 None,
                 SegmentRedactionState::default(),
+                None,
             );
 
             crate::runtime_async::oneshot_recv(shutdown_rx)
@@ -18632,6 +19033,7 @@ mod writer_io_scheduler_tests {
                 true,
                 None,
                 SegmentRedactionState::default(),
+                None,
             );
 
             let mutation = crate::runtime_async::oneshot_recv(mutation_rx)
@@ -20268,6 +20670,20 @@ fn dispatch_write_command_raw(
                 || connector_mutation_backend(backend, mutation),
             );
             respond_oneshot_best_effort(respond, result);
+        }
+        WriteCommand::BackgroundFts { action, respond } => {
+            let result = match action {
+                BackgroundFtsAction::CatchUp { config, cursor, check_integrity } => {
+                    let cx = crate::cx::for_request();
+                    sync_fts_turn_for_pane_backend(
+                        backend, &config, &cursor, check_integrity, &cx, None, true,
+                    )
+                }
+                BackgroundFtsAction::RestoreInline => {
+                    restore_inline_fts_backend(backend)
+                }
+            };
+            let _ = respond.send(result);
         }
         WriteCommand::AppendSegment {
             pane_id,
@@ -32973,7 +33389,14 @@ fn ensure_fts_search_ready_backend(backend: &dyn StorageBackend) -> Result<()> {
         .as_ref()
         .is_some_and(|state| state.index_version == FTS_INDEX_VERSION)
     {
-        return Ok(());
+        // Active deferral intentionally permits bounded freshness lag. An
+        // owner that restored inline authority but left unfinished catch-up
+        // must recover before this handle can silently serve an old index.
+        if !fts_incremental_recovery_pending_backend(backend)?
+            || !fts_inline_triggers_present_backend(backend)?
+        {
+            return Ok(());
+        }
     }
     Err(StorageError::FtsQueryError(
         "FTS index is rebuilding or requires repair; retry after synchronization completes"
@@ -33926,6 +34349,9 @@ fn build_indexing_health_report(
 
     IndexingHealthReport {
         healthy: fts_ok && inconsistent_panes == 0,
+        caught_up: fts_ok,
+        rebuild_required: !fts_ok,
+        background_sync: FtsBackgroundStatus::default(),
         total_segments,
         total_bytes,
         total_fts_rows,
@@ -33980,6 +34406,9 @@ fn fts_startup_pane_fault_for_test() -> Option<crate::Error> {
 /// forced full rebuild. This leaves an explicit "must rebuild" marker instead
 /// of silently trusting a partially rebuilt index.
 const FTS_INDEX_REBUILD_PENDING_VERSION: u32 = 0;
+/// Reserved durable recovery intent, separate from index corruption/version.
+/// Presence matters, so overwriting the JSON value cannot clear the fence.
+const FTS_INCREMENTAL_RECOVERY_KEY: &str = "storage.fts.incremental_recovery_pending";
 const FTS_SYNC_MAX_BATCH_SEGMENTS: usize = 4_096;
 const FTS_SYNC_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const FTS_SYNC_INVOCATION_MAX_TURNS: u64 = 64;
@@ -33992,7 +34421,7 @@ const FTS_INSERT_SELECT_BATCH_OVERRIDE_ENABLED: u8 = 2;
 static FTS_INSERT_SELECT_BATCH_OVERRIDE_FOR_BENCH: AtomicU8 =
     AtomicU8::new(FTS_INSERT_SELECT_BATCH_OVERRIDE_INHERIT);
 
-fn validate_fts_sync_config(config: &FtsSyncConfig) -> Result<()> {
+pub(crate) fn validate_fts_sync_config(config: &FtsSyncConfig) -> Result<()> {
     if config.batch_size == 0 || config.batch_size > FTS_SYNC_MAX_BATCH_SEGMENTS {
         return Err(StorageError::Database(format!(
             "FTS sync batch_size must be in 1..={FTS_SYNC_MAX_BATCH_SEGMENTS}, got {}",
@@ -34067,7 +34496,25 @@ fn sync_fts_turn_backend(
     check_integrity: bool,
     cx: &crate::cx::Cx,
 ) -> Result<FtsSyncTurn> {
-    sync_fts_turn_for_pane_backend(backend, config, cursor, check_integrity, cx, None)
+    sync_fts_turn_for_pane_backend(backend, config, cursor, check_integrity, cx, None, false)
+}
+
+/// Trigger restoration and incremental recovery intent commit together. Once
+/// this owner stops, searches fail closed until bounded catch-up completes;
+/// healthy backlog never forces a full-index rebuild.
+fn restore_inline_fts_backend(backend: &dyn StorageBackend) -> Result<FtsSyncTurn> {
+    run_writer_transaction(
+        backend, WriterTransactionBeginMode::Immediate, "restore inline FTS authority", || {
+            backend.execute_batch(schema_ddl::FTS_TRIGGER_RECREATE_SQL)
+                .map_err(|error| storage_backend_error("restore inline FTS triggers", error))?;
+            mark_fts_incremental_recovery_pending_backend(backend)?;
+            let caught_up = retire_fts_incremental_recovery_backend(backend)?;
+            let rebuild_required = get_fts_index_state_backend(backend)?
+                .is_none_or(|state| state.index_version != FTS_INDEX_VERSION);
+            Ok(FtsSyncTurn { caught_up: caught_up && !rebuild_required, rebuild_required,
+                ..FtsSyncTurn::default() })
+        },
+    )
 }
 
 fn sync_fts_turn_for_pane_backend(
@@ -34077,6 +34524,7 @@ fn sync_fts_turn_for_pane_backend(
     check_integrity: bool,
     cx: &crate::cx::Cx,
     only_pane: Option<u64>,
+    defer_triggers: bool,
 ) -> Result<FtsSyncTurn> {
     validate_incremental_fts_sync_config(config)?;
     StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
@@ -34107,6 +34555,17 @@ fn sync_fts_turn_for_pane_backend(
                 });
             }
             StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
+            if defer_triggers {
+                // Activation belongs to a live owner and commits with this
+                // bounded turn. Preserve dirty, retention, and safety triggers.
+                // Reassert after other writer opens restore inline authority.
+                mark_fts_incremental_recovery_pending_backend(backend)?;
+                backend.execute_batch(
+                    "DROP TRIGGER IF EXISTS output_segments_ai;
+                     DROP TRIGGER IF EXISTS output_segments_ad;
+                     DROP TRIGGER IF EXISTS output_segments_au;",
+                ).map_err(|error| storage_backend_error("activate writer-owned deferred FTS", error))?;
+            }
             let pane_id = if let Some(pane_id) = only_pane {
                 pane_id
             } else {
@@ -34118,6 +34577,7 @@ fn sync_fts_turn_for_pane_backend(
                     candidates = panes_needing_fts_sync_page_backend(backend, None, 1)?;
                 }
                 let Some(pane_id) = candidates.first().copied() else {
+                    retire_fts_incremental_recovery_backend(backend)?;
                     return Ok(FtsSyncTurn {
                         caught_up: true,
                         ..FtsSyncTurn::default()
@@ -34242,6 +34702,9 @@ fn sync_fts_turn_for_pane_backend(
                 .query_row_cells("SELECT 1 FROM fts_dirty_panes LIMIT 1", &[])
                 .map_err(|error| storage_backend_error("read FTS frontier completion", error))?
                 .is_none();
+            if caught_up {
+                retire_fts_incremental_recovery_backend(backend)?;
+            }
             Ok(FtsSyncTurn {
                 pane_id: Some(pane_id),
                 rows_examined,
@@ -34464,6 +34927,68 @@ fn mark_fts_rebuild_pending_backend(backend: &dyn StorageBackend, now: i64) -> R
         updated_at: now,
     };
     upsert_fts_index_state_backend(backend, &pending_state)
+}
+
+/// Called with an immediate writer transaction held, before any operation
+/// that can restore inline triggers. Older schemas without index-state rows
+/// already require recovery after migration; no absent table is queried.
+fn fence_interrupted_fts_backend(backend: &dyn StorageBackend) -> Result<bool> {
+    let deferred = backend.query_row_cells(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'output_segments_fts'
+         AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'output_segments_ai')",
+        &[],
+    ).map_err(|error| storage_backend_error("inspect prior FTS trigger authority", error))?.is_some();
+    if deferred {
+        let has_config = backend.query_row_cells(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'", &[],
+        ).map_err(|error| storage_backend_error("inspect FTS recovery metadata", error))?.is_some();
+        if has_config {
+            mark_fts_incremental_recovery_pending_backend(backend)?;
+        } else if backend.query_row_cells(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fts_index_state'", &[],
+        ).map_err(|error| storage_backend_error("inspect legacy FTS recovery authority", error))?.is_some() {
+            // Only a legacy/partial schema without the metadata table needs
+            // this stronger fence before migration can restore its triggers.
+            mark_fts_rebuild_pending_backend(backend, now_ms())?;
+        }
+    }
+    Ok(deferred)
+}
+
+fn fts_inline_triggers_present_backend(backend: &dyn StorageBackend) -> Result<bool> {
+    backend.query_row_cells(
+        "SELECT 1 WHERE (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
+         AND name IN ('output_segments_ai', 'output_segments_ad', 'output_segments_au')) = 3", &[],
+    ).map(|row| row.is_some())
+        .map_err(|error| storage_backend_error("inspect inline FTS authority", error).into())
+}
+
+fn fts_incremental_recovery_pending_backend(backend: &dyn StorageBackend) -> Result<bool> {
+    backend.query_row_cells(
+        "SELECT 1 FROM config WHERE key = ?1", &[ToSqlValue::Text(FTS_INCREMENTAL_RECOVERY_KEY)],
+    ).map(|row| row.is_some())
+        .map_err(|error| storage_backend_error("read FTS incremental recovery intent", error).into())
+}
+
+fn mark_fts_incremental_recovery_pending_backend(backend: &dyn StorageBackend) -> Result<()> {
+    execute_typed(backend,
+        "INSERT INTO config(key, value, updated_at) VALUES(?1, 'true', ?2) ON CONFLICT(key) DO NOTHING",
+        &[ToSqlValue::Text(FTS_INCREMENTAL_RECOVERY_KEY), ToSqlValue::Integer(now_ms())],
+    ).map_err(|error| storage_backend_error("persist FTS incremental recovery intent", error))?;
+    Ok(())
+}
+
+/// Called inside a writer transaction. Queue completion and marker retirement
+/// are atomic with postings/progress; active deferred owners retain the marker
+/// so even an idle process crash has a durable recovery fence on the next open.
+fn retire_fts_incremental_recovery_backend(backend: &dyn StorageBackend) -> Result<bool> {
+    let caught_up = panes_needing_fts_sync_page_backend(backend, None, 1)?.is_empty();
+    if caught_up && fts_inline_triggers_present_backend(backend)? {
+        execute_typed(backend, "DELETE FROM config WHERE key = ?1",
+            &[ToSqlValue::Text(FTS_INCREMENTAL_RECOVERY_KEY)],
+        ).map_err(|error| storage_backend_error("retire FTS incremental recovery intent", error))?;
+    }
+    Ok(caught_up)
 }
 
 fn get_fts_pane_progress_backend(
@@ -35153,6 +35678,7 @@ fn full_fts_rebuild_backend(
                     updated_at: now,
                 },
             )?;
+            retire_fts_incremental_recovery_backend(backend)?;
             Ok((total_indexed, panes_processed))
         },
     )?;
@@ -35204,6 +35730,7 @@ fn sync_fts_startup_pane_backend(
             false,
             &cx,
             Some(pane_id),
+            false,
         ) {
             Ok(turn) => turn,
             Err(error) => {
@@ -35338,11 +35865,10 @@ fn sync_fts_on_startup_backend(
         ));
     }
 
-    let caught_up = warnings.is_empty()
-        && backend
-            .query_row_cells("SELECT 1 FROM fts_dirty_panes LIMIT 1", &[])
-            .map_err(|error| storage_backend_error("read startup FTS completion", error))?
-            .is_none();
+    let caught_up = warnings.is_empty() && run_writer_transaction(
+        backend, WriterTransactionBeginMode::Immediate, "finish startup FTS recovery",
+        || retire_fts_incremental_recovery_backend(backend),
+    )?;
     let duration = start.elapsed();
     Ok(FtsSyncResult {
         segments_indexed: total_indexed,
@@ -50800,6 +51326,7 @@ fn storage_handle_writer_queue_processes_all() {
             write_queue_size: 4,
             read_pool_size: DEFAULT_READ_POOL_MAX_PER_PATH,
             defer_fts_triggers: false,
+            background_fts: Default::default(),
             group_commit_events: false,
             group_commit_adaptive: false,
             reservation_config: PaneReservationConfig::default(),

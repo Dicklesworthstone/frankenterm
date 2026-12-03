@@ -1786,6 +1786,9 @@ pub struct StorageConfig {
     /// Read pool size (concurrent read connections)
     pub read_pool_size: u32,
 
+    /// Writer-owned deferred full-text indexing. Changes require restart.
+    pub fts: StorageFtsConfig,
+
     /// Tiered retention rules (evaluated in order; first match wins).
     /// When empty, all events use `retention_days` as a flat policy.
     pub retention_tiers: Vec<RetentionTier>,
@@ -1819,6 +1822,56 @@ const fn default_scrollback_mmap_cap_mb() -> u32 {
     50
 }
 
+/// Optional deferred indexing owned by each storage writer. The default keeps
+/// synchronous FTS triggers; enabling this also starts bounded catch-up work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageFtsConfig {
+    pub deferred: bool,
+    /// Minimum delay between catch-up turns, including while ingestion is busy.
+    pub sync_interval_ms: u64,
+    /// Maximum segment rows examined in one writer turn.
+    pub batch_size: u32,
+    /// Maximum segment content bytes examined in one writer turn.
+    pub max_batch_bytes: u32,
+    /// Full internal integrity checks run on activation and at this interval.
+    /// Explicit verification and manual catch-up keep their own integrity checks.
+    pub integrity_interval_secs: u64,
+}
+
+impl Default for StorageFtsConfig {
+    fn default() -> Self {
+        Self {
+            deferred: false,
+            sync_interval_ms: 1000,
+            batch_size: 100,
+            max_batch_bytes: 1024 * 1024,
+            integrity_interval_secs: 300,
+        }
+    }
+}
+
+impl StorageFtsConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(100..=60_000).contains(&self.sync_interval_ms) {
+            return Err("storage.fts.sync_interval_ms must be between 100 and 60000".to_string());
+        }
+        if !(1..=86_400).contains(&self.integrity_interval_secs) {
+            return Err("storage.fts.integrity_interval_secs must be between 1 and 86400".to_string());
+        }
+        crate::storage::validate_fts_sync_config(&self.sync_config())
+            .map_err(|error| format!("storage.fts: {error}"))
+    }
+
+    pub(crate) fn sync_config(&self) -> crate::storage::FtsSyncConfig {
+        crate::storage::FtsSyncConfig {
+            batch_size: self.batch_size as usize,
+            max_batch_bytes: self.max_batch_bytes as usize,
+            commit_progress: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct StorageColdConfig {
@@ -1846,6 +1899,7 @@ impl Default for StorageConfig {
             checkpoint_interval_secs: 60,
             writer_queue_size: 10000,
             read_pool_size: 4,
+            fts: StorageFtsConfig::default(),
             retention_tiers: default_retention_tiers(),
             scrollback_mmap_cap_mb: default_scrollback_mmap_cap_mb(),
             cold: StorageColdConfig::default(),
@@ -2409,6 +2463,8 @@ impl StorageConfig {
         if self.writer_queue_size == 0 {
             return Err("storage.writer_queue_size must be >= 1".to_string());
         }
+
+        self.fts.validate()?;
 
         self.recorder_backend_selection()
             .map_err(|error| error.to_string())?;
@@ -5472,6 +5528,14 @@ impl Config {
             forbidden.push(ForbiddenChange {
                 name: "storage.read_pool_size".to_string(),
                 reason: "Read pool size cannot be changed at runtime; requires restart".to_string(),
+            });
+        }
+
+        if self.storage.fts != new_config.storage.fts {
+            forbidden.push(ForbiddenChange {
+                name: "storage.fts".to_string(),
+                reason: "Deferred indexing is owned by the storage writer and requires restart"
+                    .to_string(),
             });
         }
 
@@ -10364,6 +10428,43 @@ recorder_backend = "rusqlite"
             config.recorder_backend_selection().unwrap(),
             crate::recorder_storage::RecorderBackendSelection::Rusqlite
         );
+    }
+
+    #[test]
+    fn storage_fts_config_roundtrips_and_reaches_the_writer_owner() {
+        let default = Config::default();
+        assert!(!default.storage.fts.deferred);
+        assert!(!crate::storage::StorageConfig::from(&default).background_fts.deferred);
+        let configured = Config::from_toml(
+            "[storage.fts]\ndeferred = true\nsync_interval_ms = 250\nbatch_size = 8\nmax_batch_bytes = 4096\nintegrity_interval_secs = 60\n",
+        ).unwrap();
+        let writer = crate::storage::StorageConfig::from(&configured);
+        assert!(writer.background_fts.deferred);
+        assert!(!writer.defer_fts_triggers, "only the live owner may activate deferral");
+        assert_eq!(writer.background_fts, configured.storage.fts);
+        assert_eq!(writer.background_fts.sync_config().batch_size, 8);
+        let roundtrip = Config::from_toml(&configured.to_toml().unwrap()).unwrap();
+        assert_eq!(roundtrip.storage.fts, configured.storage.fts);
+        let diff = default.diff_for_hot_reload(&configured);
+        assert!(!diff.allowed);
+        assert!(diff.forbidden.iter().any(|change| change.name == "storage.fts"));
+    }
+
+    #[test]
+    fn storage_fts_config_rejects_unbounded_or_misspelled_controls() {
+        for value in [
+            "sync_interval_ms = 0", "sync_interval_ms = 60001",
+            "batch_size = 0", "batch_size = 4097",
+            "max_batch_bytes = 0", "max_batch_bytes = 16777217",
+            "integrity_interval_secs = 0", "integrity_interval_secs = 86401",
+            "defered = true",
+        ] {
+            assert!(Config::from_toml(&format!("[storage.fts]\n{value}\n")).is_err(), "{value}");
+        }
+        let config = Config::from_toml(
+            "[storage.fts]\nsync_interval_ms = 100\nbatch_size = 4096\nmax_batch_bytes = 16777216\nintegrity_interval_secs = 86400\n",
+        ).unwrap();
+        assert!(config.storage.fts.validate().is_ok());
     }
 
     #[test]

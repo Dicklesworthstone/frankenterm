@@ -1438,6 +1438,7 @@ fn storage_handle_with_small_queue_handles_burst() {
             write_queue_size: 4,
             read_pool_size: 8,
             defer_fts_triggers: false,
+            background_fts: Default::default(),
             group_commit_events: false,
             group_commit_adaptive: false,
             reservation_config: Default::default(),

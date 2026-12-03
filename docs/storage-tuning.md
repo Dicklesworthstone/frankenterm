@@ -44,8 +44,8 @@ languages.
 
 ### How indexing works
 
-FTS is updated **in the same transaction** as the source data via SQLite
-triggers:
+By default, FTS is updated **in the same transaction** as the source data via
+SQLite triggers:
 
 - `INSERT` on `output_segments` → corresponding FTS insert
 - `UPDATE` on `output_segments` → FTS delete + insert
@@ -54,6 +54,51 @@ triggers:
 This means FTS is always consistent with the source table under normal
 operation. There is no indexing lag unless the FTS index is corrupt or
 was rebuilt incompletely.
+
+### Deferred indexing during ingestion
+
+For workloads where synchronous posting work competes with capture ingestion,
+enable bounded background catch-up in `ft.toml` and restart the watcher:
+
+```toml
+[storage.fts]
+deferred = true
+sync_interval_ms = 1000
+batch_size = 100
+max_batch_bytes = 1048576
+integrity_interval_secs = 300
+```
+
+The storage writer owns this maintenance loop. It runs while idle and between
+normal command batches, through the existing storage I/O scheduler. Each turn
+examines at most the configured rows and content bytes, except that one oversized
+segment may be processed alone so it cannot permanently block progress. A
+durable dirty-pane frontier and a round-robin cursor let busy panes make progress
+without keeping one transaction open across the whole backlog. New output is
+durable before it becomes searchable; the interval is a minimum delay between
+turns, not a guarantee that a large backlog will finish within that time.
+
+Full integrity checks run on activation, after a maintenance error, and at the
+configured integrity interval. They still examine the index and can take longer
+than a bounded catch-up turn. Manual verification and rebuild keep their own
+integrity checks. Disabling deferred indexing returns to the default inline
+triggers. Changes to `[storage.fts]` require restart and are rejected by hot
+reload.
+
+The writer restores inline indexing when it shuts down or cannot safely continue
+catch-up. Unfinished or uncertain work is marked durably for recovery, so a later
+open repairs it instead of treating a partially populated index as complete.
+An index requiring an explicit rebuild remains visibly unavailable for search;
+new captures can continue under inline triggers while it is repaired.
+
+Use `ft status --health` to inspect the running watcher's
+`watcher.fts_background` receipt: state, completed turns, rows and bytes indexed,
+last completion, last integrity check, `recovery_pending`, and any bounded error. `caught_up` in this
+receipt describes the last completed turn; later appends can create new work.
+`ft search --format json fts verify` reports current posting coverage through
+`report.caught_up` and distinguishes `report.rebuild_required`. Its
+`report.background_sync` belongs to that CLI storage handle, not to the separate
+watcher process. The default configuration keeps deferred indexing disabled.
 
 ### FTS query syntax
 

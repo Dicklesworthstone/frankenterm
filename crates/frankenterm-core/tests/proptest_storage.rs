@@ -1190,6 +1190,9 @@ proptest! {
             total_fts_rows: total_segments,
             inconsistent_panes: 0,
             healthy,
+            caught_up: healthy,
+            rebuild_required: !healthy,
+            background_sync: Default::default(),
         };
         let json = serde_json::to_string(&report).unwrap();
         let back: IndexingHealthReport = serde_json::from_str(&json).unwrap();

@@ -113,6 +113,38 @@ impl Default for FtsSyncConfig {
     }
 }
 
+/// Lifecycle of the writer-owned deferred FTS worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FtsBackgroundState {
+    #[default]
+    Disabled,
+    Starting,
+    CatchingUp,
+    CaughtUp,
+    Paused,
+    RebuildRequired,
+    Stopped,
+}
+
+/// Bounded in-memory receipt for this writer, shared by all handle clones.
+/// `caught_up` describes the last completed turn, not a promise about appends
+/// that arrived afterwards. Timestamps are Unix milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FtsBackgroundStatus {
+    pub state: FtsBackgroundState,
+    pub completed_turns: u64,
+    pub rows_indexed: u64,
+    pub bytes_indexed: u64,
+    pub caught_up: bool,
+    pub rebuild_required: bool,
+    /// Inline authority is restored, but bounded incremental recovery remains.
+    pub recovery_pending: bool,
+    pub last_completed_at: Option<i64>,
+    pub last_integrity_check_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 // ── ft-8bvg0 slice 2: search/index result types ─────────────────────
 
 /// Result of an FTS search query.
@@ -283,6 +315,18 @@ pub struct IndexingHealthReport {
     pub inconsistent_panes: u64,
     /// Overall health: all panes consistent and no errors.
     pub healthy: bool,
+    /// Whether every retained segment has a posting row and no abandoned
+    /// incremental recovery remains. Conservative dirty progress hints alone
+    /// do not imply that an inline-maintained index is missing postings.
+    #[serde(default)]
+    pub caught_up: bool,
+    /// Missing, stale, pending, or internally corrupt index authority.
+    #[serde(default)]
+    pub rebuild_required: bool,
+    /// This handle's writer-owned maintenance receipt. A CLI handle does not
+    /// represent another process's worker; watcher status exposes its own receipt.
+    #[serde(default)]
+    pub background_sync: FtsBackgroundStatus,
 }
 
 /// Statistics for a single embedder in the embeddings table.

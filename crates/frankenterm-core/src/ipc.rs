@@ -3342,6 +3342,11 @@ async fn handle_request_with_context(
                 build_search_status_payload(ctx.search_config.as_ref());
             payload["search_index"] = search_index;
             payload["search_health"] = search_health;
+            payload["fts_background"] = ctx
+                .event_storage
+                .as_ref()
+                .and_then(|storage| serde_json::to_value(storage.fts_background_status()).ok())
+                .unwrap_or(serde_json::Value::Null);
             payload["allocator"] = allocator_status_payload();
             if let Some(registry_lock) = ctx.registry.as_ref() {
                 let (active_count, panes) = {
