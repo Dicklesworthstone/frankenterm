@@ -1,8 +1,8 @@
 use crate::{
     AppliedAck, Capabilities, Capability, ClientFrame, ClientMessage, Dimensions, Hello, Id,
-    LeaseDisposition, MAX_SUBSCRIPTIONS, Scope, ServerFrame, ServerMessage, Sha256, Welcome,
-    WireError, WireU64, decode_client, decode_server, encode_client, encode_server,
-    validate_capabilities,
+    LeaseDisposition, MAX_PENDING_MUTATIONS, MAX_SUBSCRIPTIONS, Mutation, Scope, ServerFrame,
+    ServerMessage, Sha256, Welcome, WireError, WireU64, decode_client, decode_server,
+    encode_client, encode_server, validate_capabilities,
 };
 
 // Retain only identities, never screen data. As in the browser model, a session
@@ -481,11 +481,42 @@ impl ServerSession {
 /// Browser codec state. It never parses through JavaScript Number or JSON.parse.
 /// The model owner binds scopes and records a completed snapshot/delta only
 /// after full validation/application; decoding alone emits no ACK.
+/// Mutation IDs are caller-owned and must be unique for the session. Only
+/// bounded in-flight correlation metadata is retained, never key or paste text.
 #[derive(Debug, Clone)]
 pub struct BrowserSession {
     hello: Hello,
     hello_sent: bool,
     state: Option<SessionState>,
+    pending_mutations: Vec<PendingMutation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationKind {
+    Input,
+    Resize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingMutation {
+    effect: Mutation,
+    kind: MutationKind,
+}
+
+impl PendingMutation {
+    fn from_request(message: &ClientMessage) -> Option<Self> {
+        let kind = match message {
+            ClientMessage::Key(_) | ClientMessage::Paste(_) | ClientMessage::Mouse(_) => {
+                MutationKind::Input
+            }
+            ClientMessage::Resize(_) => MutationKind::Resize,
+            _ => return None,
+        };
+        Some(Self {
+            effect: message.mutation()?.clone(),
+            kind,
+        })
+    }
 }
 
 impl BrowserSession {
@@ -495,6 +526,7 @@ impl BrowserSession {
             hello,
             hello_sent: false,
             state: None,
+            pending_mutations: Vec::new(),
         })
     }
 
@@ -555,17 +587,68 @@ impl BrowserSession {
             .as_ref()
             .ok_or(WireError::NotNegotiated)?
             .server(&frame)?;
+        self.receipt_index(&frame.message)?;
         Ok(frame)
     }
 
+    fn receipt_index(&self, message: &ServerMessage) -> Result<Option<usize>, WireError> {
+        let (effect, kind) = match message {
+            ServerMessage::InputReceipt(value) => (&value.effect, MutationKind::Input),
+            ServerMessage::ResizeReceipt(value) => (&value.effect, MutationKind::Resize),
+            _ => return Ok(None),
+        };
+        self.pending_mutations
+            .iter()
+            .position(|pending| pending.effect == *effect && pending.kind == kind)
+            .map(Some)
+            .ok_or(WireError::UncorrelatedReceipt)
+    }
+
+    /// Commit an accepted, denied, or indeterminate receipt only after its
+    /// consumer has accepted the event. Decode-only inspection never frees a
+    /// slot. This records the server's outcome, not proof of a shell effect;
+    /// an indeterminate outcome must not be retried as a new mutation.
+    pub fn settle_mutation_receipt(&mut self, frame: &ServerFrame) -> Result<(), WireError> {
+        frame.validate()?;
+        self.state
+            .as_ref()
+            .ok_or(WireError::NotNegotiated)?
+            .server(frame)?;
+        let index = self
+            .receipt_index(&frame.message)?
+            .ok_or(WireError::InvalidState)?;
+        self.pending_mutations.swap_remove(index);
+        Ok(())
+    }
+
+    /// Encode a request and retain correlation metadata for mutations.
+    /// Mutation request IDs must be unique for this session's lifetime, even
+    /// after settlement or scope retirement. Only in-flight IDs are checked;
+    /// settled IDs are not retained or safe to reuse.
     pub fn encode_request(&mut self, message: ClientMessage) -> Result<Vec<u8>, WireError> {
         let state = self.state.as_mut().ok_or(WireError::NotNegotiated)?;
         let frame = ClientFrame::new(Some(state.session.clone()), message)?;
         frame.validate()?;
         state.client(&frame)?;
+        let pending = PendingMutation::from_request(&frame.message);
+        if let Some(pending) = &pending {
+            if self
+                .pending_mutations
+                .iter()
+                .any(|existing| existing.effect.request_id == pending.effect.request_id)
+            {
+                return Err(WireError::InvalidState);
+            }
+            if self.pending_mutations.len() >= MAX_PENDING_MUTATIONS {
+                return Err(WireError::LimitExceeded);
+            }
+        }
         let bytes = encode_client(&frame)?;
         if let ClientMessage::AppliedAck(ack) = &frame.message {
             state.accept_ack(ack)?;
+        }
+        if let Some(pending) = pending {
+            self.pending_mutations.push(pending);
         }
         Ok(bytes)
     }
@@ -583,12 +666,17 @@ impl BrowserSession {
     }
 
     /// Preserve retirement fences even when this codec is used without a
-    /// browser model. Unbinding does not make the old epoch reusable.
+    /// browser model. Unbinding does not make the old epoch reusable. Discard
+    /// only this scope's pending correlation; retirement does not prove that
+    /// an unacknowledged mutation had no effect.
     pub fn unbind_scope(&mut self, scope: &Scope) -> Result<(), WireError> {
         self.state
             .as_mut()
             .ok_or(WireError::NotNegotiated)?
-            .unbind(scope)
+            .unbind(scope)?;
+        self.pending_mutations
+            .retain(|pending| pending.effect.scope != *scope);
+        Ok(())
     }
 
     /// Preserve sequence and lease fences while the host updates its geometry.

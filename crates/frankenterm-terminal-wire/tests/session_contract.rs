@@ -607,7 +607,7 @@ fn resize_updates_geometry_without_refunding_ack_or_lease_watermarks() {
     );
     let mouse = browser
         .encode_request(ClientMessage::Mouse(MouseRequest {
-            effect: effect(scope(), 9),
+            effect: named_effect(scope(), 9, "mouse-after-resize"),
             kind: MouseKind::Move,
             button: MouseButton::None,
             column: 100,
@@ -944,4 +944,295 @@ fn exhausted_retirement_history_stops_new_bindings_without_retaining_live_author
     server.unbind_scope(&scope()).unwrap();
     browser.unbind_scope(&scope()).unwrap();
     assert_eq!(server.decode_request(&current), Err(WireError::StaleScope));
+}
+
+fn named_effect(scope: Scope, fence: u64, request_id: &str) -> Mutation {
+    Mutation {
+        scope,
+        request_id: id(request_id),
+        lease_fence: WireU64(fence),
+    }
+}
+
+fn mutation_request(effect: Mutation, variant: usize) -> ClientMessage {
+    match variant % 4 {
+        0 => ClientMessage::Key(KeyRequest {
+            effect,
+            key: Key::Text(Text::new("private-input-fixture").unwrap()),
+            modifiers: modifiers(),
+            action: KeyAction::Press,
+        }),
+        1 => ClientMessage::Paste(PasteRequest {
+            effect,
+            text: Text::new("private-input-fixture").unwrap(),
+        }),
+        2 => ClientMessage::Mouse(MouseRequest {
+            effect,
+            kind: MouseKind::Move,
+            button: MouseButton::None,
+            column: 0,
+            row: 0,
+            wheel_rows: 0,
+            modifiers: modifiers(),
+        }),
+        _ => ClientMessage::Resize(ResizeRequest {
+            effect,
+            dimensions: dimensions(120),
+        }),
+    }
+}
+
+fn mutation_receipt(
+    effect: Mutation,
+    resize: bool,
+    disposition: ReceiptDisposition,
+) -> ServerMessage {
+    let reason = match disposition {
+        ReceiptDisposition::Accepted => None,
+        ReceiptDisposition::Denied => Some(WireError::Denied),
+        ReceiptDisposition::Indeterminate => Some(WireError::Indeterminate),
+    };
+    if resize {
+        ServerMessage::ResizeReceipt(ResizeReceipt {
+            effect,
+            disposition,
+            dimensions: (disposition == ReceiptDisposition::Accepted)
+                .then_some(dimensions(120)),
+            reason,
+        })
+    } else {
+        ServerMessage::InputReceipt(InputReceipt {
+            effect,
+            disposition,
+            input_serial: (disposition == ReceiptDisposition::Accepted)
+                .then_some(WireU64(9_007_199_254_740_995)),
+            reason,
+        })
+    }
+}
+
+#[test]
+fn mutation_receipts_require_the_exact_pending_request_and_settle_every_outcome_once() {
+    for resize in [false, true] {
+        for disposition in [
+            ReceiptDisposition::Accepted,
+            ReceiptDisposition::Denied,
+            ReceiptDisposition::Indeterminate,
+        ] {
+            let (mut server, mut browser) = pair(capabilities());
+            bind(&mut server, &mut browser, 10);
+            let mut other = scope();
+            other.identity.pane = id("other-pane");
+            server
+                .bind_scope(other.clone(), dimensions(80), WireU64(10))
+                .unwrap();
+            browser
+                .bind_scope(other.clone(), dimensions(80), WireU64(10))
+                .unwrap();
+            for target in [scope(), other.clone()] {
+                server.record_lease(&target, WireU64(7), true).unwrap();
+                browser.record_lease(&target, WireU64(7), true).unwrap();
+            }
+            let sent = effect(scope(), 7);
+            let receipt = ServerFrame::new(
+                Some(id("session-a")),
+                mutation_receipt(sent.clone(), resize, disposition),
+            )
+            .unwrap();
+            let bytes = encode_server(&receipt).unwrap();
+            assert_eq!(
+                browser.decode_response(&bytes),
+                Err(WireError::UncorrelatedReceipt),
+                "a bound scope and valid lease do not establish a request"
+            );
+            let command = mutation_request(sent.clone(), if resize { 3 } else { 1 });
+            server
+                .decode_request(&browser.encode_request(command.clone()).unwrap())
+                .unwrap();
+            assert_eq!(browser.encode_request(command), Err(WireError::InvalidState));
+            assert_eq!(
+                browser.encode_request(mutation_request(effect(other.clone(), 7), 0)),
+                Err(WireError::InvalidState),
+                "an in-flight request ID is unique across panes and request families"
+            );
+            assert!(!format!("{browser:?}").contains("private-input-fixture"));
+
+            let mut unknown = sent.clone();
+            unknown.request_id = id("never-sent");
+            let mut wrong_fence = sent.clone();
+            wrong_fence.lease_fence = WireU64(8);
+            let mut wrong_pane = sent.clone();
+            wrong_pane.scope = other;
+            for wrong in [unknown, wrong_fence, wrong_pane] {
+                let frame = ServerFrame::new(
+                    Some(id("session-a")),
+                    mutation_receipt(wrong, resize, disposition),
+                )
+                .unwrap();
+                assert_eq!(
+                    browser.decode_response(&encode_server(&frame).unwrap()),
+                    Err(WireError::UncorrelatedReceipt)
+                );
+                assert_eq!(
+                    browser.settle_mutation_receipt(&frame),
+                    Err(WireError::UncorrelatedReceipt)
+                );
+            }
+            let wrong_kind = ServerFrame::new(
+                Some(id("session-a")),
+                mutation_receipt(sent.clone(), !resize, disposition),
+            )
+            .unwrap();
+            assert_eq!(
+                browser.decode_response(&encode_server(&wrong_kind).unwrap()),
+                Err(WireError::UncorrelatedReceipt)
+            );
+            let mut wrong_session = receipt.clone();
+            wrong_session.session = Some(id("other-session"));
+            assert_eq!(
+                browser.settle_mutation_receipt(&wrong_session),
+                Err(WireError::IdentityMismatch)
+            );
+
+            // A later lease revocation cannot erase the outcome of an earlier
+            // request. It still requires that request's exact original fence.
+            server.record_lease(&scope(), WireU64(7), false).unwrap();
+            browser.record_lease(&scope(), WireU64(7), false).unwrap();
+            assert_eq!(browser.decode_response(&bytes).unwrap(), receipt);
+            assert_eq!(browser.decode_response(&bytes).unwrap(), receipt);
+            browser.settle_mutation_receipt(&receipt).unwrap();
+            assert_eq!(
+                browser.decode_response(&bytes),
+                Err(WireError::UncorrelatedReceipt)
+            );
+            assert_eq!(
+                browser.settle_mutation_receipt(&receipt),
+                Err(WireError::UncorrelatedReceipt)
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_mutation_capacity_is_released_only_by_settlement_or_exact_scope_retirement() {
+    let (mut server, mut browser) = pair(capabilities());
+    bind(&mut server, &mut browser, 10);
+    let mut other = scope();
+    other.identity.pane = id("other-pane");
+    server
+        .bind_scope(other.clone(), dimensions(80), WireU64(10))
+        .unwrap();
+    browser
+        .bind_scope(other.clone(), dimensions(80), WireU64(10))
+        .unwrap();
+    for target in [scope(), other.clone()] {
+        server.record_lease(&target, WireU64(7), true).unwrap();
+        browser.record_lease(&target, WireU64(7), true).unwrap();
+    }
+    let mut pending = Vec::new();
+    for index in 0..MAX_PENDING_MUTATIONS {
+        let target = if index < MAX_PENDING_MUTATIONS / 2 {
+            scope()
+        } else {
+            other.clone()
+        };
+        let effect = named_effect(target, 7, &format!("pending-{index}"));
+        let encoded = browser
+            .encode_request(mutation_request(effect.clone(), index))
+            .unwrap();
+        server.decode_request(&encoded).unwrap();
+        pending.push(effect);
+    }
+    let extra = mutation_request(named_effect(other.clone(), 7, "extra"), 1);
+    assert_eq!(
+        browser.encode_request(extra.clone()),
+        Err(WireError::LimitExceeded)
+    );
+    let ping = browser
+        .encode_request(ClientMessage::Ping(Ping { nonce: WireU64(1) }))
+        .unwrap();
+    server.decode_request(&ping).unwrap();
+
+    let settled_index = MAX_PENDING_MUTATIONS / 2;
+    let receipt = ServerFrame::new(
+        Some(id("session-a")),
+        mutation_receipt(
+            pending[settled_index].clone(),
+            settled_index % 4 == 3,
+            ReceiptDisposition::Denied,
+        ),
+    )
+    .unwrap();
+    let bytes = encode_server(&receipt).unwrap();
+    browser.decode_response(&bytes).unwrap();
+    assert_eq!(
+        browser.encode_request(extra.clone()),
+        Err(WireError::LimitExceeded),
+        "decode-only inspection does not settle the request"
+    );
+    browser.settle_mutation_receipt(&receipt).unwrap();
+    browser.encode_request(extra).unwrap();
+    assert_eq!(
+        browser.decode_response(&bytes),
+        Err(WireError::UncorrelatedReceipt)
+    );
+
+    browser.unbind_scope(&scope()).unwrap();
+    let retired = ServerFrame::new(
+        Some(id("session-a")),
+        mutation_receipt(pending[0].clone(), false, ReceiptDisposition::Accepted),
+    )
+    .unwrap();
+    assert_eq!(
+        browser.decode_response(&encode_server(&retired).unwrap()),
+        Err(WireError::StaleScope)
+    );
+    for index in 0..MAX_PENDING_MUTATIONS / 2 {
+        browser
+            .encode_request(mutation_request(
+                named_effect(other.clone(), 7, &format!("after-retirement-{index}")),
+                index,
+            ))
+            .unwrap();
+    }
+    assert_eq!(browser.unbind_scope(&scope()), Err(WireError::StaleScope));
+    assert_eq!(
+        browser.encode_request(mutation_request(
+            named_effect(other, 7, "still-full"),
+            1,
+        )),
+        Err(WireError::LimitExceeded),
+        "retirement must not refund another pane's pending requests"
+    );
+}
+
+#[test]
+fn rejected_mutation_encoding_cannot_create_receipt_authority_or_consume_a_slot() {
+    let (mut server, mut browser) = pair(capabilities());
+    bind(&mut server, &mut browser, 10);
+    browser.record_lease(&scope(), WireU64(7), true).unwrap();
+    // JSON escaping makes this admitted paste exceed the frame byte limit.
+    let too_large = ClientMessage::Paste(PasteRequest {
+        effect: effect(scope(), 7),
+        text: Text::new(&"\0".repeat(MAX_PASTE_BYTES)).unwrap(),
+    });
+    assert_eq!(
+        browser.encode_request(too_large),
+        Err(WireError::FrameTooLarge)
+    );
+    let receipt = ServerFrame::new(
+        Some(id("session-a")),
+        mutation_receipt(effect(scope(), 7), false, ReceiptDisposition::Accepted),
+    )
+    .unwrap();
+    let bytes = encode_server(&receipt).unwrap();
+    assert_eq!(
+        browser.decode_response(&bytes),
+        Err(WireError::UncorrelatedReceipt)
+    );
+    browser
+        .encode_request(mutation_request(effect(scope(), 7), 1))
+        .unwrap();
+    browser.decode_response(&bytes).unwrap();
+    browser.settle_mutation_receipt(&receipt).unwrap();
 }

@@ -1752,3 +1752,123 @@ fn recovery_retries_clock_exhaustion_and_tombstones_fail_closed() {
         Err(WireError::LimitExceeded)
     );
 }
+
+#[test]
+fn mutation_receipts_remain_correlated_across_snapshot_failure_and_settle_once() {
+    let mut fixture = Fixture::new(2, 2);
+    let baseline = fixture.publish(1, 10);
+    fixture.apply(&baseline, 0);
+    fixture
+        .server
+        .record_delivery(&fixture.scope, WireU64(0), WireU64(10))
+        .unwrap();
+    let original_text = fixture.text();
+    fixture
+        .server
+        .record_lease(&fixture.scope, WireU64(7), true)
+        .unwrap();
+    fixture
+        .client
+        .record_lease(&json(&fixture.scope), "7", true)
+        .unwrap();
+    let input = Mutation {
+        scope: fixture.scope.clone(),
+        request_id: id("pending-input"),
+        lease_fence: WireU64(7),
+    };
+    let resize = Mutation {
+        scope: fixture.scope.clone(),
+        request_id: id("pending-resize"),
+        lease_fence: WireU64(7),
+    };
+    for request in [
+        ClientMessage::Paste(PasteRequest {
+            effect: input.clone(),
+            text: Text::new("input awaiting a receipt").unwrap(),
+        }),
+        ClientMessage::Resize(ResizeRequest {
+            effect: resize.clone(),
+            dimensions: dims(3, 2),
+        }),
+    ] {
+        let encoded = fixture.client.encode_request(&json(&request)).unwrap();
+        fixture.server.decode_request(&encoded).unwrap();
+    }
+
+    let incomplete = fixture.publish(2, 11);
+    fixture.client.ingest_server(&incomplete[0], 1).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .ingest_server(incomplete.last().unwrap(), 2),
+        Err(WireError::SnapshotIncomplete)
+    );
+    assert_eq!(fixture.text(), original_text);
+    assert_eq!(
+        fixture.client.model().watermark(&fixture.scope).unwrap(),
+        WireU64(10)
+    );
+
+    let wrong_kind = bytes(ServerMessage::InputReceipt(InputReceipt {
+        effect: resize.clone(),
+        disposition: ReceiptDisposition::Accepted,
+        input_serial: Some(WireU64(1)),
+        reason: None,
+    }));
+    assert_eq!(
+        fixture.client.ingest_server(&wrong_kind, 3),
+        Err(WireError::UncorrelatedReceipt)
+    );
+    let accepted = ServerMessage::InputReceipt(InputReceipt {
+        effect: input,
+        disposition: ReceiptDisposition::Accepted,
+        input_serial: Some(WireU64(9_007_199_254_740_995)),
+        reason: None,
+    });
+    let indeterminate = ServerMessage::ResizeReceipt(ResizeReceipt {
+        effect: resize,
+        disposition: ReceiptDisposition::Indeterminate,
+        dimensions: None,
+        reason: Some(WireError::Indeterminate),
+    });
+    for receipt in [accepted, indeterminate] {
+        let encoded = bytes(receipt.clone());
+        // Inspection does not consume the request; application does.
+        fixture.client.decode_server(&encoded).unwrap();
+        assert_eq!(
+            fixture.client.ingest_server(&encoded, 4).unwrap(),
+            ApplyOutcome::Event { message: receipt }
+        );
+        assert_eq!(
+            fixture.client.ingest_server(&encoded, 5),
+            Err(WireError::UncorrelatedReceipt)
+        );
+    }
+    assert_eq!(fixture.text(), original_text);
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .recovery_reason(&fixture.scope)
+            .unwrap(),
+        Some(ResyncReason::SnapshotRejected),
+        "operation receipts cannot manufacture a terminal baseline"
+    );
+    assert!(
+        fixture
+            .client
+            .take_applied_ack(&json(&fixture.scope))
+            .unwrap()
+            .is_none()
+    );
+    let recovery = fixture.publish(3, 11);
+    fixture.apply(&recovery, 6);
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .applied_sequence(&fixture.scope)
+            .unwrap(),
+        Some(WireU64(11))
+    );
+}

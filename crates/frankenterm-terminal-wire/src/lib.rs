@@ -24,6 +24,7 @@ pub use snapshot::{
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_SUBSCRIPTIONS: usize = 64;
+pub const MAX_PENDING_MUTATIONS: usize = 64;
 pub const MAX_CAPABILITIES: usize = 16;
 pub const MAX_COLUMNS: u16 = 512;
 pub const MAX_ROWS: u16 = 512;
@@ -55,6 +56,7 @@ pub enum WireError {
     StaleScope,
     StaleSequence,
     StaleLease,
+    UncorrelatedReceipt,
     LimitExceeded,
     SnapshotIncomplete,
     Denied,
@@ -80,6 +82,7 @@ impl WireError {
             Self::StaleScope => "terminal_wire_stale_scope",
             Self::StaleSequence => "terminal_wire_stale_sequence",
             Self::StaleLease => "terminal_wire_stale_lease",
+            Self::UncorrelatedReceipt => "terminal_wire_uncorrelated_receipt",
             Self::LimitExceeded => "terminal_wire_limit_exceeded",
             Self::SnapshotIncomplete => "terminal_wire_snapshot_incomplete",
             Self::Denied => "terminal_wire_denied",

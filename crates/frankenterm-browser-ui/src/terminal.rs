@@ -109,6 +109,10 @@ impl TerminalClient {
                     changes_codec = true;
                 }
             }
+            ServerMessage::InputReceipt(_) | ServerMessage::ResizeReceipt(_) => {
+                candidate.settle_mutation_receipt(&frame)?;
+                changes_codec = true;
+            }
             _ => {}
         }
         let outcome = self.model.ingest(frame.message, bytes.len(), now_ms)?;
@@ -133,6 +137,8 @@ impl TerminalClient {
 
     /// Even generic ACK construction is checked against the actual installed
     /// model. Host-supplied counters cannot manufacture a baseline.
+    /// Mutation request IDs must remain unique for this session, including
+    /// after their receipts settle or their scopes are retired.
     pub fn encode_request(&mut self, message_json: &str) -> Result<Vec<u8>, WireError> {
         let message: ClientMessage = decode_host_value(message_json)?;
         self.encode_message(message)
