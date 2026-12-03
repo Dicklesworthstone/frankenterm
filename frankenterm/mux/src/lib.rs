@@ -11570,6 +11570,39 @@ impl ReliableInputCommitPermit {
         outcome
     }
 
+    /// Retire a pane-write callback whose guardian effect remains uncertain.
+    /// A durable proof that arrived before this commit wins atomically; absent
+    /// that proof, the exact identity stays non-replayable. A later guardian
+    /// settlement may still replace the unknown outcome with its proven prefix.
+    pub fn commit_pane_write_indeterminate(mut self) -> Option<usize> {
+        let applied = {
+            let mut client = self.client.lock();
+            let pending = client.pending.take()?;
+            if pending.claim_id != self.claim_id
+                || !pending.side_effect_started
+                || !matches!(
+                    pending.fingerprint.payload,
+                    ReliableInputPayloadFingerprint::PaneWrite { .. }
+                )
+            {
+                client.pending = Some(pending);
+                return None;
+            }
+            let applied = pending.settled_pane_write_bytes;
+            client.terminal = Some(ReliableInputTerminal {
+                fingerprint: pending.fingerprint,
+                outcome: applied.map_or(ReliableInputTerminalOutcome::OutcomeUnknown, |bytes| {
+                    ReliableInputTerminalOutcome::Applied(
+                        ReliableInputAppliedEffect::PaneWritePrefix { bytes },
+                    )
+                }),
+            });
+            applied
+        };
+        self.armed = false;
+        applied
+    }
+
     /// Publish a callback result that proves no input byte or key effect was
     /// applied. The identical request may subsequently claim another attempt.
     pub fn commit_definitely_not_applied(mut self) -> bool {
@@ -31793,6 +31826,54 @@ mod tests {
             mux.claim_reliable_pane_write(Some(&client), &registration, 41, data.as_ref()),
             ReliableInputClaimOutcome::OutcomeUnknown
         ));
+    }
+
+    #[test]
+    fn reliable_pane_write_indeterminate_commit_preserves_raced_and_later_proof() {
+        let global_guard = global_test_lock();
+        let mux = Arc::new(Mux::new(None));
+        let (pane, _kills) = KillCountingPane::new(311, test_size());
+        let (_tab, _window) = register_attached_test_pane(&global_guard, &mux, &pane);
+        let registration = mux.capture_pane_registration(&pane).unwrap();
+        let data = b"abcdef";
+        for early_prefix in [None, Some(2)] {
+            let client = Arc::new(ClientId::new());
+            mux.register_client(Arc::clone(&client));
+            let ReliableInputClaimOutcome::Execute(mut permit) =
+                mux.claim_reliable_pane_write(Some(&client), &registration, 91, data)
+            else {
+                panic!("first request must execute");
+            };
+            assert!(permit.begin_side_effect());
+            let settlement = permit.pane_write_settlement().unwrap();
+            if let Some(bytes) = early_prefix {
+                assert!(settlement.settle_applied_prefix(bytes));
+            }
+            assert_eq!(permit.commit_pane_write_indeterminate(), early_prefix);
+            let duplicate =
+                mux.claim_reliable_pane_write(Some(&client), &registration, 91, data);
+            if early_prefix.is_some() {
+                assert!(matches!(
+                    duplicate,
+                    ReliableInputClaimOutcome::DuplicateApplied(
+                        ReliableInputAppliedEffect::PaneWritePrefix { bytes: 2 }
+                    )
+                ));
+            } else {
+                assert!(matches!(duplicate, ReliableInputClaimOutcome::OutcomeUnknown));
+            }
+            assert!(settlement.settle_applied_prefix(2));
+            assert!(matches!(
+                mux.claim_reliable_pane_write(Some(&client), &registration, 91, data),
+                ReliableInputClaimOutcome::DuplicateApplied(
+                    ReliableInputAppliedEffect::PaneWritePrefix { bytes: 2 }
+                )
+            ));
+            assert!(matches!(
+                mux.claim_reliable_pane_write(Some(&client), &registration, 91, b"abcdeg"),
+                ReliableInputClaimOutcome::IdentityConflict
+            ));
+        }
     }
 
     #[test]

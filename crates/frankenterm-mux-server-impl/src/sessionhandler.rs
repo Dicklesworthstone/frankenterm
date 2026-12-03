@@ -140,6 +140,16 @@ fn guardian_refusal_wrote_nothing(_error: &std::io::Error) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn guardian_write_is_unsettled(error: &std::io::Error) -> bool {
+    crate::guardian_proxy::pane_write_outcome_is_unsettled(error)
+}
+
+#[cfg(not(unix))]
+fn guardian_write_is_unsettled(_error: &std::io::Error) -> bool {
+    false
+}
+
 /// Runs the single writer call of `client`'s reliable pane-write request
 /// `input_serial`. The client sends a request this call refused for now
 /// again as it was, before its later input, so a guardian pane's lease may
@@ -9940,6 +9950,22 @@ impl SessionHandler {
                                         }
                                     }
                                 }
+                                Ok(Err(error)) if guardian_write_is_unsettled(&error) => {
+                                    // This exact request still belongs to the
+                                    // guardian. A transport or terminal error
+                                    // cannot prove zero input. Commit the
+                                    // uncertainty together with any durable
+                                    // prefix that raced the callback result.
+                                    match permit.commit_pane_write_indeterminate() {
+                                        Some(bytes) => match u32::try_from(bytes) {
+                                            Ok(bytes) => {
+                                                ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes }
+                                            }
+                                            Err(_) => ReliablePaneWriteOutcomeV1::Indeterminate,
+                                        },
+                                        None => ReliablePaneWriteOutcomeV1::Indeterminate,
+                                    }
+                                }
                                 Ok(Err(error)) => {
                                     log::warn!(
                                         "reliable pane writer rejected an exact request without applying bytes: {error}"
@@ -15646,6 +15672,159 @@ mod tests {
         drain_simple_executor(&executor);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reliable_guardian_unsettled_errors_refuse_replay_without_claiming_zero_effect() {
+        use std::io::Write as _;
+
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for terminal_indeterminate in [false, true] {
+            let executor = SimpleExecutor::new();
+            let mux = Arc::new(Mux::new(None));
+            let _mux_guard = ScopedMux::install(&mux);
+            let pane = Arc::new(FakePane::new_with_id(7_128, None));
+            let (_staging, mut guardian, input_calls) =
+                crate::guardian_proxy::reliable_pane_write_unsettled_fixture(
+                    terminal_indeterminate,
+                    None,
+                );
+            pane.writer_sink.lock().guardian = Some(guardian.clone());
+            let pane_for_mux: Arc<dyn Pane> = pane.clone();
+            mux.add_pane(&pane_for_mux).unwrap();
+            let registration = mux.capture_pane_registration(&pane_for_mux).unwrap();
+            let mut clients = Vec::new();
+            for (name, id) in [("unsettled-owner", 41_130), ("unsettled-other", 41_131)] {
+                let (sender, captured) = capturing_sender();
+                let mut handler = SessionHandler::new_for_mux(sender, Arc::clone(&mux)).unwrap();
+                handler.process_one(DecodedPdu {
+                    serial: 1,
+                    pdu: Pdu::SetClientId(SetClientId {
+                        client_id: test_client_id(name, id),
+                        is_proxy: false,
+                    }),
+                });
+                take_response(&captured);
+                clients.push((handler, captured));
+            }
+            let mut send = |client: usize, serial| {
+                let (handler, captured) = &mut clients[client];
+                handler.process_one(DecodedPdu {
+                    serial,
+                    pdu: Pdu::ReliablePaneWriteV1(ReliablePaneWriteV1 {
+                        pane_id: pane.pane_id(),
+                        pane_registration: Some(ReliablePaneRegistrationIdentityV1::from_bytes(
+                            registration.wire_identity(),
+                        )),
+                        input_serial: InputSerial::from_millis_since_epoch(1),
+                        data: b"same".to_vec(),
+                    }),
+                });
+                tick_until_response(&executor, captured, 1);
+                captured.lock().unwrap().retain(|response| response.serial != 0);
+                let response = take_response(captured);
+                assert_eq!(response.serial, serial);
+                let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
+                    panic!("expected reliable pane-write response");
+                };
+                response.outcome
+            };
+            if terminal_indeterminate {
+                assert!(matches!(send(0, 2), ReliablePaneWriteOutcomeV1::Retry(_)));
+            }
+            assert_eq!(send(0, 3), ReliablePaneWriteOutcomeV1::Indeterminate);
+            let writer_calls = pane.writer_calls();
+            assert_eq!(input_calls(), 1);
+            assert_eq!(send(0, 4), ReliablePaneWriteOutcomeV1::Indeterminate);
+            assert_eq!(
+                pane.writer_calls(),
+                writer_calls,
+                "an unknown exact identity must stop at the canonical ledger"
+            );
+
+            // Equal bytes from another client cannot enter its own effect
+            // while the first request is unresolved. Its independent zero
+            // result must not be mislabeled as potentially applied.
+            assert_eq!(
+                send(1, 2),
+                ReliablePaneWriteOutcomeV1::Rejected(
+                    ReliablePaneWriteRejectionV1::DefinitelyNotApplied
+                )
+            );
+            assert_eq!(input_calls(), 1);
+            if !terminal_indeterminate {
+                guardian.flush().expect("the original transport recovers");
+                assert_eq!(
+                    send(0, 5),
+                    ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes: 4 }
+                );
+                assert_eq!(input_calls(), 1, "recovery never resends a proven effect");
+            }
+            drain_simple_executor(&executor);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reliable_guardian_unsettled_error_prefers_a_prefix_proven_before_handler_commit() {
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let executor = SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        let _mux_guard = ScopedMux::install(&mux);
+        let pane = Arc::new(FakePane::new_with_id(7_129, None));
+        let (_staging, guardian, input_calls) =
+            crate::guardian_proxy::reliable_pane_write_unsettled_fixture(false, Some(2));
+        {
+            let mut writer = pane.writer_sink.lock();
+            writer.guardian = Some(guardian);
+            writer.settle_guardian_before_error_return = true;
+        }
+        let pane_for_mux: Arc<dyn Pane> = pane.clone();
+        mux.add_pane(&pane_for_mux).unwrap();
+        let registration = mux.capture_pane_registration(&pane_for_mux).unwrap();
+        let (sender, captured) = capturing_sender();
+        let mut handler = SessionHandler::new_for_mux(sender, Arc::clone(&mux)).unwrap();
+        handler.process_one(DecodedPdu {
+            serial: 1,
+            pdu: Pdu::SetClientId(SetClientId {
+                client_id: test_client_id("unsettled-raced-prefix", 41_132),
+                is_proxy: false,
+            }),
+        });
+        take_response(&captured);
+        let request = ReliablePaneWriteV1 {
+            pane_id: pane.pane_id(),
+            pane_registration: Some(ReliablePaneRegistrationIdentityV1::from_bytes(
+                registration.wire_identity(),
+            )),
+            input_serial: InputSerial::from_millis_since_epoch(1),
+            data: b"held".to_vec(),
+        };
+        for (serial, expected) in [
+            (2, ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 2 }),
+            (3, ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes: 2 }),
+        ] {
+            handler.process_one(DecodedPdu {
+                serial,
+                pdu: Pdu::ReliablePaneWriteV1(request.clone()),
+            });
+            tick_until_response(&executor, &captured, 1);
+            captured.lock().unwrap().retain(|response| response.serial != 0);
+            let response = take_response(&captured);
+            assert_eq!(response.serial, serial);
+            let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
+                panic!("expected reliable pane-write response");
+            };
+            assert_eq!(response.outcome, expected);
+        }
+        assert_eq!(pane.writer_calls(), 1);
+        assert_eq!(input_calls(), 1);
+        drain_simple_executor(&executor);
+    }
+
     #[test]
     fn write_to_pane_queues_on_the_panes_own_input_path() {
         let _lock = crate::GLOBAL_STATE_TEST_LOCK
@@ -15882,6 +16061,8 @@ mod tests {
         calls: usize,
         #[cfg(unix)]
         guardian: Option<crate::guardian_proxy::GuardianProxyWriter>,
+        #[cfg(unix)]
+        settle_guardian_before_error_return: bool,
         /// The reliable pane-write request each call ran inside, if any; see
         /// `guardian_proxy::resending_pane_write`.
         #[cfg(unix)]
@@ -15897,7 +16078,14 @@ mod tests {
                 .push(crate::guardian_proxy::current_pane_write_request());
             #[cfg(unix)]
             if let Some(guardian) = self.guardian.as_mut() {
-                return std::io::Write::write(guardian, data);
+                let result = std::io::Write::write(guardian, data);
+                if result.is_err() && self.settle_guardian_before_error_return {
+                    // A partial flush reports its prefix as an error after
+                    // publishing the proof. Preserve the original write
+                    // result to exercise the handler's later atomic commit.
+                    let _ = std::io::Write::flush(guardian);
+                }
+                return result;
             }
             let applied = match self.behavior {
                 FakePaneWriteBehavior::ApplyAll => data.len(),

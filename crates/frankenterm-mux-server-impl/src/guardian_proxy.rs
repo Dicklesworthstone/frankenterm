@@ -54,7 +54,9 @@ use uuid::Uuid;
 #[cfg(test)]
 use wezterm_term::InertTerminal;
 #[cfg(test)]
-pub(crate) use tests::reliable_pane_write_settlement_fixture;
+pub(crate) use tests::{
+    reliable_pane_write_settlement_fixture, reliable_pane_write_unsettled_fixture,
+};
 use wezterm_term::terminalstate::checkpoint::{TerminalCheckpointError, TerminalCheckpointLimits};
 use wezterm_term::{InertTerminalError, Terminal, TerminalConfiguration};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -1268,6 +1270,22 @@ impl From<GuardianProxyError> for io::Error {
             other => Self::other(other),
         }
     }
+}
+
+/// A reliable pane write returned an error while the guardian still owns its
+/// exact pending effect. The outer error keeps the original I/O kind, and this
+/// content-free marker retains the original cause without claiming zero input.
+#[derive(Debug, Error)]
+#[error("guardian pane write has an unresolved effect")]
+struct UnsettledGuardianPaneWriteError {
+    #[source]
+    source: io::Error,
+}
+
+pub(crate) fn pane_write_outcome_is_unsettled(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<UnsettledGuardianPaneWriteError>())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8631,18 +8649,39 @@ impl Write for GuardianProxyWriter {
     fn write(&mut self, payload: &[u8]) -> io::Result<usize> {
         let resender = self.writer.resender();
         let mut actor = self.actor.lock();
-        let error = match actor.write_input_from(self.writer, resender.as_ref(), payload) {
+        let mut error = match actor.write_input_from(self.writer, resender.as_ref(), payload) {
             Ok(written) => return Ok(written),
             Err(error) => io::Error::from(error),
         };
+        let retryable = matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        );
+        if !retryable
+            && self.writer == GuardianInputWriter::Pane
+            && matches!(resender.as_ref(), Some(InputResender::Request(_)))
+            && actor.pending.as_ref().is_some_and(|pending| {
+                pending.matches_input(
+                    self.writer,
+                    resender.as_ref(),
+                    guardian_input_payload(payload),
+                )
+            })
+        {
+            // The error may be a terminal disposition or a lost transport
+            // reply after the write reached the guardian. Check ownership
+            // under the actor lock: an unrelated request refused while this
+            // one recovers has not entered its own effect and remains zero.
+            error = io::Error::new(
+                error.kind(),
+                UnsettledGuardianPaneWriteError { source: error },
+            );
+        }
         // The terminal's writer thread and a reliable pane write's client
         // send the same bytes again after either kind (ft-jrhpr); the pane's
         // other writers give up.
         if let Some(resender) = resender
-            && matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            )
+            && retryable
         {
             actor.expect_resend(self.writer, resender, payload);
         }
@@ -18392,6 +18431,61 @@ mod tests {
         let (staging, state) = fake_staging(directives, 101);
         let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
         (staging, writer, move || input_call_count(&state.lock()))
+    }
+
+    /// Drive a real writer through either lost transport replies or a terminal
+    /// disposition reached by retrying its initially accepted input. A prefix
+    /// scripts the independent flush that settles the lost reply before the
+    /// handler processes the original writer error.
+    pub(crate) fn reliable_pane_write_unsettled_fixture(
+        terminal_indeterminate: bool,
+        recovered_prefix: Option<u32>,
+    ) -> (GuardianProxyStaging, GuardianProxyWriter, impl Fn() -> usize) {
+        let directives = if terminal_indeterminate {
+            vec![
+                REFUSED_FOR_NOW,
+                FakeDirective::Query(InputEffectState::DispositionUnavailable),
+            ]
+        } else {
+            vec![
+                FakeDirective::Io,
+                recovered_prefix.map_or(FakeDirective::Io, |applied_bytes| {
+                    FakeDirective::Query(InputEffectState::DurablePrefix { applied_bytes })
+                }),
+            ]
+        };
+        let (staging, state) = fake_staging(directives, 111);
+        let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
+        (staging, writer, move || input_call_count(&state.lock()))
+    }
+
+    #[test]
+    fn unsettled_pane_write_error_preserves_its_kind_source_and_request_owner() {
+        let (_staging, mut writer, input_calls) =
+            reliable_pane_write_unsettled_fixture(false, None);
+        let request = PaneWriteRequest::new(Arc::new(ClientId::new()), 1);
+        let error = resending_pane_write(request, || writer.write(b"same")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(pane_write_outcome_is_unsettled(&error));
+        assert_eq!(
+            error.to_string(),
+            "guardian pane write has an unresolved effect"
+        );
+        let marker = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<UnsettledGuardianPaneWriteError>()
+            .unwrap();
+        assert_eq!(marker.source.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(marker.source.to_string(), "injected lost reply");
+
+        // Equal bytes from a different client have not reached the guardian:
+        // the original request's failed recovery must not mark this one.
+        let unrelated = PaneWriteRequest::new(Arc::new(ClientId::new()), 1);
+        let refused = resending_pane_write(unrelated, || writer.write(b"same")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!pane_write_outcome_is_unsettled(&refused));
+        assert_eq!(input_calls(), 1);
     }
 
     /// An input refused for now stays pending, and its writer resends it. A
