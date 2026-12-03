@@ -9,6 +9,10 @@
 //! lifecycle/timer primitives rather than introducing another web runtime.
 
 use super::error::{json_err, json_ok};
+#[cfg(any(test, all(feature = "vendored", unix)))]
+use crate::runtime_async::stream::Stream;
+#[cfg(any(test, all(feature = "vendored", unix)))]
+use crate::web_framework::ResponseBody;
 use crate::web_framework::{
     BoxFuture, ControlFlow, FrameworkRequestBody, Method, Middleware, PreBodyValidator, Request,
     RequestContext, Response, StatusCode, WebStreamLifecycle,
@@ -35,9 +39,9 @@ const COOKIE_NAME: &str = "ft_viewer_session";
 const HTTPS_COOKIE_NAME: &str = "__Host-ft_viewer_session";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const CREDENTIAL_DOMAIN: &[u8] = b"frankenterm.local-web-bootstrap.v1";
-// Both SSE routes share these budgets. Eight streams allow four viewer tabs
-// (events + deltas each) without letting one session occupy the whole server.
-// Legacy loopback mode is one local operator and shares the same viewer cap.
+// SSE and finite native-terminal responses share these budgets. Eight slots
+// allow four viewer tabs (events + deltas each) without letting one session
+// occupy the whole server. Legacy loopback mode shares the same viewer cap.
 const MAX_SERVER_STREAMS: usize = 64;
 const MAX_VIEWER_STREAMS: usize = 8;
 type CredentialMac = Hmac<Sha256>;
@@ -412,6 +416,141 @@ pub(super) fn reserve_stream(req: &Request) -> Result<StreamPermit, Response> {
     admission.reserve_stream(req.get_extension::<SessionGrant>())
 }
 
+/// Transport authority for one bounded native-terminal response. This is not a
+/// pane grant: the native observer separately requires its explicit configured
+/// host/pane allowlist before reading any raw content. Anonymous viewer mode
+/// cannot mint this permit, and a newer cookie cannot revive an old viewer.
+/// The response owns its capacity until the bytes are consumed or discarded.
+#[cfg(any(test, all(feature = "vendored", unix)))]
+pub(super) struct RawTerminalReadPermit {
+    grant: SessionGrant,
+    lifecycle: Option<WebStreamLifecycle>,
+    _capacity: StreamPermit,
+}
+
+#[cfg(any(test, all(feature = "vendored", unix)))]
+impl std::fmt::Debug for RawTerminalReadPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawTerminalReadPermit").finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, all(feature = "vendored", unix)))]
+impl RawTerminalReadPermit {
+    pub(super) fn admit(req: &Request) -> Result<Self, Response> {
+        let admission = req
+            .get_extension::<SessionAuthMiddleware>()
+            .filter(|admission| admission.auth.is_some())
+            .ok_or_else(unauthorized)?;
+        let retained = req
+            .get_extension::<SessionGrant>()
+            .ok_or_else(unauthorized)?;
+        // Re-run the real bound-listener, cookie and origin decision. A
+        // retained extension alone is insufficient if request headers changed
+        // or the session rotated after middleware admission.
+        let current = admission.check_request(req)?.ok_or_else(unauthorized)?;
+        if !Arc::ptr_eq(&retained.0, &current.0)
+            || req.headers().get("x-ft-session-epoch") != Some(retained.0.session_epoch.as_bytes())
+        {
+            return Err(unauthorized());
+        }
+        let capacity = admission.reserve_stream(Some(retained))?;
+        Ok(Self {
+            grant: retained.clone(),
+            lifecycle: req.get_extension::<WebStreamLifecycle>().cloned(),
+            _capacity: capacity,
+        })
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        self.grant.is_valid()
+    }
+
+    pub(super) fn shutdown(
+        &self,
+        cx: &crate::cx::Cx,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let server = self.lifecycle.as_ref().map_or_else(
+            || Box::pin(std::future::pending()) as Pin<Box<dyn Future<Output = ()> + Send>>,
+            |lifecycle| lifecycle.shutdown_waiter(cx),
+        );
+        stream_shutdown(server, Some(self.grant.clone()), cx)
+    }
+
+    /// Retain both request admission and the caller's serialized-byte budget
+    /// through response disposal. Recheck before every finite chunk so an
+    /// unpolled or backpressured body cannot expose queued bytes after logout.
+    pub(super) fn into_response(
+        self,
+        bytes: Vec<u8>,
+        content_type: &'static str,
+        cx: &crate::cx::Cx,
+        budget_guard: impl Send + 'static,
+    ) -> Response {
+        if !self.is_valid() {
+            drop(bytes);
+            drop(budget_guard);
+            return private_response(unauthorized());
+        }
+        let shutdown = self.shutdown(cx);
+        let body = RawTerminalBody {
+            bytes,
+            offset: 0,
+            shutdown,
+            budget_guard: Some(Box::new(budget_guard)),
+            permit: Some(self),
+        };
+        private_response(
+            Response::with_status(StatusCode::OK)
+                .header("content-type", content_type.as_bytes().to_vec())
+                .header("x-content-type-options", b"nosniff".to_vec())
+                .body(ResponseBody::stream(body)),
+        )
+    }
+}
+
+#[cfg(any(test, all(feature = "vendored", unix)))]
+const RAW_TERMINAL_RESPONSE_CHUNK_BYTES: usize = 16 * 1024;
+
+#[cfg(any(test, all(feature = "vendored", unix)))]
+struct RawTerminalBody {
+    bytes: Vec<u8>,
+    offset: usize,
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+    // Field order also releases buffered raw bytes before their accounting
+    // and request admission when the transport drops an unpolled body.
+    budget_guard: Option<Box<dyn Send>>,
+    permit: Option<RawTerminalReadPermit>,
+}
+
+#[cfg(any(test, all(feature = "vendored", unix)))]
+impl Stream for RawTerminalBody {
+    type Item = Vec<u8>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.permit.as_ref().is_none_or(|permit| !permit.is_valid())
+            || this.shutdown.as_mut().poll(task).is_ready()
+            || this.offset == this.bytes.len()
+        {
+            this.bytes = Vec::new();
+            this.budget_guard = None;
+            this.permit = None;
+            return Poll::Ready(None);
+        }
+        let end = this
+            .offset
+            .saturating_add(RAW_TERMINAL_RESPONSE_CHUNK_BYTES)
+            .min(this.bytes.len());
+        let chunk = this.bytes[this.offset..end].to_vec();
+        this.offset = end;
+        Poll::Ready(Some(chunk))
+    }
+}
+
 /// Race the server's stop signal with revocation and the monotonic session
 /// deadline. SseByteStream polls this before production and before dequeue,
 /// dropping both its producer and queued output when either authority ends.
@@ -684,10 +823,10 @@ fn boundary_error() -> Response {
 
 fn check_session_epoch(req: &Request, grant: &SessionGrant) -> Result<(), Response> {
     let expected = grant.0.session_epoch.as_bytes();
-    if req
-        .headers()
-        .get("x-ft-session-epoch")
-        .is_some_and(|epoch| epoch != expected)
+    let presented = req.headers().get("x-ft-session-epoch");
+    if presented.is_some_and(|epoch| epoch != expected)
+        || (matches!(req.path(), "/terminal/panes" | "/terminal/snapshot")
+            && presented.is_none())
     {
         return Err(unauthorized());
     }
@@ -1512,6 +1651,220 @@ mod tests {
         assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
         assert_eq!(live.0.streams.active.load(Ordering::Acquire), 0);
         assert_eq!(foreign.0.streams.active.load(Ordering::Acquire), 0);
+    }
+
+    fn raw_request(
+        guard: &SessionAuthMiddleware,
+        token: &str,
+        grant: &SessionGrant,
+    ) -> Request {
+        let mut req = request(Method::Post, "/terminal/snapshot");
+        set_cookie(&mut req, token);
+        req.headers_mut().insert(
+            "x-ft-session-epoch",
+            grant.0.session_epoch.as_bytes().to_vec(),
+        );
+        guard.admit(&mut req).unwrap();
+        req
+    }
+
+    #[test]
+    fn raw_terminal_requires_explicit_auth_bound_listener_and_exact_epoch() {
+        let auth = authority();
+        let guard = middleware(auth.clone());
+        let (token, grant) = issue(&auth);
+        for (method, route) in [
+            (Method::Get, "/terminal/panes"),
+            (Method::Post, "/terminal/snapshot"),
+        ] {
+            let mut req = request(method, route);
+            set_cookie(&mut req, &token);
+            // The ordinary pre-body decision also requires the epoch, before
+            // any terminal request body can be admitted or buffered.
+            assert_eq!(
+                PreBodyValidator::validate(&guard, &req).unwrap_err().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            req.headers_mut()
+                .insert("x-ft-session-epoch", b"stale-epoch".to_vec());
+            assert!(PreBodyValidator::validate(&guard, &req).is_err());
+            req.headers_mut().insert(
+                "x-ft-session-epoch",
+                grant.0.session_epoch.as_bytes().to_vec(),
+            );
+            assert!(PreBodyValidator::validate(&guard, &req).is_ok());
+            assert!(RawTerminalReadPermit::admit(&req).is_err());
+            guard.admit(&mut req).unwrap();
+            let permit = RawTerminalReadPermit::admit(&req).unwrap();
+            assert!(permit.is_valid());
+            assert_eq!(guard.streams.active.load(Ordering::Acquire), 1);
+            assert_eq!(grant.0.streams.active.load(Ordering::Acquire), 1);
+            drop(permit);
+            assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
+
+            req.headers_mut()
+                .insert("origin", b"http://other.example".to_vec());
+            assert_eq!(
+                RawTerminalReadPermit::admit(&req).unwrap_err().status(),
+                StatusCode::FORBIDDEN
+            );
+            req.headers_mut()
+                .insert("origin", ORIGIN.as_bytes().to_vec());
+            let unbound = SessionAuthMiddleware::new(Some(auth.clone()), std::iter::empty());
+            req.insert_extension(unbound);
+            assert_eq!(
+                RawTerminalReadPermit::admit(&req).unwrap_err().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let anonymous = SessionAuthMiddleware::new(None, std::iter::empty());
+        let mut req = request(Method::Get, "/terminal/panes");
+        anonymous.admit(&mut req).unwrap();
+        assert_eq!(
+            RawTerminalReadPermit::admit(&req).unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(anonymous.streams.active.load(Ordering::Acquire), 0);
+        assert_eq!(grant.0.streams.active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn raw_terminal_rejects_foreign_replaced_and_revoked_grants() {
+        let auth = authority();
+        let guard = middleware(auth.clone());
+        let (token, grant) = issue(&auth);
+        let mut req = raw_request(&guard, &token, &grant);
+        let foreign_auth = authority();
+        let (_, foreign) = issue(&foreign_auth);
+        req.insert_extension(foreign.clone());
+        assert!(RawTerminalReadPermit::admit(&req).is_err());
+        req.insert_extension(grant.clone());
+        let permit = RawTerminalReadPermit::admit(&req).unwrap();
+        let (replacement_token, replacement) = auth
+            .issue(Some(session_digest(&token)), ORIGIN.to_owned())
+            .unwrap();
+        assert!(!permit.is_valid());
+        set_cookie(&mut req, &replacement_token);
+        req.headers_mut().insert(
+            "x-ft-session-epoch",
+            replacement.0.session_epoch.as_bytes().to_vec(),
+        );
+        // Even with new valid headers, a request admitted under the retired
+        // grant cannot turn into the replacement viewer's request.
+        assert!(RawTerminalReadPermit::admit(&req).is_err());
+        drop(permit);
+        req.insert_extension(replacement.clone());
+        let fresh = RawTerminalReadPermit::admit(&req).unwrap();
+        let mut shutdown = fresh.shutdown(&crate::cx::for_request());
+        auth.revoke(Some(session_digest(&replacement_token))).unwrap();
+        assert!(!fresh.is_valid());
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        assert!(RawTerminalReadPermit::admit(&req).is_err());
+        drop(fresh);
+        assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
+        assert_eq!(foreign.0.streams.active.load(Ordering::Acquire), 0);
+    }
+
+    struct RawBudgetDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for RawBudgetDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn raw_terminal_body_retains_capacity_and_discards_revoked_queued_bytes() {
+        let auth = authority();
+        let guard = middleware(auth.clone());
+        let (token, grant) = issue(&auth);
+        let req = raw_request(&guard, &token, &grant);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let bytes = vec![b'x'; RAW_TERMINAL_RESPONSE_CHUNK_BYTES + 11];
+        let mut stream = RawTerminalBody {
+            bytes,
+            offset: 0,
+            shutdown: Box::pin(std::future::pending()),
+            budget_guard: Some(Box::new(RawBudgetDropProbe(Arc::clone(&dropped)))),
+            permit: Some(RawTerminalReadPermit::admit(&req).unwrap()),
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        let first = Pin::new(&mut stream).poll_next(&mut task);
+        assert_eq!(
+            first,
+            Poll::Ready(Some(vec![b'x'; RAW_TERMINAL_RESPONSE_CHUNK_BYTES]))
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        assert_eq!(grant.0.streams.active.load(Ordering::Acquire), 1);
+        let mut competing = Vec::new();
+        for _ in 1..MAX_VIEWER_STREAMS {
+            competing.push(RawTerminalReadPermit::admit(&req).unwrap());
+        }
+        assert_eq!(
+            RawTerminalReadPermit::admit(&req).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        grant.revoke();
+        assert_eq!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None));
+        assert!(stream.bytes.is_empty());
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert_eq!(
+            grant.0.streams.active.load(Ordering::Acquire),
+            MAX_VIEWER_STREAMS - 1
+        );
+        drop(stream);
+        drop(competing);
+        assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn raw_terminal_body_completion_and_unpolled_drop_release_both_budgets() {
+        let auth = authority();
+        let guard = middleware(auth.clone());
+        let (token, grant) = issue(&auth);
+        let req = raw_request(&guard, &token, &grant);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let cx = crate::cx::for_request();
+        let response = RawTerminalReadPermit::admit(&req).unwrap().into_response(
+            b"raw native cells".to_vec(),
+            "application/json",
+            &cx,
+            RawBudgetDropProbe(Arc::clone(&dropped)),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, "cache-control"),
+            Some(b"no-store".as_slice())
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        assert_eq!(guard.streams.active.load(Ordering::Acquire), 1);
+        drop(response);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
+
+        let bytes = vec![b'y'; RAW_TERMINAL_RESPONSE_CHUNK_BYTES + 3];
+        let mut stream = RawTerminalBody {
+            bytes: bytes.clone(),
+            offset: 0,
+            shutdown: Box::pin(std::future::pending()),
+            budget_guard: Some(Box::new(RawBudgetDropProbe(Arc::clone(&dropped)))),
+            permit: Some(RawTerminalReadPermit::admit(&req).unwrap()),
+        };
+        let mut task = Context::from_waker(Waker::noop());
+        let mut delivered = Vec::new();
+        while let Poll::Ready(Some(chunk)) = Pin::new(&mut stream).poll_next(&mut task) {
+            assert!(chunk.len() <= RAW_TERMINAL_RESPONSE_CHUNK_BYTES);
+            delivered.extend(chunk);
+        }
+        assert_eq!(delivered, bytes);
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert_eq!(guard.streams.active.load(Ordering::Acquire), 0);
+        assert_eq!(grant.0.streams.active.load(Ordering::Acquire), 0);
     }
 
     #[test]

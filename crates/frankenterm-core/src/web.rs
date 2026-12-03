@@ -21,7 +21,7 @@ use crate::storage::StorageHandle;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use crate::web_framework::{App, FrameworkWebRuntime, QueryString, Request, Response, StatusCode};
+use crate::web_framework::{FrameworkWebRuntime, QueryString, Request, Response, StatusCode};
 
 mod auth;
 mod capture_context;
@@ -29,6 +29,8 @@ mod error;
 mod extractors;
 mod handlers;
 mod middleware;
+#[cfg(all(feature = "vendored", unix))]
+mod native_terminal;
 mod openapi;
 mod router;
 mod server;
@@ -541,30 +543,6 @@ fn handle_stream_deltas(
     req: &Request,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
     sse::handle_stream_deltas(req)
-}
-
-// =============================================================================
-// App builder
-// =============================================================================
-
-fn build_app(
-    storage: Option<StorageHandle>,
-    event_bus: Option<Arc<EventBus>>,
-    redactor: Arc<Redactor>,
-    runtime_limits: WebRuntimeLimits,
-    event_source: &'static str,
-    ui_assets: Option<Arc<UiAssetSet>>,
-    session_auth: Option<WebSessionAuth>,
-) -> App {
-    router::build_app(
-        storage,
-        event_bus,
-        redactor,
-        runtime_limits,
-        event_source,
-        ui_assets,
-        session_auth,
-    )
 }
 
 #[cfg(test)]

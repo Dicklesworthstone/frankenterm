@@ -22,6 +22,7 @@ use crate::web_framework::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
 pub(super) fn build_app(
     storage: Option<StorageHandle>,
     event_bus: Option<Arc<EventBus>>,
@@ -30,6 +31,33 @@ pub(super) fn build_app(
     event_source: &'static str,
     ui_assets: Option<Arc<UiAssetSet>>,
     session_auth: Option<WebSessionAuth>,
+) -> App {
+    build_app_with_native_observer(
+        storage,
+        event_bus,
+        redactor,
+        runtime_limits,
+        event_source,
+        ui_assets,
+        session_auth,
+        #[cfg(all(feature = "vendored", unix))]
+        None,
+    )
+}
+
+/// Native routes exist only after startup has pinned the explicitly granted
+/// registrations. Ordinary capture-viewer configuration grants no raw access.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_app_with_native_observer(
+    storage: Option<StorageHandle>,
+    event_bus: Option<Arc<EventBus>>,
+    redactor: Arc<Redactor>,
+    runtime_limits: WebRuntimeLimits,
+    event_source: &'static str,
+    ui_assets: Option<Arc<UiAssetSet>>,
+    session_auth: Option<WebSessionAuth>,
+    #[cfg(all(feature = "vendored", unix))]
+    native_observer: Option<Arc<super::native_terminal::NativeTerminalObserver>>,
 ) -> App {
     let streams = WebStreamLifecycle::new();
     let state = AppState {
@@ -138,10 +166,40 @@ pub(super) fn build_app(
             Method::Get,
             |_ctx: &RequestContext, req: &mut Request| handle_stream_deltas(req),
         );
+    #[cfg(all(feature = "vendored", unix))]
+    let builder = match native_observer {
+        Some(observer) => with_native_observer_routes(builder, observer),
+        None => builder,
+    };
     match ui_assets {
         Some(ui) => with_ui_routes(builder, &ui).build(),
         None => builder.build(),
     }
+}
+
+#[cfg(all(feature = "vendored", unix))]
+fn with_native_observer_routes(
+    builder: AppBuilder,
+    observer: Arc<super::native_terminal::NativeTerminalObserver>,
+) -> AppBuilder {
+    let discovery = Arc::clone(&observer);
+    builder
+        .route(
+            "/terminal/panes",
+            Method::Get,
+            move |ctx: &RequestContext, req: &mut Request| {
+                let response =
+                    super::native_terminal::handle_panes(ctx.cx(), req, Arc::clone(&discovery));
+                async move { response }
+            },
+        )
+        .route(
+            "/terminal/snapshot",
+            Method::Post,
+            move |ctx: &RequestContext, req: &mut Request| {
+                super::native_terminal::handle_snapshot(ctx.cx(), req, Arc::clone(&observer))
+            },
+        )
 }
 
 /// Serve the stable HTML shell and only this package's exact build-pinned

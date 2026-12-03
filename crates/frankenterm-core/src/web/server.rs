@@ -2,7 +2,7 @@
 //!
 //! Extracted from `web.rs` as part of Wave 4B migration (ft-1zej2).
 
-use super::{StorageEventTail, WebServerConfig, WebServerHandle, build_app};
+use super::{StorageEventTail, WebServerConfig, WebServerHandle};
 use crate::events::{Event, EventBus};
 use crate::patterns::{AgentType, Detection, Severity};
 use crate::runtime_async::signal;
@@ -197,6 +197,35 @@ pub async fn start_web_server_with_cx(
 
     let config = apply_https_origin_setting(config, std::env::var("FT_WEB_HTTPS_ORIGIN"))?;
     validate_bind_config(&config)?;
+    // Both `ft web` and `ft watch --web` enter here. Resolve explicit raw-view
+    // grants once, before any listener or background task can expose data.
+    let native_config = read_native_observer_setting(
+        &config,
+        std::env::var("FT_WEB_NATIVE_OBSERVER_CONFIG"),
+    )?;
+    #[cfg(all(feature = "vendored", unix))]
+    let native_observer = match native_config {
+        Some(bytes) => {
+            let asset = config.ui_assets.as_ref().ok_or_else(|| {
+                native_observer_config_error("a verified browser UI package is required")
+            })?;
+            let asset = frankenterm_terminal_wire::Sha256::new(asset.manifest_sha256())
+                .map_err(|_| native_observer_config_error("the browser asset identity is invalid"))?;
+            Some(Arc::new(
+                super::native_terminal::NativeTerminalObserver::from_config_with_cx(
+                    cx, &bytes, asset,
+                )
+                .await?,
+            ))
+        }
+        None => None,
+    };
+    #[cfg(not(all(feature = "vendored", unix)))]
+    if native_config.is_some() {
+        return Err(native_observer_config_error(
+            "native observation requires a Unix build with the vendored feature",
+        ));
+    }
     let https_origin = config
         .session_auth
         .as_ref()
@@ -215,7 +244,7 @@ pub async fn start_web_server_with_cx(
     } else {
         "none"
     };
-    let app = build_app(
+    let app = super::router::build_app_with_native_observer(
         config.storage,
         config.event_bus,
         config.redactor,
@@ -223,6 +252,8 @@ pub async fn start_web_server_with_cx(
         event_source,
         config.ui_assets,
         config.session_auth,
+        #[cfg(all(feature = "vendored", unix))]
+        native_observer,
     );
     let (local_addr, runtime) = FrameworkWebRuntime::start_with_cx(cx, bind_addr, app).await?;
 
@@ -259,6 +290,90 @@ pub async fn start_web_server_with_cx(
 pub async fn run_web_server(config: WebServerConfig) -> Result<()> {
     let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
     run_web_server_with_cx(&cx, config).await
+}
+
+#[cfg(all(feature = "vendored", unix))]
+const MAX_NATIVE_OBSERVER_CONFIG_BYTES: u64 = 64 * 1024;
+
+fn native_observer_config_error(message: &'static str) -> Error {
+    Error::runtime_backend("FT_WEB_NATIVE_OBSERVER_CONFIG", message)
+}
+
+/// A path setting is an explicit raw-view grant, independent of the existing
+/// redacted viewer credential. Never consult a config file without both the
+/// operator session authority and the verified browser asset identity.
+fn read_native_observer_setting(
+    config: &WebServerConfig,
+    setting: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<Vec<u8>>> {
+    let path = match setting {
+        Ok(path) => path,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(native_observer_config_error(
+                "the setting must be an absolute configuration file path",
+            ));
+        }
+    };
+    if config.session_auth.is_none() {
+        return Err(native_observer_config_error(
+            "raw native observation requires --auth-token-env (ft web) or --web-auth-token-env (ft watch --web)",
+        ));
+    }
+    if config.ui_assets.is_none() {
+        return Err(native_observer_config_error(
+            "raw native observation requires a verified --ui-dir or --web-ui-dir package",
+        ));
+    }
+    let path = std::path::Path::new(&path);
+    if !path.is_absolute() || path.as_os_str().len() > 4096 {
+        return Err(native_observer_config_error(
+            "the setting must be an absolute configuration file path",
+        ));
+    }
+    #[cfg(not(all(feature = "vendored", unix)))]
+    return Err(native_observer_config_error(
+        "native observation requires a Unix build with the vendored feature",
+    ));
+
+    #[cfg(all(feature = "vendored", unix))]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let metadata = std::fs::metadata(path).map_err(|_| {
+            native_observer_config_error("the configuration file could not be opened")
+        })?;
+        if !metadata.is_file() || metadata.len() > MAX_NATIVE_OBSERVER_CONFIG_BYTES {
+            return Err(native_observer_config_error(
+                "the configuration must be a regular file of at most 64 KiB",
+            ));
+        }
+        // A path replaced by a FIFO after the first metadata check must not
+        // block startup before we can validate the opened descriptor.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| {
+                native_observer_config_error("the configuration file could not be opened")
+            })?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(native_observer_config_error(
+                "the configuration must be a regular file of at most 64 KiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_NATIVE_OBSERVER_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| native_observer_config_error("the configuration file could not be read"))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_NATIVE_OBSERVER_CONFIG_BYTES {
+            return Err(native_observer_config_error(
+                "the configuration must be a nonempty file of at most 64 KiB",
+            ));
+        }
+        Ok(Some(bytes))
+    }
 }
 
 /// Resolve the explicit proxy origin before binding or starting background
@@ -474,7 +589,10 @@ async fn wait_for_shutdown_signal_with_cx(cx: &crate::cx::Cx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_https_origin_setting, validate_bind_config, write_listening_announcement};
+    use super::{
+        apply_https_origin_setting, read_native_observer_setting, validate_bind_config,
+        write_listening_announcement,
+    };
     use crate::web::{WebServerConfig, WebSessionAuth};
     use std::io::{self, Write};
     use std::net::SocketAddr;
@@ -695,6 +813,91 @@ mod tests {
             WebSessionAuth::new("https-viewer-test-credential-at-least-32-characters")
                 .expect("valid test credential"),
         )
+    }
+
+    #[test]
+    fn native_observer_opt_in_requires_auth_and_assets_before_reading_a_file() {
+        let absent = read_native_observer_setting(
+            &WebServerConfig::default(),
+            Err(std::env::VarError::NotPresent),
+        )
+        .unwrap();
+        assert!(absent.is_none());
+
+        let setting = || Ok("/not-a-real-file/private-sentinel.json".to_string());
+        let unauthenticated = read_native_observer_setting(
+            &WebServerConfig::default(),
+            setting(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unauthenticated.contains("--auth-token-env"));
+        assert!(!unauthenticated.contains("private-sentinel"));
+
+        let without_assets = read_native_observer_setting(&authenticated_config(), setting())
+            .unwrap_err()
+            .to_string();
+        assert!(without_assets.contains("verified --ui-dir"));
+        assert!(!without_assets.contains("private-sentinel"));
+
+        let invalid = read_native_observer_setting(
+            &authenticated_config(),
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "private-sentinel",
+            ))),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(invalid.contains("absolute configuration file path"));
+        assert!(!invalid.contains("private-sentinel"));
+    }
+
+    #[cfg(all(feature = "vendored", unix))]
+    #[test]
+    fn native_observer_config_read_is_bounded_and_requires_a_regular_file() {
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let package = tempfile::tempdir().unwrap();
+        let shell = b"<!doctype html><title>__FT_UI_BUILD_SHA256__</title>";
+        std::fs::write(package.path().join("index.html"), shell).unwrap();
+        let manifest = serde_json::json!({
+            "schema": crate::web::UI_PACKAGE_SCHEMA,
+            "files": { "index.html": hex::encode(Sha256::digest(shell)) },
+        });
+        std::fs::write(
+            package.path().join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let config = authenticated_config().with_ui_assets(Arc::new(
+            crate::web::UiAssetSet::load(package.path()).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer.json");
+        let setting = || Ok(path.to_string_lossy().into_owned());
+        let bytes = br#"{"host_id":"owned-host","mux_socket":"/owned/mux","pane_ids":[7]}"#;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            read_native_observer_setting(&config, setting()).unwrap(),
+            Some(bytes.to_vec()),
+        );
+        // This reader only bounds the file. The native constructor separately
+        // validates the schema and pins the allowed registrations before bind.
+        std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(
+            read_native_observer_setting(&config, setting())
+                .unwrap_err()
+                .to_string()
+                .contains("64 KiB")
+        );
+        assert!(
+            read_native_observer_setting(&config, Ok(dir.path().to_string_lossy().into_owned()))
+                .is_err()
+        );
+        assert!(read_native_observer_setting(&config, Ok("relative.json".to_string())).is_err());
+        std::fs::write(&path, []).unwrap();
+        assert!(read_native_observer_setting(&config, setting()).is_err());
     }
 
     #[test]
