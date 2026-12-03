@@ -53,6 +53,8 @@ use thiserror::Error;
 use uuid::Uuid;
 #[cfg(test)]
 use wezterm_term::InertTerminal;
+#[cfg(test)]
+pub(crate) use tests::reliable_pane_write_settlement_fixture;
 use wezterm_term::terminalstate::checkpoint::{TerminalCheckpointError, TerminalCheckpointLimits};
 use wezterm_term::{InertTerminalError, Terminal, TerminalConfiguration};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -1313,20 +1315,43 @@ impl GuardianInputWriter {
 
 /// One reliable pane-write request, the same in each of its client's resends:
 /// the client and that client's input serial.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct PaneWriteRequest {
     client: Arc<ClientId>,
     input_serial: u64,
+    settlement: Option<mux::ReliablePaneWriteSettlement>,
 }
 
 impl PaneWriteRequest {
+    #[cfg(test)]
     pub(crate) fn new(client: Arc<ClientId>, input_serial: u64) -> Self {
         Self {
             client,
             input_serial,
+            settlement: None,
+        }
+    }
+
+    pub(crate) fn with_settlement(
+        client: Arc<ClientId>,
+        input_serial: u64,
+        settlement: mux::ReliablePaneWriteSettlement,
+    ) -> Self {
+        Self {
+            client,
+            input_serial,
+            settlement: Some(settlement),
         }
     }
 }
+
+impl PartialEq for PaneWriteRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.client == other.client && self.input_serial == other.input_serial
+    }
+}
+
+impl Eq for PaneWriteRequest {}
 
 impl fmt::Debug for PaneWriteRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -4096,6 +4121,18 @@ impl GuardianPaneLeaseActor {
             RecoveredPendingMutation::InputKnownNotApplied => self.hold_input_back(),
             RecoveredPendingMutation::InputApplied { applied_bytes, .. } if applied_bytes > 0 => {
                 self.input_not_ready = None;
+                if applied_bytes <= pending.input_bytes
+                    && let Some(InputResender::Request(request)) = &pending.sender
+                    && let Some(settlement) = &request.settlement
+                {
+                    // Publish to this request's original ledger even if its
+                    // writer has not processed the transient refusal yet, or
+                    // another attempt now owns an identical retry. A later
+                    // serial may supersede the record, but never inherit it;
+                    // refusing that superseded publication is harmless because
+                    // its original serial can no longer claim execution.
+                    settlement.settle_applied_prefix(applied_bytes as usize);
+                }
             }
             RecoveredPendingMutation::InputApplied { .. }
             | RecoveredPendingMutation::Generic
@@ -4265,7 +4302,13 @@ impl GuardianPaneLeaseActor {
             RecoveredPendingMutation::InputApplied { applied_bytes, .. },
         ) = (unresent_input, &recovered)
             && *applied_bytes > 0
+            && !matches!(&resender, InputResender::Request(request) if request.settlement.is_some())
         {
+            // Reliable pane writes publish in finish_input and replay from
+            // their bounded canonical ledger. Keeping them in this single
+            // per-writer slot would let a third client overwrite the first
+            // client's result. Only terminal input and standalone test
+            // fixtures without a canonical ledger need this local receipt.
             *self.settled_before_resend(writer) = Some(SettledBeforeResend {
                 resender,
                 input_bytes,
@@ -4343,6 +4386,16 @@ impl GuardianPaneLeaseActor {
     ) -> Result<usize, GuardianProxyError> {
         if payload.is_empty() {
             return Ok(0);
+        }
+        if writer == GuardianInputWriter::Pane
+            && let Some(InputResender::Request(request)) = resender
+            && let Some(settlement) = &request.settlement
+            && let Some(bytes) = settlement.applied_prefix(payload)
+        {
+            // A retry may have claimed execution before another operation
+            // settled the original input. Recheck under the actor lock before
+            // allocating any new guardian input identity.
+            return Ok(bytes);
         }
         let payload = guardian_input_payload(payload);
         // The resend of an input another operation settled since gets its
@@ -18317,6 +18370,29 @@ mod tests {
     /// lease keeps it pending and its writer is refused for now.
     const REFUSED_FOR_NOW: FakeDirective =
         FakeDirective::Reject(GuardianRejectionCode::InputDurabilityPending);
+
+    /// A real guardian actor/writer for session-handler boundary regressions.
+    /// Only the guardian transport is scripted; the reliable-input ledger,
+    /// handler, scheduler, and writer all follow their production paths.
+    pub(crate) fn reliable_pane_write_settlement_fixture(
+        first_prefix: Option<u32>,
+        second_pending_input: bool,
+    ) -> (GuardianProxyStaging, GuardianProxyWriter, impl Fn() -> usize) {
+        let first_result = first_prefix.map_or(InputEffectState::DurableFull, |applied_bytes| {
+            InputEffectState::DurablePrefix { applied_bytes }
+        });
+        let mut directives = vec![REFUSED_FOR_NOW, FakeDirective::Query(first_result)];
+        if second_pending_input {
+            directives.extend([
+                REFUSED_FOR_NOW,
+                FakeDirective::Query(InputEffectState::DurableFull),
+                FakeDirective::Auto,
+            ]);
+        }
+        let (staging, state) = fake_staging(directives, 101);
+        let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
+        (staging, writer, move || input_call_count(&state.lock()))
+    }
 
     /// An input refused for now stays pending, and its writer resends it. A
     /// resize, a capture, a flush or a different input that finds it applied

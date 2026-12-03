@@ -11056,8 +11056,9 @@ pub struct Mux {
 /// identity is retained at once. Reconnects reuse the same [`ClientId`] entry.
 /// An entry is created on a client's first reliable-input claim, so clients
 /// that never send reliable input hold none. When the bound is reached, the
-/// least recently used entry of an unregistered client with no claim in
-/// flight is evicted; only when no entry is evictable does a new identity
+/// least recently used entry of an unregistered client with no claim or
+/// externally settling pane write in flight is evicted; only when no entry is
+/// evictable does a new identity
 /// receive a typed reliable-input refusal, rather than mux memory growing
 /// without limit.
 pub const MAX_RELIABLE_INPUT_CLIENTS: usize = 4_096;
@@ -11169,6 +11170,10 @@ struct ReliableInputPending {
     claim_id: NonZeroU64,
     fingerprint: ReliableInputFingerprint,
     side_effect_started: bool,
+    /// A guardian can finish this exact request after its writer returned a
+    /// transient refusal, including while an identical retry owns this claim.
+    /// That durable prefix must survive callback cancellation and completion.
+    settled_pane_write_bytes: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -11218,8 +11223,8 @@ impl ReliableInputLedger {
     /// is kept, because a client that reconnects under the same identity may
     /// retry its last serial and must be answered from that history. When the
     /// ledger is full, the least recently used entry whose client is not
-    /// registered and has no claim in flight makes room. `None` means every
-    /// entry belongs to a registered client or has a claim in flight.
+    /// registered and has no claim or externally settling write in flight
+    /// makes room. `None` means every entry still has an owner.
     fn client_ledger(
         &mut self,
         client_id: &ClientId,
@@ -11246,13 +11251,16 @@ impl ReliableInputLedger {
     }
 
     /// Remove the least recently used entry of an unregistered client with no
-    /// claim in flight. An entry whose lock is held is in use and is skipped.
+    /// claim or externally settling write in flight. An outstanding settlement
+    /// capability holds the exact ledger allocation alive, so it cannot be
+    /// evicted and recreated while a guardian may still apply that request.
     fn evict_one(&mut self, is_registered: &impl Fn(&ClientId) -> bool) -> bool {
         let victim = self
             .clients
             .iter()
             .filter(|(client_id, entry)| {
                 !is_registered(client_id)
+                    && Arc::strong_count(&entry.ledger) == 1
                     && entry
                         .ledger
                         .try_lock()
@@ -11307,6 +11315,109 @@ pub enum ReliableInputClaimOutcome {
     IdentityConflict,
 }
 
+/// Authority to publish a guardian's eventual result for one admitted reliable
+/// pane write. It addresses the original ledger allocation and exact request,
+/// never a freshly looked-up client or a later input serial. Holding it also
+/// pins that ledger against inactive-client eviction until the guardian no
+/// longer owns the unresolved input.
+#[derive(Clone)]
+pub struct ReliablePaneWriteSettlement {
+    client: Arc<Mutex<ReliableInputClientLedger>>,
+    fingerprint: ReliableInputFingerprint,
+}
+
+impl std::fmt::Debug for ReliablePaneWriteSettlement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReliablePaneWriteSettlement")
+            .field("input_serial", &self.fingerprint.input_serial)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReliablePaneWriteSettlement {
+    fn matches(&self, fingerprint: &ReliableInputFingerprint) -> bool {
+        fingerprint.matches(
+            &self.fingerprint.registration,
+            self.fingerprint.input_serial,
+            &self.fingerprint.payload,
+        )
+    }
+
+    /// Publish only an authenticated nonzero prefix of the original payload.
+    /// An identical retry may now own the pending claim; a newer serial or a
+    /// different pane registration must never inherit this result. Repeating
+    /// the same proof is harmless, while a conflicting proof is refused.
+    pub fn settle_applied_prefix(&self, bytes: usize) -> bool {
+        let ReliableInputPayloadFingerprint::PaneWrite { data_len, .. } =
+            &self.fingerprint.payload
+        else {
+            return false;
+        };
+        if bytes == 0 || bytes > *data_len {
+            return false;
+        }
+        let mut client = self.client.lock();
+        if let Some(pending) = client.pending.as_mut() {
+            if !self.matches(&pending.fingerprint)
+                || pending
+                    .settled_pane_write_bytes
+                    .is_some_and(|settled| settled != bytes)
+            {
+                return false;
+            }
+            pending.settled_pane_write_bytes = Some(bytes);
+            return true;
+        }
+        if let Some(terminal) = client.terminal.as_mut()
+            && self.matches(&terminal.fingerprint)
+        {
+            let effect = ReliableInputAppliedEffect::PaneWritePrefix { bytes };
+            if matches!(terminal.outcome, ReliableInputTerminalOutcome::Applied(known) if known != effect)
+            {
+                return false;
+            }
+            terminal.outcome = ReliableInputTerminalOutcome::Applied(effect);
+            return true;
+        }
+        false
+    }
+
+    /// Recover a proof before an already admitted retry invokes its writer.
+    /// Checking here also covers settlement after the retry claimed execution
+    /// but before its callback obtained the guardian actor lock.
+    pub fn applied_prefix(&self, data: &[u8]) -> Option<usize> {
+        if self.fingerprint.payload != reliable_pane_write_payload_fingerprint(data) {
+            return None;
+        }
+        let client = self.client.lock();
+        if let Some(pending) = &client.pending {
+            return self
+                .matches(&pending.fingerprint)
+                .then_some(pending.settled_pane_write_bytes)
+                .flatten();
+        }
+        if let Some(terminal) = &client.terminal
+            && self.matches(&terminal.fingerprint)
+            && let ReliableInputTerminalOutcome::Applied(
+                ReliableInputAppliedEffect::PaneWritePrefix { bytes },
+            ) = terminal.outcome
+        {
+            return Some(bytes);
+        }
+        None
+    }
+}
+
+/// Result of releasing a transiently refused pane-write callback. The guardian
+/// may have established an exact applied prefix since the callback returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReliablePaneWriteRetryCommit {
+    Retry,
+    AppliedPrefix { bytes: usize },
+    Unavailable,
+}
+
 /// Armed ownership of one client's sole pending reliable input effect.
 ///
 /// Dropping before [`Self::begin_side_effect`] records the exact request as not
@@ -11331,6 +11442,26 @@ impl std::fmt::Debug for ReliableInputCommitPermit {
 }
 
 impl ReliableInputCommitPermit {
+    /// Capture settlement authority only for this permit's admitted pane-write
+    /// callback. The guardian retains it only while the input remains pending.
+    pub fn pane_write_settlement(&self) -> Option<ReliablePaneWriteSettlement> {
+        let client = self.client.lock();
+        let pending = client.pending.as_ref()?;
+        if pending.claim_id != self.claim_id
+            || !pending.side_effect_started
+            || !matches!(
+                pending.fingerprint.payload,
+                ReliableInputPayloadFingerprint::PaneWrite { .. }
+            )
+        {
+            return None;
+        }
+        Some(ReliablePaneWriteSettlement {
+            client: Arc::clone(&self.client),
+            fingerprint: pending.fingerprint.clone(),
+        })
+    }
+
     /// Mark the exact point after which a callback failure cannot prove that no
     /// externally visible key effect occurred.
     pub fn begin_side_effect(&mut self) -> bool {
@@ -11366,7 +11497,11 @@ impl ReliableInputCommitPermit {
                 ) => bytes > 0 && bytes <= *data_len,
                 _ => false,
             };
-            if !effect_matches_payload {
+            if !effect_matches_payload
+                || pending.settled_pane_write_bytes.is_some_and(|bytes| {
+                    effect != (ReliableInputAppliedEffect::PaneWritePrefix { bytes })
+                })
+            {
                 client.pending = Some(pending);
                 return false;
             }
@@ -11394,6 +11529,47 @@ impl ReliableInputCommitPermit {
         self.commit_applied_effect(ReliableInputAppliedEffect::PaneWritePrefix { bytes })
     }
 
+    /// Release an exact pane-write attempt so its client can retry. Preserve a
+    /// guardian result that raced the callback's transient refusal, and report
+    /// it to the caller instead of downgrading it to a retryable zero effect.
+    pub fn commit_pane_write_retryable(mut self) -> ReliablePaneWriteRetryCommit {
+        let outcome = {
+            let mut client = self.client.lock();
+            let Some(pending) = client.pending.take() else {
+                return ReliablePaneWriteRetryCommit::Unavailable;
+            };
+            if pending.claim_id != self.claim_id
+                || !pending.side_effect_started
+                || !matches!(
+                    pending.fingerprint.payload,
+                    ReliableInputPayloadFingerprint::PaneWrite { .. }
+                )
+            {
+                client.pending = Some(pending);
+                return ReliablePaneWriteRetryCommit::Unavailable;
+            }
+            let (outcome, result) = match pending.settled_pane_write_bytes {
+                Some(bytes) => (
+                    ReliableInputTerminalOutcome::Applied(
+                        ReliableInputAppliedEffect::PaneWritePrefix { bytes },
+                    ),
+                    ReliablePaneWriteRetryCommit::AppliedPrefix { bytes },
+                ),
+                None => (
+                    ReliableInputTerminalOutcome::NotApplied,
+                    ReliablePaneWriteRetryCommit::Retry,
+                ),
+            };
+            client.terminal = Some(ReliableInputTerminal {
+                fingerprint: pending.fingerprint,
+                outcome,
+            });
+            result
+        };
+        self.armed = false;
+        outcome
+    }
+
     /// Publish a callback result that proves no input byte or key effect was
     /// applied. The identical request may subsequently claim another attempt.
     pub fn commit_definitely_not_applied(mut self) -> bool {
@@ -11402,7 +11578,10 @@ impl ReliableInputCommitPermit {
             let Some(pending) = client.pending.take() else {
                 return false;
             };
-            if pending.claim_id != self.claim_id || !pending.side_effect_started {
+            if pending.claim_id != self.claim_id
+                || !pending.side_effect_started
+                || pending.settled_pane_write_bytes.is_some()
+            {
                 client.pending = Some(pending);
                 return false;
             }
@@ -11434,7 +11613,11 @@ impl Drop for ReliableInputCommitPermit {
         }
         client.terminal = Some(ReliableInputTerminal {
             fingerprint: pending.fingerprint,
-            outcome: if pending.side_effect_started {
+            outcome: if let Some(bytes) = pending.settled_pane_write_bytes {
+                ReliableInputTerminalOutcome::Applied(
+                    ReliableInputAppliedEffect::PaneWritePrefix { bytes },
+                )
+            } else if pending.side_effect_started {
                 ReliableInputTerminalOutcome::OutcomeUnknown
             } else {
                 ReliableInputTerminalOutcome::NotApplied
@@ -15460,6 +15643,7 @@ impl Mux {
                 payload,
             },
             side_effect_started: false,
+            settled_pane_write_bytes: None,
         });
         drop(ledger);
         ReliableInputClaimOutcome::Execute(ReliableInputCommitPermit {
@@ -31612,6 +31796,198 @@ mod tests {
     }
 
     #[test]
+    fn reliable_pane_write_external_proof_wins_a_transient_callback_race() {
+        let global_guard = global_test_lock();
+        let mux = Arc::new(Mux::new(None));
+        let (pane, _kills) = KillCountingPane::new(307, test_size());
+        let (_tab, _window) = register_attached_test_pane(&global_guard, &mux, &pane);
+        let registration = mux.capture_pane_registration(&pane).unwrap();
+        let client = Arc::new(ClientId::new());
+        mux.register_client(Arc::clone(&client));
+        let data = b"abcdef";
+        let ReliableInputClaimOutcome::Execute(mut permit) =
+            mux.claim_reliable_pane_write(Some(&client), &registration, 51, data)
+        else {
+            panic!("first request must execute");
+        };
+        assert!(permit.pane_write_settlement().is_none());
+        assert!(permit.begin_side_effect());
+        let settlement = permit.pane_write_settlement().unwrap();
+        assert!(!settlement.settle_applied_prefix(0));
+        assert!(!settlement.settle_applied_prefix(data.len() + 1));
+        assert!(settlement.settle_applied_prefix(2));
+        assert!(settlement.settle_applied_prefix(2), "same proof is idempotent");
+        assert!(
+            !settlement.settle_applied_prefix(3),
+            "conflicting proof is refused"
+        );
+        assert_eq!(settlement.applied_prefix(data), Some(2));
+        assert_eq!(settlement.applied_prefix(b"abcdeg"), None);
+        assert_eq!(
+            permit.commit_pane_write_retryable(),
+            ReliablePaneWriteRetryCommit::AppliedPrefix { bytes: 2 },
+            "a delayed WouldBlock handler must not overwrite a proven prefix"
+        );
+        assert!(!settlement.settle_applied_prefix(3));
+        assert!(matches!(
+            mux.claim_reliable_pane_write(Some(&client), &registration, 51, data),
+            ReliableInputClaimOutcome::DuplicateApplied(
+                ReliableInputAppliedEffect::PaneWritePrefix { bytes: 2 }
+            )
+        ));
+        assert!(mux.unregister_client_if_same(&client));
+        let reconnected = Arc::new((*client).clone());
+        mux.register_client(Arc::clone(&reconnected));
+        assert!(matches!(
+            mux.claim_reliable_pane_write(Some(&reconnected), &registration, 51, data),
+            ReliableInputClaimOutcome::DuplicateApplied(
+                ReliableInputAppliedEffect::PaneWritePrefix { bytes: 2 }
+            )
+        ));
+    }
+
+    #[test]
+    fn reliable_pane_write_external_proof_survives_a_claimed_retry_being_dropped() {
+        let global_guard = global_test_lock();
+        let mux = Arc::new(Mux::new(None));
+        let (pane, _kills) = KillCountingPane::new(308, test_size());
+        let (_tab, _window) = register_attached_test_pane(&global_guard, &mux, &pane);
+        let registration = mux.capture_pane_registration(&pane).unwrap();
+        let data = b"abcdef";
+        for start_retry in [false, true] {
+            let client = Arc::new(ClientId::new());
+            mux.register_client(Arc::clone(&client));
+            let ReliableInputClaimOutcome::Execute(mut first) =
+                mux.claim_reliable_pane_write(Some(&client), &registration, 61, data)
+            else {
+                panic!("first request must execute");
+            };
+            assert!(first.begin_side_effect());
+            let settlement = first.pane_write_settlement().unwrap();
+            assert_eq!(
+                first.commit_pane_write_retryable(),
+                ReliablePaneWriteRetryCommit::Retry
+            );
+            let ReliableInputClaimOutcome::Execute(mut retry) =
+                mux.claim_reliable_pane_write(Some(&client), &registration, 61, data)
+            else {
+                panic!("identical unsettled retry must own execution");
+            };
+            // Another operation settles the guardian input after this retry
+            // has claimed, but before it begins its callback.
+            assert!(settlement.settle_applied_prefix(3));
+            if start_retry {
+                assert!(retry.begin_side_effect());
+                assert_eq!(
+                    retry.pane_write_settlement().unwrap().applied_prefix(data),
+                    Some(3)
+                );
+                assert!(!retry.commit_definitely_not_applied());
+            } else {
+                drop(retry);
+            }
+            assert!(matches!(
+                mux.claim_reliable_pane_write(Some(&client), &registration, 61, data),
+                ReliableInputClaimOutcome::DuplicateApplied(
+                    ReliableInputAppliedEffect::PaneWritePrefix { bytes: 3 }
+                )
+            ));
+        }
+    }
+
+    #[test]
+    fn reliable_pane_write_settlement_cannot_cross_serial_or_payload_kind() {
+        let global_guard = global_test_lock();
+        let mux = Arc::new(Mux::new(None));
+        let (pane, _kills) = KillCountingPane::new(309, test_size());
+        let (_tab, _window) = register_attached_test_pane(&global_guard, &mux, &pane);
+        let registration = mux.capture_pane_registration(&pane).unwrap();
+        let client = Arc::new(ClientId::new());
+        mux.register_client(Arc::clone(&client));
+        let data = b"same";
+        let ReliableInputClaimOutcome::Execute(mut first) =
+            mux.claim_reliable_pane_write(Some(&client), &registration, 71, data)
+        else {
+            panic!("first request must execute");
+        };
+        assert!(first.begin_side_effect());
+        let settlement = first.pane_write_settlement().unwrap();
+        assert_eq!(
+            first.commit_pane_write_retryable(),
+            ReliablePaneWriteRetryCommit::Retry
+        );
+        let ReliableInputClaimOutcome::Execute(mut later) =
+            mux.claim_reliable_pane_write(Some(&client), &registration, 72, data)
+        else {
+            panic!("later serial must own its own execution");
+        };
+        assert!(!settlement.settle_applied_prefix(2));
+        assert!(later.begin_side_effect());
+        assert_eq!(
+            later.pane_write_settlement().unwrap().applied_prefix(data),
+            None
+        );
+        assert!(later.commit_pane_write_applied_prefix(4));
+        assert!(!settlement.settle_applied_prefix(2));
+        assert!(matches!(
+            mux.claim_reliable_pane_write(Some(&client), &registration, 71, data),
+            ReliableInputClaimOutcome::StaleSerial
+        ));
+        assert!(matches!(
+            mux.claim_reliable_pane_write(Some(&client), &registration, 72, data),
+            ReliableInputClaimOutcome::DuplicateApplied(
+                ReliableInputAppliedEffect::PaneWritePrefix { bytes: 4 }
+            )
+        ));
+        let ReliableInputClaimOutcome::Execute(mut key) = mux.claim_reliable_key_event(
+            Some(&client),
+            &registration,
+            73,
+            ReliableInputKeyKind::KeyDown,
+            &reliable_input_test_event('x'),
+        ) else {
+            panic!("later key request must execute");
+        };
+        assert!(key.begin_side_effect());
+        assert!(key.pane_write_settlement().is_none());
+        assert!(key.commit_key_applied());
+    }
+
+    #[test]
+    fn reliable_pane_write_settlement_pins_only_its_outstanding_ledger_lifetime() {
+        let global_guard = global_test_lock();
+        let mux = Arc::new(Mux::new(None));
+        let (pane, _kills) = KillCountingPane::new(310, test_size());
+        let (_tab, _window) = register_attached_test_pane(&global_guard, &mux, &pane);
+        let registration = mux.capture_pane_registration(&pane).unwrap();
+        let client = Arc::new(ClientId::new());
+        mux.register_client(Arc::clone(&client));
+        let ReliableInputClaimOutcome::Execute(mut permit) =
+            mux.claim_reliable_pane_write(Some(&client), &registration, 81, b"held")
+        else {
+            panic!("first request must execute");
+        };
+        assert!(permit.begin_side_effect());
+        let settlement = permit.pane_write_settlement().unwrap();
+        assert_eq!(
+            permit.commit_pane_write_retryable(),
+            ReliablePaneWriteRetryCommit::Retry
+        );
+        assert!(mux.unregister_client_if_same(&client));
+        assert!(
+            !mux.reliable_input.lock().evict_one(&|_| false),
+            "a disconnected guardian request may still apply and must retain its history"
+        );
+        assert!(settlement.settle_applied_prefix(4));
+        drop(settlement);
+        assert!(
+            mux.reliable_input.lock().evict_one(&|_| false),
+            "settlement retirement releases the inactive slot for normal bounded eviction"
+        );
+        assert!(mux.reliable_input.lock().clients.is_empty());
+    }
+
+    #[test]
     fn reliable_input_client_ledger_has_a_hard_cardinality_bound() {
         let mut ledger = ReliableInputLedger::new();
         let mut client_id = ClientId::new();
@@ -31658,6 +32034,7 @@ mod tests {
         assert!(has_entry(&ledger, &mut entry_id, 1));
         assert!(!has_entry(&ledger, &mut entry_id, 2));
         drop(held);
+        drop(in_use);
 
         newcomer.id += 1;
         assert!(ledger.client_ledger(&newcomer, registered).is_some());

@@ -58,6 +58,7 @@ use mux::renderable::{PaneTieredScrollbackStatus, RenderableDimensions, StableCu
 use mux::{
     ClientOperationGuard, CurrentPane, Mux, PaneOperationGuard, PaneRegistrationHandle,
     ReliableInputAppliedEffect, ReliableInputClaimOutcome, ReliableInputKeyKind,
+    ReliablePaneWriteRetryCommit,
 };
 #[cfg(test)]
 use promise::spawn::block_on;
@@ -148,15 +149,22 @@ fn reliable_pane_write_once(
     data: &[u8],
     client: Option<&Arc<ClientId>>,
     input_serial: u64,
+    permit: &mux::ReliableInputCommitPermit,
 ) -> std::io::Result<usize> {
     #[cfg(unix)]
     if let Some(client) = client {
-        let request =
-            crate::guardian_proxy::PaneWriteRequest::new(Arc::clone(client), input_serial);
+        let settlement = permit.pane_write_settlement().ok_or_else(|| {
+            std::io::Error::other("reliable pane write lost its admitted settlement authority")
+        })?;
+        let request = crate::guardian_proxy::PaneWriteRequest::with_settlement(
+            Arc::clone(client),
+            input_serial,
+            settlement,
+        );
         return crate::guardian_proxy::resending_pane_write(request, || pane.write_once(data));
     }
     #[cfg(not(unix))]
-    let _ = (client, input_serial);
+    let _ = (client, input_serial, permit);
     pane.write_once(data)
 }
 
@@ -9852,6 +9860,7 @@ impl SessionHandler {
                                             &data,
                                             resending_client.as_ref(),
                                             input_serial.get(),
+                                            &permit,
                                         )
                                     }),
                                 )
@@ -9899,10 +9908,12 @@ impl SessionHandler {
                                 // A tmux pane's writer refuses while its queue
                                 // is full. So the client resends the identical
                                 // request, ahead of its later input, instead of
-                                // dropping it (ft-jrhpr). The ledger records
-                                // this call as having applied nothing, which
-                                // lets that identical request run again; the
-                                // lease settles input it may still apply.
+                                // dropping it (ft-jrhpr). The guardian retains
+                                // exact settlement authority in that client's
+                                // canonical ledger, so another client's input
+                                // cannot overwrite the eventual result. A
+                                // settlement racing this callback takes
+                                // precedence over the transient refusal.
                                 Ok(Err(error))
                                     if matches!(
                                         error.kind(),
@@ -9910,12 +9921,23 @@ impl SessionHandler {
                                             | std::io::ErrorKind::TimedOut
                                     ) =>
                                 {
-                                    if permit.commit_definitely_not_applied() {
-                                        ReliablePaneWriteOutcomeV1::Retry(
-                                            refused_pane_write_retry(&error),
-                                        )
-                                    } else {
-                                        ReliablePaneWriteOutcomeV1::Indeterminate
+                                    match permit.commit_pane_write_retryable() {
+                                        ReliablePaneWriteRetryCommit::Retry => {
+                                            ReliablePaneWriteOutcomeV1::Retry(
+                                                refused_pane_write_retry(&error),
+                                            )
+                                        }
+                                        ReliablePaneWriteRetryCommit::AppliedPrefix { bytes } => {
+                                            match u32::try_from(bytes) {
+                                                Ok(bytes) => {
+                                                    ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes }
+                                                }
+                                                Err(_) => ReliablePaneWriteOutcomeV1::Indeterminate,
+                                            }
+                                        }
+                                        ReliablePaneWriteRetryCommit::Unavailable => {
+                                            ReliablePaneWriteOutcomeV1::Indeterminate
+                                        }
                                     }
                                 }
                                 Ok(Err(error)) => {
@@ -15453,6 +15475,177 @@ mod tests {
         assert_eq!(pane.written_bytes(), b"held-back");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reliable_guardian_writes_retain_each_clients_settled_prefix() {
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for first_prefix in [None, Some(2)] {
+            let executor = SimpleExecutor::new();
+            let mux = Arc::new(Mux::new(None));
+            let _mux_guard = ScopedMux::install(&mux);
+            let pane = Arc::new(FakePane::new_with_id(7_126, None));
+            let (_staging, guardian, input_calls) =
+                crate::guardian_proxy::reliable_pane_write_settlement_fixture(first_prefix, true);
+            pane.writer_sink.lock().guardian = Some(guardian);
+            let pane_for_mux: Arc<dyn Pane> = pane.clone();
+            mux.add_pane(&pane_for_mux).unwrap();
+            let registration = mux.capture_pane_registration(&pane_for_mux).unwrap();
+            let mut clients = Vec::new();
+            for (name, id) in [
+                ("settlement-a", 41_126),
+                ("settlement-b", 41_127),
+                ("settlement-c", 41_128),
+            ] {
+                let (sender, captured) = capturing_sender();
+                let mut handler = SessionHandler::new_for_mux(sender, Arc::clone(&mux)).unwrap();
+                handler.process_one(DecodedPdu {
+                    serial: 1,
+                    pdu: Pdu::SetClientId(SetClientId {
+                        client_id: test_client_id(name, id),
+                        is_proxy: false,
+                    }),
+                });
+                take_response(&captured);
+                clients.push((handler, captured));
+            }
+            let mut send = |client: usize, serial| {
+                let (handler, captured) = &mut clients[client];
+                handler.process_one(DecodedPdu {
+                    serial,
+                    pdu: Pdu::ReliablePaneWriteV1(ReliablePaneWriteV1 {
+                        pane_id: pane.pane_id(),
+                        pane_registration: Some(ReliablePaneRegistrationIdentityV1::from_bytes(
+                            registration.wire_identity(),
+                        )),
+                        input_serial: InputSerial::from_millis_since_epoch(1),
+                        data: vec![b'a' + client as u8; 4],
+                    }),
+                });
+                tick_until_response(&executor, captured, 1);
+                captured.lock().unwrap().retain(|response| response.serial != 0);
+                let Pdu::ReliablePaneWriteV1Response(response) = take_response(captured).pdu else {
+                    panic!("expected reliable pane-write response");
+                };
+                response.outcome
+            };
+            assert!(matches!(send(0, 2), ReliablePaneWriteOutcomeV1::Retry(_)));
+            // B settles A. A partial result refuses B before B's own effect;
+            // its exact retry then enters the same scripted pending state.
+            if first_prefix.is_some() {
+                assert!(matches!(
+                    send(1, 2),
+                    ReliablePaneWriteOutcomeV1::Rejected(_)
+                ));
+            }
+            assert!(matches!(send(1, 3), ReliablePaneWriteOutcomeV1::Retry(_)));
+            // C settles B. The old single pane-writer receipt now lost A.
+            assert_eq!(
+                send(2, 2),
+                ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 4 }
+            );
+            assert_eq!(input_calls(), 3);
+            assert_eq!(
+                send(0, 3),
+                ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix {
+                    bytes: first_prefix.unwrap_or(4),
+                }
+            );
+            assert_eq!(
+                send(1, 4),
+                ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes: 4 }
+            );
+            assert_eq!(
+                input_calls(),
+                3,
+                "neither settled request may execute a fourth input"
+            );
+            drain_simple_executor(&executor);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reliable_guardian_retry_claimed_before_settlement_does_not_write_again() {
+        use std::io::Write as _;
+
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let executor = SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        let _mux_guard = ScopedMux::install(&mux);
+        let pane = Arc::new(FakePane::new_with_id(7_127, None));
+        let (_staging, mut guardian, input_calls) =
+            crate::guardian_proxy::reliable_pane_write_settlement_fixture(None, false);
+        pane.writer_sink.lock().guardian = Some(guardian.clone());
+        let pane_for_mux: Arc<dyn Pane> = pane.clone();
+        mux.add_pane(&pane_for_mux).unwrap();
+        let registration = mux.capture_pane_registration(&pane_for_mux).unwrap();
+        let (sender, captured) = capturing_sender();
+        let mut handler = SessionHandler::new_for_mux(sender, Arc::clone(&mux)).unwrap();
+        handler.process_one(DecodedPdu {
+            serial: 1,
+            pdu: Pdu::SetClientId(SetClientId {
+                client_id: test_client_id("settlement-queued-retry", 41_129),
+                is_proxy: false,
+            }),
+        });
+        take_response(&captured);
+        let request = ReliablePaneWriteV1 {
+            pane_id: pane.pane_id(),
+            pane_registration: Some(ReliablePaneRegistrationIdentityV1::from_bytes(
+                registration.wire_identity(),
+            )),
+            input_serial: InputSerial::from_millis_since_epoch(1),
+            data: b"held".to_vec(),
+        };
+        handler.process_one(DecodedPdu {
+            serial: 2,
+            pdu: Pdu::ReliablePaneWriteV1(request.clone()),
+        });
+        tick_until_response(&executor, &captured, 1);
+        assert!(matches!(
+            take_response(&captured).pdu,
+            Pdu::ReliablePaneWriteV1Response(ReliablePaneWriteV1Response {
+                outcome: ReliablePaneWriteOutcomeV1::Retry(_),
+                ..
+            })
+        ));
+        handler.process_one(DecodedPdu {
+            serial: 3,
+            pdu: Pdu::ReliablePaneWriteV1(request),
+        });
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "retry callback is still queued"
+        );
+        guardian
+            .flush()
+            .expect("a different operation settles the original input");
+        tick_until_response(&executor, &captured, 1);
+        captured.lock().unwrap().retain(|response| response.serial != 0);
+        assert!(matches!(
+            take_response(&captured).pdu,
+            Pdu::ReliablePaneWriteV1Response(ReliablePaneWriteV1Response {
+                outcome: ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 4 },
+                ..
+            })
+        ));
+        assert_eq!(
+            pane.writer_calls(),
+            2,
+            "the already claimed callback did run"
+        );
+        assert_eq!(
+            input_calls(),
+            1,
+            "its actor lookup must recover the prefix before a new effect"
+        );
+        drain_simple_executor(&executor);
+    }
+
     #[test]
     fn write_to_pane_queues_on_the_panes_own_input_path() {
         let _lock = crate::GLOBAL_STATE_TEST_LOCK
@@ -15687,6 +15880,8 @@ mod tests {
     struct FakePaneWriter {
         behavior: FakePaneWriteBehavior,
         calls: usize,
+        #[cfg(unix)]
+        guardian: Option<crate::guardian_proxy::GuardianProxyWriter>,
         /// The reliable pane-write request each call ran inside, if any; see
         /// `guardian_proxy::resending_pane_write`.
         #[cfg(unix)]
@@ -15700,6 +15895,10 @@ mod tests {
             #[cfg(unix)]
             self.requests
                 .push(crate::guardian_proxy::current_pane_write_request());
+            #[cfg(unix)]
+            if let Some(guardian) = self.guardian.as_mut() {
+                return std::io::Write::write(guardian, data);
+            }
             let applied = match self.behavior {
                 FakePaneWriteBehavior::ApplyAll => data.len(),
                 FakePaneWriteBehavior::ApplyPrefix(maximum) => data.len().min(maximum),
