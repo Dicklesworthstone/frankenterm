@@ -120,9 +120,12 @@
 /// stored value: a historical 0.0 cannot be told apart from a real one.
 /// Bumped 52 -> 53 to persist an independent output-stream epoch and allocation
 /// high-water mark. Segment IDs never reuse deleted rows within this epoch.
-pub const SCHEMA_VERSION: i32 = 53;
+/// Bumped 53 -> 54 to maintain a transactional dirty-pane frontier for fair,
+/// resumable incremental FTS work without rescanning retained output history.
+pub const SCHEMA_VERSION: i32 = 54;
 
 pub(crate) const SEGMENT_STREAM_SCHEMA_SQL: &str = include_str!("segment_stream.sql");
+pub(crate) const FTS_DIRTY_PANES_SCHEMA_SQL: &str = include_str!("fts_dirty_panes.sql");
 
 /// [ft-ih4tm] Idempotent re-creation of the three `output_segments` FTS
 /// triggers. Called when a database is opened with
@@ -2453,5 +2456,6 @@ FROM audit_actions a
 LEFT JOIN action_undo u ON u.audit_action_id = a.id
 LEFT JOIN workflow_step_logs w ON w.audit_action_id = a.id;
 "#,
-    include_str!("segment_stream.sql")
+    include_str!("segment_stream.sql"),
+    include_str!("fts_dirty_panes.sql")
 );

@@ -475,6 +475,9 @@ proptest! {
             segments_indexed,
             panes_processed,
             full_rebuild,
+            caught_up: true,
+            budget_exhausted: false,
+            rebuild_required: false,
             duration_ms,
             warnings: (0..warning_count).map(|i| format!("warning_{i}")).collect(),
         };
@@ -483,6 +486,9 @@ proptest! {
         prop_assert_eq!(back.segments_indexed, result.segments_indexed);
         prop_assert_eq!(back.panes_processed, result.panes_processed);
         prop_assert_eq!(back.full_rebuild, result.full_rebuild);
+        prop_assert_eq!(back.caught_up, result.caught_up);
+        prop_assert_eq!(back.budget_exhausted, result.budget_exhausted);
+        prop_assert_eq!(back.rebuild_required, result.rebuild_required);
         prop_assert_eq!(back.duration_ms, result.duration_ms);
         prop_assert_eq!(back.warnings.len(), result.warnings.len());
     }

@@ -482,11 +482,13 @@ pub struct SizeEvictionOutcome {
 /// contract to retain the committed prefix, stop before issuing another
 /// delete, and emit an auditable partial-completion receipt.
 #[derive(Debug)]
-pub(crate) enum DurableMutationProgress<T> {
+pub enum DurableMutationProgress<T> {
     Complete(T),
     Interrupted {
         /// Exact aggregate of writer turns known to have committed. `None`
-        /// means the operation failed before its first durable mutation.
+        /// means no committed prefix was acknowledged. An indeterminate error
+        /// can still describe an admitted but unsettled effect, so absence of
+        /// a receipt never grants permission to retry that effect blindly.
         durable: Option<T>,
         error: crate::Error,
     },
@@ -549,7 +551,7 @@ impl AuxiliaryRetentionTable {
 // `storage/types.rs`. All pure-data with serde derives, no
 // private-helper deps from this module.
 pub use self::types::{
-    CaptureSearchResult, EmbeddingStats, FtsIndexState, FtsPaneProgress, FtsSyncResult,
+    CaptureSearchResult, EmbeddingStats, FtsCatchUpResult, FtsIndexState, FtsPaneProgress, FtsSyncResult,
     HybridSearchBundle, HybridSearchResult, IndexingHealthReport, PaneIndexingStats, SearchResult,
     SemanticSearchHit,
 };
@@ -1296,7 +1298,10 @@ enum WriteCommand {
     /// Run deferred incremental FTS catch-up on the writer connection.
     SyncFts {
         config: FtsSyncConfig,
-        respond: oneshot::Sender<Result<FtsSyncResult>>,
+        cursor: Arc<Mutex<Option<u64>>>,
+        check_integrity: bool,
+        caller_cx: crate::cx::Cx,
+        respond: oneshot::Sender<Result<FtsSyncTurn>>,
     },
     /// Run a full FTS rebuild on the writer connection.
     RebuildFts {
@@ -3360,6 +3365,8 @@ pub struct StorageHandle {
     writer_join_state: Arc<WriterJoinAuthority>,
     /// Semantic budget state for hybrid search guardrails/telemetry.
     semantic_budget_state: Arc<Mutex<SemanticBudgetState>>,
+    /// Round-robin position shared across invocations and handle clones.
+    fts_sync_cursor: Arc<Mutex<Option<u64>>>,
     /// Deterministic unit-test cancellation at the exact boundary after one
     /// durable writer batch and before continuation is enqueued.
     #[cfg(test)]
@@ -4269,6 +4276,7 @@ impl StorageHandle {
             mmap_mirror_dir: mmap_runtime.map(|runtime| Arc::new(runtime.base_dir)),
             writer_join_state: Arc::new(WriterJoinAuthority::new(writer_handle)),
             semantic_budget_state,
+            fts_sync_cursor: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_cancel_after_batch: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -7788,14 +7796,11 @@ impl StorageHandle {
         .await
     }
 
-    /// Perform incremental FTS sync on startup.
-    ///
-    /// This checks the FTS index state and either:
-    /// 1. Does nothing if index is healthy and version matches
-    /// 2. Syncs only new segments if index is healthy but has gaps
-    /// 3. Performs a full rebuild if index is corrupt or version mismatches
-    ///
-    /// Returns a result describing what was synced.
+    /// Perform a finite incremental FTS catch-up, yielding the writer between
+    /// posting transactions. Missing/stale/corrupt index authority returns
+    /// `rebuild_required`; only `rebuild_fts` performs an explicit full rebuild.
+    /// Use `sync_fts_progress_with_cx` to retain exact partial durable counts
+    /// when cancellation or a storage failure interrupts an invocation.
     pub async fn sync_fts(&self, config: FtsSyncConfig) -> Result<FtsSyncResult> {
         let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
         self.sync_fts_with_cx(&cx, config).await
@@ -7807,19 +7812,139 @@ impl StorageHandle {
         cx: &crate::cx::Cx,
         config: FtsSyncConfig,
     ) -> Result<FtsSyncResult> {
-        Self::checkpoint_storage_operation(cx, "sync_fts")?;
-        let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send_with_cx(
-                cx,
-                WriteCommand::SyncFts {
-                    config,
-                    respond: tx,
-                },
-            )
+        self.sync_fts_progress_with_cx(cx, config)
             .await
-            .map_err(|error| Self::writer_send_error("sync_fts", error))?;
-        Self::recv_writer_response_with_cx(cx, rx).await
+            .into_legacy_result()
+            .map(|receipt| receipt.result)
+    }
+
+    /// Catch up through bounded FIFO writer turns, preserving the exact
+    /// committed prefix if the caller cancels or a later turn fails.
+    ///
+    /// Once admitted, one turn is allowed to settle under the writer's finite
+    /// settlement timeout. Caller cancellation prevents mutation at the writer
+    /// checkpoint or stops the next continuation; it cannot erase an already
+    /// committed receipt. A lost/timed-out response remains explicitly
+    /// indeterminate and must be reconciled before retry.
+    pub async fn sync_fts_progress_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        config: FtsSyncConfig,
+    ) -> DurableMutationProgress<FtsCatchUpResult> {
+        let started = Instant::now();
+        let mut receipt = FtsCatchUpResult {
+            result: FtsSyncResult {
+                segments_indexed: 0,
+                panes_processed: 0,
+                full_rebuild: false,
+                caught_up: false,
+                budget_exhausted: false,
+                rebuild_required: false,
+                duration_ms: 0,
+                warnings: Vec::new(),
+            },
+            rows_examined: 0,
+            bytes_examined: 0,
+            bytes_indexed: 0,
+            writer_turns: 0,
+        };
+        let interrupted = |mut receipt: FtsCatchUpResult, error| {
+            receipt.result.duration_ms =
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            DurableMutationProgress::Interrupted {
+                durable: (receipt.writer_turns > 0).then_some(receipt),
+                error,
+            }
+        };
+        if let Err(error) = validate_incremental_fts_sync_config(&config) {
+            return interrupted(receipt, error);
+        }
+        let mut completed_panes = std::collections::BTreeSet::new();
+        loop {
+            if let Err(error) = Self::checkpoint_storage_operation(cx, "sync_fts") {
+                return interrupted(receipt, error);
+            }
+            if receipt.writer_turns == FTS_SYNC_INVOCATION_MAX_TURNS
+                || receipt.rows_examined >= FTS_SYNC_INVOCATION_MAX_ROWS
+                || receipt.bytes_examined >= FTS_SYNC_INVOCATION_MAX_BYTES
+            {
+                receipt.result.budget_exhausted = !receipt.result.caught_up;
+                break;
+            }
+            let turn_config = FtsSyncConfig {
+                batch_size: config
+                    .batch_size
+                    .min((FTS_SYNC_INVOCATION_MAX_ROWS - receipt.rows_examined) as usize),
+                max_batch_bytes: config
+                    .max_batch_bytes
+                    .min((FTS_SYNC_INVOCATION_MAX_BYTES - receipt.bytes_examined) as usize),
+                commit_progress: true,
+            };
+            let (respond, response) = oneshot::channel();
+            if let Err(error) = self
+                .write_tx
+                .send_with_cx(
+                    cx,
+                    WriteCommand::SyncFts {
+                        config: turn_config,
+                        cursor: Arc::clone(&self.fts_sync_cursor),
+                        check_integrity: receipt.writer_turns == 0,
+                        caller_cx: cx.clone(),
+                        respond,
+                    },
+                )
+                .await
+                .map_err(|error| Self::writer_send_error("sync_fts", error))
+            {
+                return interrupted(receipt, error);
+            }
+            let settlement_cx = crate::cx::Cx::for_request_with_budget(crate::cx::Budget::INFINITE);
+            let turn = match Self::recv_writer_response_with_cx(&settlement_cx, response).await {
+                Ok(turn) => turn,
+                Err(error) => return interrupted(receipt, error),
+            };
+            receipt.writer_turns += 1;
+            receipt.rows_examined += turn.rows_examined;
+            receipt.bytes_examined += turn.bytes_examined;
+            receipt.bytes_indexed += turn.bytes_indexed;
+            receipt.result.segments_indexed += turn.rows_indexed;
+            if turn.pane_completed
+                && let Some(pane_id) = turn.pane_id
+            {
+                completed_panes.insert(pane_id);
+            }
+            receipt.result.panes_processed = completed_panes.len() as u64;
+            receipt.result.caught_up = turn.caught_up;
+            receipt.result.rebuild_required = turn.rebuild_required;
+            self.maybe_cancel_after_committed_batch_for_test(
+                cx,
+                "sync_fts",
+                // An empty-marker retirement or rebuild-pending publication
+                // is also a settled transaction, even with no posting rows.
+                1,
+            );
+            if let Err(error) = Self::checkpoint_storage_operation(cx, "sync_fts") {
+                return interrupted(receipt, error);
+            }
+            if turn.caught_up || turn.rebuild_required {
+                break;
+            }
+            // The next send goes to the FIFO tail. A write already queued
+            // behind this transaction runs before another FTS continuation.
+        }
+        receipt.result.duration_ms =
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            rows_examined = receipt.rows_examined,
+            bytes_examined = receipt.bytes_examined,
+            rows_indexed = receipt.result.segments_indexed,
+            writer_turns = receipt.writer_turns,
+            caught_up = receipt.result.caught_up,
+            budget_exhausted = receipt.result.budget_exhausted,
+            rebuild_required = receipt.result.rebuild_required,
+            "bounded incremental FTS invocation settled"
+        );
+        DurableMutationProgress::Complete(receipt)
     }
 
     /// Perform a full FTS rebuild regardless of current state.
@@ -14630,7 +14755,10 @@ fn fail_undispatched_write_command(cmd: WriteCommand, failure: &WriterFailure) -
         | WriteCommand::ConsumeApprovalTokenById { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
-        WriteCommand::SyncFts { respond, .. } | WriteCommand::RebuildFts { respond, .. } => {
+        WriteCommand::SyncFts { respond, .. } => {
+            respond_oneshot_best_effort(respond, failure.result());
+        }
+        WriteCommand::RebuildFts { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
         WriteCommand::Checkpoint { respond } => {
@@ -16760,6 +16888,9 @@ mod writer_io_scheduler_tests {
                 max_batch_bytes,
                 commit_progress: true,
             },
+            cursor: Arc::new(Mutex::new(None)),
+            check_integrity: true,
+            caller_cx: crate::cx::for_request(),
             respond: tx,
         }
     }
@@ -20707,9 +20838,21 @@ fn dispatch_write_command_raw(
             let result = delete_saved_search_backend(backend, &name);
             respond_oneshot_best_effort(respond, result);
         }
-        WriteCommand::SyncFts { config, respond } => {
+        WriteCommand::SyncFts {
+            config,
+            cursor,
+            check_integrity,
+            caller_cx,
+            respond,
+        } => {
             let respond = WriterResultResponder::new(respond);
-            let result = sync_fts_on_startup_backend(backend, &config);
+            let result = sync_fts_turn_backend(
+                backend,
+                &config,
+                &cursor,
+                check_integrity,
+                &caller_cx,
+            );
             respond_oneshot_best_effort(respond, result);
         }
         WriteCommand::RebuildFts { config, respond } => {
@@ -33838,6 +33981,9 @@ fn fts_startup_pane_fault_for_test() -> Option<crate::Error> {
 const FTS_INDEX_REBUILD_PENDING_VERSION: u32 = 0;
 const FTS_SYNC_MAX_BATCH_SEGMENTS: usize = 4_096;
 const FTS_SYNC_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const FTS_SYNC_INVOCATION_MAX_TURNS: u64 = 64;
+const FTS_SYNC_INVOCATION_MAX_ROWS: u64 = 16_384;
+const FTS_SYNC_INVOCATION_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FT_MOONSHOT_FTS_INSERT_SELECT_BATCH_ENV: &str = "FT_MOONSHOT_FTS_INSERT_SELECT_BATCH";
 const FTS_INSERT_SELECT_BATCH_OVERRIDE_INHERIT: u8 = 0;
 const FTS_INSERT_SELECT_BATCH_OVERRIDE_DISABLED: u8 = 1;
@@ -33861,6 +34007,260 @@ fn validate_fts_sync_config(config: &FtsSyncConfig) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+fn validate_incremental_fts_sync_config(config: &FtsSyncConfig) -> Result<()> {
+    validate_fts_sync_config(config)?;
+    if !config.commit_progress {
+        return Err(StorageError::Database(
+            "incremental FTS sync requires atomic per-turn progress checkpoints".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct FtsSyncTurn {
+    pane_id: Option<u64>,
+    rows_examined: u64,
+    bytes_examined: u64,
+    rows_indexed: u64,
+    bytes_indexed: u64,
+    pane_completed: bool,
+    caught_up: bool,
+    rebuild_required: bool,
+}
+
+// Materialize the indexed row-limited seek BEFORE window functions. Putting
+// LIMIT beside SUM(...) OVER (...) would still visit the entire pane backlog.
+// Keep only IDs/lengths in the temporary table; load text for admitted new
+// postings by primary key. The first row may exceed the byte cap to guarantee
+// progress, but then no second row can enter this transaction.
+const FTS_INCREMENTAL_CANDIDATES_SQL: &str = "WITH limited AS MATERIALIZED (
+         SELECT id, seq, length(CAST(content AS BLOB)) AS content_bytes
+         FROM output_segments
+         WHERE pane_id = ?1 AND seq > ?2
+         ORDER BY seq
+         LIMIT ?3
+     ), bounded AS (
+         SELECT id, seq, content_bytes,
+                ROW_NUMBER() OVER (ORDER BY seq) AS ordinal,
+                SUM(content_bytes) OVER (
+                    ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS running_bytes
+         FROM limited
+     )
+     INSERT INTO temp.fts_incremental_batch (id, seq, content_bytes, needs_index)
+     SELECT id, seq, content_bytes,
+            NOT EXISTS (SELECT 1 FROM output_segments_fts_docsize AS indexed
+                        WHERE indexed.id = bounded.id)
+     FROM bounded
+     WHERE ordinal = 1 OR running_bytes <= ?4
+     ORDER BY seq";
+
+fn sync_fts_turn_backend(
+    backend: &dyn StorageBackend,
+    config: &FtsSyncConfig,
+    cursor: &Mutex<Option<u64>>,
+    check_integrity: bool,
+    cx: &crate::cx::Cx,
+) -> Result<FtsSyncTurn> {
+    sync_fts_turn_for_pane_backend(backend, config, cursor, check_integrity, cx, None)
+}
+
+fn sync_fts_turn_for_pane_backend(
+    backend: &dyn StorageBackend,
+    config: &FtsSyncConfig,
+    cursor: &Mutex<Option<u64>>,
+    check_integrity: bool,
+    cx: &crate::cx::Cx,
+    only_pane: Option<u64>,
+) -> Result<FtsSyncTurn> {
+    validate_incremental_fts_sync_config(config)?;
+    StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
+    let started = Instant::now();
+    let turn = run_writer_transaction(
+        backend,
+        WriterTransactionBeginMode::Immediate,
+        "bounded incremental FTS turn",
+        || -> Result<FtsSyncTurn> {
+            // A queued request may have been cancelled while waiting for the
+            // connection or SQLite writer lock. No work starts past this fence.
+            StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
+            if get_fts_index_state_backend(backend)?
+                .is_none_or(|state| state.index_version != FTS_INDEX_VERSION)
+            {
+                return Ok(FtsSyncTurn {
+                    rebuild_required: true,
+                    ..FtsSyncTurn::default()
+                });
+            }
+            // This remains a full-index preflight once per invocation. It is
+            // deliberately not misrepresented as population-independent work.
+            if check_integrity && !check_fts_integrity_backend(backend)? {
+                mark_fts_rebuild_pending_backend(backend, now_ms())?;
+                return Ok(FtsSyncTurn {
+                    rebuild_required: true,
+                    ..FtsSyncTurn::default()
+                });
+            }
+            StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
+            let pane_id = if let Some(pane_id) = only_pane {
+                pane_id
+            } else {
+                let mut cursor = cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut candidates = panes_needing_fts_sync_page_backend(backend, *cursor, 1)?;
+                if candidates.is_empty() && cursor.is_some() {
+                    candidates = panes_needing_fts_sync_page_backend(backend, None, 1)?;
+                }
+                let Some(pane_id) = candidates.first().copied() else {
+                    return Ok(FtsSyncTurn {
+                        caught_up: true,
+                        ..FtsSyncTurn::default()
+                    });
+                };
+                // Advance even if this pane fails. A bad pane must not pin all
+                // subsequent invocations/clones to the same failing work item.
+                *cursor = Some(pane_id);
+                pane_id
+            };
+            let pane_sql = u64_to_i64(pane_id, "FTS dirty pane")?;
+            let progress = get_fts_pane_progress_backend(backend, pane_id)?;
+            let after_seq = progress.as_ref().map_or(Ok(-1), |progress| {
+                u64_to_i64(progress.last_indexed_seq, "FTS incremental cursor")
+            })?;
+            backend
+                .execute_batch(
+                    "CREATE TEMP TABLE IF NOT EXISTS fts_incremental_batch (
+                         id INTEGER PRIMARY KEY,
+                         seq INTEGER NOT NULL,
+                         content_bytes INTEGER NOT NULL,
+                         needs_index INTEGER NOT NULL
+                     );
+                     DELETE FROM temp.fts_incremental_batch;",
+                )
+                .map_err(|error| storage_backend_error("prepare bounded FTS batch", error))?;
+            execute_typed(
+                backend,
+                FTS_INCREMENTAL_CANDIDATES_SQL,
+                &[
+                    ToSqlValue::Integer(pane_sql),
+                    ToSqlValue::Integer(after_seq),
+                    ToSqlValue::Integer(usize_to_i64(config.batch_size, "FTS turn row limit")?),
+                    ToSqlValue::Integer(usize_to_i64(
+                        config.max_batch_bytes,
+                        "FTS turn byte limit",
+                    )?),
+                ],
+            )
+            .map_err(|error| storage_backend_error("select bounded FTS batch", error))?;
+            let summary = backend
+                .query_row_cells(
+                    "SELECT COUNT(*), COALESCE(SUM(content_bytes), 0),
+                            COALESCE(SUM(needs_index), 0),
+                            COALESCE(SUM(CASE WHEN needs_index = 1 THEN content_bytes ELSE 0 END), 0),
+                            MAX(seq)
+                     FROM temp.fts_incremental_batch",
+                    &[],
+                )
+                .map_err(|error| storage_backend_error("summarize bounded FTS batch", error))?
+                .ok_or_else(|| StorageError::Database("missing FTS batch summary".to_string()))?;
+            let summary = CellRowReader::new(&summary);
+            let count = |column, name| -> Result<u64> {
+                summary
+                    .i64(column)
+                    .and_then(|value| backend_i64_to_u64(value, name))
+                    .map_err(|error| {
+                        storage_backend_error("decode bounded FTS batch", error).into()
+                    })
+            };
+            let rows_examined = count(0, "FTS examined rows")?;
+            let bytes_examined = count(1, "FTS examined bytes")?;
+            let rows_indexed = count(2, "FTS new postings")?;
+            let bytes_indexed = count(3, "FTS new posting bytes")?;
+            if rows_examined > config.batch_size as u64
+                || (rows_examined > 1 && bytes_examined > config.max_batch_bytes as u64)
+                || rows_indexed > rows_examined
+                || bytes_indexed > bytes_examined
+            {
+                return Err(StorageError::Database(
+                    "FTS turn exceeded its work bounds".to_string(),
+                )
+                .into());
+            }
+            StorageHandle::checkpoint_storage_operation(cx, "sync_fts")?;
+            if rows_examined == 0 {
+                execute_typed(
+                    backend,
+                    "DELETE FROM fts_dirty_panes WHERE pane_id = ?1",
+                    &[ToSqlValue::Integer(pane_sql)],
+                )
+                .map_err(|error| storage_backend_error("retire empty FTS dirty marker", error))?;
+            } else {
+                let max_seq = count(4, "FTS final examined sequence")?;
+                execute_typed(
+                    backend,
+                    "INSERT INTO output_segments_fts(rowid, content)
+                     SELECT segment.id, segment.content
+                     FROM temp.fts_incremental_batch AS batch
+                     JOIN output_segments AS segment ON segment.id = batch.id
+                     WHERE batch.needs_index = 1
+                     ORDER BY batch.seq",
+                    &[],
+                )
+                .map_err(|error| storage_backend_error("insert bounded FTS postings", error))?;
+                // The progress trigger clears/requeues the marker in this same
+                // transaction. A failure there rolls back postings as well.
+                upsert_fts_pane_progress_backend(
+                    backend,
+                    &FtsPaneProgress {
+                        pane_id,
+                        last_indexed_seq: max_seq,
+                        indexed_count: progress
+                            .as_ref()
+                            .map_or(0, |p| p.indexed_count)
+                            .checked_add(rows_examined)
+                            .ok_or_else(|| {
+                                StorageError::Database("FTS progress count overflow".to_string())
+                            })?,
+                        last_indexed_at: now_ms(),
+                    },
+                )?;
+            }
+            let pane_completed = backend
+                .query_row_cells(
+                    "SELECT 1 FROM fts_dirty_panes WHERE pane_id = ?1",
+                    &[ToSqlValue::Integer(pane_sql)],
+                )
+                .map_err(|error| storage_backend_error("read FTS pane completion", error))?
+                .is_none();
+            let caught_up = backend
+                .query_row_cells("SELECT 1 FROM fts_dirty_panes LIMIT 1", &[])
+                .map_err(|error| storage_backend_error("read FTS frontier completion", error))?
+                .is_none();
+            Ok(FtsSyncTurn {
+                pane_id: Some(pane_id),
+                rows_examined,
+                bytes_examined,
+                rows_indexed,
+                bytes_indexed,
+                pane_completed,
+                caught_up,
+                rebuild_required: false,
+            })
+        },
+    )?;
+    tracing::debug!(
+        rows_examined = turn.rows_examined,
+        bytes_examined = turn.bytes_examined,
+        rows_indexed = turn.rows_indexed,
+        elapsed_micros = started.elapsed().as_micros(),
+        "bounded incremental FTS writer turn committed"
+    );
+    Ok(turn)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -34632,13 +35032,10 @@ fn panes_needing_fts_sync_page_backend(
     let limit = usize_to_i64(limit.max(1), "FTS startup pane page limit")?;
     let rows = backend
         .query_map_cells(
-            "SELECT s.pane_id
-             FROM output_segments s
-             LEFT JOIN fts_pane_progress p ON p.pane_id = s.pane_id
-             WHERE s.pane_id > ?1
-             GROUP BY s.pane_id
-             HAVING MAX(p.pane_id) IS NULL OR MAX(s.seq) > MAX(p.last_indexed_seq)
-             ORDER BY s.pane_id
+            "SELECT pane_id
+             FROM fts_dirty_panes
+             WHERE pane_id > ?1
+             ORDER BY pane_id
              LIMIT ?2",
             &[
                 ToSqlValue::Integer(after_pane_id),
@@ -34687,13 +35084,29 @@ fn full_fts_rebuild_backend(
                     storage_backend_error("FTS rebuild could not clear the prior index", err)
                 })?;
             clear_fts_pane_progress_backend(backend)?;
+            // Full recovery cannot trust derived dirty/progress state. An old
+            // or damaged frontier may omit retained panes entirely; deleting
+            // every posting and then walking that frontier would publish a
+            // healthy but incomplete index. Reconstruct it atomically from
+            // authoritative retained output, removing stale empty markers.
+            backend
+                .execute_batch(
+                    "DELETE FROM fts_dirty_panes;
+                     INSERT INTO fts_dirty_panes (pane_id)
+                     SELECT panes.pane_id FROM panes
+                     WHERE EXISTS (
+                         SELECT 1 FROM output_segments
+                         WHERE pane_id = panes.pane_id
+                     );",
+                )
+                .map_err(|error| storage_backend_error("reseed full FTS rebuild frontier", error))?;
 
             let mut total_indexed = 0u64;
             let mut panes_processed = 0u64;
             let mut after_pane_id = None;
             loop {
-                // Progress was cleared above, so this bounded keyset page is
-                // exactly the set of distinct output pane IDs after the cursor.
+                // The frontier was reconstructed from all retained output
+                // above, so this keyset page cannot omit a lost progress row.
                 // Reusing the startup pager keeps full rebuild memory bounded
                 // too; startup must never materialize the entire fleet.
                 let pane_ids = panes_needing_fts_sync_page_backend(
@@ -34747,6 +35160,9 @@ fn full_fts_rebuild_backend(
         segments_indexed,
         panes_processed,
         full_rebuild: true,
+        caught_up: true,
+        budget_exhausted: false,
+        rebuild_required: false,
         duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         warnings: Vec::new(),
     })
@@ -34764,6 +35180,58 @@ const fn fts_startup_error_class(error: &crate::Error) -> &'static str {
         crate::Error::Storage(_) => "storage",
         crate::Error::Cancelled(_) => "cancelled",
         _ => "operation",
+    }
+}
+
+/// Open-time incremental recovery uses the same exact-posting ledger as live
+/// catch-up. The legacy scalar/set engines are reserved for the authoritative
+/// full rebuild, after every old posting has been removed atomically.
+fn sync_fts_startup_pane_backend(
+    backend: &dyn StorageBackend,
+    pane_id: u64,
+    config: &FtsSyncConfig,
+) -> DurableMutationProgress<u64> {
+    let cx = crate::cx::for_request();
+    let cursor = Mutex::new(None);
+    let mut indexed = 0u64;
+    let mut committed_turn = false;
+    loop {
+        let turn = match sync_fts_turn_for_pane_backend(
+            backend,
+            config,
+            &cursor,
+            false,
+            &cx,
+            Some(pane_id),
+        ) {
+            Ok(turn) => turn,
+            Err(error) => {
+                return DurableMutationProgress::Interrupted {
+                    durable: committed_turn.then_some(indexed),
+                    error,
+                };
+            }
+        };
+        committed_turn = true;
+        if turn.rebuild_required {
+            return DurableMutationProgress::Interrupted {
+                durable: Some(indexed),
+                error: StorageError::Database(
+                    "FTS authority changed during startup catch-up; atomic rebuild required".to_string(),
+                )
+                .into(),
+            };
+        }
+        let Some(next_indexed) = indexed.checked_add(turn.rows_indexed) else {
+            return DurableMutationProgress::Interrupted {
+                durable: Some(indexed),
+                error: StorageError::Database("startup FTS posting count overflow".to_string()).into(),
+            };
+        };
+        indexed = next_indexed;
+        if turn.pane_completed {
+            return DurableMutationProgress::Complete(indexed);
+        }
     }
 }
 
@@ -34816,29 +35284,40 @@ fn sync_fts_on_startup_backend(
         let page_len = pane_ids.len();
         for pane_id in pane_ids {
             after_pane_id = Some(pane_id);
-            panes_processed = panes_processed.checked_add(1).ok_or_else(|| {
-                StorageError::Database("incremental FTS pane count overflow".to_string())
-            })?;
             let sync_result = match fts_startup_pane_fault_for_test() {
-                Some(error) => Err(error),
-                None => sync_fts_for_pane_backend(backend, pane_id, config),
+                Some(error) => DurableMutationProgress::Interrupted { durable: None, error },
+                None => sync_fts_startup_pane_backend(backend, pane_id, config),
             };
-            match sync_result {
-                Ok((indexed, _)) => {
-                    total_indexed = total_indexed.checked_add(indexed).ok_or_else(|| {
-                        StorageError::Database(
-                            "incremental FTS sync indexed-row count overflow".to_string(),
+            let (indexed, error) = match sync_result {
+                DurableMutationProgress::Complete(indexed) => (indexed, None),
+                DurableMutationProgress::Interrupted { durable, error } => (durable.unwrap_or(0), Some(error)),
+            };
+            total_indexed = total_indexed.checked_add(indexed).ok_or_else(|| {
+                StorageError::Database("incremental FTS sync indexed-row count overflow".to_string())
+            })?;
+            match error {
+                None => {
+                    let pane_complete = backend
+                        .query_row_cells(
+                            "SELECT 1 FROM fts_dirty_panes WHERE pane_id = ?1",
+                            &[ToSqlValue::Integer(u64_to_i64(pane_id, "FTS completed pane")?)],
                         )
-                    })?;
+                        .map_err(|error| storage_backend_error("read startup FTS pane completion", error))?
+                        .is_none();
+                    if pane_complete {
+                        panes_processed = panes_processed.checked_add(1).ok_or_else(|| {
+                            StorageError::Database("incremental FTS pane count overflow".to_string())
+                        })?;
+                    }
                 }
-                Err(err) if is_backend_epoch_poisoned(&err) => return Err(err),
-                Err(err) if warnings.len() < FTS_STARTUP_WARNING_DETAIL_LIMIT => {
+                Some(err) if is_backend_epoch_poisoned(&err) => return Err(err),
+                Some(err) if warnings.len() < FTS_STARTUP_WARNING_DETAIL_LIMIT => {
                     warnings.push(format!(
                         "Pane {pane_id} incremental sync failed: error_class={}",
                         fts_startup_error_class(&err)
                     ));
                 }
-                Err(_) => {
+                Some(_) => {
                     omitted_warnings = omitted_warnings.checked_add(1).ok_or_else(|| {
                         StorageError::Database(
                             "incremental FTS omitted-warning count overflow".to_string(),
@@ -34858,11 +35337,19 @@ fn sync_fts_on_startup_backend(
         ));
     }
 
+    let caught_up = warnings.is_empty()
+        && backend
+            .query_row_cells("SELECT 1 FROM fts_dirty_panes LIMIT 1", &[])
+            .map_err(|error| storage_backend_error("read startup FTS completion", error))?
+            .is_none();
     let duration = start.elapsed();
     Ok(FtsSyncResult {
         segments_indexed: total_indexed,
         panes_processed,
         full_rebuild: false,
+        caught_up,
+        budget_exhausted: false,
+        rebuild_required: false,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         warnings,
     })

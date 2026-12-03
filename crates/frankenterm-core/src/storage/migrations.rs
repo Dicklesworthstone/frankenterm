@@ -2303,6 +2303,22 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         // retention. An upgrade starts a new epoch for legacy databases.
         down_sql: None,
     },
+    Migration {
+        version: 54,
+        description: "Maintain a transactional dirty-pane frontier for incremental FTS",
+        up_sql: super::schema_ddl::FTS_DIRTY_PANES_SCHEMA_SQL,
+        // Only derived admission state is removed. Authoritative output,
+        // postings, committed progress and rebuild-pending state survive.
+        down_sql: Some(
+            "DROP TRIGGER IF EXISTS output_segments_fts_dirty_ai;
+             DROP TRIGGER IF EXISTS output_segments_fts_dirty_ad;
+             DROP TRIGGER IF EXISTS output_segments_fts_dirty_au;
+             DROP TRIGGER IF EXISTS fts_pane_progress_dirty_ai;
+             DROP TRIGGER IF EXISTS fts_pane_progress_dirty_au;
+             DROP TRIGGER IF EXISTS fts_pane_progress_dirty_ad;
+             DROP TABLE IF EXISTS fts_dirty_panes;",
+        ),
+    },
 ];
 
 // =============================================================================
@@ -2386,16 +2402,36 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
         validate_fleet_mutation_claims_schema(conn)?;
         validate_capture_identity_schema(conn)?;
         validate_segment_stream_schema(conn)?;
+        let frontier_needs_repair = fts_dirty_frontier_needs_repair(conn)?;
         check_ft_version_compatibility(conn)?;
         // The overwhelmingly common reopen path is read-only and must not
         // acquire SQLite's singleton writer lock. If the optimistic probe
         // finds drift, acquire BEGIN IMMEDIATE and then recheck under that
         // authority before applying the repair atomically; another process may
         // have repaired the row between the probe and lock acquisition.
-        if !ft_meta_needs_repair(conn, SCHEMA_VERSION)? {
+        if !frontier_needs_repair && !ft_meta_needs_repair(conn, SCHEMA_VERSION)? {
             return Ok(());
         }
         return run_owned_migration_transaction(conn, "schema metadata", |transaction| {
+            if fts_dirty_frontier_needs_repair(transaction)? {
+                // A missing mutation trigger may have hidden sequence reuse,
+                // an indexed content edit or a deferred deletion. Output plus
+                // a retained cursor cannot reconstruct those old postings.
+                // Recreate admission state, but require atomic index recovery
+                // before any incremental caller can claim it is caught up.
+                transaction
+                    .execute(
+                        "UPDATE fts_index_state SET index_version = 0, last_full_rebuild_at = NULL
+                     WHERE index_version = ?1",
+                        [super::FTS_INDEX_VERSION],
+                    )
+                    .map_err(|error| {
+                        StorageError::MigrationFailed(format!(
+                            "invalidate FTS authority before frontier repair: {error}"
+                        ))
+                    })?;
+                ensure_fts_dirty_frontier_schema(transaction)?;
+            }
             if ft_meta_needs_repair(transaction, SCHEMA_VERSION)? {
                 ensure_ft_meta(transaction, SCHEMA_VERSION)?;
             }
@@ -2443,6 +2479,86 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
     run_owned_migration_transaction(conn, "schema metadata", |transaction| {
         ensure_ft_meta(transaction, SCHEMA_VERSION)
     })
+}
+
+/// Missing derived frontier objects can be rebuilt from output and committed
+/// progress. Conflicting definitions are never silently adopted or replaced.
+fn fts_dirty_frontier_needs_repair(conn: &Connection) -> Result<bool> {
+    let schema = super::schema_ddl::FTS_DIRTY_PANES_SCHEMA_SQL;
+    let mut missing = false;
+    for (kind, name) in [
+        ("TABLE", "fts_dirty_panes"),
+        ("TRIGGER", "output_segments_fts_dirty_ai"),
+        ("TRIGGER", "output_segments_fts_dirty_ad"),
+        ("TRIGGER", "output_segments_fts_dirty_au"),
+        ("TRIGGER", "fts_pane_progress_dirty_ai"),
+        ("TRIGGER", "fts_pane_progress_dirty_au"),
+        ("TRIGGER", "fts_pane_progress_dirty_ad"),
+    ] {
+        let actual: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_master WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| StorageError::Corruption {
+                details: format!("cannot inspect incremental FTS frontier {name}: {error}"),
+            })?;
+        let (actual_kind, actual_sql) = match actual {
+            None => {
+                missing = true;
+                continue;
+            }
+            Some((kind, Some(sql))) => (kind, sql),
+            Some((_, None)) => {
+                return Err(StorageError::Corruption {
+                    details: format!("incremental FTS frontier {name} has no SQL definition"),
+                }
+                .into());
+            }
+        };
+        let declaration = format!("CREATE {kind} IF NOT EXISTS {name}");
+        let start = schema
+            .find(&declaration)
+            .ok_or_else(|| StorageError::Corruption {
+                details: format!("missing canonical incremental FTS frontier definition {name}"),
+            })?;
+        let tail = &schema[start..];
+        let terminator = if kind == "TRIGGER" { "\nEND;" } else { ";" };
+        let end = tail
+            .find(terminator)
+            .ok_or_else(|| StorageError::Corruption {
+                details: format!("unterminated incremental FTS frontier definition {name}"),
+            })?
+            + terminator.len();
+        if !actual_kind.eq_ignore_ascii_case(kind)
+            || compact_schema_sql(&actual_sql) != compact_schema_sql(&tail[..end])
+        {
+            return Err(StorageError::Corruption {
+                details: format!("non-canonical incremental FTS frontier object {name}"),
+            }
+            .into());
+        }
+    }
+    Ok(missing)
+}
+
+fn ensure_fts_dirty_frontier_schema(conn: &Connection) -> Result<()> {
+    // The owning migration/repair transaction makes installation and backfill
+    // atomic. Validate first so IF NOT EXISTS cannot bless a foreign object.
+    fts_dirty_frontier_needs_repair(conn)?;
+    conn.execute_batch(super::schema_ddl::FTS_DIRTY_PANES_SCHEMA_SQL)
+        .map_err(|error| {
+            StorageError::MigrationFailed(format!("incremental FTS frontier: {error}"))
+        })?;
+    if fts_dirty_frontier_needs_repair(conn)? {
+        return Err(StorageError::Corruption {
+            details: "incremental FTS frontier installation is incomplete".to_string(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Losing execution claims cannot be repaired by creating an empty table:
@@ -6730,6 +6846,10 @@ fn apply_migration_mutation(
                     ensure_accounts_nullable_percent_v52(conn)?;
                     apply_raw_up_sql = false;
                 }
+                54 => {
+                    ensure_fts_dirty_frontier_schema(conn)?;
+                    apply_raw_up_sql = false;
+                }
                 _ => {}
             }
             if apply_raw_up_sql && !migration.up_sql.is_empty() {
@@ -7279,6 +7399,388 @@ pub fn migrate_database_to_version(db_path: &Path, target_version: i32) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fts_frontier_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO panes (pane_id, first_seen_at, last_seen_at)
+                 VALUES (1, 1, 1), (2, 1, 1), (3, 1, 1);
+             INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (1, 0, 'first', 5, 1), (1, 1, 'second', 6, 2),
+                        (2, 0, 'other', 5, 1);
+             INSERT INTO fts_pane_progress
+                 (pane_id, last_indexed_seq, indexed_count, last_indexed_at)
+                 VALUES (1, 0, 1, 1);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn fts_dirty_pane_ids(conn: &Connection) -> Vec<i64> {
+        conn.prepare("SELECT pane_id FROM fts_dirty_panes ORDER BY pane_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fts_frontier_v54_backfills_atomically_without_blessing_pending_rebuild() {
+        let conn = fts_frontier_fixture();
+        let migration = migration_for_version(54).unwrap();
+        conn.execute_batch(migration.down_sql.unwrap()).unwrap();
+        conn.execute_batch(
+            "DELETE FROM schema_version WHERE version = 54;
+             PRAGMA user_version = 53;
+             UPDATE fts_index_state SET index_version = 0, last_full_rebuild_at = NULL;
+             CREATE TRIGGER reject_frontier_migration BEFORE INSERT ON schema_version
+             WHEN NEW.version = 54 BEGIN
+                 SELECT RAISE(ABORT, 'fixture rejects frontier migration');
+             END;",
+        )
+        .unwrap();
+        ensure_ft_meta(&conn, 53).unwrap();
+        assert!(initialize_schema(&conn).is_err());
+        assert_eq!(get_user_version(&conn).unwrap(), 53);
+        assert!(!table_exists(&conn, "fts_dirty_panes").unwrap());
+        assert!(conn.is_autocommit());
+        conn.execute_batch("DROP TRIGGER reject_frontier_migration;")
+            .unwrap();
+        initialize_schema(&conn).unwrap();
+        assert_eq!(get_user_version(&conn).unwrap(), 54);
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        initialize_schema(&conn).unwrap();
+        assert!(!fts_dirty_frontier_needs_repair(&conn).unwrap());
+        let down = build_migration_plan(54, 53).unwrap();
+        for step in &down.steps {
+            apply_migration_step(&conn, step).unwrap();
+        }
+        assert!(!table_exists(&conn, "fts_dirty_panes").unwrap());
+        initialize_schema(&conn).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+    }
+
+    #[test]
+    fn fts_frontier_tracks_atomic_progress_append_reset_and_retirement() {
+        let conn = fts_frontier_fixture();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE fts_pane_progress SET last_indexed_seq = 1 WHERE pane_id = 1;",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![2]);
+        conn.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        conn.execute_batch(
+            "UPDATE fts_pane_progress SET last_indexed_seq = 1 WHERE pane_id = 1;
+             INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (1, 2, 'third', 5, 3);",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        conn.execute_batch(
+            "UPDATE fts_pane_progress SET last_indexed_seq = 2 WHERE pane_id = 1;
+             INSERT INTO fts_pane_progress
+                 (pane_id, last_indexed_seq, indexed_count, last_indexed_at)
+                 VALUES (2, 0, 1, 1);",
+        )
+        .unwrap();
+        assert!(fts_dirty_pane_ids(&conn).is_empty());
+        conn.execute_batch("DELETE FROM fts_pane_progress WHERE pane_id = 2;")
+            .unwrap();
+        assert_eq!(
+            fts_dirty_pane_ids(&conn),
+            vec![2],
+            "sequence zero must be readmitted"
+        );
+        conn.execute_batch("DELETE FROM panes WHERE pane_id = 2;")
+            .unwrap();
+        assert!(fts_dirty_pane_ids(&conn).is_empty());
+    }
+
+    #[test]
+    fn fts_frontier_repairs_missing_objects_and_refuses_conflicting_definitions() {
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "DROP TRIGGER output_segments_fts_dirty_ai;
+             INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (3, 0, 'missed marker', 13, 3);",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        initialize_schema(&conn).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2, 3]);
+        conn.execute_batch("DROP TABLE fts_dirty_panes;").unwrap();
+        initialize_schema(&conn).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2, 3]);
+        conn.execute_batch(
+            "DROP TRIGGER output_segments_fts_dirty_ai;
+             CREATE TRIGGER output_segments_fts_dirty_ai AFTER INSERT ON output_segments
+             BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let foreign =
+            load_schema_object_sql(&conn, "trigger", "output_segments_fts_dirty_ai").unwrap();
+        assert!(initialize_schema(&conn).is_err());
+        assert_eq!(
+            load_schema_object_sql(&conn, "trigger", "output_segments_fts_dirty_ai").unwrap(),
+            foreign
+        );
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn fts_frontier_deferred_indexed_mutations_require_rebuild() {
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "UPDATE fts_pane_progress SET last_indexed_seq = 1 WHERE pane_id = 1;
+             DROP TRIGGER output_segments_au;
+             UPDATE output_segments SET content_len = 999 WHERE pane_id = 1 AND seq = 0;",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![2]);
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            i64::from(super::super::FTS_INDEX_VERSION)
+        );
+        conn.execute_batch(
+            "UPDATE output_segments SET content = 'edited' WHERE pane_id = 1 AND seq = 0;",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        initialize_schema(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "DROP TRIGGER output_segments_ad;
+             DELETE FROM output_segments WHERE pane_id = 2;",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0,
+            "a raw deferred delete leaves stale postings"
+        );
+
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "DROP TRIGGER output_segments_ad;
+             BEGIN IMMEDIATE;
+             INSERT INTO output_segments_fts (output_segments_fts, rowid, content)
+                 SELECT 'delete', id, content FROM output_segments WHERE pane_id = 2;
+             DELETE FROM output_segments WHERE pane_id = 2;
+             COMMIT;",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            i64::from(super::super::FTS_INDEX_VERSION),
+            "exact tombstone-before-delete is already settled"
+        );
+    }
+
+    #[test]
+    fn fts_frontier_requeues_new_rows_behind_retained_progress() {
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "UPDATE fts_pane_progress SET last_indexed_seq = 1 WHERE pane_id = 1;
+             DELETE FROM output_segments WHERE pane_id = 1;
+             DROP TRIGGER output_segments_ai;
+             INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (1, 0, 'new sequence', 12, 10);",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM fts_pane_progress WHERE pane_id = 1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM output_segments AS segment
+             JOIN output_segments_fts_docsize AS posting ON posting.id = segment.id
+             WHERE segment.pane_id = 1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn fts_frontier_missing_admission_interval_requires_authoritative_recovery() {
+        let conn = fts_frontier_fixture();
+        conn.execute_batch(
+            "UPDATE fts_pane_progress SET last_indexed_seq = 1 WHERE pane_id = 1;
+             DELETE FROM output_segments WHERE pane_id = 1;
+             DROP TRIGGER output_segments_fts_dirty_ai;
+             DROP TRIGGER output_segments_ai;
+             INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (1, 0, 'missed sequence restart', 22, 10);",
+        )
+        .unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![2]);
+        initialize_schema(&conn).unwrap();
+        assert!(!fts_dirty_frontier_needs_repair(&conn).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT index_version FROM fts_index_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0,
+            "repair cannot bless rows hidden behind progress while admission tracking was absent"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "frontier repair leaves authoritative progress for atomic rebuild to replace"
+        );
+    }
+
+    #[test]
+    fn fts_frontier_progress_upserts_preserve_existing_dirty_markers() {
+        let conn = fts_frontier_fixture();
+        // SQLite's outer UPSERT can override INSERT OR IGNORE inside a
+        // trigger. Marker admission must avoid conflicts explicitly.
+        let upsert = "INSERT INTO fts_pane_progress
+                (pane_id, last_indexed_seq, indexed_count, last_indexed_at)
+                VALUES (?1, ?2, 1, 1)
+                ON CONFLICT(pane_id) DO UPDATE SET last_indexed_seq = excluded.last_indexed_seq";
+        conn.execute(upsert, params![1, 0]).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        conn.execute(upsert, params![1, 1]).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![2]);
+        conn.execute(upsert, params![1, 0]).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+        conn.execute(upsert, params![1, 0]).unwrap();
+        assert_eq!(fts_dirty_pane_ids(&conn), vec![1, 2]);
+    }
+
+    #[test]
+    fn fts_frontier_admission_failure_rolls_back_output_and_allocation() {
+        let conn = fts_frontier_fixture();
+        let high_water: i64 = conn
+            .query_row(
+                "SELECT max_segment_id FROM segment_stream_state",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_frontier_marker BEFORE INSERT ON fts_dirty_panes
+             WHEN NEW.pane_id = 3 BEGIN SELECT RAISE(ABORT, 'fixture rejects marker'); END;",
+        )
+        .unwrap();
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+                 VALUES (3, 0, 'must roll back', 14, 3);"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM output_segments WHERE pane_id = 3",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT max_segment_id FROM segment_stream_state",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            high_water
+        );
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn fts_frontier_queries_seek_dirty_panes_and_sequence_ranges() {
+        let conn = fts_frontier_fixture();
+        let explain = |sql| -> String {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+        };
+        let frontier = explain(
+            "EXPLAIN QUERY PLAN SELECT pane_id FROM fts_dirty_panes WHERE pane_id > 1 ORDER BY pane_id LIMIT 1",
+        );
+        assert!(frontier.contains("INTEGER PRIMARY KEY"), "{frontier}");
+        let pending = explain(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM output_segments WHERE pane_id = 1 AND seq > COALESCE((SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 1), -1) LIMIT 1",
+        );
+        assert!(pending.contains("pane_id=? AND seq>?"), "{pending}");
+        assert!(!pending.contains("SCAN output_segments"), "{pending}");
+    }
 
     #[test]
     fn capture_identity_v51_upgrade_is_atomic_and_leaves_legacy_output_unattributed() {

@@ -320,7 +320,8 @@ pub struct FtsPaneProgress {
     pub pane_id: u64,
     /// Last indexed segment sequence number.
     pub last_indexed_seq: u64,
-    /// Total segments indexed for this pane.
+    /// Segments known indexed through this progress cursor, including existing
+    /// postings traversed again after a retention rewind.
     pub indexed_count: u64,
     /// Timestamp of last indexing (epoch ms).
     pub last_indexed_at: i64,
@@ -331,14 +332,40 @@ pub struct FtsPaneProgress {
 pub struct FtsSyncResult {
     /// Number of segments indexed in this sync.
     pub segments_indexed: u64,
-    /// Number of panes processed.
+    /// Distinct panes brought fully up to their committed frontier by this invocation.
     pub panes_processed: u64,
-    /// Whether a full rebuild was required.
+    /// Whether this operation performed a full rebuild.
     pub full_rebuild: bool,
+    /// No dirty panes remained when the final writer turn committed.
+    pub caught_up: bool,
+    /// An incremental invocation stopped at its finite work budget.
+    pub budget_exhausted: bool,
+    /// Missing, stale or corrupt authority requires an explicit atomic rebuild.
+    pub rebuild_required: bool,
     /// Duration of sync in milliseconds.
     pub duration_ms: u64,
     /// Any errors encountered (non-fatal).
     pub warnings: Vec<String>,
+}
+
+/// Exact logical work receipt for a bounded incremental catch-up invocation.
+///
+/// Progress can examine already indexed rows after a retention rewind. Those
+/// rows consume the work budget but never inflate `result.segments_indexed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtsCatchUpResult {
+    /// Completion state and count of newly committed postings.
+    pub result: FtsSyncResult,
+    /// Rows examined and covered by committed progress checkpoints.
+    pub rows_examined: u64,
+    /// Stored UTF-8 bytes in the checkpointed prefix, including existing
+    /// postings. This is logical content accounting, not physical I/O: the
+    /// row-bounded length lookahead used to choose the prefix is not included.
+    pub bytes_examined: u64,
+    /// Stored UTF-8 bytes inserted as new postings by this invocation.
+    pub bytes_indexed: u64,
+    /// Settled writer turns, including a no-work or rebuild-required response.
+    pub writer_turns: u64,
 }
 
 // ── ft-8bvg0 slice 3: Section 3 finish (pane / event / session) ─────

@@ -108,6 +108,581 @@ fn insert_test_pane(conn: &Connection, pane_id: u64) {
     .unwrap();
 }
 
+fn incremental_fixture() -> Connection {
+    let mut conn = Connection::open_in_memory().unwrap();
+    initialize_schema(&conn).unwrap();
+    full_fts_rebuild_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+    apply_defer_fts_triggers(&conn);
+    conn
+}
+
+fn incremental_turn(
+    conn: &mut Connection,
+    cursor: &Mutex<Option<u64>>,
+    config: &FtsSyncConfig,
+    check_integrity: bool,
+) -> Result<FtsSyncTurn> {
+    with_fts_backend(conn, |backend| {
+        sync_fts_turn_backend(
+            backend,
+            config,
+            cursor,
+            check_integrity,
+            &crate::cx::for_testing(),
+        )
+    })
+}
+
+fn indexed_posting_count(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM output_segments_fts_docsize",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn incremental_turn_bounds_bytes_and_rotates_past_hot_panes() {
+    let mut conn = incremental_fixture();
+    for pane in [1, 2] {
+        insert_test_pane(&conn, pane);
+    }
+    insert_test_segment(&conn, 1, 0, "oversize-first-segment");
+    insert_test_segment(&conn, 1, 1, "alpha");
+    insert_test_segment(&conn, 1, 2, "beta");
+    insert_test_segment(&conn, 2, 0, "other");
+    let cursor = Mutex::new(None);
+    let config = FtsSyncConfig {
+        batch_size: 3,
+        max_batch_bytes: 5,
+        commit_progress: true,
+    };
+    let first = incremental_turn(&mut conn, &cursor, &config, true).unwrap();
+    assert_eq!(
+        (first.pane_id, first.rows_examined, first.rows_indexed),
+        (Some(1), 1, 1)
+    );
+    assert_eq!(first.bytes_examined, "oversize-first-segment".len() as u64);
+    assert!(!first.caught_up);
+    let second = incremental_turn(&mut conn, &cursor, &config, false).unwrap();
+    assert_eq!((second.pane_id, second.rows_indexed), (Some(2), 1));
+    assert!(second.pane_completed);
+    let third = incremental_turn(&mut conn, &cursor, &config, false).unwrap();
+    assert_eq!(
+        (third.pane_id, third.rows_indexed, third.bytes_indexed),
+        (Some(1), 1, 5)
+    );
+    let fourth = incremental_turn(&mut conn, &cursor, &config, false).unwrap();
+    assert_eq!((fourth.rows_examined, fourth.bytes_examined), (1, 4));
+    assert!(fourth.caught_up);
+    assert_eq!(indexed_posting_count(&conn), 4);
+}
+
+#[test]
+fn incremental_progress_rewind_never_duplicates_existing_postings() {
+    let mut conn = incremental_fixture();
+    insert_test_pane(&conn, 1);
+    apply_recreate_fts_triggers(&conn);
+    insert_test_segment(&conn, 1, 0, "already indexed first");
+    insert_test_segment(&conn, 1, 1, "already indexed second");
+    let cursor = Mutex::new(None);
+    let config = FtsSyncConfig::default();
+    let first = incremental_turn(&mut conn, &cursor, &config, true).unwrap();
+    assert_eq!(
+        (first.rows_examined, first.rows_indexed, first.bytes_indexed),
+        (2, 0, 0)
+    );
+    assert!(first.caught_up);
+    clear_fts_pane_progress_test(&mut conn).unwrap();
+    apply_defer_fts_triggers(&conn);
+    insert_test_segment(&conn, 1, 2, "newly indexed third");
+    let retry = incremental_turn(&mut conn, &cursor, &config, true).unwrap();
+    assert_eq!((retry.rows_examined, retry.rows_indexed), (3, 1));
+    assert!(retry.caught_up);
+    assert_eq!(indexed_posting_count(&conn), 3);
+    assert_eq!(
+        get_fts_pane_progress_test(&mut conn, 1)
+            .unwrap()
+            .unwrap()
+            .indexed_count,
+        3
+    );
+    conn.execute_batch(FTS_INTEGRITY_CHECK_SQL).unwrap();
+}
+
+#[test]
+fn incremental_dirty_marker_failure_rolls_back_postings_and_progress() {
+    let mut conn = incremental_fixture();
+    insert_test_pane(&conn, 1);
+    insert_test_segment(&conn, 1, 0, "rollback posting");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_fts_frontier_clear BEFORE DELETE ON fts_dirty_panes
+         BEGIN SELECT RAISE(ABORT, 'injected frontier failure'); END;",
+    )
+    .unwrap();
+    let cursor = Mutex::new(None);
+    assert!(incremental_turn(&mut conn, &cursor, &FtsSyncConfig::default(), true).is_err());
+    assert_eq!(indexed_posting_count(&conn), 0);
+    assert!(get_fts_pane_progress_test(&mut conn, 1).unwrap().is_none());
+    assert_eq!(panes_needing_fts_sync_test(&mut conn).unwrap(), vec![1]);
+    conn.execute_batch("DROP TRIGGER reject_fts_frontier_clear")
+        .unwrap();
+    let retry = incremental_turn(&mut conn, &cursor, &FtsSyncConfig::default(), true).unwrap();
+    assert_eq!(retry.rows_indexed, 1);
+    assert!(retry.caught_up);
+    conn.execute_batch(FTS_INTEGRITY_CHECK_SQL).unwrap();
+}
+
+#[test]
+fn incremental_sync_requires_explicit_rebuild_for_missing_or_stale_authority() {
+    for version in [None, Some(0), Some(1)] {
+        let mut conn = incremental_fixture();
+        insert_test_pane(&conn, 1);
+        insert_test_segment(&conn, 1, 0, "must remain pending");
+        if let Some(version) = version {
+            conn.execute("UPDATE fts_index_state SET index_version = ?1", [version])
+                .unwrap();
+        } else {
+            conn.execute("DELETE FROM fts_index_state", []).unwrap();
+        }
+        let turn = incremental_turn(
+            &mut conn,
+            &Mutex::new(None),
+            &FtsSyncConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert!(turn.rebuild_required);
+        assert!(!turn.caught_up);
+        assert_eq!(turn.rows_examined, 0);
+        assert_eq!(indexed_posting_count(&conn), 0);
+        assert!(get_fts_pane_progress_test(&mut conn, 1).unwrap().is_none());
+        let rebuilt = full_fts_rebuild_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+        assert!(rebuilt.full_rebuild && rebuilt.caught_up);
+        assert_eq!(indexed_posting_count(&conn), 1);
+    }
+}
+
+#[test]
+fn full_rebuild_recovers_retained_rows_missing_both_progress_and_dirty_marker() {
+    let mut conn = incremental_fixture();
+    insert_test_pane(&conn, 1);
+    insert_test_pane(&conn, 2);
+    apply_recreate_fts_triggers(&conn);
+    insert_test_segment(&conn, 1, 0, "lostfrontierneedle");
+    conn.execute("DELETE FROM fts_dirty_panes WHERE pane_id = 1", [])
+        .unwrap();
+    conn.execute("INSERT INTO fts_dirty_panes(pane_id) VALUES (2)", [])
+        .unwrap();
+    assert!(get_fts_pane_progress_test(&mut conn, 1).unwrap().is_none());
+    let rebuilt = full_fts_rebuild_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+    assert!(rebuilt.full_rebuild && rebuilt.caught_up);
+    assert_eq!(rebuilt.segments_indexed, 1);
+    assert_eq!(rebuilt.panes_processed, 1);
+    assert_eq!(fts_match_count(&conn, "lostfrontierneedle"), 1);
+    assert_eq!(indexed_posting_count(&conn), 1);
+    assert_eq!(
+        get_fts_pane_progress_test(&mut conn, 1)
+            .unwrap()
+            .unwrap()
+            .last_indexed_seq,
+        0
+    );
+    assert!(panes_needing_fts_sync_test(&mut conn).unwrap().is_empty());
+    assert_eq!(
+        get_fts_index_state_test(&mut conn)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        FTS_INDEX_VERSION
+    );
+    conn.execute_batch(
+        "INSERT INTO output_segments_fts(output_segments_fts, rank) VALUES('integrity-check', 1)",
+    )
+    .unwrap();
+}
+
+#[test]
+fn startup_rewind_preserves_existing_postings_without_duplicate_occurrences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fts-startup-rewind.db");
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        initialize_schema(&conn).unwrap();
+        insert_test_pane(&conn, 1);
+        insert_test_segment(&conn, 1, 0, "existingrewindtoken first");
+        insert_test_segment(&conn, 1, 1, "existingrewindtoken second");
+        full_fts_rebuild_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+        clear_fts_pane_progress_test(&mut conn).unwrap();
+        apply_defer_fts_triggers(&conn);
+        insert_test_segment(&conn, 1, 2, "newrewindtoken third");
+    }
+    let mut reopened = Connection::open(&path).unwrap();
+    initialize_schema(&reopened).unwrap();
+    let config = FtsSyncConfig {
+        batch_size: 1,
+        ..FtsSyncConfig::default()
+    };
+    let result = sync_fts_on_startup_test(&mut reopened, &config).unwrap();
+    assert_eq!(result.segments_indexed, 1);
+    assert_eq!(result.panes_processed, 1);
+    assert!(result.caught_up && !result.full_rebuild);
+    assert_eq!(fts_match_count(&reopened, "existingrewindtoken"), 2);
+    assert_eq!(fts_match_count(&reopened, "newrewindtoken"), 1);
+    assert_eq!(indexed_posting_count(&reopened), 3);
+    assert_eq!(
+        get_fts_pane_progress_test(&mut reopened, 1)
+            .unwrap()
+            .unwrap()
+            .indexed_count,
+        3
+    );
+    // The stronger external-content check catches duplicate term occurrence
+    // counts that the ordinary internal-only integrity check can miss.
+    reopened.execute_batch("INSERT INTO output_segments_fts(output_segments_fts, rank) VALUES('integrity-check', 1)").unwrap();
+}
+
+#[test]
+fn startup_result_reports_committed_prefix_when_a_later_turn_fails() {
+    let mut conn = incremental_fixture();
+    for pane in [1, 2] {
+        insert_test_pane(&conn, pane);
+    }
+    for seq in 0..3 {
+        insert_test_segment(&conn, 1, seq, "partialstartuptoken");
+    }
+    insert_test_segment(&conn, 2, 0, "otherstartuptoken");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_second_startup_turn BEFORE UPDATE ON fts_pane_progress
+         WHEN NEW.pane_id = 1 AND NEW.last_indexed_seq = 1
+         BEGIN SELECT RAISE(ABORT, 'second startup turn failed'); END;",
+    )
+    .unwrap();
+    let config = FtsSyncConfig {
+        batch_size: 1,
+        ..FtsSyncConfig::default()
+    };
+    let result = sync_fts_on_startup_test(&mut conn, &config).unwrap();
+    assert_eq!(
+        result.segments_indexed, 2,
+        "one failed pane's committed prefix plus the other pane"
+    );
+    assert_eq!(result.panes_processed, 1);
+    assert!(!result.caught_up);
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(fts_match_count(&conn, "partialstartuptoken"), 1);
+    assert_eq!(fts_match_count(&conn, "otherstartuptoken"), 1);
+    conn.execute_batch("DROP TRIGGER reject_second_startup_turn")
+        .unwrap();
+    let retry = sync_fts_on_startup_test(&mut conn, &config).unwrap();
+    assert_eq!(retry.segments_indexed, 2);
+    assert!(retry.caught_up);
+    conn.execute_batch(
+        "INSERT INTO output_segments_fts(output_segments_fts, rank) VALUES('integrity-check', 1)",
+    )
+    .unwrap();
+}
+
+#[test]
+fn startup_caught_up_does_not_hide_new_work_in_an_already_visited_pane() {
+    let mut conn = incremental_fixture();
+    for pane in [1, 2] {
+        insert_test_pane(&conn, pane);
+        insert_test_segment(&conn, pane, 0, "initialstartuptoken");
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER append_after_first_pane AFTER INSERT ON fts_pane_progress
+         WHEN NEW.pane_id = 2
+         BEGIN
+             INSERT INTO output_segments(pane_id, seq, content, content_len, captured_at)
+             VALUES(1, 1, 'arrivingstartuptoken', 20, 1);
+         END;",
+    )
+    .unwrap();
+    let result = sync_fts_on_startup_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+    assert_eq!(result.segments_indexed, 2);
+    assert!(result.warnings.is_empty());
+    assert!(
+        !result.caught_up,
+        "a retained dirty marker defeats the healthy completion claim"
+    );
+    assert_eq!(panes_needing_fts_sync_test(&mut conn).unwrap(), vec![1]);
+    let retry = sync_fts_on_startup_test(&mut conn, &FtsSyncConfig::default()).unwrap();
+    assert_eq!(retry.segments_indexed, 1);
+    assert!(retry.caught_up);
+    assert_eq!(fts_match_count(&conn, "arrivingstartuptoken"), 1);
+}
+
+#[test]
+fn incremental_sync_rejects_uncheckpointed_config_before_mutation() {
+    let mut conn = incremental_fixture();
+    insert_test_pane(&conn, 1);
+    insert_test_segment(&conn, 1, 0, "uncommitted");
+    let config = FtsSyncConfig {
+        commit_progress: false,
+        ..FtsSyncConfig::default()
+    };
+    assert!(incremental_turn(&mut conn, &Mutex::new(None), &config, true).is_err());
+    assert_eq!(indexed_posting_count(&conn), 0);
+    assert!(get_fts_pane_progress_test(&mut conn, 1).unwrap().is_none());
+}
+
+#[test]
+fn incremental_cancellation_preserves_committed_receipt_and_retries_exactly_once() {
+    run_storage_async_test(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fts-cancel.db");
+        let storage = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        insert_test_pane(&conn, 1);
+        for seq in 0..3 {
+            insert_test_segment(&conn, 1, seq, "durable receipt");
+        }
+        let cx = crate::cx::for_testing();
+        storage.cancel_after_next_committed_batch_for_test("sync_fts");
+        let config = FtsSyncConfig {
+            batch_size: 1,
+            ..FtsSyncConfig::default()
+        };
+        match storage.sync_fts_progress_with_cx(&cx, config.clone()).await {
+            DurableMutationProgress::Interrupted {
+                durable: Some(receipt),
+                error,
+            } => {
+                assert!(matches!(error, crate::Error::Cancelled(_)));
+                assert_eq!(receipt.result.segments_indexed, 1);
+                assert_eq!((receipt.writer_turns, receipt.rows_examined), (1, 1));
+                assert!(!receipt.result.caught_up);
+            }
+            other => panic!("expected exact partial-durable receipt, got {other:?}"),
+        }
+        assert_eq!(indexed_posting_count(&conn), 1);
+        let retry = storage.sync_fts(config).await.unwrap();
+        assert_eq!(retry.segments_indexed, 2);
+        assert!(retry.caught_up);
+        assert_eq!(indexed_posting_count(&conn), 3);
+        conn.execute_batch(FTS_INTEGRITY_CHECK_SQL).unwrap();
+        storage.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn incremental_empty_marker_retirement_has_a_durable_cancellation_receipt() {
+    run_storage_async_test(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fts-empty-marker.db");
+        let storage = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        insert_test_pane(&conn, 1);
+        conn.execute("INSERT INTO fts_dirty_panes(pane_id) VALUES(1)", [])
+            .unwrap();
+        storage.cancel_after_next_committed_batch_for_test("sync_fts");
+        let cx = crate::cx::for_testing();
+        match storage
+            .sync_fts_progress_with_cx(&cx, FtsSyncConfig::default())
+            .await
+        {
+            DurableMutationProgress::Interrupted {
+                durable: Some(receipt),
+                ..
+            } => {
+                assert_eq!((receipt.writer_turns, receipt.rows_examined), (1, 0));
+                assert!(receipt.result.caught_up);
+            }
+            other => panic!("empty-marker retirement lost its durable receipt: {other:?}"),
+        }
+        assert_eq!(
+            conn.query_row::<u64, _, _>("SELECT COUNT(*) FROM fts_dirty_panes", [], |row| row
+                .get(0))
+                .unwrap(),
+            0
+        );
+        storage.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn incremental_invocation_budget_continues_fairly_across_handle_clones() {
+    run_storage_async_test(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fts-budget.db");
+        let storage = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        for pane in 1..=80 {
+            insert_test_pane(&conn, pane);
+            insert_test_segment(&conn, pane, 0, "finite budget");
+        }
+        let cx = crate::cx::for_testing();
+        let first = match storage
+            .sync_fts_progress_with_cx(&cx, FtsSyncConfig::default())
+            .await
+        {
+            DurableMutationProgress::Complete(receipt) => receipt,
+            other => panic!("expected finite success, got {other:?}"),
+        };
+        assert_eq!(first.writer_turns, FTS_SYNC_INVOCATION_MAX_TURNS);
+        assert_eq!(first.result.segments_indexed, 64);
+        assert!(first.result.budget_exhausted);
+        assert!(!first.result.caught_up);
+        // A newly hot low-ID pane must not reset the next invocation's cursor.
+        insert_test_segment(&conn, 1, 1, "hot pane appended");
+        let clone = storage.clone();
+        clone.cancel_after_next_committed_batch_for_test("sync_fts");
+        let next_cx = crate::cx::for_testing();
+        let next = clone
+            .sync_fts_progress_with_cx(&next_cx, FtsSyncConfig::default())
+            .await;
+        assert!(matches!(
+            next,
+            DurableMutationProgress::Interrupted {
+                durable: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            conn.query_row::<u64, _, _>(
+                "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 65",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row::<u64, _, _>(
+                "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 1",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+            0
+        );
+        let last = storage.sync_fts(FtsSyncConfig::default()).await.unwrap();
+        assert!(last.caught_up);
+        assert_eq!(last.segments_indexed, 16);
+        assert_eq!(indexed_posting_count(&conn), 81);
+        storage.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn incremental_public_loop_yields_to_queued_interactive_write() {
+    run_storage_async_test(async {
+        use std::future::Future as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fts-fifo.db");
+        let storage = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        insert_test_pane(&conn, 1);
+        for seq in 0..3 {
+            insert_test_segment(&conn, 1, seq, "writer fairness");
+        }
+        conn.execute_batch(
+            "CREATE TABLE fts_fifo_observation (indexed_rows INTEGER);
+             CREATE TRIGGER observe_fts_fifo AFTER INSERT ON panes WHEN NEW.pane_id = 2
+             BEGIN
+                 INSERT INTO fts_fifo_observation SELECT COUNT(*) FROM output_segments_fts_docsize;
+             END;
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+        let cx = crate::cx::for_testing();
+        let config = FtsSyncConfig {
+            batch_size: 1,
+            ..FtsSyncConfig::default()
+        };
+        let mut sync = std::pin::pin!(storage.sync_fts_progress_with_cx(&cx, config));
+        std::future::poll_fn(|task_cx| {
+            assert!(sync.as_mut().poll(task_cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let (respond, response) = oneshot::channel();
+        storage
+            .write_tx
+            .send_with_cx(
+                &cx,
+                WriteCommand::UpsertPane {
+                    pane: PaneRecord {
+                        pane_id: 2,
+                        pane_uuid: None,
+                        domain: "local".to_string(),
+                        window_id: None,
+                        tab_id: None,
+                        title: None,
+                        cwd: None,
+                        tty_name: None,
+                        first_seen_at: 1,
+                        last_seen_at: 1,
+                        observed: true,
+                        ignore_reason: None,
+                        last_decision_at: None,
+                    },
+                    respond,
+                },
+            )
+            .await
+            .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        let receipt = match sync.await {
+            DurableMutationProgress::Complete(receipt) => receipt,
+            other => panic!("expected completed catch-up, got {other:?}"),
+        };
+        StorageHandle::recv_writer_response_with_cx(&cx, response)
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.query_row::<u64, _, _>(
+                "SELECT indexed_rows FROM fts_fifo_observation",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+            1,
+            "the sentinel must run after exactly one FTS batch"
+        );
+        assert_eq!(
+            (receipt.writer_turns, receipt.result.segments_indexed),
+            (3, 3)
+        );
+        assert!(receipt.result.caught_up);
+        storage.shutdown().await.unwrap();
+    });
+}
+
 #[test]
 fn fts_index_state_tables_exist() {
     let conn = Connection::open_in_memory().unwrap();
@@ -223,7 +798,11 @@ fn startup_fts_failure_storm_pages_panes_and_bounds_content_free_warnings() {
     set_fts_startup_force_pane_failure_for_test(false);
 
     assert_eq!(result.segments_indexed, 0);
-    assert_eq!(result.panes_processed, u64::try_from(pane_count).unwrap());
+    assert_eq!(
+        result.panes_processed, 0,
+        "failed panes never count as caught up"
+    );
+    assert!(!result.caught_up);
     assert_eq!(result.warnings.len(), FTS_STARTUP_WARNING_LIMIT);
     assert!(
         result.warnings[..FTS_STARTUP_WARNING_DETAIL_LIMIT]
