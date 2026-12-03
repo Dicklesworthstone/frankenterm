@@ -719,6 +719,218 @@ fn delta_preserves_untouched_rows_and_reclaims_only_unused_resources() {
             .unwrap()
             .is_none()
     );
+
+    // Recovery must replace the indexes as well as the visible rows. A new
+    // update after resnapshot may reuse a coordinate from the discarded screen.
+    let recovered = fixture.publish(2, 20);
+    fixture.apply(&recovered, 4);
+    let mut replacement = line(0, 2, "recovered", Some(2));
+    replacement.stable_row = WireI64(42);
+    let mut next = state_delta(&fixture.scope, &fixture.dimensions, 20);
+    next.patch.lines = BoundedVec::try_from(vec![replacement.clone()]).unwrap();
+    next.patch.hyperlinks = BoundedVec::try_from(vec![link(2, "new lifetime")]).unwrap();
+    fixture
+        .client
+        .ingest_server(&bytes(ServerMessage::Delta(next)), 5)
+        .unwrap();
+    let recovered = fixture
+        .client
+        .model()
+        .screen(&fixture.scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.lines()[0], replacement);
+    assert_eq!(recovered.hyperlinks().len(), 1);
+    assert_eq!(
+        recovered.hyperlinks().get(&2),
+        Some(&link(2, "new lifetime"))
+    );
+    assert_eq!(recovered.sequence(), WireU64(21));
+}
+
+#[test]
+fn incremental_row_updates_match_independently_assembled_full_snapshots() {
+    use std::collections::BTreeSet;
+
+    fn image(number: u64) -> ImageReference {
+        ImageReference {
+            id: WireU64(number),
+            digest: Sha256::new(&format!("{number:064x}")).unwrap(),
+            pixel_width: 8,
+            pixel_height: 12,
+            media_type: Text::new("image/png").unwrap(),
+        }
+    }
+    fn resources(rows: &[Line]) -> (Vec<Hyperlink>, Vec<ImageReference>) {
+        let links: BTreeSet<_> = rows
+            .iter()
+            .flat_map(|row| row.cells.as_slice())
+            .filter_map(|cell| cell.hyperlink.map(|id| id.0))
+            .collect();
+        let images: BTreeSet<_> = rows
+            .iter()
+            .flat_map(|row| row.cells.as_slice())
+            .filter_map(|cell| cell.image.map(|id| id.0))
+            .collect();
+        (
+            links
+                .into_iter()
+                .map(|id| link(id, "shared/Ω/\"quoted\""))
+                .collect(),
+            images.into_iter().map(image).collect(),
+        )
+    }
+
+    let mut fixture = Fixture::new(4, 8);
+    let initial = fixture.publish(1, 9);
+    fixture.apply(&initial, 0);
+    fixture
+        .server
+        .record_delivery(&fixture.scope, WireU64(0), WireU64(9))
+        .unwrap();
+    let mut expected_rows = frozen(&fixture.scope, &fixture.dimensions, 1, 9)
+        .lines
+        .into_vec();
+    let mut expected_cursor = cursor();
+    let mut expected_modes = modes();
+    for step in 0u16..40 {
+        let base = 9 + u64::from(step);
+        let sequence = base + 1;
+        let mut changed = Vec::new();
+        if step % 7 == 0 {
+            // Stable rows are a permutation, so removing/reinserting one at a
+            // time would erase the new owner of the next row in this swap.
+            let first = usize::from(step % 8);
+            let second = (first + 1) % 8;
+            let coordinate = expected_rows[first].stable_row;
+            expected_rows[first].stable_row = expected_rows[second].stable_row;
+            expected_rows[second].stable_row = coordinate;
+            changed.extend([expected_rows[first].clone(), expected_rows[second].clone()]);
+        } else if step % 5 != 0 {
+            let row = step % 8;
+            let resource = (step % 4 != 0).then_some(u64::from(step % 3 + 1));
+            let mut replacement = line(
+                row,
+                4,
+                ["e\u{301}", "Ω", "\\", "\""][usize::from(step % 4)],
+                resource,
+            );
+            replacement.stable_row = expected_rows[usize::from(row)].stable_row;
+            let mut cells = replacement.cells.into_vec();
+            for cell in &mut cells {
+                cell.image = resource.map(WireU64);
+            }
+            replacement.cells = BoundedVec::try_from(cells).unwrap();
+            expected_rows[usize::from(row)] = replacement.clone();
+            changed.push(replacement);
+        }
+        expected_cursor.row = step % 8;
+        expected_cursor.column = step % 4;
+        expected_cursor.blink = !expected_cursor.blink;
+        expected_modes.mouse_tracking = step % 2 == 0;
+        expected_modes.bracketed_paste = step % 3 == 0;
+        let (links, images) = resources(&changed);
+        let delta = Delta {
+            scope: fixture.scope.clone(),
+            base_sequence: WireU64(base),
+            sequence: WireU64(sequence),
+            modes: expected_modes.clone(),
+            patch: GridPatch {
+                dimensions: fixture.dimensions.clone(),
+                cursor: expected_cursor.clone(),
+                lines: BoundedVec::try_from(changed).unwrap(),
+                hyperlinks: BoundedVec::try_from(links).unwrap(),
+                images: BoundedVec::try_from(images).unwrap(),
+            },
+        };
+        let encoded = fixture
+            .server
+            .encode_response(ServerMessage::Delta(delta))
+            .unwrap();
+        fixture.client.ingest_server(&encoded, sequence).unwrap();
+        fixture
+            .server
+            .record_delivery(&fixture.scope, WireU64(base), WireU64(sequence))
+            .unwrap();
+
+        let (links, images) = resources(&expected_rows);
+        let mut snapshot = frozen(&fixture.scope, &fixture.dimensions, sequence, sequence);
+        snapshot.lines = BoundedVec::try_from(expected_rows.clone()).unwrap();
+        snapshot.cursor = expected_cursor.clone();
+        snapshot.modes = expected_modes.clone();
+        snapshot.hyperlinks = BoundedVec::try_from(links).unwrap();
+        snapshot.images = BoundedVec::try_from(images).unwrap();
+        let mut oracle = TerminalModel::new();
+        oracle
+            .bind_scope(
+                fixture.scope.clone(),
+                fixture.dimensions.clone(),
+                WireU64(0),
+            )
+            .unwrap();
+        for frame in fixture
+            .server
+            .encode_snapshot(snapshot)
+            .unwrap()
+            .into_frames()
+        {
+            oracle
+                .ingest(
+                    decode_server(&frame).unwrap().message,
+                    frame.len(),
+                    sequence,
+                )
+                .unwrap();
+        }
+        let incremental = fixture
+            .client
+            .model()
+            .screen(&fixture.scope)
+            .unwrap()
+            .unwrap();
+        let complete = oracle.screen(&fixture.scope).unwrap().unwrap();
+        assert_eq!(incremental.lines(), complete.lines(), "step {step}");
+        assert_eq!(
+            incremental.hyperlinks(),
+            complete.hyperlinks(),
+            "step {step}"
+        );
+        assert_eq!(incremental.images(), complete.images(), "step {step}");
+        assert_eq!(incremental.cursor(), complete.cursor(), "step {step}");
+        assert_eq!(incremental.modes(), complete.modes(), "step {step}");
+        for row in 0..8 {
+            assert_eq!(
+                fixture
+                    .client
+                    .model()
+                    .row_json(&fixture.scope, row)
+                    .unwrap(),
+                oracle.row_json(&fixture.scope, row).unwrap(),
+                "step {step}, row {row}"
+            );
+        }
+        let ack = fixture
+            .client
+            .take_applied_ack(&json(&fixture.scope))
+            .unwrap()
+            .unwrap();
+        let ClientMessage::AppliedAck(ack) = fixture.server.decode_request(&ack).unwrap().message
+        else {
+            panic!("applied ACK");
+        };
+        assert_eq!(ack.sequence, WireU64(sequence));
+        assert!(matches!(
+            fixture.client.ingest_server(&encoded, sequence).unwrap(),
+            ApplyOutcome::Duplicate { .. }
+        ));
+        assert!(
+            fixture
+                .client
+                .take_applied_ack(&json(&fixture.scope))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -1277,8 +1489,7 @@ fn terminal_state_only_client_recovers_resize_and_gap_and_retires_closed_panes()
         .take_recovery_request(&scope_json, "gap-recovery", 6)
         .unwrap()
         .unwrap();
-    let ClientMessage::Resync(recovery) =
-        fixture.server.decode_request(&recovery).unwrap().message
+    let ClientMessage::Resync(recovery) = fixture.server.decode_request(&recovery).unwrap().message
     else {
         panic!("gap recovery must retain the installed sequence");
     };

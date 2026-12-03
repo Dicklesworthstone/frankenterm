@@ -61,8 +61,12 @@ pub struct TerminalScreen {
     title: Text<4096>,
     cwd: Option<Text<4096>>,
     lines: Vec<Line>,
+    stable_rows: BTreeMap<i64, u16>,
+    line_bytes: Vec<usize>,
     hyperlinks: BTreeMap<u64, Hyperlink>,
     images: BTreeMap<u64, ImageReference>,
+    hyperlink_uses: BTreeMap<u64, usize>,
+    image_uses: BTreeMap<u64, usize>,
     charged_bytes: usize,
 }
 
@@ -893,6 +897,12 @@ impl TerminalModel {
             hyperlinks: &links,
             images: &images,
         })?;
+        let stable_rows = rows
+            .iter()
+            .map(|line| (line.stable_row.0, line.row))
+            .collect();
+        let line_bytes = rows.iter().map(measure).collect::<Result<Vec<_>, _>>()?;
+        let (hyperlink_uses, image_uses) = resource_uses(rows.iter().copied());
         self.budget(Some(index), Some(index), charged_bytes, pending.cells)?;
         let pending = self.panes[index]
             .pending
@@ -925,8 +935,12 @@ impl TerminalModel {
             title: pending.title_override.unwrap_or(start.title),
             cwd: start.cwd,
             lines: assembled_lines,
+            stable_rows,
+            line_bytes,
             hyperlinks,
             images,
+            hyperlink_uses,
+            image_uses,
             charged_bytes,
         };
         let pane = &mut self.panes[index];
@@ -971,62 +985,73 @@ impl TerminalModel {
         if delta.patch.lines.is_empty() {
             return self.state_delta(index, delta);
         }
-        let replacements: BTreeMap<u16, &Line> = delta
+        let replacements: BTreeSet<u16> = delta
             .patch
             .lines
             .as_slice()
             .iter()
-            .map(|line| (line.row, line))
+            .map(|line| line.row)
             .collect();
-        let rows: Vec<&Line> = screen
-            .lines
-            .iter()
-            .map(|line| replacements.get(&line.row).copied().unwrap_or(line))
-            .collect();
-        let mut stable_rows = BTreeSet::new();
-        if rows
-            .iter()
-            .any(|line| !stable_rows.insert(line.stable_row.0))
-        {
-            return Err(WireError::InvalidState);
-        }
-        let mut links: BTreeMap<u64, &Hyperlink> = screen
-            .hyperlinks
-            .iter()
-            .map(|(&id, link)| (id, link))
-            .collect();
-        let mut images: BTreeMap<u64, &ImageReference> = screen
-            .images
-            .iter()
-            .map(|(&id, image)| (id, image))
-            .collect();
-        for link in delta.patch.hyperlinks.as_slice() {
-            if links.get(&link.id.0).is_some_and(|old| *old != link) {
+        // The wire validator already rejects duplicate rows and stable rows
+        // within the patch. Only collisions with untouched rows remain.
+        for line in delta.patch.lines.as_slice() {
+            if screen
+                .stable_rows
+                .get(&line.stable_row.0)
+                .is_some_and(|owner| !replacements.contains(owner))
+            {
                 return Err(WireError::InvalidState);
             }
-            links.insert(link.id.0, link);
         }
-        for image in delta.patch.images.as_slice() {
-            if images.get(&image.id.0).is_some_and(|old| *old != image) {
-                return Err(WireError::InvalidState);
-            }
-            images.insert(image.id.0, image);
+        let (removed_links, removed_images) = resource_uses(
+            replacements
+                .iter()
+                .map(|row| &screen.lines[usize::from(*row)]),
+        );
+        let (added_links, added_images) = resource_uses(delta.patch.lines.as_slice());
+        let links = ResourceUpdate::prepare(
+            &screen.hyperlinks,
+            &screen.hyperlink_uses,
+            &removed_links,
+            &added_links,
+            delta
+                .patch
+                .hyperlinks
+                .as_slice()
+                .iter()
+                .map(|link| (link.id.0, link))
+                .collect(),
+        )?;
+        let images = ResourceUpdate::prepare(
+            &screen.images,
+            &screen.image_uses,
+            &removed_images,
+            &added_images,
+            delta
+                .patch
+                .images
+                .as_slice()
+                .iter()
+                .map(|image| (image.id.0, image))
+                .collect(),
+        )?;
+        let mut charged_bytes =
+            screen_state_charge(screen, delta.sequence, &delta.patch.cursor, &delta.modes)?;
+        let mut line_bytes = Vec::with_capacity(delta.patch.lines.len());
+        for line in delta.patch.lines.as_slice() {
+            let bytes = measure(line)?;
+            charged_bytes = replace_charge(
+                charged_bytes,
+                screen.line_bytes[usize::from(line.row)],
+                bytes,
+            )?;
+            line_bytes.push(bytes);
         }
-        let (links, images) = references(&rows, &links, &images)?;
-        let used_links: BTreeSet<u64> = links.iter().map(|link| link.id.0).collect();
-        let used_images: BTreeSet<u64> = images.iter().map(|image| image.id.0).collect();
-        let charged_bytes = measure(&ScreenMeasure {
-            scope: &screen.scope,
-            sequence: delta.sequence,
-            dimensions: &screen.dimensions,
-            cursor: &delta.patch.cursor,
-            modes: &delta.modes,
-            title: &screen.title,
-            cwd: &screen.cwd,
-            lines: &rows,
-            hyperlinks: &links,
-            images: &images,
-        })?;
+        charged_bytes = links.charge(charged_bytes)?;
+        charged_bytes = images.charge(charged_bytes)?;
+        if charged_bytes > MAX_SNAPSHOT_BYTES as usize {
+            return Err(WireError::LimitExceeded);
+        }
         self.budget(
             Some(index),
             None,
@@ -1035,18 +1060,31 @@ impl TerminalModel {
         )?;
         let pane = &mut self.panes[index];
         let screen = pane.screen.as_mut().ok_or(WireError::InvalidState)?;
-        for line in delta.patch.lines.into_vec() {
+        // Everything that can fail is settled before mutation. Remove all old
+        // owners first so a valid swap of stable coordinates stays valid.
+        for row in replacements {
+            screen
+                .stable_rows
+                .remove(&screen.lines[usize::from(row)].stable_row.0);
+        }
+        for (line, bytes) in delta.patch.lines.into_vec().into_iter().zip(line_bytes) {
             let row = usize::from(line.row);
+            screen.stable_rows.insert(line.stable_row.0, line.row);
+            screen.line_bytes[row] = bytes;
             screen.lines[row] = line;
         }
-        for link in delta.patch.hyperlinks.into_vec() {
-            screen.hyperlinks.entry(link.id.0).or_insert(link);
-        }
-        for image in delta.patch.images.into_vec() {
-            screen.images.entry(image.id.0).or_insert(image);
-        }
-        screen.hyperlinks.retain(|id, _| used_links.contains(id));
-        screen.images.retain(|id, _| used_images.contains(id));
+        links.apply(
+            &mut screen.hyperlinks,
+            &mut screen.hyperlink_uses,
+            delta.patch.hyperlinks.into_vec(),
+            |link| link.id.0,
+        );
+        images.apply(
+            &mut screen.images,
+            &mut screen.image_uses,
+            delta.patch.images.into_vec(),
+            |image| image.id.0,
+        );
         screen.sequence = delta.sequence;
         screen.cursor = delta.patch.cursor;
         screen.modes = delta.modes;
@@ -1071,25 +1109,8 @@ impl TerminalModel {
         if delta.patch.cursor == screen.cursor && delta.modes == screen.modes {
             return Err(WireError::InvalidState);
         }
-        #[derive(Serialize)]
-        struct StateMeasure<'a> {
-            sequence: WireU64,
-            cursor: &'a Cursor,
-            modes: &'a TerminalModes,
-        }
-        let charged_bytes = replace_charge(
-            screen.charged_bytes,
-            measure(&StateMeasure {
-                sequence: screen.sequence,
-                cursor: &screen.cursor,
-                modes: &screen.modes,
-            })?,
-            measure(&StateMeasure {
-                sequence: delta.sequence,
-                cursor: &delta.patch.cursor,
-                modes: &delta.modes,
-            })?,
-        )?;
+        let charged_bytes =
+            screen_state_charge(screen, delta.sequence, &delta.patch.cursor, &delta.modes)?;
         if charged_bytes > MAX_SNAPSHOT_BYTES as usize {
             return Err(WireError::LimitExceeded);
         }
@@ -1244,6 +1265,144 @@ fn replace_charge(total: usize, previous: usize, next: usize) -> Result<usize, W
         .ok_or(WireError::LimitExceeded)
 }
 
+fn screen_state_charge(
+    screen: &TerminalScreen,
+    sequence: WireU64,
+    cursor: &Cursor,
+    modes: &TerminalModes,
+) -> Result<usize, WireError> {
+    #[derive(Serialize)]
+    struct StateMeasure<'a> {
+        sequence: WireU64,
+        cursor: &'a Cursor,
+        modes: &'a TerminalModes,
+    }
+    replace_charge(
+        screen.charged_bytes,
+        measure(&StateMeasure {
+            sequence: screen.sequence,
+            cursor: &screen.cursor,
+            modes: &screen.modes,
+        })?,
+        measure(&StateMeasure {
+            sequence,
+            cursor,
+            modes,
+        })?,
+    )
+}
+
+fn resource_uses<'a>(
+    rows: impl IntoIterator<Item = &'a Line>,
+) -> (BTreeMap<u64, usize>, BTreeMap<u64, usize>) {
+    let mut hyperlinks = BTreeMap::new();
+    let mut images = BTreeMap::new();
+    for line in rows {
+        for cell in line.cells.as_slice() {
+            if let Some(id) = cell.hyperlink {
+                *hyperlinks.entry(id.0).or_default() += 1;
+            }
+            if let Some(id) = cell.image {
+                *images.entry(id.0).or_default() += 1;
+            }
+        }
+    }
+    (hyperlinks, images)
+}
+
+/// A prepared resource update visits only references in the replaced rows.
+/// Retained resources and their serialized payloads need no scan or copy.
+struct ResourceUpdate {
+    uses: BTreeMap<u64, usize>,
+    removed_bytes: usize,
+    added_bytes: usize,
+}
+
+impl ResourceUpdate {
+    fn prepare<T: Serialize + PartialEq>(
+        resources: &BTreeMap<u64, T>,
+        uses: &BTreeMap<u64, usize>,
+        removed: &BTreeMap<u64, usize>,
+        added: &BTreeMap<u64, usize>,
+        supplied: BTreeMap<u64, &T>,
+    ) -> Result<Self, WireError> {
+        for (&id, resource) in &supplied {
+            if resources.get(&id).is_some_and(|old| old != *resource) {
+                return Err(WireError::InvalidState);
+            }
+        }
+        let touched: BTreeSet<_> = removed.keys().chain(added.keys()).copied().collect();
+        let mut next_uses = BTreeMap::new();
+        let mut next_len = resources.len();
+        let mut removed_bytes = 0usize;
+        let mut added_bytes = 0usize;
+        for id in touched {
+            let previous = uses.get(&id).copied().unwrap_or(0);
+            let next = previous
+                .checked_sub(removed.get(&id).copied().unwrap_or(0))
+                .and_then(|count| count.checked_add(added.get(&id).copied().unwrap_or(0)))
+                .ok_or(WireError::InvalidState)?;
+            if previous == 0 && next != 0 {
+                let resource = supplied.get(&id).copied().ok_or(WireError::InvalidState)?;
+                added_bytes = added_bytes
+                    .checked_add(measure(resource)?)
+                    .ok_or(WireError::LimitExceeded)?;
+                next_len = next_len.checked_add(1).ok_or(WireError::LimitExceeded)?;
+            } else if previous != 0 && next == 0 {
+                let resource = resources.get(&id).ok_or(WireError::InvalidState)?;
+                removed_bytes = removed_bytes
+                    .checked_add(measure(resource)?)
+                    .ok_or(WireError::LimitExceeded)?;
+                next_len = next_len.checked_sub(1).ok_or(WireError::InvalidState)?;
+            }
+            next_uses.insert(id, next);
+        }
+        if next_len > MAX_SCREEN_RESOURCES {
+            return Err(WireError::LimitExceeded);
+        }
+        // ScreenMeasure serializes resources as arrays, including commas.
+        // Empty/nonempty transitions change commas but never the two brackets.
+        removed_bytes = removed_bytes
+            .checked_add(resources.len().saturating_sub(1))
+            .ok_or(WireError::LimitExceeded)?;
+        added_bytes = added_bytes
+            .checked_add(next_len.saturating_sub(1))
+            .ok_or(WireError::LimitExceeded)?;
+        Ok(Self {
+            uses: next_uses,
+            removed_bytes,
+            added_bytes,
+        })
+    }
+
+    fn charge(&self, total: usize) -> Result<usize, WireError> {
+        replace_charge(total, self.removed_bytes, self.added_bytes)
+    }
+
+    fn apply<T>(
+        self,
+        resources: &mut BTreeMap<u64, T>,
+        uses: &mut BTreeMap<u64, usize>,
+        supplied: Vec<T>,
+        id_of: impl Fn(&T) -> u64,
+    ) {
+        for resource in supplied {
+            let id = id_of(&resource);
+            if self.uses.get(&id).is_some_and(|count| *count != 0) {
+                resources.entry(id).or_insert(resource);
+            }
+        }
+        for (id, count) in self.uses {
+            if count == 0 {
+                uses.remove(&id);
+                resources.remove(&id);
+            } else {
+                uses.insert(id, count);
+            }
+        }
+    }
+}
+
 fn references<'a>(
     rows: &[&Line],
     hyperlinks: &BTreeMap<u64, &'a Hyperlink>,
@@ -1347,4 +1506,62 @@ fn append_text(output: &mut String, text: &str) -> Result<(), WireError> {
         .ok_or(WireError::FrameTooLarge)?;
     output.push_str(text);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_resource_charges_match_full_serialization() {
+        let catalog = BTreeMap::from([
+            (1, "shared Ω".to_owned()),
+            (2, "escaped \"value\" \\".to_owned()),
+            (3, "third resource".to_owned()),
+        ]);
+        let mut resources = BTreeMap::new();
+        let mut uses = BTreeMap::new();
+        // Empty/nonempty transitions, shared references, removal of the last
+        // reference, and equal-cardinality replacement all affect accounting.
+        for expected in [
+            BTreeMap::from([(1, 3), (2, 1)]),
+            BTreeMap::from([(1, 2), (2, 1)]),
+            BTreeMap::from([(1, 1), (3, 2)]),
+            BTreeMap::from([(3, 1)]),
+            BTreeMap::new(),
+            BTreeMap::from([(2, 4)]),
+            BTreeMap::new(),
+        ] {
+            let before = serde_json::to_vec(&resources.values().collect::<Vec<_>>())
+                .unwrap()
+                .len();
+            let supplied = expected.keys().map(|id| (*id, &catalog[id])).collect();
+            let update =
+                ResourceUpdate::prepare(&resources, &uses, &uses, &expected, supplied).unwrap();
+            let actual_bytes = update.charge(before).unwrap();
+            let expected_resources: BTreeMap<_, _> = expected
+                .keys()
+                .map(|id| (*id, catalog[id].clone()))
+                .collect();
+            let expected_bytes =
+                serde_json::to_vec(&expected_resources.values().collect::<Vec<_>>())
+                    .unwrap()
+                    .len();
+            assert_eq!(actual_bytes, expected_bytes);
+            update.apply(
+                &mut resources,
+                &mut uses,
+                expected_resources.values().cloned().collect(),
+                |value| {
+                    *catalog
+                        .iter()
+                        .find(|(_, candidate)| *candidate == value)
+                        .unwrap()
+                        .0
+                },
+            );
+            assert_eq!(resources, expected_resources);
+            assert_eq!(uses, expected);
+        }
+    }
 }
