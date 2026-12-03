@@ -754,6 +754,12 @@ pub enum IpcRequest {
         /// Strict typed control payload.
         control: WatcherControlRequest,
     },
+    /// Cooperatively stop a workflow through the watcher's live task owner.
+    /// This must not use generic RPC, which runs in a separate process.
+    WorkflowAbort {
+        /// Strict, bounded stop request.
+        abort: WorkflowAbortRequest,
+    },
     /// RPC request forwarded to robot handlers.
     Rpc {
         /// Robot command arguments (e.g., ["state"] or ["send", "1", "ls"]).
@@ -797,10 +803,26 @@ impl IpcRequest {
             Self::SubscribeEvents { .. } => IpcScope::Read,
             Self::SetPanePriority { .. }
             | Self::ClearPanePriority { .. }
-            | Self::WatcherControl { .. } => IpcScope::Write,
+            | Self::WatcherControl { .. }
+            | Self::WorkflowAbort { .. } => IpcScope::Write,
             Self::Rpc { args } => rpc_required_scope(args),
         }
     }
+}
+
+/// An execution-scoped cooperative stop. The live runner verifies the durable
+/// execution incarnation and its pane lock before accepting the request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowAbortRequest {
+    /// Durable execution identifier (1–256 bytes).
+    pub execution_id: String,
+    /// Optional redacted audit reason, bounded to 4096 bytes before dispatch.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Unsupported for active owners; never bypasses effect settlement.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Cooperative watcher action carried over the local IPC transport.
@@ -1319,6 +1341,8 @@ pub struct IpcHandlerContext {
     pub rpc_handler: Option<IpcRpcHandler>,
     /// Optional watcher-owned cooperative stop/reload handler.
     pub watcher_control_handler: Option<IpcWatcherControlHandler>,
+    /// Actual workflow runner shared with the watcher's execution tasks.
+    pub workflow_runner: Option<Arc<crate::workflows::WorkflowRunner>>,
     /// Optional search configuration for IPC status enrichment.
     pub search_config: Option<SearchConfig>,
     /// Optional mux handle for live prompt evidence in `pane_state`.
@@ -1337,6 +1361,7 @@ impl IpcHandlerContext {
             auth: None,
             rpc_handler: None,
             watcher_control_handler: None,
+            workflow_runner: None,
             search_config: None,
             semantic_source: None,
             event_storage: None,
@@ -1353,6 +1378,7 @@ impl IpcHandlerContext {
             auth: None,
             rpc_handler: None,
             watcher_control_handler: None,
+            workflow_runner: None,
             search_config: None,
             semantic_source: None,
             event_storage: None,
@@ -1373,6 +1399,7 @@ impl IpcHandlerContext {
             auth,
             rpc_handler: None,
             watcher_control_handler: None,
+            workflow_runner: None,
             search_config: None,
             semantic_source: None,
             event_storage: None,
@@ -1427,6 +1454,7 @@ impl IpcHandlerContext {
             auth,
             rpc_handler,
             watcher_control_handler,
+            workflow_runner: None,
             search_config,
             semantic_source: None,
             event_storage: None,
@@ -1438,6 +1466,16 @@ impl IpcHandlerContext {
     #[must_use]
     pub fn with_event_storage(mut self, storage: Arc<crate::storage::StorageHandle>) -> Self {
         self.event_storage = Some(storage);
+        self
+    }
+
+    /// Dispatch workflow stops to the same runner that owns live executions.
+    #[must_use]
+    pub fn with_workflow_runner(
+        mut self,
+        runner: Option<Arc<crate::workflows::WorkflowRunner>>,
+    ) -> Self {
+        self.workflow_runner = runner;
         self
     }
 
@@ -3380,6 +3418,65 @@ async fn handle_request_with_context(
             })
             .await
         }
+        IpcRequest::WorkflowAbort { abort } => {
+            if abort.execution_id.is_empty()
+                || abort.execution_id.len() > 256
+                || abort.reason.as_ref().is_some_and(|reason| reason.len() > 4096)
+            {
+                return IpcResponse::error_with_code(
+                    "ipc.workflow_abort.invalid_request",
+                    "Workflow execution ID must be 1–256 bytes and reason at most 4096 bytes",
+                    None,
+                );
+            }
+            let Some(runner) = ctx.workflow_runner.as_ref() else {
+                return IpcResponse::error_with_code(
+                    "ipc.workflow_abort.unavailable",
+                    "This watcher has no live workflow runner",
+                    None,
+                );
+            };
+            match runner
+                .abort_execution_with_cx(
+                    cx,
+                    &abort.execution_id,
+                    abort.reason.as_deref(),
+                    abort.force,
+                )
+                .await
+            {
+                Ok(result) => match serde_json::to_value(result) {
+                    Ok(data) => IpcResponse::ok_with_data(data),
+                    Err(_) => IpcResponse::error_with_code(
+                        "ipc.workflow_abort.indeterminate",
+                        "Workflow stop result could not be encoded; inspect workflow status",
+                        None,
+                    ),
+                },
+                Err(crate::Error::Workflow(crate::error::WorkflowError::NotFound(_))) => {
+                    IpcResponse::error_with_code(
+                        "ipc.workflow_abort.not_found",
+                        "Workflow execution was not found",
+                        None,
+                    )
+                }
+                Err(crate::Error::Workflow(crate::error::WorkflowError::Aborted(reason)))
+                    if reason == "workflow_abort_invalid_request"
+                        || reason == "workflow_abort_invalid_reason" =>
+                {
+                    IpcResponse::error_with_code(
+                        "ipc.workflow_abort.invalid_request",
+                        "Workflow stop request exceeded its permitted bounds",
+                        None,
+                    )
+                }
+                Err(_) => IpcResponse::error_with_code(
+                    "ipc.workflow_abort.indeterminate",
+                    "Workflow stop could not be acknowledged; inspect workflow status",
+                    None,
+                ),
+            }
+        }
         IpcRequest::Rpc { .. } => IpcResponse::error_with_code(
             "ipc.rpc_context_required",
             "RPC requires an authenticated connection context",
@@ -4037,6 +4134,17 @@ impl IpcClient {
             .await
     }
 
+    /// Request a workflow stop through the owning watcher, preserving the
+    /// distinction between accepted/pending and acknowledged terminal state.
+    pub async fn workflow_abort_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        abort: WorkflowAbortRequest,
+    ) -> Result<IpcResponse, UserVarError> {
+        self.send_request_with_cx(cx, IpcRequest::WorkflowAbort { abort })
+            .await
+    }
+
     /// Call a robot RPC command over IPC.
     ///
     /// # Errors
@@ -4576,6 +4684,14 @@ impl IpcClient {
         _cx: &crate::cx::Cx,
         _control: WatcherControlRequest,
         _request_id: Option<String>,
+    ) -> Result<IpcResponse, UserVarError> {
+        Err(Self::unsupported())
+    }
+
+    pub async fn workflow_abort_with_cx(
+        &self,
+        _cx: &crate::cx::Cx,
+        _abort: WorkflowAbortRequest,
     ) -> Result<IpcResponse, UserVarError> {
         Err(Self::unsupported())
     }
@@ -7843,7 +7959,74 @@ mod tests {
         assert!(ctx.auth.is_none());
         assert!(ctx.rpc_handler.is_none());
         assert!(ctx.watcher_control_handler.is_none());
+        assert!(ctx.workflow_runner.is_none());
         assert!(ctx.search_config.is_none());
+    }
+
+    #[test]
+    fn workflow_abort_envelope_is_strict_and_requires_write_authority() {
+        let envelope: IpcEnvelope = serde_json::from_value(serde_json::json!({
+            "type": "workflow_abort",
+            "abort": { "execution_id": "exec-live", "reason": "operator stop" },
+        }))
+        .unwrap();
+        assert_eq!(envelope.request.required_scope(), IpcScope::Write);
+        assert!(build_auth("read", vec![IpcScope::Read], None)
+            .authorize(Some("read"), envelope.request.required_scope())
+            .is_err());
+        assert!(build_auth("write", vec![IpcScope::Write], None)
+            .authorize(Some("write"), envelope.request.required_scope())
+            .is_ok());
+        let encoded = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(encoded["abort"]["force"], false);
+        for invalid in [
+            serde_json::json!({ "execution_id": "exec-live", "force": "true" }),
+            serde_json::json!({ "execution_id": "exec-live", "pid": 123 }),
+            serde_json::json!({ "reason": "missing execution" }),
+        ] {
+            assert!(serde_json::from_value::<IpcEnvelope>(serde_json::json!({
+                "type": "workflow_abort",
+                "abort": invalid,
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn workflow_abort_dispatch_rejects_unowned_and_oversize_requests() {
+        run_async_test(async {
+            let ctx = IpcHandlerContext::new(Arc::new(EventBus::new(10)));
+            for (execution_id, reason, expected_code) in [
+                ("exec-live".to_string(), None, "ipc.workflow_abort.unavailable"),
+                (String::new(), None, "ipc.workflow_abort.invalid_request"),
+                ("x".repeat(257), None, "ipc.workflow_abort.invalid_request"),
+                (
+                    "exec-live".to_string(),
+                    Some("x".repeat(4097)),
+                    "ipc.workflow_abort.invalid_request",
+                ),
+            ] {
+                let response = handle_request_with_context(
+                    &crate::cx::for_testing(),
+                    IpcEnvelope {
+                        token: None,
+                        request_id: None,
+                        request: IpcRequest::WorkflowAbort {
+                            abort: WorkflowAbortRequest {
+                                execution_id,
+                                reason,
+                                force: false,
+                            },
+                        },
+                    },
+                    &ctx,
+                    resolve_limits(None),
+                )
+                .await;
+                assert!(!response.ok);
+                assert_eq!(response.error_code.as_deref(), Some(expected_code));
+            }
+        });
     }
 
     #[test]

@@ -1133,6 +1133,7 @@ enum WriteCommand {
     },
     AbortWorkflow {
         expected: Box<WorkflowRecord>,
+        expected_budget_revision: Option<u64>,
         action: AuditActionRecord,
         undo_attempt: Option<(i64, String)>,
         on_commit: Box<dyn FnOnce() + Send>,
@@ -8347,10 +8348,57 @@ impl StorageHandle {
     /// audit it and retire its start-action undo authority. False means the
     /// observed state changed. The writer runs `on_commit` before responding,
     /// even if the admitted caller drops its future; it must be bounded cleanup.
+    /// Live execution owners use [`Self::abort_workflow_at_revision_with_cx`]
+    /// to fence a competing runner's newer effect admission.
     pub async fn abort_workflow_with_cx(
         &self,
         cx: &crate::cx::Cx,
         expected: WorkflowRecord,
+        action: AuditActionRecord,
+        undo_attempt: Option<(i64, String)>,
+        on_commit: impl FnOnce() + Send + 'static,
+    ) -> Result<bool> {
+        self.abort_workflow_with_expected_revision_with_cx(
+            cx,
+            expected,
+            None,
+            action,
+            undo_attempt,
+            on_commit,
+        )
+        .await
+    }
+
+    /// Abort only if the live owner's last committed budget revision is still
+    /// authoritative. The revision check and terminal writes share one writer
+    /// transaction, so a concurrent runner cannot advance between them.
+    /// A stale owner returns false without changing execution, trigger, audit,
+    /// or undo state. Later budget admissions refuse the committed terminal row.
+    pub async fn abort_workflow_at_revision_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        expected: WorkflowRecord,
+        expected_budget_revision: u64,
+        action: AuditActionRecord,
+        undo_attempt: Option<(i64, String)>,
+        on_commit: impl FnOnce() + Send + 'static,
+    ) -> Result<bool> {
+        self.abort_workflow_with_expected_revision_with_cx(
+            cx,
+            expected,
+            Some(expected_budget_revision),
+            action,
+            undo_attempt,
+            on_commit,
+        )
+        .await
+    }
+
+    async fn abort_workflow_with_expected_revision_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        expected: WorkflowRecord,
+        expected_budget_revision: Option<u64>,
         mut action: AuditActionRecord,
         undo_attempt: Option<(i64, String)>,
         on_commit: impl FnOnce() + Send + 'static,
@@ -8363,6 +8411,7 @@ impl StorageHandle {
                 cx,
                 WriteCommand::AbortWorkflow {
                     expected: Box::new(expected),
+                    expected_budget_revision,
                     action,
                     undo_attempt,
                     on_commit: Box::new(on_commit),
@@ -20369,14 +20418,20 @@ fn dispatch_write_command_raw(
         }
         WriteCommand::AbortWorkflow {
             expected,
+            expected_budget_revision,
             action,
             undo_attempt,
             on_commit,
             respond,
         } => {
             let respond = WriterResultResponder::new(respond);
-            let mut result =
-                abort_workflow_backend(backend, &expected, &action, undo_attempt.as_ref());
+            let mut result = abort_workflow_backend(
+                backend,
+                &expected,
+                expected_budget_revision,
+                &action,
+                undo_attempt.as_ref(),
+            );
             let committed = matches!(result, Ok(true));
             if catch_recoverable(
                 RecoverablePanicSite::StorageWriter,
@@ -24083,6 +24138,7 @@ fn upsert_pane_backend(backend: &dyn StorageBackend, pane: &PaneRecord) -> Resul
 fn abort_workflow_backend(
     backend: &dyn StorageBackend,
     expected: &WorkflowRecord,
+    expected_budget_revision: Option<u64>,
     action: &AuditActionRecord,
     undo_attempt: Option<&(i64, String)>,
 ) -> Result<bool> {
@@ -24099,6 +24155,17 @@ fn abort_workflow_backend(
         WriterTransactionBeginMode::Immediate,
         "atomic workflow abort",
         || {
+            if let Some(expected_revision) = expected_budget_revision {
+                let Some(budget) = query_workflow_budget_backend(backend, &expected.id)? else {
+                    return Ok(false);
+                };
+                if budget.revision != expected_revision
+                    || budget.current_step != expected.current_step
+                    || budget.started_at_ms != expected.started_at
+                {
+                    return Ok(false);
+                }
+            }
             let error = action
                 .decision_reason
                 .as_ref()
@@ -24109,6 +24176,7 @@ fn abort_workflow_backend(
              updated_at = ?2, completed_at = ?2
              WHERE id = ?3 AND status = ?4 AND current_step = ?5 AND updated_at = ?6
              AND trigger_event_id IS ?7
+             AND pane_id = ?8 AND workflow_name = ?9 AND started_at = ?10
              AND status NOT IN ('completed', 'failed', 'aborted') RETURNING id",
                     &[
                         ToSqlValue::optional_text(error.as_deref()),
@@ -24118,6 +24186,9 @@ fn abort_workflow_backend(
                         ToSqlValue::Integer(usize_to_i64(expected.current_step, "current_step")?),
                         ToSqlValue::Integer(expected.updated_at),
                         ToSqlValue::optional_i64(expected.trigger_event_id),
+                        ToSqlValue::Integer(u64_to_i64(expected.pane_id, "pane_id")?),
+                        ToSqlValue::Text(&expected.workflow_name),
+                        ToSqlValue::Integer(expected.started_at),
                     ],
                 )
                 .map_err(|error| storage_backend_error("Conditional workflow abort", error))?;
@@ -40448,6 +40519,236 @@ fn completion_reservation_fixture_backend(
     completed.updated_at = now + 1;
     completed.completed_at = Some(now + 1);
     (running, completed, reservation)
+}
+
+#[test]
+fn workflow_abort_requires_exact_identity_and_budget_before_mutating_any_state() {
+    let backend = memory_backend();
+    let (mut running, _, reservation) = completion_reservation_fixture_backend(&backend);
+    running.current_step = 0;
+    upsert_workflow_backend(&backend, &running).unwrap();
+    let event_id = running.trigger_event_id.unwrap();
+    let make_action = |record: &WorkflowRecord, kind: &str, result: &str| AuditActionRecord {
+        id: 0,
+        ts: running.started_at + 1,
+        actor_kind: "workflow".to_string(),
+        actor_id: Some(record.id.clone()),
+        correlation_id: None,
+        pane_id: Some(record.pane_id),
+        domain: None,
+        action_kind: kind.to_string(),
+        policy_decision: "allow".to_string(),
+        decision_reason: Some("operator requested stop".to_string()),
+        rule_id: None,
+        input_summary: None,
+        verification_summary: None,
+        decision_context: None,
+        result: result.to_string(),
+    };
+    let start_action_id = record_audit_action_backend(
+        &backend,
+        &make_action(&running, "workflow_start", "started"),
+    )
+    .unwrap();
+    let original_undo = ActionUndoRecord {
+        audit_action_id: start_action_id,
+        undoable: true,
+        undo_strategy: "workflow_abort".to_string(),
+        undo_hint: Some("abort the running workflow".to_string()),
+        undo_payload: Some("{}".to_string()),
+        undone_at: None,
+        undone_by: None,
+    };
+    upsert_action_undo_backend(&backend, &original_undo).unwrap();
+    let audit_query = AuditQuery {
+        actor_id: Some(running.id.clone()),
+        ..Default::default()
+    };
+    let action = make_action(&running, "workflow_aborted", "aborted");
+    assert!(
+        !abort_workflow_backend(&backend, &running, Some(0), &action, None).unwrap(),
+        "a live owner requires a durable budget",
+    );
+    let budget = WorkflowExecutionBudget::new(
+        running.started_at,
+        running.started_at,
+        10_000,
+        2,
+        2.0,
+    )
+    .unwrap();
+    create_workflow_budget_backend(&backend, &running.id, &budget).unwrap();
+
+    // A correct live-owner check must still survive a replacement between
+    // its read and this writer transaction. Every identity field participates
+    // in the CAS, even when the execution ID and progress remain unchanged.
+    for changed in [
+        "execution", "workflow", "pane", "start", "step", "updated", "trigger", "status",
+    ] {
+        let mut stale = running.clone();
+        match changed {
+            "execution" => stale.id = "different-execution".to_string(),
+            "workflow" => stale.workflow_name = "different-workflow".to_string(),
+            "pane" => stale.pane_id = 2,
+            "start" => stale.started_at += 1,
+            "step" => stale.current_step += 1,
+            "updated" => stale.updated_at += 1,
+            "trigger" => stale.trigger_event_id = None,
+            "status" => stale.status = "waiting".to_string(),
+            _ => unreachable!(),
+        }
+        let action = make_action(&stale, "workflow_aborted", "aborted");
+        assert!(
+            !abort_workflow_backend(&backend, &stale, Some(budget.revision), &action, None)
+                .unwrap(),
+            "changed {changed} cannot authorize an abort"
+        );
+        assert_eq!(
+            serde_json::to_value(query_workflow_backend(&backend, &running.id).unwrap())
+                .unwrap(),
+            serde_json::to_value(Some(&running)).unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_value(query_action_undo_backend(&backend, start_action_id).unwrap())
+                .unwrap(),
+            serde_json::to_value(Some(&original_undo)).unwrap(),
+        );
+        assert_eq!(
+            get_active_reservation_backend(&backend, running.pane_id)
+                .unwrap()
+                .unwrap()
+                .id,
+            reservation.id,
+        );
+        assert_eq!(
+            query_audit_actions_backend(&backend, &audit_query)
+                .unwrap()
+                .len(),
+            1,
+        );
+        let event = backend
+            .query_row_typed(
+                "SELECT handled_at FROM events WHERE id = ?1",
+                &[ToSqlValue::Integer(event_id)],
+            )
+            .unwrap()
+            .unwrap();
+        assert!(RowReader::new(&event).optional_i64(0).unwrap().is_none());
+    }
+
+    // A second owner can admit the same step in the same millisecond without
+    // changing the public workflow row. Its newer revision must nevertheless
+    // fence the stale owner before any terminal, trigger, audit or undo write.
+    let mut admitted = budget.clone();
+    admitted.revision += 1;
+    admitted.phase = WorkflowAttemptPhase::InFlight;
+    assert!(
+        compare_exchange_workflow_budget_backend(
+            &backend,
+            &running.id,
+            budget.revision,
+            &admitted,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(query_workflow_backend(&backend, &running.id).unwrap()).unwrap(),
+        serde_json::to_value(Some(&running)).unwrap(),
+        "the public row alone cannot distinguish the competing admission",
+    );
+    assert!(
+        !abort_workflow_backend(&backend, &running, Some(budget.revision), &action, None)
+            .unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(query_workflow_backend(&backend, &running.id).unwrap()).unwrap(),
+        serde_json::to_value(Some(&running)).unwrap(),
+    );
+    assert_eq!(
+        serde_json::to_value(query_action_undo_backend(&backend, start_action_id).unwrap())
+            .unwrap(),
+        serde_json::to_value(Some(&original_undo)).unwrap(),
+    );
+    assert_eq!(
+        query_audit_actions_backend(&backend, &audit_query)
+            .unwrap()
+            .len(),
+        1,
+    );
+    let unhandled = backend
+        .query_row_typed(
+            "SELECT handled_at FROM events WHERE id = ?1",
+            &[ToSqlValue::Integer(event_id)],
+        )
+        .unwrap()
+        .unwrap();
+    assert!(RowReader::new(&unhandled).optional_i64(0).unwrap().is_none());
+    assert!(
+        abort_workflow_backend(&backend, &running, Some(admitted.revision), &action, None)
+            .unwrap()
+    );
+    assert_eq!(
+        query_workflow_backend(&backend, &running.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "aborted",
+    );
+    let undo = query_action_undo_backend(&backend, start_action_id)
+        .unwrap()
+        .unwrap();
+    assert!(!undo.undoable);
+    assert!(undo.undo_payload.is_none());
+    assert_eq!(
+        query_audit_actions_backend(&backend, &audit_query)
+            .unwrap()
+            .len(),
+        2,
+    );
+    let event = backend
+        .query_row_typed(
+            "SELECT handled_by_workflow_id, handled_status FROM events WHERE id = ?1",
+            &[ToSqlValue::Integer(event_id)],
+        )
+        .unwrap()
+        .unwrap();
+    let event = RowReader::new(&event);
+    assert_eq!(event.string(0).unwrap(), running.id);
+    assert_eq!(event.string(1).unwrap(), "aborted");
+    // Aborts retain the reservation for recovery or explicit operator release.
+    assert_eq!(
+        get_active_reservation_backend(&backend, running.pane_id)
+            .unwrap()
+            .unwrap()
+            .id,
+        reservation.id,
+    );
+    assert!(
+        !abort_workflow_backend(&backend, &running, Some(admitted.revision), &action, None)
+            .unwrap()
+    );
+    assert_eq!(
+        query_audit_actions_backend(&backend, &audit_query)
+            .unwrap()
+            .len(),
+        2,
+    );
+    let mut late_admission = admitted.clone();
+    late_admission.revision += 1;
+    assert!(
+        !compare_exchange_workflow_budget_backend(
+            &backend,
+            &running.id,
+            admitted.revision,
+            &late_admission,
+        )
+        .unwrap(),
+        "no later effect admission may revive the aborted execution",
+    );
+    assert_eq!(
+        query_workflow_budget_backend(&backend, &running.id).unwrap(),
+        Some(admitted),
+    );
 }
 
 #[test]

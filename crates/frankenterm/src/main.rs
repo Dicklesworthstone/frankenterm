@@ -5288,16 +5288,16 @@ enum RobotWorkflowCommands {
         verbose: u8,
     },
 
-    /// Request workflow abort; active work requires live owner settlement
+    /// Stop later workflow steps after the owning watcher settles in-flight work
     Abort {
         /// Execution ID
         execution_id: String,
 
-        /// Requested reason; no abort is dispatched until live owner authority is available
+        /// Operator reason recorded with the cooperative stop
         #[arg(long)]
         reason: Option<String>,
 
-        /// Request forced abort; still requires live owner cancellation and settlement
+        /// Unsupported for live work; retry without this flag for cooperative stop
         #[arg(long)]
         force: bool,
     },
@@ -15833,26 +15833,57 @@ fn undo_json_response(
 
 fn robot_workflow_abort_response(
     result: frankenterm_core::workflows::AbortResult,
-    force: bool,
+    _force: bool,
     elapsed: u64,
 ) -> RobotResponse<RobotWorkflowAbortData> {
-    if result.error_reason.as_deref()
-        == Some(frankenterm_core::workflows::LIVE_WORKFLOW_ABORT_UNAVAILABLE)
-    {
-        return RobotResponse::error_with_code_and_data(
+    use frankenterm_core::workflows::{
+        LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED, LIVE_WORKFLOW_ABORT_INDETERMINATE,
+        LIVE_WORKFLOW_ABORT_INVALID_REQUEST, LIVE_WORKFLOW_ABORT_PENDING,
+        LIVE_WORKFLOW_ABORT_UNAVAILABLE,
+    };
+
+    let failure = match result.error_reason.as_deref() {
+        Some(LIVE_WORKFLOW_ABORT_INVALID_REQUEST) => Some((
+            "robot.workflow_live_abort_invalid_request",
+            "The workflow stop request is invalid; no stop was dispatched.",
+            "Use an execution ID of 1–256 bytes and a reason of at most 4096 bytes.",
+        )),
+        Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE) => Some((
             ROBOT_ERR_WORKFLOW_ABORT_UNAVAILABLE,
-            "The live workflow owner cannot acknowledge cancellation; no abort was dispatched.",
-            Some(
-                "Stop the owning workflow through its runtime lifecycle and verify it has settled. --force cannot replace live cancellation and settlement authority."
-                    .to_string(),
-            ),
+            "The live workflow owner is unavailable; no stop was dispatched.",
+            "Run this command in the owning watcher's workspace and verify the execution has settled. A stored row alone cannot authorize cancellation.",
+        )),
+        Some(LIVE_WORKFLOW_ABORT_PENDING) => Some((
+            "robot.workflow_live_abort_pending",
+            "The workflow stop is pending; the owner has not acknowledged terminal settlement.",
+            "Use 'ft robot workflow status <execution-id>' or repeat the abort request. An in-flight callback or terminal send must settle before the pane is released; later steps will be stopped.",
+        )),
+        Some(LIVE_WORKFLOW_ABORT_INDETERMINATE) => Some((
+            "robot.workflow_live_abort_indeterminate",
+            "The workflow stop could not be acknowledged; it may already have been accepted.",
+            "Inspect workflow status and the owning watcher before taking further action. This response does not prove that an in-flight effect stopped.",
+        )),
+        Some(LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED) => Some((
+            "robot.workflow_live_abort_force_unsupported",
+            "Forced workflow cancellation is unsupported; no stop was dispatched.",
+            "Retry without --force to request a cooperative stop that waits for in-flight effects to settle.",
+        )),
+        _ => None,
+    };
+    if let Some((code, message, hint)) = failure {
+        return RobotResponse::error_with_code_and_data(
+            code,
+            message,
+            Some(hint.to_string()),
             serde_json::json!({
                 "execution_id": result.execution_id,
                 "workflow_name": result.workflow_name,
                 "previous_status": result.previous_status,
                 "aborted": false,
                 "forced": false,
-                "error_reason": frankenterm_core::workflows::LIVE_WORKFLOW_ABORT_UNAVAILABLE,
+                "pending": result.error_reason.as_deref() == Some(LIVE_WORKFLOW_ABORT_PENDING),
+                "reason": result.reason,
+                "error_reason": result.error_reason,
             }),
             elapsed,
         );
@@ -15861,7 +15892,7 @@ fn robot_workflow_abort_response(
         RobotWorkflowAbortData {
             execution_id: result.execution_id,
             aborted: result.aborted,
-            forced: force && result.aborted,
+            forced: false,
             workflow_name: Some(result.workflow_name),
             previous_status: Some(result.previous_status),
             reason: result.reason,
@@ -15870,6 +15901,97 @@ fn robot_workflow_abort_response(
         },
         elapsed,
     )
+}
+
+/// A one-shot CLI cannot cancel a workflow by rewriting its stored status.
+/// Reach the watcher's actual runner with a Write-authorized typed request.
+async fn request_live_workflow_abort_with_cx(
+    cx: &frankenterm_core::cx::Cx,
+    socket_path: &Path,
+    ipc: &frankenterm_core::config::IpcConfig,
+    mut observed: frankenterm_core::workflows::AbortResult,
+    reason: Option<String>,
+    force: bool,
+) -> frankenterm_core::workflows::AbortResult {
+    use frankenterm_core::workflows::{
+        AbortResult, LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED, LIVE_WORKFLOW_ABORT_INDETERMINATE,
+        LIVE_WORKFLOW_ABORT_INVALID_REQUEST, LIVE_WORKFLOW_ABORT_PENDING,
+        LIVE_WORKFLOW_ABORT_UNAVAILABLE,
+    };
+    if observed.error_reason.as_deref() != Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE) {
+        return observed;
+    }
+    let environment_token = std::env::var("FT_IPC_TOKEN").ok();
+    let auth = match select_watcher_control_auth(ipc, environment_token.as_deref(), now_ms()) {
+        Ok(auth) => auth,
+        Err(_) => return observed,
+    };
+    let client = match auth {
+        WatcherControlAuthSelection::Environment => {
+            frankenterm_core::ipc::IpcClient::new(socket_path)
+        }
+        WatcherControlAuthSelection::Configured(index) => {
+            frankenterm_core::ipc::IpcClient::with_token(socket_path, ipc.tokens[index].token.clone())
+        }
+        WatcherControlAuthSelection::Unauthenticated => {
+            let mut client = frankenterm_core::ipc::IpcClient::new(socket_path);
+            client.set_token(None);
+            client
+        }
+    };
+    let request = frankenterm_core::ipc::WorkflowAbortRequest {
+        execution_id: observed.execution_id.clone(),
+        reason,
+        force,
+    };
+    let response = frankenterm_core::runtime_async::timeout_with_cx(
+        cx,
+        Duration::from_secs(3),
+        client.workflow_abort_with_cx(cx, request),
+    )
+    .await;
+    // A transport failure or cancelled reply does not withdraw a stop already
+    // accepted by the owner. Never downgrade that uncertainty to unavailable.
+    observed.error_reason = Some(LIVE_WORKFLOW_ABORT_INDETERMINATE.to_string());
+    if let Ok(Ok(response)) = response {
+        if response.ok {
+            if let Some(data) = response.data
+                && let Ok(result) = serde_json::from_value::<AbortResult>(data)
+                && result.execution_id == observed.execution_id
+                && result.pane_id == observed.pane_id
+                && result.workflow_name == observed.workflow_name
+                && (!result.aborted
+                    || (result.error_reason.is_none() && result.aborted_at.is_some()))
+                && (result.aborted
+                    || matches!(
+                        result.error_reason.as_deref(),
+                        Some(
+                            "already_completed" | "already_aborted" | "already_failed"
+                                | LIVE_WORKFLOW_ABORT_PENDING
+                                | LIVE_WORKFLOW_ABORT_UNAVAILABLE
+                                | LIVE_WORKFLOW_ABORT_INDETERMINATE
+                                | LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED
+                                | LIVE_WORKFLOW_ABORT_INVALID_REQUEST
+                        )
+                    ))
+            {
+                return result;
+            }
+        } else {
+            match response.error_code.as_deref() {
+                Some("ipc.workflow_abort.unavailable") => {
+                    observed.error_reason = Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE.to_string());
+                }
+                Some("ipc.workflow_abort.invalid_request") => {
+                    observed.error_reason = Some(
+                        LIVE_WORKFLOW_ABORT_INVALID_REQUEST.to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    observed
 }
 
 fn robot_workflow_abort_failure_response(
@@ -15890,7 +16012,7 @@ fn robot_workflow_abort_failure_response(
             ..
         } => (
             ROBOT_ERR_WORKFLOW_CANCELLED,
-            "The request was cancelled before dispatch; no abort was attempted.",
+            "The request was cancelled. Inspect workflow status to reconcile any stop already accepted by its owner.",
         ),
         _ => (
             ROBOT_ERR_STORAGE,
@@ -15899,7 +16021,7 @@ fn robot_workflow_abort_failure_response(
     };
     RobotResponse::error_with_code(
         code,
-        format!("Failed to inspect workflow abort target: {error}"),
+        format!("Failed to resolve workflow abort: {error}"),
         Some(hint.to_string()),
         elapsed,
     )
@@ -49494,6 +49616,7 @@ async fn run_watcher(
         .with_wezterm_handle(wezterm_handle.clone());
 
     // Set up workflow runner if auto_handle is enabled
+    let mut workflow_abort_runner = None;
     let workflow_runner_handle = if auto_handle {
         // Create shared storage for workflow runner (recreate config since it doesn't impl Clone)
         let workflow_storage_config = frankenterm_core::storage::StorageConfig::from(&config);
@@ -49525,16 +49648,19 @@ async fn run_watcher(
             step_timeout_ms: config.workflows.default_step_timeout_ms,
             ..Default::default()
         };
-        let workflow_runner = WorkflowRunner::new(
-            workflow_engine,
-            lock_manager,
-            storage_for_workflows,
-            injector,
-            runner_config,
-        )
-        .with_step_auditing(config.workflows.audit_steps)
-        .with_watcher_registry_and_mux(runtime.pane_registry(), wezterm_handle.clone())
-        .with_rule_workflow_gate(workflow_rule_gate);
+        let workflow_runner = Arc::new(
+            WorkflowRunner::new(
+                workflow_engine,
+                lock_manager,
+                storage_for_workflows,
+                injector,
+                runner_config,
+            )
+            .with_step_auditing(config.workflows.audit_steps)
+            .with_watcher_registry_and_mux(runtime.pane_registry(), wezterm_handle.clone())
+            .with_rule_workflow_gate(workflow_rule_gate),
+        );
+        workflow_abort_runner = Some(Arc::clone(&workflow_runner));
 
         register_builtin_workflows(&workflow_runner, &config.workflows);
         let enabled_names = enabled_builtin_workflows(&config.workflows)
@@ -49838,6 +49964,7 @@ async fn run_watcher(
                             Some(search_config),
                         )
                         .with_semantic_source(wezterm_handle.clone())
+                        .with_workflow_runner(workflow_abort_runner.clone())
                         // The same thread-safe handle shared_storage wraps
                         // (nothing replaces it there); subscriptions take it
                         // unlocked.
@@ -58435,7 +58562,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 }
                                 RobotWorkflowCommands::Abort {
                                     execution_id,
-                                    reason: _,
+                                    reason,
                                     force,
                                 } => {
                                     use frankenterm_core::storage::StorageHandle;
@@ -58458,8 +58585,8 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         }
                                     };
 
-                                    // A one-shot command has no live task ownership. Inspect
-                                    // without fabricating a runner, lock or settled cancellation.
+                                    // Preserve terminal no-ops locally; active requests must
+                                    // reach the runner that owns the live future and lock.
                                     let response = match inspect_workflow_abort_with_cx(
                                         &cx,
                                         &storage,
@@ -58467,11 +58594,22 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     )
                                     .await
                                     {
-                                        Ok(result) => robot_workflow_abort_response(
-                                            result,
-                                            force,
-                                            elapsed_ms(start),
-                                        ),
+                                        Ok(result) => {
+                                            let result = request_live_workflow_abort_with_cx(
+                                                &cx,
+                                                Path::new(&ctx.effective.paths.ipc_socket_path),
+                                                &config.ipc,
+                                                result,
+                                                reason,
+                                                force,
+                                            )
+                                            .await;
+                                            robot_workflow_abort_response(
+                                                result,
+                                                force,
+                                                elapsed_ms(start),
+                                            )
+                                        }
                                         Err(error) => robot_workflow_abort_failure_response(
                                             &error,
                                             elapsed_ms(start),
@@ -141395,6 +141533,43 @@ printf x > "$MINISIGN_MARKER"
             assert_eq!(json["data"]["error_reason"], format!("already_{status}"));
             assert!(json["data"].get("aborted_at").is_none());
             assert!(json.get("error_code").is_none());
+        }
+    }
+
+    #[test]
+    fn robot_workflow_abort_pending_and_indeterminate_never_claim_settlement() {
+        use frankenterm_core::workflows::{
+            AbortResult, LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED,
+            LIVE_WORKFLOW_ABORT_INDETERMINATE, LIVE_WORKFLOW_ABORT_INVALID_REQUEST,
+            LIVE_WORKFLOW_ABORT_PENDING,
+        };
+        for reason in [
+            LIVE_WORKFLOW_ABORT_PENDING,
+            LIVE_WORKFLOW_ABORT_INDETERMINATE,
+            LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED,
+            LIVE_WORKFLOW_ABORT_INVALID_REQUEST,
+        ] {
+            let result = AbortResult {
+                aborted: false,
+                execution_id: "exec-live".to_string(),
+                workflow_name: "live_workflow".to_string(),
+                pane_id: 42,
+                previous_status: "running".to_string(),
+                aborted_at_step: 1,
+                reason: None,
+                aborted_at: None,
+                error_reason: Some(reason.to_string()),
+            };
+            let json = serde_json::to_value(robot_workflow_abort_response(result, true, 7)).unwrap();
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["data"]["aborted"], false);
+            assert_eq!(json["data"]["forced"], false);
+            assert_eq!(json["data"]["pending"], reason == LIVE_WORKFLOW_ABORT_PENDING);
+            assert_eq!(json["data"]["error_reason"], reason);
+            assert!(json["data"].get("aborted_at").is_none());
+            if matches!(reason, LIVE_WORKFLOW_ABORT_PENDING | LIVE_WORKFLOW_ABORT_INDETERMINATE) {
+                assert!(!json["error"].as_str().unwrap().contains("no stop was dispatched"));
+            }
         }
     }
 

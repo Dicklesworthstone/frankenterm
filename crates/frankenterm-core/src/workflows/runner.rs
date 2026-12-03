@@ -21,6 +21,99 @@ const WORKFLOW_DETECTION_REPLAY_PAGE_SIZE: usize = 64;
 const WORKFLOW_DETECTION_REPLAY_INTERVAL: Duration = Duration::from_millis(250);
 const WORKFLOW_RECOVERY_PAGE_SIZE: usize = 64;
 const WORKFLOW_RECOVERY_MAX_CHILDREN: usize = 32;
+const WORKFLOW_ABORT_SETTLEMENT_WAIT: Duration = Duration::from_secs(1);
+const WORKFLOW_ABORT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Authority belongs to one live invocation, not to a stored row or a cloned
+/// parent Cx. In particular, cancelling that Cx would also cancel siblings.
+#[derive(Default)]
+struct LiveWorkflowState {
+    started_at: Option<i64>,
+    stop_reason: Option<String>,
+    settlement: Option<LiveWorkflowSettlement>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveWorkflowSettlement {
+    Aborted,
+    Completed,
+    Indeterminate,
+}
+
+struct LiveWorkflowExecution {
+    pane_id: u64,
+    workflow_name: String,
+    locked_at_ms: Option<i64>,
+    state: Mutex<LiveWorkflowState>,
+}
+
+impl LiveWorkflowExecution {
+    fn stop_reason(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_reason
+            .clone()
+    }
+
+    fn matches_record(&self, record: &crate::storage::WorkflowRecord) -> bool {
+        self.pane_id == record.pane_id
+            && self.workflow_name == record.workflow_name
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .started_at
+                == Some(record.started_at)
+    }
+}
+
+type LiveWorkflowExecutions = Arc<Mutex<HashMap<String, Arc<LiveWorkflowExecution>>>>;
+
+/// Dropping a task is not an acknowledgement that its effects settled. Only
+/// `finish`, called after the inner execution and its lock guard return, can
+/// publish an acknowledged terminal result.
+struct LiveWorkflowExecutionGuard {
+    executions: LiveWorkflowExecutions,
+    execution_id: String,
+    owner: Arc<LiveWorkflowExecution>,
+}
+
+impl LiveWorkflowExecutionGuard {
+    fn finish(&self, result: &WorkflowExecutionResult) {
+        let settlement = match result {
+            WorkflowExecutionResult::Aborted { .. } => LiveWorkflowSettlement::Aborted,
+            WorkflowExecutionResult::Completed { .. } => LiveWorkflowSettlement::Completed,
+            _ => LiveWorkflowSettlement::Indeterminate,
+        };
+        self.owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settlement = Some(settlement);
+    }
+}
+
+impl Drop for LiveWorkflowExecutionGuard {
+    fn drop(&mut self) {
+        self.owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settlement
+            .get_or_insert(LiveWorkflowSettlement::Indeterminate);
+        let mut executions = self
+            .executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if executions
+            .get(&self.execution_id)
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
+        {
+            executions.remove(&self.execution_id);
+        }
+    }
+}
 
 #[derive(Default)]
 struct WorkflowRecoveryTasks {
@@ -587,6 +680,15 @@ async fn wait_duration_with_cx(
     duration: Duration,
     label: &str,
 ) -> Result<(), crate::Error> {
+    wait_duration_with_stop(cx, duration, label, None).await
+}
+
+async fn wait_duration_with_stop(
+    cx: &crate::cx::Cx,
+    duration: Duration,
+    label: &str,
+    owner: Option<&LiveWorkflowExecution>,
+) -> Result<(), crate::Error> {
     std::time::Instant::now()
         .checked_add(duration)
         .ok_or_else(|| {
@@ -596,6 +698,9 @@ async fn wait_duration_with_cx(
         })?;
     let mut remaining = duration;
     while !remaining.is_zero() {
+        if owner.is_some_and(|owner| owner.stop_reason().is_some()) {
+            return Err(workflow_budget_error("workflow_stop_requested"));
+        }
         cx.checkpoint()
             .map_err(|err| workflow_wait_aborted(label, err))?;
         let chunk = remaining.min(Duration::from_millis(50));
@@ -607,14 +712,15 @@ async fn wait_duration_with_cx(
     Ok(())
 }
 
-async fn wait_required_duration_with_cx(
+async fn wait_required_duration_with_stop(
     cx: &crate::cx::Cx,
     required: Duration,
     timeout: Duration,
     label: &str,
     condition: &str,
+    owner: Option<&LiveWorkflowExecution>,
 ) -> Result<(), crate::Error> {
-    wait_duration_with_cx(cx, required.min(timeout), label).await?;
+    wait_duration_with_stop(cx, required.min(timeout), label, owner).await?;
     if required > timeout {
         return Err(crate::Error::Workflow(
             crate::error::WorkflowError::Aborted(format!(
@@ -800,12 +906,24 @@ fn invalid_resume_step_reason(step: usize, step_count: usize) -> Option<String> 
     }
 }
 
+#[cfg(test)]
 async fn wait_external_signal_with_cx(
     cx: &crate::cx::Cx,
     registry: &ExternalSignalRegistry,
     key: &str,
     timeout: Duration,
     label: &str,
+) -> Result<(), crate::Error> {
+    wait_external_signal_with_stop(cx, registry, key, timeout, label, None).await
+}
+
+async fn wait_external_signal_with_stop(
+    cx: &crate::cx::Cx,
+    registry: &ExternalSignalRegistry,
+    key: &str,
+    timeout: Duration,
+    label: &str,
+    owner: Option<&LiveWorkflowExecution>,
 ) -> Result<(), crate::Error> {
     std::time::Instant::now()
         .checked_add(timeout)
@@ -818,6 +936,9 @@ async fn wait_external_signal_with_cx(
     let mut interval = Duration::from_millis(5);
     let max_interval = Duration::from_millis(50);
     loop {
+        if owner.is_some_and(|owner| owner.stop_reason().is_some()) {
+            return Err(workflow_budget_error("workflow_stop_requested"));
+        }
         cx.checkpoint()
             .map_err(|err| workflow_wait_aborted(label, err))?;
         if registry.is_signaled(key) {
@@ -840,6 +961,7 @@ async fn wait_external_signal_with_cx(
     }
 }
 
+#[cfg(test)]
 async fn wait_condition_pause_with_cx(
     cx: &crate::cx::Cx,
     condition: &WaitCondition,
@@ -847,16 +969,30 @@ async fn wait_condition_pause_with_cx(
     external_signals: Option<&ExternalSignalRegistry>,
     label: &str,
 ) -> Result<(), crate::Error> {
+    wait_condition_pause_with_stop(cx, condition, timeout, external_signals, label, None).await
+}
+
+/// Only runner-owned observation waits are interruptible this way. Workflow
+/// callbacks and terminal injection futures are always awaited to settlement.
+async fn wait_condition_pause_with_stop(
+    cx: &crate::cx::Cx,
+    condition: &WaitCondition,
+    timeout: Duration,
+    external_signals: Option<&ExternalSignalRegistry>,
+    label: &str,
+    owner: Option<&LiveWorkflowExecution>,
+) -> Result<(), crate::Error> {
     match condition {
         WaitCondition::PaneIdle {
             idle_threshold_ms, ..
         } => {
-            wait_required_duration_with_cx(
+            wait_required_duration_with_stop(
                 cx,
                 Duration::from_millis(*idle_threshold_ms),
                 timeout,
                 label,
                 "pane idle wait",
+                owner,
             )
             .await
         }
@@ -889,25 +1025,27 @@ async fn wait_condition_pause_with_cx(
                     )),
                 ));
             };
-            wait_external_signal_with_cx(cx, registry, key, timeout, label).await
+            wait_external_signal_with_stop(cx, registry, key, timeout, label, owner).await
         }
         WaitCondition::StableTail { stable_for_ms, .. } => {
-            wait_required_duration_with_cx(
+            wait_required_duration_with_stop(
                 cx,
                 Duration::from_millis(*stable_for_ms),
                 timeout,
                 label,
                 "stable tail wait",
+                owner,
             )
             .await
         }
         WaitCondition::Sleep { duration_ms } => {
-            wait_required_duration_with_cx(
+            wait_required_duration_with_stop(
                 cx,
                 Duration::from_millis(*duration_ms),
                 timeout,
                 label,
                 "sleep wait",
+                owner,
             )
             .await
         }
@@ -1221,6 +1359,8 @@ pub struct WorkflowRunner {
     pub engine: WorkflowEngine,
     /// Per-pane lock manager
     lock_manager: Arc<PaneWorkflowLockManager>,
+    /// Shared with child runners so IPC reaches the executing task owner.
+    live_executions: LiveWorkflowExecutions,
     /// Storage handle for persistence
     storage: Arc<crate::storage::StorageHandle>,
     /// Live incarnation authority for automatic durable detection recovery.
@@ -1273,6 +1413,7 @@ impl WorkflowRunner {
             workflows: std::sync::RwLock::new(Vec::new()),
             engine,
             lock_manager,
+            live_executions: Arc::new(Mutex::new(HashMap::new())),
             injector: injector.with_capability_source(Arc::clone(&storage), None),
             storage,
             source_registry: None,
@@ -2028,6 +2169,7 @@ impl WorkflowRunner {
         workflow: Arc<dyn Workflow>,
         execution_id: &str,
         start_step: usize,
+        owner: &LiveWorkflowExecution,
     ) -> WorkflowExecutionResult {
         // ft-haa2b: pane workflow lock is acquired upstream (in
         // `handle_detection_with_cx` or the resume loop). Take an RAII
@@ -2192,6 +2334,13 @@ impl WorkflowRunner {
                 )
                 .await;
         }
+        // Only a validated, admitted incarnation can accept an operator stop.
+        // Unobserved attempts recovered from disk never acquire this authority.
+        owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .started_at = Some(execution_record.started_at);
         let start_action_id_result = if is_first_admission {
             record_workflow_start_action_with_cx(
                 cx,
@@ -2405,7 +2554,12 @@ impl WorkflowRunner {
             ctx.set_action_plan(plan);
         }
 
-        while current_step < step_count {
+        let mut operator_stop = None;
+        'steps: while current_step < step_count {
+            if let Some(reason) = owner.stop_reason() {
+                operator_stop = Some(reason);
+                break;
+            }
             // Tick 181: per-step cancellation seam. On cx-cancel
             // we do the same cleanup sequence as a plan-validation
             // error (failed record + trigger settlement in one write +
@@ -2448,8 +2602,18 @@ impl WorkflowRunner {
                     &budget,
                     budget_observed_at,
                 );
-                if let Err(error) = wait_duration_with_cx(cx, wait, "workflow retry backoff").await
+                if let Err(error) = wait_duration_with_stop(
+                    cx,
+                    wait,
+                    "workflow retry backoff",
+                    Some(owner),
+                )
+                .await
                 {
+                    if let Some(reason) = owner.stop_reason() {
+                        operator_stop = Some(reason);
+                        break;
+                    }
                     let reason = error.to_string();
                     if let Err(cleanup_error) = self
                         .persist_cancelled_execution_with_fresh_cx(
@@ -2476,6 +2640,11 @@ impl WorkflowRunner {
                         elapsed_ms: elapsed_ms(start_time),
                     };
                 }
+            }
+
+            if let Some(reason) = owner.stop_reason() {
+                operator_stop = Some(reason);
+                break;
             }
 
             // Charge and commit admission before calling workflow code. A
@@ -2593,6 +2762,10 @@ impl WorkflowRunner {
                         .resolve_capabilities(cx, pane_id, &PaneCapabilities::unknown())
                         .await,
                 );
+                if let Some(reason) = owner.stop_reason() {
+                    operator_stop = Some(reason);
+                    break 'steps;
+                }
                 workflow.execute_step_cx(cx, &mut ctx, current_step).await
             };
 
@@ -2866,6 +3039,17 @@ impl WorkflowRunner {
                         .await;
                     return workflow_execution_error(execution_id, error);
                 }
+            }
+
+            // The workflow call and its result bookkeeping have settled. A
+            // requested stop prevents the next effect, including a SendText
+            // result that the runner has not injected yet. Natural terminal
+            // results retain their own outcome when completion wins the race.
+            if !matches!(&step_result, StepResult::Done { .. } | StepResult::Abort { .. })
+                && let Some(reason) = owner.stop_reason()
+            {
+                operator_stop = Some(reason);
+                break;
             }
 
             // Handle step result
@@ -3292,15 +3476,20 @@ impl WorkflowRunner {
                     let timeout =
                         cap_wait_by_workflow_deadline(timeout, &budget, budget_observed_at);
 
-                    if let Err(e) = wait_condition_pause_with_cx(
+                    if let Err(e) = wait_condition_pause_with_stop(
                         cx,
                         &condition,
                         timeout,
                         self.external_signals.as_deref(),
                         "workflow wait condition",
+                        Some(owner),
                     )
                     .await
                     {
+                        if let Some(reason) = owner.stop_reason() {
+                            operator_stop = Some(reason);
+                            break 'steps;
+                        }
                         tracing::warn!(
                             execution_id,
                             error = %e,
@@ -3499,6 +3688,11 @@ impl WorkflowRunner {
                         crate::policy::InjectionResult::Allowed { .. } => {
                             tracing::info!(pane_id, execution_id, "Text injection succeeded");
 
+                            if let Some(reason) = owner.stop_reason() {
+                                operator_stop = Some(reason);
+                                break 'steps;
+                            }
+
                             // If there's a wait condition, handle it
                             if let Some(condition) = wait_for {
                                 let timeout = wait_timeout_ms.map_or_else(
@@ -3511,15 +3705,20 @@ impl WorkflowRunner {
                                     budget_observed_at,
                                 );
 
-                                if let Err(e) = wait_condition_pause_with_cx(
+                                if let Err(e) = wait_condition_pause_with_stop(
                                     cx,
                                     &condition,
                                     timeout,
                                     self.external_signals.as_deref(),
                                     "workflow send-text verification wait",
+                                    Some(owner),
                                 )
                                 .await
                                 {
+                                    if let Some(reason) = owner.stop_reason() {
+                                        operator_stop = Some(reason);
+                                        break 'steps;
+                                    }
                                     tracing::warn!(
                                         execution_id,
                                         error = %e,
@@ -3821,6 +4020,25 @@ impl WorkflowRunner {
             }
         }
 
+        if let Some(reason) = operator_stop {
+            // Never interrupt cleanup or an in-flight effect to manufacture an
+            // acknowledgement. The caller may receive pending while this runs.
+            let cleanup_cx = crate::cx::for_request();
+            workflow.cleanup_cx(&cleanup_cx, &mut ctx).await;
+            if let Err(error) = self
+                .persist_operator_abort(execution_id, owner, budget.revision, &reason)
+                .await
+            {
+                return workflow_execution_error(execution_id, error);
+            }
+            return WorkflowExecutionResult::Aborted {
+                execution_id: execution_id.to_string(),
+                reason,
+                step_index: current_step,
+                elapsed_ms: elapsed_ms(start_time),
+            };
+        }
+
         // All steps completed without explicit Done
         let elapsed_ms = elapsed_ms(start_time);
         let result = serde_json::json!({ "status": "completed" });
@@ -3897,10 +4115,35 @@ impl WorkflowRunner {
             crate::runtime_telemetry::SwarmCapacityStage::WorkflowRunner,
             0,
         );
+        let owner = Arc::new(LiveWorkflowExecution {
+            pane_id,
+            workflow_name: workflow.name().to_string(),
+            locked_at_ms: self.lock_manager.is_locked(pane_id).and_then(|lock| {
+                (lock.execution_id == execution_id).then_some(lock.locked_at_ms)
+            }),
+            state: Mutex::new(LiveWorkflowState::default()),
+        });
+        {
+            let mut executions = self
+                .live_executions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if executions.contains_key(execution_id) {
+                // Even a cancelled duplicate must not settle or release the
+                // original invocation's execution and pane lock.
+                capacity_timer.finish_error(crate::runtime_telemetry::FailureClass::Safety);
+                return workflow_execution_error(execution_id, "workflow_execution_already_live");
+            }
+            executions.insert(execution_id.to_string(), Arc::clone(&owner));
+        }
+        let owner_guard = LiveWorkflowExecutionGuard {
+            executions: Arc::clone(&self.live_executions),
+            execution_id: execution_id.to_string(),
+            owner,
+        };
         if let Err(err) = cx.checkpoint() {
-            // ft-rlbvg: pre-start cancel path. Take a release
-            // guard so the lock drops on every exit branch
-            // (including panics inside the failure-state persistence).
+            // Ownership admission precedes cleanup, so a cancelled duplicate
+            // cannot mutate the original task or release its pane lock.
             let _release_guard = self
                 .lock_manager
                 .held_lock_release_guard(pane_id, execution_id);
@@ -3925,8 +4168,16 @@ impl WorkflowRunner {
             };
         }
         let result = self
-            .run_workflow_inner(cx, pane_id, workflow, execution_id, start_step)
+            .run_workflow_inner(
+                cx,
+                pane_id,
+                workflow,
+                execution_id,
+                start_step,
+                &owner_guard.owner,
+            )
             .await;
+        owner_guard.finish(&result);
         match &result {
             WorkflowExecutionResult::Completed { .. } => capacity_timer.finish_completion(),
             WorkflowExecutionResult::Aborted { .. } => capacity_timer.finish_cancellation(),
@@ -4610,6 +4861,7 @@ impl WorkflowRunner {
             workflows: std::sync::RwLock::new(vec![workflow]),
             engine: WorkflowEngine::new(self.config.max_concurrent),
             lock_manager: Arc::clone(&self.lock_manager),
+            live_executions: Arc::clone(&self.live_executions),
             storage: Arc::clone(&self.storage),
             source_registry: self.source_registry.clone(),
             injector: self.injector.clone(),
@@ -5275,21 +5527,59 @@ impl WorkflowRunner {
         .await
     }
 
-    /// Inspect an external abort request without claiming live cancellation.
+    /// Settle an operator stop only from the owner, after callbacks and effects
+    /// have returned. The atomic writer also settles the trigger and retires
+    /// undo authority. It deliberately does not release the live pane lock.
+    async fn persist_operator_abort(
+        &self,
+        execution_id: &str,
+        owner: &LiveWorkflowExecution,
+        expected_budget_revision: u64,
+        reason: &str,
+    ) -> crate::Result<()> {
+        let cleanup_cx = crate::cx::for_request();
+        let settle = async {
+            let record = self
+                .storage
+                .get_workflow_with_cx(&cleanup_cx, execution_id)
+                .await?
+                .ok_or_else(|| workflow_budget_error("workflow_abort_owner_missing"))?;
+            if !owner.matches_record(&record) {
+                return Err(workflow_budget_error("workflow_abort_owner_changed"));
+            }
+            let action = super::engine::build_explicit_abort_action(&record, Some(reason))?;
+            if !self
+                .storage
+                .abort_workflow_at_revision_with_cx(
+                    &cleanup_cx,
+                    record,
+                    expected_budget_revision,
+                    action,
+                    None,
+                    || {},
+                )
+                .await?
+            {
+                return Err(workflow_budget_error("workflow_abort_state_changed"));
+            }
+            Ok(())
+        };
+        crate::runtime_async::timeout_with_cx(
+            &cleanup_cx,
+            WORKFLOW_INDEPENDENT_CLEANUP_TIMEOUT,
+            settle,
+        )
+        .await
+        .map_err(|_| workflow_budget_error("workflow_abort_settlement_indeterminate"))?
+    }
+
+    /// Request a cooperative stop from the exact live execution owner.
     ///
-    /// A stored terminal state is an idempotent no-op. Active executions require
-    /// cancellation and settlement by their live task owner. The runner does not
-    /// yet expose that authority, even when this instance holds the pane lock;
-    /// refusing leaves workflow, trigger, audit, undo and lock state unchanged.
-    ///
-    /// # Arguments
-    /// * `execution_id` - The workflow execution ID to inspect
-    /// * `reason` - Requested abort reason, reserved for live owner dispatch
-    /// * `force` - Requested force mode; cannot replace owner settlement
-    ///
-    /// # Returns
-    /// * `Ok(AbortResult)` - A terminal no-op or `live_abort_unavailable`
-    /// * `Err` - If lookup fails, the target is missing, or the request is cancelled
+    /// In-flight workflow callbacks and terminal sends are allowed to settle;
+    /// later steps are stopped. A bounded response is `live_abort_pending`
+    /// until the owner has persisted its terminal state and released its lock.
+    /// A runner without that owner refuses without mutating the stored row.
+    /// Force mode cannot manufacture acknowledgement and is unsupported.
     pub async fn abort_execution(
         &self,
         execution_id: &str,
@@ -5303,28 +5593,173 @@ impl WorkflowRunner {
 
     /// Cx-first variant of [`WorkflowRunner::abort_execution`].
     ///
-    /// Inspection honors caller cancellation and never dispatches an abort or
-    /// changes durable state. A pane lock alone cannot prove task settlement.
+    /// Caller cancellation after dispatch does not withdraw the stop request.
+    /// Re-query workflow status or repeat this idempotent request to reconcile.
     pub async fn abort_execution_with_cx(
         &self,
         cx: &crate::cx::Cx,
         execution_id: &str,
-        _reason: Option<&str>,
-        _force: bool,
+        reason: Option<&str>,
+        force: bool,
     ) -> crate::Result<AbortResult> {
-        inspect_workflow_abort_with_cx(cx, &self.storage, execution_id).await
+        self.abort_execution_wait_with_cx(
+            cx,
+            execution_id,
+            reason,
+            force,
+            WORKFLOW_ABORT_SETTLEMENT_WAIT,
+        )
+        .await
+    }
+
+    async fn abort_execution_wait_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        execution_id: &str,
+        reason: Option<&str>,
+        force: bool,
+        wait: Duration,
+    ) -> crate::Result<AbortResult> {
+        if execution_id.is_empty()
+            || execution_id.len() > 256
+            || reason.is_some_and(|reason| reason.len() > 4096)
+        {
+            return Err(workflow_budget_error("workflow_abort_invalid_request"));
+        }
+        cx.checkpoint().map_err(|_| {
+            workflow_runner_cancelled("workflow.abort_execution", "abort request cancelled")
+        })?;
+        let record = self
+            .storage
+            .get_workflow_with_cx(cx, execution_id)
+            .await?
+            .ok_or_else(|| {
+                crate::Error::Workflow(crate::error::WorkflowError::NotFound(
+                    execution_id.to_string(),
+                ))
+            })?;
+        let mut response = workflow_abort_observation(&record);
+        let owner = self
+            .live_executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(execution_id)
+            .cloned();
+        let Some(owner) = owner else {
+            return Ok(response);
+        };
+        if !owner.matches_record(&record) {
+            return Ok(response);
+        }
+        if response.error_reason.as_deref() == Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE) {
+            if force {
+                response.error_reason = Some(LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED.to_string());
+                return Ok(response);
+            }
+            if !self
+                .lock_manager
+                .is_locked(record.pane_id)
+                .is_some_and(|lock| {
+                    lock.execution_id == execution_id
+                        && lock.workflow_name == record.workflow_name
+                        && Some(lock.locked_at_ms) == owner.locked_at_ms
+                })
+            {
+                return Ok(response);
+            }
+            let reason = self
+                .storage
+                .redactor()
+                .redact_bounded(
+                    reason
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("Operator requested workflow abort"),
+                    4096,
+                )
+                .ok_or_else(|| workflow_budget_error("workflow_abort_invalid_reason"))?;
+            cx.checkpoint().map_err(|_| {
+                workflow_runner_cancelled("workflow.abort_execution", "abort request cancelled")
+            })?;
+            let mut state = owner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.settlement.is_none() {
+                state.stop_reason.get_or_insert(reason);
+            }
+        }
+
+        let started = Instant::now();
+        loop {
+            let settlement = owner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settlement;
+            if let Some(settlement) = settlement {
+                let current = self.storage.get_workflow_with_cx(cx, execution_id).await?;
+                response.error_reason = Some(LIVE_WORKFLOW_ABORT_INDETERMINATE.to_string());
+                if let Some(current) = current
+                    && owner.matches_record(&current)
+                    && !self
+                        .lock_manager
+                        .is_locked(owner.pane_id)
+                        .is_some_and(|lock| lock.execution_id == execution_id)
+                {
+                    let aborted_at = current.completed_at.and_then(|at| u64::try_from(at).ok());
+                    match (settlement, current.status.as_str()) {
+                        (LiveWorkflowSettlement::Aborted, "aborted")
+                            if aborted_at.is_some() =>
+                        {
+                            response.aborted = true;
+                            response.aborted_at_step = current.current_step;
+                            response.aborted_at = aborted_at;
+                            response.reason = owner.stop_reason();
+                            response.error_reason = None;
+                        }
+                        (LiveWorkflowSettlement::Completed, "completed") => {
+                            response.error_reason = Some("already_completed".to_string());
+                        }
+                        (LiveWorkflowSettlement::Aborted, "failed") => {
+                            response.error_reason = Some("already_failed".to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(response);
+            }
+            if started.elapsed() >= wait {
+                response.reason = owner.stop_reason();
+                response.error_reason = Some(LIVE_WORKFLOW_ABORT_PENDING.to_string());
+                return Ok(response);
+            }
+            wait_duration_with_cx(
+                cx,
+                WORKFLOW_ABORT_POLL_INTERVAL.min(wait.saturating_sub(started.elapsed())),
+                "workflow abort acknowledgement",
+            )
+            .await?;
+        }
     }
 }
 
 /// Stable refusal when an abort cannot reach and settle the live task owner.
 pub const LIVE_WORKFLOW_ABORT_UNAVAILABLE: &str = "live_abort_unavailable";
+/// The live owner has not acknowledged terminal settlement yet.
+pub const LIVE_WORKFLOW_ABORT_PENDING: &str = "live_abort_pending";
+/// The owner exited without an acknowledged, matching terminal settlement.
+pub const LIVE_WORKFLOW_ABORT_INDETERMINATE: &str = "live_abort_indeterminate";
+/// Forced cancellation would bypass effect settlement and is not supported.
+pub const LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED: &str = "live_abort_force_unsupported";
+/// Request bounds failed before any stop could be dispatched.
+pub const LIVE_WORKFLOW_ABORT_INVALID_REQUEST: &str = "live_abort_invalid_request";
 
 /// Inspect an abort target without manufacturing execution ownership.
 ///
 /// One-shot CLI and undo callers share this admission boundary. A stored
 /// terminal state is an idempotent no-op; every other state requires an owner
-/// cancellation channel and a matching task/lock settlement receipt that the
-/// current runner does not expose. No mutation or cancellation is dispatched.
+/// cancellation channel and a matching task/lock settlement receipt. This
+/// read-only fallback never dispatches a stop or mutates an execution.
 pub async fn inspect_workflow_abort_with_cx(
     cx: &crate::cx::Cx,
     storage: &crate::storage::StorageHandle,
@@ -5350,27 +5785,32 @@ pub async fn inspect_workflow_abort_with_cx(
             "capability context cancelled while inspecting abort target",
         )
     })?;
+    Ok(workflow_abort_observation(&record))
+}
+
+fn workflow_abort_observation(record: &crate::storage::WorkflowRecord) -> AbortResult {
     let error_reason = match record.status.as_str() {
         "completed" => "already_completed",
         "aborted" => "already_aborted",
         "failed" => "already_failed",
         _ => LIVE_WORKFLOW_ABORT_UNAVAILABLE,
     };
-    Ok(AbortResult {
+    AbortResult {
         aborted: false,
-        execution_id: record.id,
-        workflow_name: record.workflow_name,
+        execution_id: record.id.clone(),
+        workflow_name: record.workflow_name.clone(),
         pane_id: record.pane_id,
-        previous_status: record.status,
+        previous_status: record.status.clone(),
         aborted_at_step: record.current_step,
         reason: None,
         aborted_at: None,
         error_reason: Some(error_reason.to_string()),
-    })
+    }
 }
 
 /// Result of an abort operation
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbortResult {
     /// Whether the abort was successful
     pub aborted: bool,
@@ -5411,6 +5851,463 @@ mod tests {
             runtime.block_on(future);
         }));
         crate::runtime_async::test_support::finish_test_runtime(runtime, test_result);
+    }
+
+    struct LiveStopProbeWorkflow {
+        entered: std::sync::atomic::AtomicBool,
+        released: std::sync::atomic::AtomicBool,
+        gate: crate::runtime_async::notify::Notify,
+        in_flight: std::sync::atomic::AtomicUsize,
+        later_steps: std::sync::atomic::AtomicUsize,
+        cleanups: std::sync::atomic::AtomicUsize,
+        first_result: StepResult,
+    }
+
+    impl LiveStopProbeWorkflow {
+        fn new(first_result: StepResult) -> Self {
+            Self {
+                entered: std::sync::atomic::AtomicBool::new(false),
+                released: std::sync::atomic::AtomicBool::new(false),
+                gate: crate::runtime_async::notify::Notify::new(),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                later_steps: std::sync::atomic::AtomicUsize::new(0),
+                cleanups: std::sync::atomic::AtomicUsize::new(0),
+                first_result,
+            }
+        }
+
+        async fn wait_entered(&self) {
+            self.gate
+                .wait_until(|| self.entered.load(Ordering::SeqCst))
+                .await;
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+            self.gate.notify_waiters();
+        }
+    }
+
+    impl Workflow for LiveStopProbeWorkflow {
+        fn name(&self) -> &'static str {
+            "live_stop_probe"
+        }
+
+        fn description(&self) -> &'static str {
+            "Holds an admitted callback until its effect settles"
+        }
+
+        fn handles(&self, _detection: &crate::patterns::Detection) -> bool {
+            true
+        }
+
+        fn steps(&self) -> Vec<WorkflowStep> {
+            vec![
+                WorkflowStep::new("effect", "Settle an in-flight effect"),
+                WorkflowStep::new("later", "Must not run after a stop"),
+            ]
+        }
+
+        fn execute_step(
+            &self,
+            _ctx: &mut WorkflowContext,
+            step_idx: usize,
+        ) -> BoxFuture<'_, StepResult> {
+            Box::pin(async move {
+                if step_idx != 0 {
+                    self.later_steps.fetch_add(1, Ordering::SeqCst);
+                    return StepResult::done_empty();
+                }
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                self.entered.store(true, Ordering::SeqCst);
+                self.gate.notify_waiters();
+                self.gate
+                    .wait_until(|| self.released.load(Ordering::SeqCst))
+                    .await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.first_result.clone()
+            })
+        }
+
+        fn cleanup(&self, _ctx: &mut WorkflowContext) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                assert_eq!(self.in_flight.load(Ordering::SeqCst), 0);
+                self.cleanups.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[test]
+    fn live_abort_pending_keeps_owner_lock_and_shared_parent_sibling_alive() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("live-stop-isolation.db");
+            let (storage, runner, locks) = unlimited_gate_runner(path.to_str().unwrap()).await;
+            for pane_id in [77, 78] {
+                seed_test_pane(&storage, pane_id, now_ms()).await;
+            }
+            let probe = Arc::new(LiveStopProbeWorkflow::new(StepResult::Continue));
+            let sibling = Arc::new(LiveStopProbeWorkflow::new(StepResult::Continue));
+            let workflow: Arc<dyn Workflow> = probe.clone();
+            let sibling_workflow: Arc<dyn Workflow> = sibling.clone();
+            let child = runner.runner_for_workflow(Arc::clone(&workflow));
+            let sibling_child = runner.runner_for_workflow(Arc::clone(&sibling_workflow));
+            let unowned = WorkflowRunner::new(
+                WorkflowEngine::default(),
+                Arc::clone(&locks),
+                Arc::clone(&storage),
+                runner.injector.clone(),
+                runner.config.clone(),
+            );
+            let cx = crate::cx::for_testing();
+            let target_cx = cx.clone();
+            let sibling_cx = cx.clone();
+            let control = async {
+                probe.wait_entered().await;
+                sibling.wait_entered().await;
+                let missing_owner = unowned
+                    .abort_execution_with_cx(&cx, "stop-target", None, false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    missing_owner.error_reason.as_deref(),
+                    Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE)
+                );
+                let forced = runner
+                    .abort_execution_with_cx(&cx, "stop-target", None, true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    forced.error_reason.as_deref(),
+                    Some(LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED)
+                );
+
+                let cancelled_duplicate = crate::cx::for_testing();
+                cancelled_duplicate
+                    .cancel_with(crate::outcome::CancelKind::User, Some("duplicate"));
+                let duplicate = runner
+                    .run_workflow_with_cx(
+                        &cancelled_duplicate,
+                        77,
+                        Arc::clone(&workflow),
+                        "stop-target",
+                        0,
+                    )
+                    .await;
+                assert!(matches!(duplicate, WorkflowExecutionResult::Error { error, .. }
+                    if error == "workflow_execution_already_live"));
+
+                for reason in ["operator stop", "later request must not replace reason"] {
+                    let pending = runner
+                        .abort_execution_wait_with_cx(
+                            &cx,
+                            "stop-target",
+                            Some(reason),
+                            false,
+                            Duration::ZERO,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!pending.aborted);
+                    assert_eq!(
+                        pending.error_reason.as_deref(),
+                        Some(LIVE_WORKFLOW_ABORT_PENDING)
+                    );
+                    assert_eq!(pending.reason.as_deref(), Some("operator stop"));
+                    assert_eq!(probe.in_flight.load(Ordering::SeqCst), 1);
+                    assert_eq!(locks.is_locked(77).unwrap().execution_id, "stop-target");
+                    let record = storage.get_workflow("stop-target").await.unwrap().unwrap();
+                    assert_eq!(record.status, "running");
+                }
+                assert!(cx.checkpoint().is_ok());
+                assert!(sibling_cx.checkpoint().is_ok());
+                assert_eq!(sibling.in_flight.load(Ordering::SeqCst), 1);
+                probe.release();
+                sibling.release();
+            };
+            let (target, sibling_result, ()) = crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(5),
+                async {
+                    futures::join!(
+                        child.run_workflow_manual_with_cx(
+                            &target_cx,
+                            77,
+                            Arc::clone(&workflow),
+                            "stop-target",
+                            None,
+                        ),
+                        sibling_child.run_workflow_manual_with_cx(
+                            &sibling_cx,
+                            78,
+                            sibling_workflow,
+                            "stop-sibling",
+                            None,
+                        ),
+                        control,
+                    )
+                },
+            )
+            .await
+            .expect("both live owners must enter and settle");
+            assert!(matches!(
+                target,
+                ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
+            ));
+            assert!(matches!(
+                sibling_result,
+                ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
+            ));
+            assert_eq!(probe.later_steps.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(sibling.later_steps.load(Ordering::SeqCst), 1);
+            assert!(locks.is_locked(77).is_none());
+            assert!(locks.is_locked(78).is_none());
+            assert!(cx.checkpoint().is_ok());
+            let repeated = runner
+                .abort_execution_with_cx(&cx, "stop-target", None, false)
+                .await
+                .unwrap();
+            assert!(!repeated.aborted);
+            assert_eq!(repeated.error_reason.as_deref(), Some("already_aborted"));
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn live_abort_acknowledges_settlement_and_respects_completion_race() {
+        run_async_test(async {
+            for first_result in [
+                StepResult::Continue,
+                StepResult::SendText {
+                    text: "must not be injected".to_string(),
+                    wait_for: None,
+                    wait_timeout_ms: None,
+                },
+                StepResult::done_empty(),
+            ] {
+                let completes = matches!(&first_result, StepResult::Done { .. });
+                let send_result = matches!(&first_result, StepResult::SendText { .. });
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("live-stop-acknowledgement.db");
+                let (storage, runner, locks) = unlimited_gate_runner(path.to_str().unwrap()).await;
+                seed_test_pane(&storage, 77, now_ms()).await;
+                let probe = Arc::new(LiveStopProbeWorkflow::new(first_result));
+                let workflow: Arc<dyn Workflow> = probe.clone();
+                let cx = crate::cx::for_testing();
+                let control = async {
+                    probe.wait_entered().await;
+                    let owner = runner
+                        .live_executions
+                        .lock()
+                        .unwrap()
+                        .get("stop-race")
+                        .unwrap()
+                        .clone();
+                    let mut request = Box::pin(runner.abort_execution_with_cx(
+                        &cx,
+                        "stop-race",
+                        Some("settle first"),
+                        false,
+                    ));
+                    futures::future::poll_fn(|poll_cx| {
+                        let result = request.as_mut().poll(poll_cx);
+                        if owner.stop_reason().is_some() && !probe.released.load(Ordering::SeqCst) {
+                            assert!(result.is_pending());
+                            assert_eq!(probe.in_flight.load(Ordering::SeqCst), 1);
+                            assert!(locks.is_locked(77).is_some());
+                            probe.release();
+                        }
+                        result
+                    })
+                    .await
+                    .unwrap()
+                };
+                let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
+                    &cx,
+                    Duration::from_secs(5),
+                    async {
+                        futures::join!(
+                            runner.run_workflow_manual_with_cx(&cx, 77, workflow, "stop-race", None),
+                            control,
+                        )
+                    },
+                )
+                .await
+                .expect("the owner must enter its callback and settle the stop race");
+                if completes {
+                    assert!(matches!(
+                        outcome,
+                        ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
+                    ));
+                    assert!(!acknowledgement.aborted);
+                    assert_eq!(
+                        acknowledgement.error_reason.as_deref(),
+                        Some("already_completed")
+                    );
+                } else {
+                    assert!(matches!(
+                        outcome,
+                        ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
+                    ));
+                    assert!(acknowledgement.aborted, "{acknowledgement:?}");
+                    assert!(acknowledgement.aborted_at.is_some());
+                    let record = storage.get_workflow("stop-race").await.unwrap().unwrap();
+                    assert_eq!(record.status, "aborted");
+                }
+                assert!(locks.is_locked(77).is_none());
+                assert_eq!(probe.in_flight.load(Ordering::SeqCst), 0);
+                assert_eq!(probe.later_steps.load(Ordering::SeqCst), 0);
+                if send_result {
+                    let logs = storage
+                        .get_step_logs_with_cx(&cx, "stop-race")
+                        .await
+                        .unwrap();
+                    assert!(
+                        !logs.iter().any(|log| log.result_type == "send_text"),
+                        "a stopped SendText must never enter injection"
+                    );
+                }
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn dropped_live_owner_does_not_acknowledge_abort_or_reset_inflight_budget() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("live-stop-dropped.db");
+            let (storage, runner, locks) = unlimited_gate_runner(path.to_str().unwrap()).await;
+            seed_test_pane(&storage, 77, now_ms()).await;
+            let probe = Arc::new(LiveStopProbeWorkflow::new(StepResult::Continue));
+            let workflow: Arc<dyn Workflow> = probe.clone();
+            let cx = crate::cx::for_testing();
+            let mut running = Box::pin(runner.run_workflow_manual_with_cx(
+                &cx,
+                77,
+                workflow,
+                "dropped-owner",
+                None,
+            ));
+            crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(5),
+                futures::future::poll_fn(|poll_cx| {
+                    assert!(running.as_mut().poll(poll_cx).is_pending());
+                    if probe.entered.load(Ordering::SeqCst) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("the owner must enter its callback before it is dropped");
+            let owner = runner
+                .live_executions
+                .lock()
+                .unwrap()
+                .get("dropped-owner")
+                .unwrap()
+                .clone();
+            let before = storage
+                .get_workflow_budget_with_cx(&cx, "dropped-owner")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(before.phase, WorkflowAttemptPhase::InFlight);
+            drop(running);
+            assert!(matches!(
+                owner.state.lock().unwrap().settlement,
+                Some(LiveWorkflowSettlement::Indeterminate)
+            ));
+            assert!(runner.live_executions.lock().unwrap().is_empty());
+            assert!(locks.is_locked(77).is_none());
+            let result = runner
+                .abort_execution_with_cx(&cx, "dropped-owner", None, false)
+                .await
+                .unwrap();
+            assert!(!result.aborted);
+            assert_eq!(
+                result.error_reason.as_deref(),
+                Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE)
+            );
+            let after = storage
+                .get_workflow_budget_with_cx(&cx, "dropped-owner")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.phase, WorkflowAttemptPhase::InFlight);
+            let record = storage.get_workflow("dropped-owner").await.unwrap().unwrap();
+            assert_eq!(record.status, "running");
+            assert_eq!(probe.cleanups.load(Ordering::SeqCst), 0);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn live_abort_interrupts_observation_wait_without_waiting_for_its_timeout() {
+        run_async_test(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("live-stop-wait.db");
+            let (storage, runner, locks) = unlimited_gate_runner(path.to_str().unwrap()).await;
+            seed_test_pane(&storage, 77, now_ms()).await;
+            let probe = Arc::new(LiveStopProbeWorkflow::new(StepResult::WaitFor {
+                condition: WaitCondition::sleep(60_000),
+                timeout_ms: Some(60_000),
+            }));
+            probe.release();
+            let workflow: Arc<dyn Workflow> = probe.clone();
+            let cx = crate::cx::for_testing();
+            let control = async {
+                loop {
+                    if storage
+                        .get_workflow("sleeping-owner")
+                        .await
+                        .unwrap()
+                        .is_some_and(|record| record.status == "waiting")
+                    {
+                        break;
+                    }
+                    crate::runtime_async::sleep_with_cx(&cx, Duration::from_millis(5))
+                        .await
+                        .unwrap();
+                }
+                runner
+                    .abort_execution_with_cx(&cx, "sleeping-owner", None, false)
+                    .await
+                    .unwrap()
+            };
+            let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(5),
+                async {
+                    futures::join!(
+                        runner.run_workflow_manual_with_cx(
+                            &cx,
+                            77,
+                            workflow,
+                            "sleeping-owner",
+                            None,
+                        ),
+                        control,
+                    )
+                },
+            )
+            .await
+            .expect("a cooperative stop must not wait for the 60-second observation delay");
+            assert!(matches!(
+                outcome,
+                ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
+            ));
+            assert!(acknowledgement.aborted, "{acknowledgement:?}");
+            assert_eq!(probe.later_steps.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.cleanups.load(Ordering::SeqCst), 1);
+            assert!(locks.is_locked(77).is_none());
+            storage.shutdown().await.unwrap();
+        });
     }
 
     #[test]

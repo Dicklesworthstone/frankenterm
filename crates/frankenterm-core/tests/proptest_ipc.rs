@@ -1,12 +1,14 @@
 //! Property-based tests for the `ipc` module.
 //!
-//! Covers `IpcRequest` tagged enum serde roundtrips (all 9 variants),
+//! Covers `IpcRequest` tagged enum serde roundtrips (all 10 variants),
 //! `IpcResponse` serde roundtrips, constructor invariants, and
 //! skip_serializing_if behavior for optional fields.
 
 #![cfg(unix)]
 
-use frankenterm_core::ipc::{IpcRequest, IpcResponse, WatcherControlAction, WatcherControlRequest};
+use frankenterm_core::ipc::{
+    IpcRequest, IpcResponse, WatcherControlAction, WatcherControlRequest, WorkflowAbortRequest,
+};
 use proptest::prelude::*;
 
 // =========================================================================
@@ -51,6 +53,18 @@ fn arb_ipc_request() -> impl Strategy<Value = IpcRequest> {
                     },
                 }
             ),
+        (
+            "[a-zA-Z0-9_-]{1,64}",
+            proptest::option::of("[a-zA-Z0-9 ]{0,128}"),
+            any::<bool>(),
+        )
+            .prop_map(|(execution_id, reason, force)| IpcRequest::WorkflowAbort {
+                abort: WorkflowAbortRequest {
+                    execution_id,
+                    reason,
+                    force,
+                },
+            }),
         proptest::collection::vec("[a-z_]{2,10}", 0..5).prop_map(|args| IpcRequest::Rpc { args }),
         (
             proptest::option::of(0_u64..100_000),
@@ -133,6 +147,7 @@ proptest! {
             IpcRequest::SetPanePriority { .. } => "set_pane_priority",
             IpcRequest::ClearPanePriority { .. } => "clear_pane_priority",
             IpcRequest::WatcherControl { .. } => "watcher_control",
+            IpcRequest::WorkflowAbort { .. } => "workflow_abort",
             IpcRequest::Rpc { .. } => "rpc",
             IpcRequest::SubscribeEvents { .. } => "subscribe_events",
         };

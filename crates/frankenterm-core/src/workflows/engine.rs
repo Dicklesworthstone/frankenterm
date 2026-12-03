@@ -996,7 +996,8 @@ fn build_workflow_audit_action(
     Ok(action)
 }
 
-#[cfg(test)]
+/// Build the durable abort audit for an execution whose live owner has settled
+/// its effects. Persistence and undo retirement happen atomically in storage.
 pub(super) fn build_explicit_abort_action(
     record: &crate::storage::WorkflowRecord,
     reason: Option<&str>,
