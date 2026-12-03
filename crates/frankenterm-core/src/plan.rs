@@ -1486,6 +1486,29 @@ impl MissionAssignmentApprovalError {
     }
 }
 
+/// Why a durable run request cannot be admitted. This does not authorize
+/// dispatch or acknowledge that a live mission driver has started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MissionRunAdmissionError {
+    #[error("A denied or expired assignment approval blocks this run request.")]
+    ApprovalBlocked,
+    #[error("Mission is awaiting approval and cannot enter run state directly.")]
+    AwaitingApproval,
+    #[error("Mission is terminal ({0}) and cannot be run.")]
+    TerminalState(MissionLifecycleState),
+}
+
+impl MissionRunAdmissionError {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ApprovalBlocked => "mission.transition.approval_blocked",
+            Self::AwaitingApproval => "mission.transition.awaiting_approval",
+            Self::TerminalState(_) => "mission.transition.terminal_state",
+        }
+    }
+}
+
 /// Final assignment execution outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2662,6 +2685,65 @@ impl Mission {
                     ApprovalState::NotRequired | ApprovalState::Approved { .. }
                 )
             })
+    }
+
+    /// Plan the same approval-aware run request for CLI, robot and MCP callers.
+    ///
+    /// The caller applies these transitions under the exact revision guard and
+    /// durably commits them. The plan neither dispatches pane actions nor grants
+    /// runtime policy approval. Actor-aware resume must still use `resume_mission`.
+    pub fn run_transition_plan(
+        &self,
+    ) -> Result<
+        Vec<(MissionLifecycleState, MissionLifecycleTransitionKind)>,
+        MissionRunAdmissionError,
+    > {
+        use MissionLifecycleState as State;
+        use MissionLifecycleTransitionKind as Kind;
+
+        let approval_blocked = self.assignments.iter().any(|assignment| {
+            assignment.outcome.is_none()
+                && matches!(
+                    assignment.approval_state,
+                    ApprovalState::Denied { .. } | ApprovalState::Expired { .. }
+                )
+        });
+        if matches!(
+            self.lifecycle_state,
+            State::Planning | State::Planned | State::Dispatching
+        ) && approval_blocked
+        {
+            return Err(MissionRunAdmissionError::ApprovalBlocked);
+        }
+        let pending_approval = self.assignments.iter().any(|assignment| {
+            assignment.outcome.is_none()
+                && matches!(assignment.approval_state, ApprovalState::Pending { .. })
+        });
+        let admission = if pending_approval {
+            (State::AwaitingApproval, Kind::RequestApproval)
+        } else {
+            (State::Running, Kind::ExecutionStarted)
+        };
+        match self.lifecycle_state {
+            State::Planning => Ok(vec![
+                (State::Planned, Kind::PlanFinalized),
+                (State::Dispatching, Kind::DispatchStarted),
+                admission,
+            ]),
+            State::Planned => Ok(vec![(State::Dispatching, Kind::DispatchStarted), admission]),
+            State::Dispatching => Ok(vec![admission]),
+            State::RetryPending | State::Blocked | State::Paused => {
+                Ok(vec![(State::Running, Kind::RetryResumed)])
+            }
+            State::Running | State::Executing => Ok(Vec::new()),
+            State::AwaitingApproval if self.assignment_approvals_satisfied() => {
+                Ok(vec![(State::Executing, Kind::Approve)])
+            }
+            State::AwaitingApproval => Err(MissionRunAdmissionError::AwaitingApproval),
+            State::Completed | State::Failed | State::Cancelled => {
+                Err(MissionRunAdmissionError::TerminalState(self.lifecycle_state))
+            }
+        }
     }
 
     /// Resolve one pending assignment approval without external side effects.

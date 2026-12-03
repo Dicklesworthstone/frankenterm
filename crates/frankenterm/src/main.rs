@@ -5720,6 +5720,119 @@ enum RobotReservationCommands {
 
 #[derive(Subcommand)]
 enum RobotMissionCommands {
+    /// Create a draft with one literal pane action, pending assignment approval
+    Create {
+        /// New mission file in an existing workspace directory; existing targets are refused
+        #[arg(long)]
+        mission_file: PathBuf,
+        #[arg(long)]
+        mission_id: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        pane_id: u64,
+        /// Literal pane input; dispatch appends Enter
+        #[arg(long)]
+        text: String,
+        /// Attribution only; does not grant runtime authority
+        #[arg(long, default_value = "robot-operator")]
+        assignee: String,
+        /// Preview the draft without publishing it or checking destination publication authority
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Append a Pending pane action to an unreviewed, unstarted draft
+    AddAssignment {
+        /// Exact revision_token JSON from mission state
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        pane_id: u64,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value = "robot-operator")]
+        assignee: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Append a bounded Pending pane observation in assignment order
+    #[command(group(clap::ArgGroup::new("wait_condition").required(true).args(["rule_id", "idle_for_ms", "stable_for_ms"])))]
+    AddWait {
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        pane_id: u64,
+        /// Configured pattern rule ID, not literal text or a regular expression
+        #[arg(long)]
+        rule_id: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        idle_for_ms: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        stable_for_ms: Option<u64>,
+        #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=frankenterm_core::plan::MISSION_AUTHORING_MAX_WAIT_MS))]
+        timeout_ms: u64,
+        #[arg(long, default_value = "robot-operator")]
+        assignee: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Persist a run request; dispatch or drive executes approved assignment actions
+    Run {
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+    },
+
+    /// Resolve assignment admission; this does not grant live runtime policy approval
+    ResolveApproval {
+        assignment_id: String,
+        #[arg(long, value_enum)]
+        decision: MissionApprovalDecisionArg,
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        reason_code: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Execute one approved pane assignment through Robot policy and durable transactions
+    Dispatch {
+        assignment_id: String,
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+        /// Eligibility preview only; live policy and target checks run on execution
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Drive a bounded ordered prefix of approved assignment actions as a Robot actor
+    Drive {
+        #[arg(long)]
+        expected_token: String,
+        #[arg(long)]
+        mission_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        max_assignments: u32,
+        /// Admission deadline; an in-flight action is allowed to settle
+        #[arg(long, default_value_t = 300_000, value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
+        admission_budget_ms: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Compile an operator objective into a read-only dry-run plan
     ObjectivePlan {
         #[command(flatten)]
@@ -59185,6 +59298,23 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             };
 
                             match command {
+                                command @ (RobotMissionCommands::Create { .. }
+                                | RobotMissionCommands::AddAssignment { .. }
+                                | RobotMissionCommands::AddWait { .. }
+                                | RobotMissionCommands::Run { .. }
+                                | RobotMissionCommands::ResolveApproval { .. }
+                                | RobotMissionCommands::Dispatch { .. }
+                                | RobotMissionCommands::Drive { .. }) => {
+                                    let response = execute_robot_mission_mutation(
+                                        &config,
+                                        &layout,
+                                        resolved_config_path.as_deref(),
+                                        command,
+                                        start,
+                                    )
+                                    .await;
+                                    print_robot_response(&response, format, stats)?;
+                                }
                                 RobotMissionCommands::ObjectivePlan { args } => {
                                     let surface = match build_mission_objective_plan_surface(
                                         &args.common,
@@ -81562,6 +81692,355 @@ fn robot_mission_error_code(mission_error_code: &str) -> &'static str {
     }
 }
 
+fn robot_mission_command_error_response(
+    error: MissionCommandError,
+    mut diagnostics: serde_json::Value,
+    elapsed_ms: u64,
+) -> RobotResponse<serde_json::Value> {
+    let mapped = robot_mission_error_code(error.error_code);
+    let code = if mapped == "robot.mission_error" {
+        format!("robot.{}", error.error_code)
+    } else {
+        mapped.to_string()
+    };
+    diagnostics["mission_error_code"] = serde_json::json!(error.error_code);
+    diagnostics["exit_code"] = serde_json::json!(error.exit_code);
+    RobotResponse::error_with_code_and_data(
+        &code,
+        error.message,
+        error.hint,
+        diagnostics,
+        elapsed_ms,
+    )
+}
+
+#[cfg(feature = "subprocess-bridge")]
+fn robot_mission_drive_response(
+    output: MissionDriveCommandOutput,
+    elapsed_ms: u64,
+) -> RobotResponse<serde_json::Value> {
+    let envelope = mission_drive_output_envelope(&output);
+    let mut data = envelope["data"].clone();
+    match output.error {
+        None => RobotResponse::success(data, elapsed_ms),
+        Some(failure) => {
+            if let Some(report) = failure.transaction_report {
+                data["transaction_report"] = serde_json::json!(report);
+            }
+            robot_mission_command_error_response(failure.command, data, elapsed_ms)
+        }
+    }
+}
+
+/// Native Robot mission mutations share canonical authoring, approval, store and
+/// transaction code with the human CLI. Surface policy is checked before a file
+/// mutation, and dispatch keeps Robot authority through live action evaluation.
+async fn execute_robot_mission_mutation(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    config_path: Option<&Path>,
+    command: RobotMissionCommands,
+    start: Instant,
+) -> RobotResponse<serde_json::Value> {
+    let invalid_command = || MissionCommandError {
+        exit_code: MISSION_EXIT_INVALID_INPUT,
+        error_code: "mission.mutation.invalid_command",
+        message: "This command is not a mission authoring or execution mutation.".to_string(),
+        hint: None,
+    };
+    let (action, mission_path) = match &command {
+        RobotMissionCommands::Create { mission_file, .. } => ("create", mission_file.clone()),
+        RobotMissionCommands::AddAssignment { mission_file, .. } => (
+            "add_assignment",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        RobotMissionCommands::AddWait { mission_file, .. } => (
+            "add_wait",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        RobotMissionCommands::Run { mission_file, .. } => (
+            "run",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        RobotMissionCommands::ResolveApproval { mission_file, .. } => (
+            "resolve_approval",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        RobotMissionCommands::Dispatch { mission_file, .. } => (
+            "dispatch",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        RobotMissionCommands::Drive { mission_file, .. } => (
+            "drive",
+            resolve_mission_file_path(layout, mission_file.clone()),
+        ),
+        _ => {
+            return robot_mission_command_error_response(
+                invalid_command(),
+                serde_json::json!({}),
+                elapsed_ms(start),
+            );
+        }
+    };
+    let mission_path = if mission_path.is_absolute() {
+        mission_path
+    } else {
+        layout.root.join(mission_path)
+    };
+    if let Err(error) = enforce_robot_mission_path_containment(layout, &mission_path) {
+        return robot_mission_command_error_response(
+            error,
+            serde_json::json!({}),
+            elapsed_ms(start),
+        );
+    }
+    let cx = frankenterm_core::cx::Cx::current()
+        .unwrap_or_else(frankenterm_core::cx::for_request);
+    let storage = match frankenterm_core::storage::StorageHandle::new_with_cx(
+        &cx,
+        &layout.db_path.to_string_lossy(),
+    )
+    .await
+    {
+        Ok(storage) => storage,
+        Err(error) => {
+            return RobotResponse::error_with_code(
+                ROBOT_ERR_STORAGE,
+                format!("Failed to open mission policy storage: {error}"),
+                Some("Initialize the workspace with 'ft watch' and retry.".to_string()),
+                elapsed_ms(start),
+            );
+        }
+    };
+    // Do not put pane input, pattern identifiers or approval reason text in the
+    // policy summary. Those payloads retain their existing validation boundaries.
+    let summary = format!(
+        "ft robot mission {action} mission_file={}",
+        mission_path.display()
+    );
+    let authorized = authorize_robot_event_mutation(
+        config,
+        &storage,
+        &format!("mission.{action}"),
+        &summary,
+    )
+    .await;
+    let shutdown = storage.shutdown().await;
+    if let Err((code, message, hint)) = authorized {
+        return RobotResponse::error_with_code(&code, message, hint, elapsed_ms(start));
+    }
+    if let Err(error) = shutdown {
+        return RobotResponse::error_with_code(
+            ROBOT_ERR_STORAGE,
+            format!("Mission policy storage did not shut down cleanly: {error}"),
+            Some("No mission mutation or assignment action was attempted.".to_string()),
+            elapsed_ms(start),
+        );
+    }
+
+    let result = match command {
+        RobotMissionCommands::Create {
+            mission_id,
+            title,
+            pane_id,
+            text,
+            assignee,
+            dry_run,
+            ..
+        } => mission_draft_request(
+            layout,
+            mission_id.as_deref(),
+            &title,
+            pane_id,
+            &text,
+            &assignee,
+        )
+        .and_then(|mut request| {
+            request.ownership.planner = "robot-planner".to_string();
+            request.ownership.dispatcher = "robot-dispatcher".to_string();
+            request.ownership.operator = "robot-operator".to_string();
+            request.initial_assignment.actor = "robot-operator".to_string();
+            run_mission_create(layout, &mission_path, &request, dry_run)
+        }),
+        RobotMissionCommands::AddAssignment {
+            expected_token,
+            pane_id,
+            text,
+            assignee,
+            dry_run,
+            ..
+        } => {
+            let mut request = mission_assignment_draft_request(pane_id, &text, &assignee);
+            request.actor = "robot-operator".to_string();
+            run_mission_add_assignment(
+                layout,
+                &mission_path,
+                &expected_token,
+                &request,
+                dry_run,
+            )
+        }
+        RobotMissionCommands::AddWait {
+            expected_token,
+            pane_id,
+            rule_id,
+            idle_for_ms,
+            stable_for_ms,
+            timeout_ms,
+            assignee,
+            dry_run,
+            ..
+        } => mission_wait_draft_request(
+            pane_id,
+            rule_id.as_deref(),
+            idle_for_ms,
+            stable_for_ms,
+            timeout_ms,
+            &assignee,
+        )
+        .map_err(mission_authoring_error)
+        .and_then(|mut request| {
+            request.actor = "robot-operator".to_string();
+            run_mission_add_assignment(
+                layout,
+                &mission_path,
+                &expected_token,
+                &request,
+                dry_run,
+            )
+        }),
+        RobotMissionCommands::Run { expected_token, .. } => run_mission_run_request(
+            layout,
+            &mission_path,
+            Some(&expected_token),
+            "robot-operator",
+        ),
+        RobotMissionCommands::ResolveApproval {
+            assignment_id,
+            decision,
+            expected_token,
+            reason_code,
+            dry_run,
+            ..
+        } => {
+            let request = frankenterm_core::plan::MissionAssignmentApprovalRequest {
+                assignment_id: frankenterm_core::plan::AssignmentId(assignment_id),
+                decision: decision.into(),
+                actor: "robot-operator".to_string(),
+                reason_code,
+            };
+            run_mission_approval_resolution(
+                layout,
+                &mission_path,
+                &expected_token,
+                &request,
+                dry_run,
+            )
+        }
+        RobotMissionCommands::Dispatch {
+            assignment_id,
+            expected_token,
+            dry_run,
+            ..
+        } => {
+            #[cfg(feature = "subprocess-bridge")]
+            {
+                return match run_mission_assignment_dispatch(
+                    layout,
+                    config,
+                    config_path,
+                    MissionAssignmentDispatchRequest {
+                        mission_path: &mission_path,
+                        assignment_id: &assignment_id,
+                        expected_token: &expected_token,
+                        dry_run,
+                        actor: frankenterm_core::policy::ActorKind::Robot,
+                    },
+                )
+                .await
+                {
+                    Ok((data, _)) => RobotResponse::success(data, elapsed_ms(start)),
+                    Err(failure) => robot_mission_command_error_response(
+                        failure.command,
+                        serde_json::json!({
+                            "transaction_report": failure.transaction_report,
+                        }),
+                        elapsed_ms(start),
+                    ),
+                };
+            }
+            #[cfg(not(feature = "subprocess-bridge"))]
+            {
+                let _ = (assignment_id, expected_token, dry_run, config_path);
+                Err(MissionCommandError {
+                    exit_code: MISSION_EXIT_VALIDATION,
+                    error_code: "mission.dispatch.feature_unavailable",
+                    message: "Mission assignment dispatch is unavailable in this build.".to_string(),
+                    hint: Some("Use a build with the subprocess-bridge feature.".to_string()),
+                })
+            }
+        }
+        RobotMissionCommands::Drive {
+            expected_token,
+            max_assignments,
+            admission_budget_ms,
+            dry_run,
+            ..
+        } => {
+            #[cfg(feature = "subprocess-bridge")]
+            {
+                return match run_mission_drive(
+                    layout,
+                    config,
+                    config_path,
+                    MissionDriveRequest {
+                        mission_path: &mission_path,
+                        expected_token: &expected_token,
+                        max_assignments,
+                        admission_budget_ms,
+                        dry_run,
+                        actor: frankenterm_core::policy::ActorKind::Robot,
+                    },
+                )
+                .await
+                {
+                    Ok(output) => robot_mission_drive_response(output, elapsed_ms(start)),
+                    Err(error) => robot_mission_command_error_response(
+                        error,
+                        serde_json::json!({}),
+                        elapsed_ms(start),
+                    ),
+                };
+            }
+            #[cfg(not(feature = "subprocess-bridge"))]
+            {
+                let _ = (
+                    expected_token,
+                    max_assignments,
+                    admission_budget_ms,
+                    dry_run,
+                    config_path,
+                );
+                Err(MissionCommandError {
+                    exit_code: MISSION_EXIT_VALIDATION,
+                    error_code: "mission.drive.feature_unavailable",
+                    message: "Mission driving is unavailable in this build.".to_string(),
+                    hint: Some("Use a build with the subprocess-bridge feature.".to_string()),
+                })
+            }
+        }
+        _ => Err(invalid_command()),
+    };
+    match result {
+        Ok((data, _)) => RobotResponse::success(data, elapsed_ms(start)),
+        Err(error) => robot_mission_command_error_response(
+            error,
+            serde_json::json!({}),
+            elapsed_ms(start),
+        ),
+    }
+}
+
 /// `ft robot mission pause|resume|abort`: workspace containment, the Robot
 /// policy gate (denials are audited like the MCP `wa.mission_*` tools), then
 /// the lifecycle mutation shared with `ft mission pause|resume|abort`.
@@ -83397,82 +83876,71 @@ fn mission_run_transition_plan(
     )>,
     MissionCommandError,
 > {
-    use frankenterm_core::plan::MissionLifecycleState as State;
-    use frankenterm_core::plan::MissionLifecycleTransitionKind as Kind;
-
-    let unsettled_approval_blocked = mission.assignments.iter().any(|assignment| {
-        assignment.outcome.is_none()
-            && matches!(
-                assignment.approval_state,
-                frankenterm_core::plan::ApprovalState::Denied { .. }
-                    | frankenterm_core::plan::ApprovalState::Expired { .. }
-            )
-    });
-    if matches!(
-        mission.lifecycle_state,
-        State::Planning | State::Planned | State::Dispatching
-    ) && unsettled_approval_blocked
-    {
-        return Err(MissionCommandError {
-            exit_code: MISSION_EXIT_TRANSITION,
-            error_code: "mission.transition.approval_blocked",
-            message: "A denied or expired assignment approval blocks this run request.".to_string(),
-            hint: Some(
-                "Inspect mission status. Existing decisions are retained; resolve-approval only decides Pending assignments."
-                    .to_string(),
-            ),
-        });
-    }
-    let pending_approval = mission.assignments.iter().any(|assignment| {
-        assignment.outcome.is_none()
-            && matches!(
-                assignment.approval_state,
-                frankenterm_core::plan::ApprovalState::Pending { .. }
-            )
-    });
-    let admission = if pending_approval {
-        (State::AwaitingApproval, Kind::RequestApproval)
-    } else {
-        (State::Running, Kind::ExecutionStarted)
-    };
-    match mission.lifecycle_state {
-        State::Planning => Ok(vec![
-            (State::Planned, Kind::PlanFinalized),
-            (State::Dispatching, Kind::DispatchStarted),
-            admission,
-        ]),
-        State::Planned => Ok(vec![
-            (State::Dispatching, Kind::DispatchStarted),
-            admission,
-        ]),
-        State::Dispatching => Ok(vec![admission]),
-        State::RetryPending | State::Blocked | State::Paused => {
-            Ok(vec![(State::Running, Kind::RetryResumed)])
-        }
-        State::Running | State::Executing => Ok(Vec::new()),
-        State::AwaitingApproval if mission.assignment_approvals_satisfied() => {
-            Ok(vec![(State::Executing, Kind::Approve)])
-        }
-        State::AwaitingApproval => Err(MissionCommandError {
-            exit_code: MISSION_EXIT_TRANSITION,
-            error_code: "mission.transition.awaiting_approval",
-            message: "Mission is awaiting approval and cannot enter run state directly."
+    mission.run_transition_plan().map_err(|error| MissionCommandError {
+        exit_code: MISSION_EXIT_TRANSITION,
+        error_code: error.code(),
+        message: error.to_string(),
+        hint: Some(
+            "Inspect mission state and resolve Pending assignment approvals before execution. Existing denied or expired decisions are retained."
                 .to_string(),
-            hint: Some(
-                "Resolve pending assignments with ft mission resolve-approval, then retry ft mission run."
-                    .to_string(),
-            ),
-        }),
-        State::Completed | State::Failed | State::Cancelled => Err(MissionCommandError {
-            exit_code: MISSION_EXIT_TRANSITION,
-            error_code: "mission.transition.terminal_state",
-            message: format!(
-                "Mission is terminal ({}) and cannot be run.",
-                mission.lifecycle_state
-            ),
-            hint: None,
-        }),
-    }
+        ),
+    })
+}
+
+/// Persist admission intent only; dispatch/drive owns all live pane execution.
+fn run_mission_run_request(
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    mission_path: &Path,
+    expected_token: Option<&str>,
+    actor: &str,
+) -> Result<(serde_json::Value, Vec<String>), MissionCommandError> {
+    let mutation = acquire_mission_mutation(layout, mission_path, expected_token)?;
+    let mut mission = mutation.mission().clone();
+    let plan = mission_run_transition_plan(&mission)?;
+    let transitions = apply_mission_transition_plan_as(
+        &mut mission,
+        &plan,
+        mission_now_ms(),
+        "run_requested",
+        actor,
+    )?;
+    let mutation = mutation.commit(&mut mission).map_err(mission_store_error)?;
+    let transitions_json = transitions
+        .iter()
+        .map(|transition| {
+            serde_json::json!({
+                "from": transition.from.to_string(),
+                "to": transition.to.to_string(),
+                "kind": transition.kind.to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mission_hash = mission.compute_hash();
+    let data = serde_json::json!({
+        "command": "run",
+        "mutation": mutation,
+        "revision_token": mutation.current,
+        "mission_file": mission_path.display().to_string(),
+        "mission_id": mission.mission_id.0.clone(),
+        "lifecycle_state": mission.lifecycle_state.to_string(),
+        "no_op": transitions.is_empty(),
+        "transitions": transitions_json,
+        "mission_hash": mission_hash,
+        "action_executed": false,
+        "runtime_acknowledged": false,
+    });
+    let plain_lines = vec![
+        format!("Mission run: {}", mission.mission_id.0.as_str()),
+        format!(
+            "  Persistence: {}; request only, mission-driver acknowledgement unavailable",
+            mutation.durability
+        ),
+        format!("  File: {}", mission_path.display()),
+        format!("  Lifecycle: {}", mission.lifecycle_state),
+        format!("  Transitions applied: {}", transitions.len()),
+        format!("  Hash: {}", mission_hash),
+    ];
+    Ok((data, plain_lines))
 }
 
 fn mission_pause_transition_plan(
@@ -83570,6 +84038,7 @@ fn mission_abort_transition_plan(
     }
 }
 
+#[cfg(test)]
 fn apply_mission_transition_plan(
     mission: &mut frankenterm_core::plan::Mission,
     plan: &[(
@@ -83858,6 +84327,24 @@ fn mission_assignment_report_error(
 
 /// Use the same live policy, approvals, target lookup and durable engine as tx run.
 #[cfg(feature = "subprocess-bridge")]
+fn mission_dispatch_prepare_context(
+    workspace_root: &Path,
+    actor: frankenterm_core::policy::ActorKind,
+) -> frankenterm_core::plan::TxPrepareEvaluationContext {
+    use frankenterm_core::policy::{ActorKind, PolicySurface};
+    let surface = match actor {
+        ActorKind::Robot => PolicySurface::Robot,
+        ActorKind::Mcp => PolicySurface::Mcp,
+        ActorKind::Human | ActorKind::Workflow => PolicySurface::Workflow,
+    };
+    frankenterm_core::plan::TxPrepareEvaluationContext::new(
+        workspace_root.to_string_lossy().to_string(),
+    )
+    .with_actor(actor)
+    .with_surface(surface)
+}
+
+#[cfg(feature = "subprocess-bridge")]
 async fn execute_mission_assignment_transaction(
     config: &frankenterm_core::config::Config,
     layout: &frankenterm_core::config::WorkspaceLayout,
@@ -83865,6 +84352,7 @@ async fn execute_mission_assignment_transaction(
     mission_guard: &frankenterm_core::tx_execution::MissionMutationGuard,
     contract_lock: &frankenterm_core::tx_execution::TxContractLockGuard,
     contract: &mut frankenterm_core::plan::MissionTxContract,
+    actor: frankenterm_core::policy::ActorKind,
 ) -> Result<RobotTxRunData, MissionCommandError> {
     use frankenterm_core::plan::MissionKillSwitchLevel;
 
@@ -83907,10 +84395,7 @@ async fn execute_mission_assignment_transaction(
     let targets =
         frankenterm_core::plan::StorageBackedPrepareTargetLookup::new(None, Some(&storage))
             .with_resolved_capabilities(resolved_capabilities);
-    let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-        mission_guard.workspace_root().to_string_lossy().to_string(),
-    )
-    .with_actor(frankenterm_core::policy::ActorKind::Human);
+    let prepare_context = mission_dispatch_prepare_context(mission_guard.workspace_root(), actor);
     let executor = frankenterm_core::tx_execution::PaneStepExecutor::new(
         wezterm,
         policy_engine,
@@ -84022,18 +84507,32 @@ fn finish_mission_assignment_dispatch(
 }
 
 #[cfg(feature = "subprocess-bridge")]
+#[derive(Clone, Copy)]
+struct MissionAssignmentDispatchRequest<'a> {
+    mission_path: &'a Path,
+    assignment_id: &'a str,
+    expected_token: &'a str,
+    dry_run: bool,
+    actor: frankenterm_core::policy::ActorKind,
+}
+
+#[cfg(feature = "subprocess-bridge")]
 async fn run_mission_assignment_dispatch(
     layout: &frankenterm_core::config::WorkspaceLayout,
     config: &frankenterm_core::config::Config,
     config_path: Option<&Path>,
-    mission_path: &Path,
-    assignment_id: &str,
-    expected_token: &str,
-    dry_run: bool,
+    request: MissionAssignmentDispatchRequest<'_>,
 ) -> Result<(serde_json::Value, Vec<String>), MissionAssignmentDispatchError> {
     use frankenterm_core::mission_dispatch::compile_assignment_dispatch;
     use frankenterm_core::plan::AssignmentId;
 
+    let MissionAssignmentDispatchRequest {
+        mission_path,
+        assignment_id,
+        expected_token,
+        dry_run,
+        actor,
+    } = request;
     let mutation = acquire_mission_mutation(layout, mission_path, Some(expected_token))?;
     verify_mission_dispatch_workspace(&mutation)?;
     let assignment_id = AssignmentId(assignment_id.to_string());
@@ -84063,6 +84562,7 @@ async fn run_mission_assignment_dispatch(
         "action": action,
         "dry_run": dry_run,
         "execution_scope": "single_assignment_action",
+        "actor": actor.as_str(),
     });
     if dry_run {
         mutation.verify_current().map_err(mission_store_error)?;
@@ -84116,6 +84616,7 @@ async fn run_mission_assignment_dispatch(
                 &mutation,
                 &contract_lock,
                 &mut contract,
+                actor,
             )
             .await
             .map_err(|error| mission_assignment_transaction_error(error, contract_path))?,
@@ -84138,6 +84639,7 @@ async fn run_mission_assignment_dispatch(
     data["contract_file"] = serde_json::json!(contract_path.display().to_string());
     data["final_state"] = serde_json::json!(contract.lifecycle_state);
     data["mutation"] = serde_json::json!(receipt);
+    data["revision_token"] = serde_json::json!(receipt.current);
     data["transaction_report"] = serde_json::json!(transaction_report);
     let plain_lines = vec![
         format!("Mission assignment dispatched: {}", assignment_id.0),
@@ -84164,6 +84666,7 @@ struct MissionDriveRequest<'a> {
     max_assignments: u32,
     admission_budget_ms: u64,
     dry_run: bool,
+    actor: frankenterm_core::policy::ActorKind,
 }
 
 #[cfg(feature = "subprocess-bridge")]
@@ -84191,6 +84694,7 @@ struct MissionDriveProgress {
     command: &'static str,
     mission_file: String,
     execution_scope: &'static str,
+    actor: &'static str,
     dry_run: bool,
     status: &'static str,
     plan: frankenterm_core::mission_dispatch::MissionDrivePlan,
@@ -84393,6 +84897,7 @@ where
         command: "drive",
         mission_file: request.mission_path.display().to_string(),
         execution_scope: "bounded_assignment_actions",
+        actor: request.actor.as_str(),
         dry_run: request.dry_run,
         status: "preview_ready",
         plan,
@@ -84477,10 +84982,13 @@ where
             layout,
             config,
             config_path,
-            request.mission_path,
-            &assignment_id.0,
-            &token,
-            false,
+            MissionAssignmentDispatchRequest {
+                mission_path: request.mission_path,
+                assignment_id: &assignment_id.0,
+                expected_token: &token,
+                dry_run: false,
+                actor: request.actor,
+            },
         )
         .await
         .and_then(|(data, _)| {
@@ -85896,6 +86404,7 @@ async fn handle_mission_command(
                         max_assignments,
                         admission_budget_ms,
                         dry_run,
+                        actor: frankenterm_core::policy::ActorKind::Human,
                     },
                 )
                 .await
@@ -85943,10 +86452,13 @@ async fn handle_mission_command(
                     layout,
                     config,
                     config_path,
-                    &mission_path,
-                    &assignment_id,
-                    &expected_token,
-                    dry_run,
+                    MissionAssignmentDispatchRequest {
+                        mission_path: &mission_path,
+                        assignment_id: &assignment_id,
+                        expected_token: &expected_token,
+                        dry_run,
+                        actor: frankenterm_core::policy::ActorKind::Human,
+                    },
                 )
                 .await
                 .unwrap_or_else(|failure| {
@@ -86021,61 +86533,13 @@ async fn handle_mission_command(
         } => {
             let output_format = MissionCommandOutputFormat::from_flag(&format);
             let mission_path = resolve_mission_file_path(layout, mission_file);
-            let mutation =
-                match acquire_mission_mutation(layout, &mission_path, expected_token.as_deref()) {
-                    Ok(guard) => guard,
-                    Err(err) => emit_mission_error(output_format, err),
-                };
-            let mut mission = mutation.mission().clone();
-            let plan = match mission_run_transition_plan(&mission) {
-                Ok(plan) => plan,
-                Err(err) => emit_mission_error(output_format, err),
-            };
-            let transitions = match apply_mission_transition_plan(
-                &mut mission,
-                &plan,
-                mission_now_ms(),
-                "cli_run",
-            ) {
-                Ok(transitions) => transitions,
-                Err(err) => emit_mission_error(output_format, err),
-            };
-            let mutation = match mutation.commit(&mut mission).map_err(mission_store_error) {
-                Ok(receipt) => receipt,
-                Err(err) => emit_mission_error(output_format, err),
-            };
-            let transitions_json = transitions
-                .iter()
-                .map(|transition| {
-                    serde_json::json!({
-                        "from": transition.from.to_string(),
-                        "to": transition.to.to_string(),
-                        "kind": transition.kind.to_string(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mission_hash = mission.compute_hash();
-            let data = serde_json::json!({
-                "command": "run",
-                "mutation": mutation,
-                "mission_file": mission_path.display().to_string(),
-                "mission_id": mission.mission_id.0.clone(),
-                "lifecycle_state": mission.lifecycle_state.to_string(),
-                "no_op": transitions.is_empty(),
-                "transitions": transitions_json,
-                "mission_hash": mission_hash,
-            });
-            let plain_lines = vec![
-                format!("Mission run: {}", mission.mission_id.0.as_str()),
-                format!(
-                    "  Persistence: {}; request only, mission-driver acknowledgement unavailable",
-                    mutation.durability
-                ),
-                format!("  File: {}", mission_path.display()),
-                format!("  Lifecycle: {}", mission.lifecycle_state),
-                format!("  Transitions applied: {}", transitions.len()),
-                format!("  Hash: {}", mission_hash),
-            ];
+            let (data, plain_lines) = run_mission_run_request(
+                layout,
+                &mission_path,
+                expected_token.as_deref(),
+                "cli-operator",
+            )
+            .unwrap_or_else(|error| emit_mission_error(output_format, error));
             emit_mission_success(output_format, data, &plain_lines)?;
         }
 
@@ -110755,6 +111219,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: true,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111141,6 +111606,7 @@ mod tests {
                     max_assignments: 3,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111163,6 +111629,414 @@ mod tests {
                     .iter()
                     .all(|assignment| matches!(assignment.outcome, Some(Outcome::Success { .. })))
             );
+            assert!(!layout.db_path.exists());
+        });
+    }
+
+    #[test]
+    fn robot_mission_execution_cli_requires_exact_tokens_and_bounded_waits() {
+        for command in [
+            "add-assignment",
+            "add-wait",
+            "run",
+            "resolve-approval",
+            "dispatch",
+            "drive",
+        ] {
+            assert!(
+                Cli::try_parse_from(["ft", "robot", "mission", command]).is_err(),
+                "{command} must reject missing authority or required action fields"
+            );
+        }
+        for args in [
+            vec![
+                "create", "--mission-file", "mission.json", "--title", "Task",
+                "--pane-id", "7", "--text", "literal input",
+            ],
+            vec![
+                "add-assignment", "--expected-token", "{}", "--pane-id", "7", "--text", "next",
+            ],
+            vec![
+                "add-wait", "--expected-token", "{}", "--pane-id", "7",
+                "--stable-for-ms", "100", "--timeout-ms", "1000",
+            ],
+            vec!["run", "--expected-token", "{}"],
+            vec![
+                "resolve-approval", "assignment:a", "--decision", "approve",
+                "--reason-code", "reviewed", "--expected-token", "{}",
+            ],
+            vec!["dispatch", "assignment:a", "--expected-token", "{}", "--dry-run"],
+            vec![
+                "drive", "--expected-token", "{}", "--max-assignments", "2",
+                "--admission-budget-ms", "1000",
+            ],
+        ] {
+            let argv = [vec!["ft", "robot", "mission"], args].concat();
+            assert!(Cli::try_parse_from(argv).is_ok());
+        }
+        for args in [
+            vec!["dispatch", "assignment:a", "--dry-run"],
+            vec!["drive", "--dry-run"],
+            vec!["drive", "--expected-token", "{}", "--max-assignments", "101"],
+            vec!["drive", "--expected-token", "{}", "--admission-budget-ms", "0"],
+            vec![
+                "add-wait", "--expected-token", "{}", "--pane-id", "7",
+                "--idle-for-ms", "1", "--stable-for-ms", "1",
+            ],
+            vec![
+                "add-wait", "--expected-token", "{}", "--pane-id", "7",
+                "--rule-id", "ready", "--timeout-ms", "300001",
+            ],
+        ] {
+            let argv = [vec!["ft", "robot", "mission"], args].concat();
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+    }
+
+    #[cfg(all(
+        feature = "subprocess-bridge",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn mission_dispatch_preserves_robot_authority_in_transaction_policy_inputs() {
+        use frankenterm_core::plan::{
+            AssignmentId, StorageBackedPrepareApprovalChecker, StorageBackedPrepareTargetLookup,
+            TxPreparePolicyAuthorizer, mission_tx_prepare_gate_inputs,
+        };
+        use frankenterm_core::policy::{
+            ActorKind, PolicyDecision, PolicyEngine, PolicyInput, PolicySurface,
+        };
+
+        struct RecordingPolicy {
+            engine: std::cell::RefCell<PolicyEngine>,
+            observed: std::cell::RefCell<Vec<(ActorKind, PolicySurface)>>,
+        }
+        impl TxPreparePolicyAuthorizer for RecordingPolicy {
+            fn authorize_prepare(&self, input: &PolicyInput) -> PolicyDecision {
+                self.observed.borrow_mut().push((input.actor, input.surface));
+                self.engine.borrow_mut().authorize(input)
+            }
+        }
+
+        let (_dir, layout, path) = mission_lifecycle_fixture();
+        let mission = load_mission_from_path(&path).expect("mission");
+        let contract = frankenterm_core::mission_dispatch::compile_assignment_dispatch(
+            &mission,
+            &AssignmentId("assignment:cli-a".to_string()),
+        )
+        .expect("explicit pane assignment");
+        let mut config = frankenterm_core::config::Config::default();
+        config.safety.rules.enabled = true;
+        config
+            .safety
+            .rules
+            .rules
+            .push(frankenterm_core::config::PolicyRule {
+                id: "test.deny.robot.mission.send".to_string(),
+                description: None,
+                priority: 1,
+                match_on: frankenterm_core::config::PolicyRuleMatch {
+                    actions: vec!["send_text".to_string()],
+                    actors: vec!["robot".to_string()],
+                    surfaces: vec!["robot".to_string()],
+                    ..Default::default()
+                },
+                decision: frankenterm_core::config::PolicyRuleDecision::Deny,
+                message: Some("Robot pane delivery is denied".to_string()),
+            });
+        for (actor, surface) in [
+            (ActorKind::Robot, PolicySurface::Robot),
+            (ActorKind::Human, PolicySurface::Workflow),
+        ] {
+            let policy = RecordingPolicy {
+                engine: std::cell::RefCell::new(
+                    PolicyEngine::from_safety_config(&config.safety)
+                        .with_require_prompt_active(false),
+                ),
+                observed: std::cell::RefCell::new(Vec::new()),
+            };
+            let gates = mission_tx_prepare_gate_inputs(
+                &contract,
+                &policy,
+                &StorageBackedPrepareApprovalChecker::new(None),
+                &StorageBackedPrepareTargetLookup::new(None, None),
+                &mission_dispatch_prepare_context(&layout.root, actor),
+                mission_now_ms(),
+            );
+            assert_eq!(policy.observed.into_inner(), vec![(actor, surface)]);
+            assert_eq!(gates.len(), 1);
+            if actor == ActorKind::Robot {
+                assert!(!gates[0].policy_passed);
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "subprocess-bridge",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn robot_mission_authoring_approval_and_execution_use_the_native_durable_path() {
+        run_async_test(async {
+            use frankenterm_core::plan::{ApprovalState, MissionLifecycleState};
+
+            let (_dir, layout, path) = mission_authoring_fixture();
+            let config = frankenterm_core::config::Config::default();
+            let execute = |command| {
+                execute_robot_mission_mutation(&config, &layout, None, command, Instant::now())
+            };
+            let created = execute(RobotMissionCommands::Create {
+                mission_file: PathBuf::from("mission.json"),
+                mission_id: Some("mission:robot-native".to_string()),
+                title: "Robot mission".to_string(),
+                pane_id: 7,
+                text: "first private input".to_string(),
+                assignee: "worker".to_string(),
+                dry_run: false,
+            })
+            .await;
+            assert!(created.ok, "{:?}", created.error);
+            let created = created.data.expect("creation receipt");
+            assert_eq!(created["mission_file"], path.display().to_string());
+            assert_eq!(created["action_executed"], false);
+            assert!(!created.to_string().contains("first private input"));
+            let first_id = created["assignment"]["assignment_id"]
+                .as_str()
+                .expect("first ID")
+                .to_string();
+            let stale_token = created["revision_token"].to_string();
+            let before = std::fs::read(&path).expect("published draft");
+            let replacement = execute(RobotMissionCommands::Create {
+                mission_file: PathBuf::from("mission.json"),
+                mission_id: None,
+                title: "Must not replace".to_string(),
+                pane_id: 7,
+                text: "replacement payload".to_string(),
+                assignee: "worker".to_string(),
+                dry_run: false,
+            })
+            .await;
+            assert!(!replacement.ok);
+            assert_eq!(
+                replacement.error_data.expect("typed creation conflict")["mission_error_code"],
+                frankenterm_core::tx_execution::MissionStoreError::Conflict.code()
+            );
+            assert_eq!(std::fs::read(&path).expect("retained draft"), before);
+            let wait = execute(RobotMissionCommands::AddWait {
+                expected_token: stale_token.clone(),
+                pane_id: 7,
+                rule_id: None,
+                idle_for_ms: None,
+                stable_for_ms: Some(100),
+                timeout_ms: 1_000,
+                assignee: "worker".to_string(),
+                mission_file: Some(PathBuf::from("mission.json")),
+                dry_run: false,
+            })
+            .await;
+            assert!(wait.ok, "{:?}", wait.error);
+            let wait = wait.data.expect("wait receipt");
+            let wait_id = wait["assignment"]["assignment_id"]
+                .as_str()
+                .expect("wait ID")
+                .to_string();
+            let before = std::fs::read(&path).expect("draft before stale append");
+            let stale = execute(RobotMissionCommands::AddAssignment {
+                expected_token: stale_token,
+                pane_id: 7,
+                text: "must not be appended".to_string(),
+                assignee: "worker".to_string(),
+                mission_file: Some(path.clone()),
+                dry_run: false,
+            })
+            .await;
+            assert!(!stale.ok);
+            assert_eq!(
+                stale.error_data.expect("typed conflict")["mission_error_code"],
+                frankenterm_core::tx_execution::MissionStoreError::Conflict.code()
+            );
+            assert_eq!(std::fs::read(&path).expect("unchanged draft"), before);
+            let appended = execute(RobotMissionCommands::AddAssignment {
+                expected_token: wait["revision_token"].to_string(),
+                pane_id: 7,
+                text: "second private input".to_string(),
+                assignee: "worker".to_string(),
+                mission_file: Some(path.clone()),
+                dry_run: false,
+            })
+            .await;
+            assert!(appended.ok, "{:?}", appended.error);
+            let appended = appended.data.expect("append receipt");
+            let last_id = appended["assignment"]["assignment_id"]
+                .as_str()
+                .expect("last ID")
+                .to_string();
+            let run = execute(RobotMissionCommands::Run {
+                expected_token: appended["revision_token"].to_string(),
+                mission_file: Some(path.clone()),
+            })
+            .await;
+            assert!(run.ok, "{:?}", run.error);
+            let run = run.data.expect("run request receipt");
+            assert_eq!(run["lifecycle_state"], "awaiting_approval");
+            assert_eq!(run["action_executed"], false);
+            assert_eq!(run["runtime_acknowledged"], false);
+            let mut token = run["revision_token"].to_string();
+            let ids = [first_id, wait_id, last_id];
+            for assignment_id in &ids {
+                let approval = execute(RobotMissionCommands::ResolveApproval {
+                    assignment_id: assignment_id.clone(),
+                    decision: MissionApprovalDecisionArg::Approve,
+                    expected_token: token,
+                    reason_code: "robot.reviewed_assignment".to_string(),
+                    mission_file: Some(path.clone()),
+                    dry_run: false,
+                })
+                .await;
+                assert!(approval.ok, "{:?}", approval.error);
+                let approval = approval.data.expect("approval receipt");
+                assert_eq!(approval["runtime_policy_grant_created"], false);
+                assert_eq!(approval["action_executed"], false);
+                token = approval["revision_token"].to_string();
+            }
+            let approved = load_mission_from_path(&path).expect("approved mission");
+            assert_eq!(approved.lifecycle_state, MissionLifecycleState::Executing);
+            assert_eq!(approved.ownership.operator, "robot-operator");
+            assert!(approved.assignments.iter().all(|assignment| matches!(
+                &assignment.approval_state,
+                ApprovalState::Approved { approved_by, .. } if approved_by == "robot-operator"
+            )));
+            let preview = execute(RobotMissionCommands::Drive {
+                expected_token: token.clone(),
+                mission_file: Some(path.clone()),
+                max_assignments: 3,
+                admission_budget_ms: 300_000,
+                dry_run: true,
+            })
+            .await;
+            assert!(preview.ok, "{:?}", preview.error);
+            let preview = preview.data.expect("drive preview");
+            assert_eq!(preview["actor"], "robot");
+            assert_eq!(preview["committed_count"], 0);
+            assert!(!layout.ft_dir.join("mission-dispatch").exists());
+
+            // Replay real durable evidence without simulating live pane delivery.
+            seed_mission_drive_commits(
+                &layout,
+                &path,
+                &token,
+                &[ids[0].as_str(), ids[1].as_str(), ids[2].as_str()],
+            );
+            let dispatched = execute(RobotMissionCommands::Dispatch {
+                assignment_id: ids[0].clone(),
+                expected_token: token,
+                mission_file: Some(path.clone()),
+                dry_run: false,
+            })
+            .await;
+            assert!(dispatched.ok, "{:?}", dispatched.error);
+            let dispatched = dispatched.data.expect("durable dispatch");
+            assert_eq!(dispatched["actor"], "robot");
+            assert_eq!(dispatched["replayed"], true);
+            assert_eq!(dispatched["status"], "action_committed");
+            let driven = execute(RobotMissionCommands::Drive {
+                expected_token: dispatched["revision_token"].to_string(),
+                mission_file: Some(path.clone()),
+                max_assignments: 2,
+                admission_budget_ms: 300_000,
+                dry_run: false,
+            })
+            .await;
+            assert!(driven.ok, "{:?}", driven.error);
+            let driven = driven.data.expect("drive receipt");
+            assert_eq!(driven["committed_count"], 2);
+            assert_eq!(driven["status"], "queue_drained");
+            assert_eq!(driven["selected_actions"][0]["action"]["kind"], "wait_for");
+            assert_eq!(driven["committed_actions"][0]["assignment_id"], ids[1]);
+            assert_eq!(driven["committed_actions"][1]["assignment_id"], ids[2]);
+            let final_mission = load_mission_from_path(&path).expect("checkpointed mission");
+            assert_eq!(final_mission.lifecycle_state, MissionLifecycleState::Executing);
+            assert!(
+                final_mission
+                    .assignments
+                    .iter()
+                    .all(|assignment| assignment.outcome.is_some())
+            );
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn robot_mission_authoring_refuses_policy_and_path_escapes_before_publication() {
+        run_async_test(async {
+            use frankenterm_core::config::{PolicyRule, PolicyRuleDecision, PolicyRuleMatch};
+
+            for (decision, expected_code) in [
+                (PolicyRuleDecision::Deny, "robot.policy_denied"),
+                (PolicyRuleDecision::RequireApproval, "robot.require_approval"),
+            ] {
+                let (_dir, layout, path) = mission_authoring_fixture();
+                let mut config = frankenterm_core::config::Config::default();
+                config.safety.rules.enabled = true;
+                config.safety.rules.rules.push(PolicyRule {
+                    id: "test.robot.mission.authoring".to_string(),
+                    description: None,
+                    priority: 1,
+                    match_on: PolicyRuleMatch {
+                        actions: vec!["exec_command".to_string()],
+                        actors: vec!["robot".to_string()],
+                        ..Default::default()
+                    },
+                    decision,
+                    message: Some("mission publication is gated".to_string()),
+                });
+                let response = execute_robot_mission_mutation(
+                    &config,
+                    &layout,
+                    None,
+                    RobotMissionCommands::Create {
+                        mission_file: path.clone(),
+                        mission_id: None,
+                        title: "Denied mission".to_string(),
+                        pane_id: 7,
+                        text: "must never execute".to_string(),
+                        assignee: "worker".to_string(),
+                        dry_run: false,
+                    },
+                    Instant::now(),
+                )
+                .await;
+                assert!(!response.ok);
+                assert_eq!(response.error_code.as_deref(), Some(expected_code));
+                assert!(!path.exists());
+                assert!(!layout.ft_dir.join("mission-dispatch").exists());
+            }
+
+            let (_dir, layout, _) = mission_authoring_fixture();
+            let outside = tempfile::tempdir().expect("outside workspace");
+            let path = outside.path().join("mission.json");
+            let response = execute_robot_mission_mutation(
+                &frankenterm_core::config::Config::default(),
+                &layout,
+                None,
+                RobotMissionCommands::Create {
+                    mission_file: path.clone(),
+                    mission_id: None,
+                    title: "Outside mission".to_string(),
+                    pane_id: 7,
+                    text: "must never execute".to_string(),
+                    assignee: "worker".to_string(),
+                    dry_run: true,
+                },
+                Instant::now(),
+            )
+            .await;
+            assert!(!response.ok);
+            assert_eq!(
+                response.error_code.as_deref(),
+                Some("robot.path_escapes_workspace")
+            );
+            assert!(!path.exists());
             assert!(!layout.db_path.exists());
         });
     }
@@ -111540,6 +112414,7 @@ mod tests {
                     max_assignments: 1,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111774,6 +112649,7 @@ mod tests {
                                 max_assignments: 2,
                                 admission_budget_ms: 300_000,
                                 dry_run,
+                                actor: frankenterm_core::policy::ActorKind::Human,
                             },
                         )
                         .await
@@ -111810,6 +112686,7 @@ mod tests {
                     max_assignments: 1,
                     admission_budget_ms: 300_000,
                     dry_run: true,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111877,6 +112754,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111933,6 +112811,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -111982,6 +112861,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -112021,6 +112901,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
                 |index, owned_token| {
                     if index == 1 {
@@ -112071,6 +112952,20 @@ mod tests {
                 "9007199254740994"
             );
             assert_ne!(envelope["exit_code"], 0);
+            let response = robot_mission_drive_response(output, 7);
+            let envelope = serde_json::to_value(response).expect("Robot partial progress");
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["elapsed_ms"], 7);
+            assert_eq!(envelope["data"]["committed_count"], 1);
+            assert_eq!(envelope["data"]["remaining_unconfirmed"], 1);
+            assert_eq!(
+                envelope["data"]["last_confirmed_token"]["revision"],
+                "9007199254740994"
+            );
+            assert_eq!(
+                envelope["data"]["mission_error_code"],
+                frankenterm_core::tx_execution::MissionStoreError::Conflict.code()
+            );
         });
     }
 
@@ -112099,6 +112994,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 1,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
                 |index, _| {
                     if index == 1 {
@@ -112150,6 +113046,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
                 |index, owned_token| {
                     if index == 1 {
@@ -112300,6 +113197,7 @@ mod tests {
                     max_assignments: 2,
                     admission_budget_ms: 300_000,
                     dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
                 },
             )
             .await
@@ -112406,10 +113304,13 @@ mod tests {
                     &layout,
                     &frankenterm_core::config::Config::default(),
                     None,
-                    &path,
-                    "assignment:drive-0",
-                    &token,
-                    dry_run,
+                    MissionAssignmentDispatchRequest {
+                        mission_path: &path,
+                        assignment_id: "assignment:drive-0",
+                        expected_token: &token,
+                        dry_run,
+                        actor: frankenterm_core::policy::ActorKind::Human,
+                    },
                 )
                 .await
                 .expect_err("an unpersistable success must be refused before a pane action");
@@ -112485,10 +113386,13 @@ mod tests {
                 &layout,
                 &frankenterm_core::config::Config::default(),
                 None,
-                &path,
-                "assignment:cli-a",
-                &token,
-                true,
+                MissionAssignmentDispatchRequest {
+                    mission_path: &path,
+                    assignment_id: "assignment:cli-a",
+                    expected_token: &token,
+                    dry_run: true,
+                    actor: frankenterm_core::policy::ActorKind::Human,
+                },
             )
             .await
             .expect("compile-only preview should not need a running mux");
@@ -112545,10 +113449,13 @@ mod tests {
                         &layout,
                         &frankenterm_core::config::Config::default(),
                         None,
-                        &path,
-                        "assignment:cli-a",
-                        &token,
-                        dry_run,
+                        MissionAssignmentDispatchRequest {
+                            mission_path: &path,
+                            assignment_id: "assignment:cli-a",
+                            expected_token: &token,
+                            dry_run,
+                            actor: frankenterm_core::policy::ActorKind::Human,
+                        },
                     )
                     .await
                     .expect_err("workspace mismatch must refuse before runtime resolution");
@@ -112589,10 +113496,13 @@ mod tests {
                 &layout,
                 &frankenterm_core::config::Config::default(),
                 None,
-                &path,
-                "assignment:cli-a",
-                &token,
-                false,
+                MissionAssignmentDispatchRequest {
+                    mission_path: &path,
+                    assignment_id: "assignment:cli-a",
+                    expected_token: &token,
+                    dry_run: false,
+                    actor: frankenterm_core::policy::ActorKind::Human,
+                },
             )
             .await
             .expect_err("stale dispatch authority must not supersede a pause");
@@ -112691,10 +113601,13 @@ mod tests {
                 &layout,
                 &frankenterm_core::config::Config::default(),
                 None,
-                &path,
-                "assignment:cli-a",
-                &current,
-                true,
+                MissionAssignmentDispatchRequest {
+                    mission_path: &path,
+                    assignment_id: "assignment:cli-a",
+                    expected_token: &current,
+                    dry_run: true,
+                    actor: frankenterm_core::policy::ActorKind::Human,
+                },
             )
             .await
             .expect_err("a settled assignment cannot create a second dispatch");
