@@ -629,8 +629,9 @@ fn append_log_contains_exact_recorder_event(
     // would mistake that already-delivered event for an absent one. Pin one
     // bounded, coherent cut of every retained segment instead; malformed,
     // changing, or over-budget sources cannot authorize another append.
-    let reader = AppendLogEventReader::open_with_cx(cx, path, AppendLogReadLimits::default())
-        .map_err(|error| format!("open recorder recovery snapshot: {error}"))?;
+    let reader =
+        AppendLogEventReader::open_with_cx(cx, path, AppendLogReadLimits::retained_recorder())
+            .map_err(|error| format!("open recorder recovery snapshot: {error}"))?;
     let first = reader.first_offset();
     let prefix_pruned = first.segment_id != 0 || first.ordinal != 0;
     let mut cursor = reader
@@ -831,6 +832,37 @@ impl RuntimeRecorderPersistence {
             )?),
         })
     }
+}
+
+/// A pending primary delivery may still need an old sealed record to resolve
+/// an ambiguous append after restart. Preserve that proof until the existing
+/// recovery drain acknowledges it. Newly created deliveries append into the
+/// active/newest segment, which the retention sink independently protects.
+async fn maintain_runtime_recorder_retention_with_cx(
+    cx: &crate::cx::Cx,
+    primary: &StorageHandle,
+    recorder: &RuntimeRecorderPersistence,
+) -> Result<Option<crate::recorder_storage::RecorderRetentionMaintenance>> {
+    if !recorder.storage.has_time_retention() {
+        return Ok(Some(
+            crate::recorder_storage::RecorderRetentionMaintenance::default(),
+        ));
+    }
+    // This existing read is bounded and cancellation-aware. Any unreadable
+    // ledger fails closed before admitting recorder namespace changes.
+    if !primary
+        .pending_recorder_deliveries_with_cx(cx)
+        .await?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    recorder
+        .storage
+        .maintain_retention_with_cx(cx)
+        .await
+        .map(Some)
+        .map_err(|error| runtime_backend_error("recorder.retention", error.to_string()))
 }
 
 /// Capacity-one wakeup for persistence-side incarnation retirement.
@@ -6259,6 +6291,7 @@ impl ObservationRuntime {
     /// Spawn the maintenance task.
     fn spawn_maintenance_task(&self, capture_queue_capacity: usize) -> JoinHandle<()> {
         let storage = self.storage.clone();
+        let recorder_persistence = self.recorder_persistence.clone();
         let shutdown_flag = Arc::clone(&self.shutdown_flag);
         let wezterm_handle = self.wezterm_handle.clone();
         let mut config_rx = self.config_rx.clone();
@@ -6422,6 +6455,44 @@ impl ObservationRuntime {
                 }
 
                 let now = Instant::now();
+
+                // Recorder age retention has its own sealed-file authority and
+                // checkpoint holds. Run it on every maintenance tick, including
+                // the immediate startup tick and while capture is idle. The
+                // default size-only policy returns without allocating a worker.
+                if let Some(recorder) = &recorder_persistence {
+                    match maintain_runtime_recorder_retention_with_cx(&loop_cx, &storage, recorder)
+                        .await
+                    {
+                        Ok(Some(report))
+                            if report.rolled_segments != 0 || report.deleted_segments != 0 =>
+                        {
+                            info!(
+                                rolled_segments = report.rolled_segments,
+                                deleted_segments = report.deleted_segments,
+                                deleted_bytes = report.deleted_bytes,
+                                "Recorder time retention completed"
+                            );
+                        }
+                        Ok(Some(report)) if report.checkpoint_held || report.unknown_age_held => {
+                            debug!(
+                                checkpoint_held = report.checkpoint_held,
+                                unknown_age_held = report.unknown_age_held,
+                                "Recorder time retention held its oldest prefix"
+                            );
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            debug!("Recorder time retention held pending delivery recovery");
+                        }
+                        Err(error) => {
+                            warn!(error = %error, "Recorder time retention deferred until next maintenance tick");
+                        }
+                    }
+                    if loop_cx.checkpoint().is_err() || shutdown_flag.is_requested() {
+                        break;
+                    }
+                }
 
                 // Run retention cleanup every hour and immediately on startup
                 // or a policy/size-cap update. Failed or cancelled attempts
@@ -19920,6 +19991,7 @@ mod tests {
                 let retention = AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: 1024 * 1024,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 };
                 let recorder = RuntimeRecorderPersistence::new(Arc::new(
                     bootstrap_recorder_storage(recorder_config.clone())
@@ -20033,6 +20105,126 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn recorder_delivery_recovery_handles_more_than_sixty_four_retained_segments() {
+        run_async_test_isolated(|| async {
+            use crate::recorder_storage::{
+                AppendLogEventReader, AppendLogReadLimits, AppendLogRetention, DurabilityLevel,
+                RecorderBackendKind, bootstrap_recorder_storage,
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let primary_path = dir.path().join("primary.sqlite3");
+            let primary = StorageHandle::new(&primary_path.to_string_lossy())
+                .await
+                .unwrap();
+            let cx = crate::cx::for_testing();
+            primary.upsert_pane(test_pane_record(405)).await.unwrap();
+            primary
+                .append_segment_with_recorder_delivery_for_test(
+                    &cx,
+                    405,
+                    "pending before duration-rolled history",
+                    recorder_delivery_seed_for_test(
+                        RecorderBackendKind::AppendLog,
+                        405,
+                        0,
+                        "pending before duration-rolled history",
+                    ),
+                )
+                .await
+                .unwrap();
+            let expected = primary
+                .pending_recorder_deliveries_with_cx(&cx)
+                .await
+                .unwrap()[0]
+                .event
+                .clone();
+            let config =
+                recorder_delivery_config_for_test(RecorderBackendKind::AppendLog, dir.path());
+            let policy = AppendLogRetention {
+                roll_at_bytes: 1,
+                max_total_bytes: u64::MAX,
+                max_age_ms: Some(7 * 24 * 3_600_000),
+                roll_after_ms: Some(3_600_000),
+            };
+            let selected = bootstrap_recorder_storage(config.clone())
+                .unwrap()
+                .with_append_log_retention(policy);
+            for ordinal in 0..70 {
+                let mut event = expected.clone();
+                if ordinal != 0 {
+                    event.event_id = format!("{ordinal:064x}");
+                    assert_ne!(event.event_id, expected.event_id);
+                }
+                append_runtime_recorder_event_with_cx(
+                    &cx,
+                    &selected,
+                    event,
+                    DurabilityLevel::Fsync,
+                )
+                .await
+                .unwrap();
+            }
+            drop(selected);
+            // The generic snapshot cap remains unchanged. Recovery explicitly
+            // admits the bounded recorder registry instead of weakening it.
+            assert!(
+                AppendLogEventReader::open(
+                    &config.append_log.data_path,
+                    AppendLogReadLimits::default()
+                )
+                .is_err()
+            );
+            let recorder = RuntimeRecorderPersistence::new(Arc::new(
+                bootstrap_recorder_storage(config)
+                    .unwrap()
+                    .with_append_log_retention(
+                        // Immediate expiry makes the startup race deterministic;
+                        // operator configuration uses positive whole-hour windows.
+                        AppendLogRetention {
+                            max_age_ms: Some(0),
+                            ..policy
+                        },
+                    ),
+            ))
+            .unwrap();
+            assert_eq!(
+                maintain_runtime_recorder_retention_with_cx(&cx, &primary, &recorder)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                drain_runtime_recorder_deliveries_with_cx(
+                    &cx,
+                    &primary,
+                    &recorder,
+                    RecorderDeliveryDrainMode::Recovery,
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            assert!(
+                primary
+                    .pending_recorder_deliveries_with_cx(&cx)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(recorder_delivery_latest_ordinal(&recorder).await, Some(69));
+            let expired = maintain_runtime_recorder_retention_with_cx(&cx, &primary, &recorder)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(expired.deleted_segments, 32);
+            assert_eq!(recorder_delivery_latest_ordinal(&recorder).await, Some(69));
+            primary.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recorder_delivery_recovery_fences_conflicts_duplicates_and_pruned_absence() {
         run_async_test_isolated(|| async {
             use crate::recorder_storage::{
@@ -20092,6 +20284,7 @@ mod tests {
                     } else {
                         1024 * 1024
                     },
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 };
                 let config =
                     recorder_delivery_config_for_test(RecorderBackendKind::AppendLog, dir.path());

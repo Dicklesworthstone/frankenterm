@@ -175,7 +175,7 @@ CLI calls.
 
 ## Maintenance Commands
 
-### Recorder byte retention
+### Recorder byte and sealed-segment age retention
 
 The watcher records a separate event stream under `.ft/recorder-log`. Its
 retention budget is independent of `ft.db` event-retention days and tiers.
@@ -185,13 +185,37 @@ Configure the recorder in `ft.toml`:
 [storage]
 recorder_max_total_mb = 2048
 recorder_roll_mb = 256
+# Optional append-log time policy; both default to 0 (disabled).
+recorder_backend = "append_log"
+recorder_max_age_hours = 168
+recorder_roll_interval_secs = 3600
 ```
 
-Both values are binary MiB (1,048,576 bytes), must be positive, and
+`recorder_max_total_mb` and `recorder_roll_mb` are binary MiB (1,048,576 bytes), must be positive, and
 `recorder_roll_mb` must not exceed `recorder_max_total_mb`. The defaults preserve
 the previous 2 GiB budget and 256 MiB append-log segment threshold. A running
 watcher requires a restart to adopt changed limits; hot reload reports that
 requirement rather than silently keeping the previous policy.
+
+The optional age policy applies only to `append_log`. With the example above,
+the watcher rolls a nonempty active log after one hour and can delete sealed
+segments seven days after their durable seal. It runs the policy immediately
+on watcher startup and on the minute maintenance tick, including when no new
+terminal output arrives. Consequently a timer deadline can wait for the next
+tick or an in-progress storage operation. Empty active logs are never rolled.
+`recorder_max_age_hours = 0` disables age deletion, and
+`recorder_roll_interval_secs = 0` disables duration rolling. A positive age
+window requires a positive roll interval no longer than that window. Selecting
+either time setting with `rusqlite` is rejected before opening storage.
+
+Age means **time since the file was durably sealed**, not time since an event
+was captured. The writer publishes each exact segment ID, ordinal range, byte
+length and seal timestamp in its existing durable state. It does not derive
+ages from event timestamps or file modification times. A backward clock step
+or a timestamp in the future delays expiration. Legacy segments and rolls that
+crashed before metadata publication have unknown ages and cannot be deleted
+by age. An unavailable wall clock also leaves the seal age unknown; recovering
+the clock does not suddenly make that segment expired.
 
 The append-log backend rolls the active file at `recorder_roll_mb` and prunes
 old sealed segments toward the total budget. Registered consumer checkpoints
@@ -203,6 +227,31 @@ bounded reclamation after appends. A pre-retention database may reuse freed
 pages without shrinking its file. These protections make the byte budget soft;
 a checkpoint hold or oversized newest batch can exceed it.
 
+Age deletion preserves the same consumer checkpoint and newest recovery-anchor
+holds. Pending recorder-delivery ledger rows also postpone the maintenance
+tick, preserving old records needed to reconcile an ambiguous append after
+restart. It deletes only an oldest contiguous prefix, so an unknown-age legacy
+segment also holds newer segments behind it; the independent byte budget can
+still retire that prefix. The newest sealed anchor can outlive the configured
+age indefinitely while the recorder is idle. These exceptions mean the window
+is a retention preference, not a strict maximum lifetime for every recorded
+event. Each maintenance turn deletes at most 32 segments solely because of
+age; later ticks continue an expired backlog. Deletion retires the affected
+idempotency receipts and emits `recorder_segment_pruned` with the segment's
+ordinal range, bytes and `sealed_age` or `byte_budget` reason.
+
+The durable clock registry is limited to 4,096 retained segments and the
+existing 16 MiB state limit. If no eligible prefix can free registry space, the
+writer reports a retention error and defers a roll instead of guessing an age
+or evicting a retained clock. Normal default-sized segments fit well below
+this bound; a consumer hold can still prevent reclamation.
+
+Recorder recovery and CASR export use an explicit snapshot allowance for this
+registry plus the active file (4,097 segments), retaining their independent
+byte, record and payload limits. The generic snapshot reader keeps its smaller
+default allowance. Snapshot reads still require enough process file descriptors
+to pin the admitted files until the snapshot is dropped.
+
 `ft doctor` reports the resolved budget for each recorder backend whose files
 exist. It warns when their total file size reaches the configured budget plus
 the greater of one segment threshold or half the budget (3 GiB with defaults).
@@ -210,8 +259,9 @@ Changing recorder limits does not change the independent free-disk-space
 warning reserve. Stop the watcher before archiving recorder files, and inspect
 consumer checkpoints if retention cannot reclaim space.
 
-This configures byte retention only. The separate `RetentionManager` hot,
-warm, cold, time-window and sensitivity policies remain unwired (`ft-y7x56`).
+The separate `RetentionManager` hot/warm/cold phase transitions, sensitivity
+classification and T3-specific purge deadlines remain unwired (`ft-y7x56`).
+The append-log time settings above do not enable those governance policies.
 
 ### Checkpoint and optimize (routine)
 

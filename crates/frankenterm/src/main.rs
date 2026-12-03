@@ -45203,7 +45203,7 @@ fn export_record_casr_snapshot(
     let read_limits = AppendLogReadLimits {
         max_snapshot_bytes: request.max_source_bytes,
         max_records: u64::try_from(request.max_scan_events)?,
-        ..AppendLogReadLimits::default()
+        ..AppendLogReadLimits::retained_recorder()
     };
     let reader: Box<dyn RecorderEventReader> = match selected {
         RecorderBackendSelection::AppendLog => Box::new(AppendLogEventReader::open_with_cx(
@@ -151400,6 +151400,111 @@ A  docs/new-proof.md\n";
         );
         assert!(!directory.path().join("events.sqlite3").exists());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(all(unix, feature = "session-resume"))]
+    #[test]
+    fn record_export_casr_reads_many_retained_segments_without_relaxing_source_bounds() {
+        use frankenterm_core::recorder_export::CasrExportRequest;
+        use frankenterm_core::recorder_storage::{EventCursorError, RecorderBackendKind};
+        use frankenterm_core::recording::{
+            RECORDER_EVENT_SCHEMA_VERSION_V1, RecorderEvent, RecorderEventCausality,
+            RecorderEventPayload, RecorderEventSource, RecorderRedactionLevel, RecorderSegmentKind,
+            RecorderTextEncoding,
+        };
+
+        // Hourly duration rolls can retain more than the generic reader's
+        // 64-segment ceiling while staying well inside the byte budget.
+        const SEGMENTS: u64 = 72;
+        let directory = tempfile::tempdir().unwrap();
+        let mut source_bytes = 0_u64;
+        for ordinal in 0..SEGMENTS {
+            let mut event = RecorderEvent {
+                schema_version: RECORDER_EVENT_SCHEMA_VERSION_V1.to_string(),
+                event_id: String::new(),
+                pane_id: 7,
+                session_id: None,
+                workflow_id: None,
+                correlation_id: None,
+                source: RecorderEventSource::RobotMode,
+                occurred_at_ms: 1_700_000_000_000 + ordinal,
+                recorded_at_ms: 1_700_000_000_001 + ordinal,
+                sequence: ordinal,
+                causality: RecorderEventCausality::default(),
+                payload: RecorderEventPayload::EgressOutput {
+                    text: format!("retained terminal output {ordinal}\n"),
+                    encoding: RecorderTextEncoding::Utf8,
+                    redaction: RecorderRedactionLevel::None,
+                    segment_kind: RecorderSegmentKind::Delta,
+                    is_gap: false,
+                },
+            };
+            event.event_id = frankenterm_core::event_id::generate_event_id_v1(&event);
+            let payload = serde_json::to_vec(&event).unwrap();
+            let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
+            frame.extend_from_slice(&payload);
+            source_bytes += u64::try_from(frame.len()).unwrap();
+            let name = format!(
+                "events.log.{ordinal:020}.{ordinal:020}-{:020}",
+                ordinal + 1,
+            );
+            std::fs::write(directory.path().join(name), frame).unwrap();
+        }
+        std::fs::write(directory.path().join("events.log"), b"").unwrap();
+        let cx = frankenterm_core::cx::for_testing();
+        let request = CasrExportRequest {
+            pane_id: 7,
+            max_events: SEGMENTS as usize,
+            max_scan_events: SEGMENTS as usize,
+            max_source_bytes: source_bytes,
+            ..CasrExportRequest::default()
+        };
+        let export = export_record_casr_snapshot(
+            &cx,
+            RecorderBackendKind::AppendLog,
+            &Default::default(),
+            directory.path(),
+            &request,
+        )
+        .expect("CASR export must read legitimate time-retained segment sets");
+        assert_eq!(export.events_scanned, SEGMENTS as usize);
+        assert_eq!(export.events_exported, SEGMENTS as usize);
+        assert_eq!(export.source_start_ordinal, 0);
+        assert_eq!(export.source_end_ordinal, SEGMENTS);
+        assert!(!export.source_prefix_missing);
+        let json = String::from_utf8(export.data).unwrap();
+        assert!(json.contains("retained terminal output 0"));
+        assert!(json.contains("retained terminal output 71"));
+
+        for (bounded_request, reason) in [
+            (
+                CasrExportRequest {
+                    max_scan_events: SEGMENTS as usize - 1,
+                    ..request
+                },
+                "append_log_snapshot_record_limit",
+            ),
+            (
+                CasrExportRequest {
+                    max_source_bytes: source_bytes - 1,
+                    ..request
+                },
+                "append_log_snapshot_byte_limit",
+            ),
+        ] {
+            let error = export_record_casr_snapshot(
+                &cx,
+                RecorderBackendKind::AppendLog,
+                &Default::default(),
+                directory.path(),
+                &bounded_request,
+            )
+            .expect_err("the larger segment budget must preserve explicit source limits");
+            assert!(matches!(
+                error.downcast_ref::<EventCursorError>(),
+                Some(EventCursorError::Unavailable(actual)) if actual == reason
+            ));
+        }
     }
 
     #[cfg(feature = "session-resume")]

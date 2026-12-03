@@ -819,7 +819,7 @@ impl Default for AppendLogStorageConfig {
     }
 }
 
-/// Size-bounded retention for the append log (ft-w1nas).
+/// Size retention and optional duration/age retention for the append log.
 ///
 /// Once the active log reaches `roll_at_bytes` it is sealed into a numbered
 /// segment file beside it and a fresh active log starts; ordinals continue.
@@ -835,6 +835,11 @@ impl Default for AppendLogStorageConfig {
 pub struct AppendLogRetention {
     pub roll_at_bytes: u64,
     pub max_total_bytes: u64,
+    /// Age since the segment's durable seal, not an event-supplied timestamp.
+    /// Unknown legacy seal times, checkpoints and the newest anchor are held.
+    pub max_age_ms: Option<u64>,
+    /// Maximum nonempty active-segment duration. None preserves size-only rolls.
+    pub roll_after_ms: Option<u64>,
 }
 
 impl AppendLogRetention {
@@ -842,7 +847,46 @@ impl AppendLogRetention {
     pub const WATCHER_DEFAULT: Self = Self {
         roll_at_bytes: 256 * 1024 * 1024,
         max_total_bytes: 2 * 1024 * 1024 * 1024,
+        max_age_ms: None,
+        roll_after_ms: None,
     };
+
+    #[must_use]
+    pub fn has_time_policy(self) -> bool {
+        self.max_age_ms.is_some() || self.roll_after_ms.is_some()
+    }
+}
+
+/// Effects settled by one recorder-maintenance turn. The active log and newest
+/// sealed recovery anchor are never age-purged. Holds are reported separately
+/// because a retention window is not a promise to discard unread consumer data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecorderRetentionMaintenance {
+    pub rolled_segments: u64,
+    pub deleted_segments: u64,
+    pub deleted_bytes: u64,
+    pub checkpoint_held: bool,
+    pub unknown_age_held: bool,
+}
+
+/// A durable timestamp applies only to the exact file/range that was sealed.
+/// Directory mtimes and caller-provided event timestamps are never age authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SealedAppendLogMetadata {
+    segment_id: u64,
+    first_ordinal: u64,
+    end_ordinal: u64,
+    bytes: u64,
+    sealed_at_ms: u64,
+}
+
+impl SealedAppendLogMetadata {
+    fn matches(&self, segment: &SealedAppendLogSegment) -> bool {
+        self.segment_id == segment.segment_id
+            && self.first_ordinal == segment.first_ordinal
+            && self.end_ordinal == segment.end_ordinal
+            && self.bytes == segment.bytes
+    }
 }
 
 /// Byte budget for the rusqlite recorder (ft-pod45o).
@@ -1043,6 +1087,16 @@ pub enum RecorderStorageInstance {
 }
 
 impl RecorderStorageInstance {
+    #[must_use]
+    pub fn has_time_retention(&self) -> bool {
+        match self {
+            Self::AppendLog(storage) => storage
+                .retention
+                .is_some_and(AppendLogRetention::has_time_policy),
+            Self::Rusqlite(_) => false,
+        }
+    }
+
     /// Enable append-log retention; no effect on other backends (ft-w1nas).
     #[must_use]
     pub fn with_append_log_retention(self, retention: AppendLogRetention) -> Self {
@@ -1058,6 +1112,23 @@ impl RecorderStorageInstance {
         match self {
             Self::Rusqlite(storage) => Self::Rusqlite(storage.with_retention(retention)),
             other @ Self::AppendLog(_) => other,
+        }
+    }
+
+    /// Run opted-in append-log time retention, including during idle capture.
+    /// The selected rusqlite backend has no segment age policy.
+    pub async fn maintain_retention_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        match self {
+            Self::AppendLog(storage) => storage.maintain_retention_with_cx(cx).await,
+            Self::Rusqlite(_) => {
+                if let Some(error) = recorder_pre_cancelled_error("retention", cx) {
+                    return Err(error);
+                }
+                Ok(RecorderRetentionMaintenance::default())
+            }
         }
     }
 }
@@ -1327,6 +1398,9 @@ struct AppendLogInner {
     // verify the writer's active name and durably settle the directory and state.
     // Partial-write repair must never clear an uncertain namespace transition.
     roll_pending: bool,
+    // Added only after the successor descriptor is installed. Its timestamp is
+    // assigned after directory sync; failed publication remains roll_pending.
+    pending_seal: Option<SealedAppendLogMetadata>,
     // Field order keeps state authority alive through the writer's final flush.
     state_file: AppendLogStateFile,
     segment_id: u64,
@@ -1347,6 +1421,8 @@ struct AppendLogInner {
     /// Last record of the newest sealed segment, reported while the active
     /// log is still empty after a roll.
     sealed_latest: Option<RecorderOffset>,
+    active_started_at_ms: Option<u64>,
+    sealed_metadata: Vec<SealedAppendLogMetadata>,
     next_offset: u64,
     next_ordinal: u64,
     latest_record_start: Option<u64>,
@@ -1380,6 +1456,10 @@ struct PersistedState {
     next_ordinal: u64,
     #[serde(deserialize_with = "deserialize_unique_checkpoints")]
     checkpoints: HashMap<String, RecorderCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sealed_metadata: Vec<SealedAppendLogMetadata>,
 }
 
 fn deserialize_unique_checkpoints<'de, D>(
@@ -1419,6 +1499,10 @@ pub const RECORDER_STATE_MAX_BYTES_V1: usize = 16 * 1024 * 1024;
 pub const RECORDER_STATE_MAX_CONSUMERS_V1: usize = 65_536;
 pub const RECORDER_STATE_MAX_CONSUMER_BYTES_V1: usize = 1024;
 pub const RECORDER_STATE_MAX_SCHEMA_BYTES_V1: usize = 128;
+/// Seal-clock registry bound, also covered by the aggregate state byte budget.
+pub const RECORDER_STATE_MAX_SEGMENTS_V1: usize = 4096;
+#[cfg(unix)]
+const RECORDER_AGE_PRUNE_BATCH: usize = 32;
 
 fn state_limit(resource: &'static str, limit: usize) -> RecorderStorageError {
     RecorderStorageError::StateResourceLimit { resource, limit }
@@ -1442,6 +1526,25 @@ fn validate_checkpoint_state(checkpoint: &RecorderCheckpoint) -> Result<(), Reco
 
 impl PersistedState {
     fn validate(&self) -> Result<(), RecorderStorageError> {
+        if self.sealed_metadata.len() > RECORDER_STATE_MAX_SEGMENTS_V1 {
+            return Err(state_limit(
+                "sealed_segment_count",
+                RECORDER_STATE_MAX_SEGMENTS_V1,
+            ));
+        }
+        let mut previous_segment = None;
+        for segment in &self.sealed_metadata {
+            if segment.first_ordinal >= segment.end_ordinal
+                || segment.bytes == 0
+                || previous_segment.is_some_and(|previous| previous >= segment.segment_id)
+                || segment.segment_id >= self.segment_id
+            {
+                return Err(RecorderStorageError::InvalidRequest {
+                    message: "invalid recorder sealed-segment registry".to_string(),
+                });
+            }
+            previous_segment = Some(segment.segment_id);
+        }
         if self.checkpoints.len() > RECORDER_STATE_MAX_CONSUMERS_V1 {
             return Err(state_limit(
                 "consumer_count",
@@ -1487,6 +1590,10 @@ impl PersistedState {
             next_offset: u64,
             next_ordinal: u64,
             checkpoints: std::collections::BTreeMap<&'a str, &'a RecorderCheckpoint>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            active_started_at_ms: Option<u64>,
+            #[serde(skip_serializing_if = "<[SealedAppendLogMetadata]>::is_empty")]
+            sealed_metadata: &'a [SealedAppendLogMetadata],
         }
 
         let mut output = BoundedStateBytes {
@@ -1499,6 +1606,8 @@ impl PersistedState {
                 segment_id: self.segment_id,
                 next_offset: self.next_offset,
                 next_ordinal: self.next_ordinal,
+                active_started_at_ms: self.active_started_at_ms,
+                sealed_metadata: &self.sealed_metadata,
                 checkpoints: self
                     .checkpoints
                     .iter()
@@ -1710,6 +1819,30 @@ impl AppendLogRecorderStorage {
             recovered_segment_id
         };
 
+        // An active legacy segment starts its duration clock when first seen by
+        // this writer. That may delay a roll, but never invents an earlier age.
+        let active_started_at_ms = (scan.valid_records != 0).then(|| {
+            if persisted.segment_id == recovered_segment_id {
+                persisted.active_started_at_ms
+            } else {
+                None
+            }
+            .unwrap_or_else(crate::recording::epoch_ms_now)
+        });
+        // A crash before the roll's state publication leaves an unknown seal
+        // age. Never reconstruct it from event timestamps or filesystem mtimes.
+        let sealed_metadata = persisted
+            .sealed_metadata
+            .into_iter()
+            .filter(|metadata| {
+                metadata.sealed_at_ms != 0
+                    && sealed
+                        .binary_search_by_key(&metadata.segment_id, |segment| segment.segment_id)
+                        .ok()
+                        .is_some_and(|index| metadata.matches(&sealed[index]))
+            })
+            .collect();
+
         let checkpoints = if state_matches_scan {
             persisted.checkpoints
         } else {
@@ -1731,11 +1864,14 @@ impl AppendLogRecorderStorage {
             data_directory_sync: data_dir_sync,
             data_name,
             roll_pending: false,
+            pending_seal: None,
             state_file,
             segment_id,
             segment_base_ordinal,
             log_name,
             sealed_latest,
+            active_started_at_ms,
+            sealed_metadata,
             next_offset,
             next_ordinal,
             latest_record_start: scan.latest_record_start,
@@ -1770,6 +1906,72 @@ impl AppendLogRecorderStorage {
         self
     }
 
+    /// Run the configured time policy under the same owned writer authority as
+    /// appends. Cancellation can stop admission/delivery, but cannot abandon an
+    /// admitted rename or deletion. Flush and maintenance share one admission
+    /// slot, so a timer cannot build an unbounded blocking-work backlog.
+    pub async fn maintain_retention_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        if let Some(error) = recorder_pre_cancelled_error("retention", cx) {
+            return Err(error);
+        }
+        #[cfg(unix)]
+        {
+            let Some(retention) = self.retention.filter(|policy| policy.has_time_policy()) else {
+                return Ok(RecorderRetentionMaintenance::default());
+            };
+            let slot = self.try_acquire_flush_slot()?;
+            let inner = Arc::clone(&self.inner);
+            let result = crate::runtime_async::spawn_blocking_with_cx(cx, move || {
+                let _slot = slot;
+                futures::executor::block_on(async move {
+                    let settlement_cx = crate::cx::for_request();
+                    let mut inner = inner
+                        .lock_with_cx(&settlement_cx)
+                        .await
+                        .map_err(|_| recorder_blocking_runtime_error("retention"))?;
+                    let result = Self::maintain_retention_with_clock(
+                        &mut inner,
+                        retention,
+                        crate::recording::epoch_ms_now,
+                    );
+                    match &result {
+                        Ok(_) => Self::clear_last_error(&mut inner),
+                        Err(error) => Self::record_last_error(&mut inner, "retention", error),
+                    }
+                    result
+                })
+            })
+            .await
+            .map_err(|error| recorder_blocking_error("retention", error))?;
+            deliver_owned_blocking_result("retention", cx, result)
+        }
+        #[cfg(not(unix))]
+        Ok(RecorderRetentionMaintenance::default())
+    }
+
+    #[cfg(unix)]
+    fn maintain_retention_with_clock(
+        inner: &mut AppendLogInner,
+        retention: AppendLogRetention,
+        now: impl Fn() -> u64,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        if !retention.has_time_policy() {
+            return Ok(RecorderRetentionMaintenance::default());
+        }
+        // A failed append can leave a torn tail. The ordinary owned repair
+        // barrier settles it before maintenance inspects or changes the log.
+        Self::repair_writer(inner)?;
+        let report = Self::roll_and_prune_with_clock(inner, retention, &now)?;
+        if report.rolled_segments != 0 || report.checkpoint_held {
+            return Ok(report);
+        }
+        // No write or roll is required to expire a previously sealed prefix.
+        Self::prune_sealed(inner, retention, now())
+    }
+
     /// Seal the active log once it reaches the roll size, then delete the
     /// oldest sealed segments beyond the byte budget. Called with the inner
     /// lock held after a committed append. Namespace changes must settle before
@@ -1778,23 +1980,61 @@ impl AppendLogRecorderStorage {
     fn roll_and_prune(
         inner: &mut AppendLogInner,
         retention: AppendLogRetention,
-    ) -> std::result::Result<(), RecorderStorageError> {
-        Self::settle_pending_roll(inner)?;
-        if inner.writer_failed
-            || inner.repair_boundary.is_some()
-            || !inner.checkpoints.is_empty()
-            || inner.next_offset < retention.roll_at_bytes.max(1)
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        Self::roll_and_prune_with_clock(inner, retention, crate::recording::epoch_ms_now)
+    }
+
+    #[cfg(unix)]
+    fn roll_and_prune_with_clock(
+        inner: &mut AppendLogInner,
+        retention: AppendLogRetention,
+        now: impl Fn() -> u64,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        Self::settle_pending_roll_with_clock(inner, &now)?;
+        let mut report = RecorderRetentionMaintenance::default();
+        if inner.writer_failed || inner.repair_boundary.is_some() || !inner.checkpoints.is_empty() {
+            report.checkpoint_held = !inner.checkpoints.is_empty();
+            return Ok(report);
+        }
+        let duration_due = retention.roll_after_ms.is_some_and(|max_duration| {
+            inner.active_started_at_ms.is_some_and(|started| {
+                now()
+                    .checked_sub(started)
+                    .is_some_and(|age| age >= max_duration)
+            })
+        });
+        if inner.next_offset == 0
+            || (inner.next_offset < retention.roll_at_bytes.max(1) && !duration_due)
         {
-            return Ok(());
+            return Ok(report);
         }
         let Some(log_name) = inner.log_name.clone() else {
-            return Ok(());
+            return Ok(report);
         };
+        // Keep the registry bounded without evicting clocks for retained data.
+        // An eligible oldest prefix may free capacity before this new roll.
+        if inner.sealed_metadata.len() >= RECORDER_STATE_MAX_SEGMENTS_V1 {
+            report = Self::prune_sealed(inner, retention, now())?;
+        }
         let next_segment_id = inner.segment_id.checked_add(1).ok_or_else(|| {
             RecorderStorageError::InvalidRequest {
                 message: "recorder segment identity exhausted".to_string(),
             }
         })?;
+        let seal = SealedAppendLogMetadata {
+            segment_id: inner.segment_id,
+            first_ordinal: inner.segment_base_ordinal,
+            end_ordinal: inner.next_ordinal,
+            bytes: inner.next_offset,
+            // Admit the longest possible clock encoding before any rename.
+            sealed_at_ms: u64::MAX,
+        };
+        let mut candidate = Self::state_snapshot(inner);
+        candidate.segment_id = next_segment_id;
+        candidate.next_offset = 0;
+        candidate.active_started_at_ms = None;
+        candidate.sealed_metadata.push(seal.clone());
+        candidate.canonical_bytes()?;
         Self::check_active_writer_identity(inner)?;
         Self::flush_writer(inner)?;
         inner.writer.get_ref().sync_data()?;
@@ -1856,24 +2096,94 @@ impl AppendLogRecorderStorage {
         inner.segment_base_ordinal = inner.next_ordinal;
         inner.next_offset = 0;
         inner.latest_record_start = None;
-        Self::settle_pending_roll(inner)?;
+        inner.active_started_at_ms = None;
+        inner.pending_seal = Some(seal);
+        Self::settle_pending_roll_with_clock(inner, &now)?;
+        report.rolled_segments = 1;
 
+        // Registry-pressure pruning and post-roll pruning share this turn's
+        // age budget. Byte-pressure deletions may conservatively consume that
+        // allowance too; they must never reset it and double an age-only turn.
+        let age_budget = RECORDER_AGE_PRUNE_BATCH.saturating_sub(
+            usize::try_from(report.deleted_segments).unwrap_or(RECORDER_AGE_PRUNE_BATCH),
+        );
+        let pruned = Self::prune_sealed_with_age_budget(inner, retention, now(), age_budget)?;
+        report.deleted_segments += pruned.deleted_segments;
+        report.deleted_bytes = report.deleted_bytes.saturating_add(pruned.deleted_bytes);
+        report.unknown_age_held |= pruned.unknown_age_held;
+        Ok(report)
+    }
+
+    #[cfg(unix)]
+    fn prune_sealed(
+        inner: &mut AppendLogInner,
+        retention: AppendLogRetention,
+        now_ms: u64,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        Self::prune_sealed_with_age_budget(inner, retention, now_ms, RECORDER_AGE_PRUNE_BATCH)
+    }
+
+    #[cfg(unix)]
+    fn prune_sealed_with_age_budget(
+        inner: &mut AppendLogInner,
+        retention: AppendLogRetention,
+        now_ms: u64,
+        age_budget: usize,
+    ) -> Result<RecorderRetentionMaintenance, RecorderStorageError> {
+        let mut report = RecorderRetentionMaintenance::default();
+        // Every caller uses the same lease, writer and checkpoint gate. A seal
+        // clock that has not completed state publication cannot authorize purge.
+        if inner.roll_pending || inner.writer_failed || inner.repair_boundary.is_some() {
+            return Err(RecorderStorageError::AppendLogNeedsRecovery);
+        }
+        if !inner.checkpoints.is_empty() {
+            report.checkpoint_held = true;
+            return Ok(report);
+        }
+        Self::check_active_writer_identity(inner)?;
+        let Some(log_name) = inner.log_name.as_deref() else {
+            return Ok(report);
+        };
         let directory = &inner.data_directory;
-        let sealed = list_sealed_segments(directory, &log_name)?;
+        let sealed = list_sealed_segments(directory, log_name)?;
         // u128 keeps accounting exact even if a directory census contains file
         // lengths whose sum exceeds the u64 configuration domain.
-        let mut total: u128 = sealed.iter().map(|segment| u128::from(segment.bytes)).sum();
-        let mut removed = false;
+        let mut total: u128 = sealed
+            .iter()
+            .map(|segment| u128::from(segment.bytes))
+            .sum::<u128>()
+            + u128::from(inner.next_offset);
+        let mut age_deletions = 0;
         for oldest in sealed.iter().take(sealed.len().saturating_sub(1)) {
-            if total <= u128::from(retention.max_total_bytes) {
-                break;
+            let over_budget = total > u128::from(retention.max_total_bytes);
+            let clock = inner
+                .sealed_metadata
+                .binary_search_by_key(&oldest.segment_id, |metadata| metadata.segment_id)
+                .ok()
+                .map(|index| &inner.sealed_metadata[index])
+                .filter(|metadata| metadata.sealed_at_ms != 0 && metadata.matches(oldest));
+            if !over_budget {
+                let Some(max_age) = retention.max_age_ms else {
+                    break;
+                };
+                let Some(metadata) = clock else {
+                    report.unknown_age_held = true;
+                    break;
+                };
+                if age_deletions >= age_budget
+                    || !now_ms
+                        .checked_sub(metadata.sealed_at_ms)
+                        .is_some_and(|age| age >= max_age)
+                {
+                    break;
+                }
+                age_deletions += 1;
             }
             #[cfg(test)]
             if inner.prune_test_error_segment == Some(oldest.segment_id) {
-                return Err(std::io::Error::other(
-                    "injected recorder segment deletion failure",
-                )
-                .into());
+                return Err(
+                    std::io::Error::other("injected recorder segment deletion failure").into(),
+                );
             }
             directory.remove_file(&oldest.file_name)?;
             // Retention ends the idempotency guarantee for these records.
@@ -1888,13 +2198,31 @@ impl AppendLogRecorderStorage {
             inner
                 .idempotency_order
                 .retain(|batch_id| retained_receipts.contains_key(batch_id));
+            inner
+                .sealed_metadata
+                .retain(|metadata| metadata.segment_id != oldest.segment_id);
             total -= u128::from(oldest.bytes);
-            removed = true;
+            report.deleted_segments += 1;
+            report.deleted_bytes = report.deleted_bytes.saturating_add(oldest.bytes);
+            tracing::info!(
+                event = "recorder_segment_pruned",
+                segment_id = oldest.segment_id,
+                first_ordinal = oldest.first_ordinal,
+                end_ordinal = oldest.end_ordinal,
+                bytes = oldest.bytes,
+                reason = if over_budget {
+                    "byte_budget"
+                } else {
+                    "sealed_age"
+                },
+                "Pruned oldest recorder segment"
+            );
         }
-        if removed {
+        if report.deleted_segments != 0 {
             sync_directory_file(&inner.data_directory_sync)?;
+            Self::persist_state(inner)?;
         }
-        Ok(())
+        Ok(report)
     }
 
     fn check_active_writer_identity(inner: &AppendLogInner) -> Result<(), RecorderStorageError> {
@@ -1910,11 +2238,31 @@ impl AppendLogRecorderStorage {
     }
 
     fn settle_pending_roll(inner: &mut AppendLogInner) -> Result<(), RecorderStorageError> {
+        Self::settle_pending_roll_with_clock(inner, crate::recording::epoch_ms_now)
+    }
+
+    fn settle_pending_roll_with_clock(
+        inner: &mut AppendLogInner,
+        now: impl Fn() -> u64,
+    ) -> Result<(), RecorderStorageError> {
         if !inner.roll_pending {
             return Ok(());
         }
         Self::check_active_writer_identity(inner)?;
         sync_directory_file(&inner.data_directory_sync)?;
+        if let Some(mut seal) = inner.pending_seal.take() {
+            // Only the durable completed namespace transition starts its age.
+            // Keep this in memory on publication failure; roll_pending prevents
+            // using it until a later publication succeeds. A crash instead
+            // recovers the sealed file with unknown age from its filename.
+            seal.sealed_at_ms = now();
+            // epoch_ms_now uses zero when SystemTime is unavailable/before the
+            // epoch. Promoting that sentinel would expire fresh data as soon
+            // as the clock recovered. Leave this segment's age unknown instead.
+            if seal.sealed_at_ms != 0 {
+                inner.sealed_metadata.push(seal);
+            }
+        }
         Self::persist_state(inner)?;
         inner.roll_pending = false;
         Ok(())
@@ -1951,13 +2299,18 @@ impl AppendLogRecorderStorage {
     }
 
     fn persist_state(inner: &AppendLogInner) -> std::result::Result<(), RecorderStorageError> {
-        let persisted = PersistedState {
+        inner.state_file.write(&Self::state_snapshot(inner))
+    }
+
+    fn state_snapshot(inner: &AppendLogInner) -> PersistedState {
+        PersistedState {
             segment_id: inner.segment_id,
             next_offset: inner.next_offset,
             next_ordinal: inner.next_ordinal,
             checkpoints: inner.checkpoints.clone(),
-        };
-        inner.state_file.write(&persisted)
+            active_started_at_ms: inner.active_started_at_ms,
+            sealed_metadata: inner.sealed_metadata.clone(),
+        }
     }
 
     fn latest_offset(inner: &AppendLogInner) -> Option<RecorderOffset> {
@@ -2195,17 +2548,20 @@ impl AppendLogRecorderStorage {
                 .ok_or_else(|| RecorderStorageError::InvalidRequest {
                     message: "recorder ordinal exhausted".to_string(),
                 })?;
-            // Counters are the only state fields changed by appending. Check
-            // size before touching the log when their JSON representation grows;
-            // otherwise the already-admitted state has exactly the same size.
+            let active_started_at_ms = inner
+                .active_started_at_ms
+                .unwrap_or_else(crate::recording::epoch_ms_now);
+            // The first accepted batch also establishes this active segment's
+            // duration clock. Admit its canonical state before touching bytes.
             if next_offset.to_string().len() != base_offset.to_string().len()
                 || next_ordinal.to_string().len() != base_ordinal.to_string().len()
+                || inner.active_started_at_ms.is_none()
             {
                 PersistedState {
-                    segment_id: inner.segment_id,
                     next_offset,
                     next_ordinal,
-                    checkpoints: inner.checkpoints.clone(),
+                    active_started_at_ms: Some(active_started_at_ms),
+                    ..Self::state_snapshot(&inner)
                 }
                 .canonical_bytes()?;
             }
@@ -2246,6 +2602,7 @@ impl AppendLogRecorderStorage {
                     ordinal,
                 };
             }
+            inner.active_started_at_ms = Some(active_started_at_ms);
 
             let mut response = AppendResponse {
                 backend: RecorderBackendKind::AppendLog,
@@ -2373,12 +2730,7 @@ impl AppendLogRecorderStorage {
                 // Retain the proposed checkpoint in that case so a later call
                 // cannot overwrite potentially published progress with a lower
                 // ordinal. Equal retries below must re-establish durability.
-                let mut persisted = PersistedState {
-                    segment_id: inner.segment_id,
-                    next_offset: inner.next_offset,
-                    next_ordinal: inner.next_ordinal,
-                    checkpoints: inner.checkpoints.clone(),
-                };
+                let mut persisted = Self::state_snapshot(&inner);
                 persisted.checkpoints.insert(key, checkpoint);
                 let publication = inner.state_file.write(&persisted);
                 if let Err(err) = publication {
@@ -5416,6 +5768,22 @@ impl Default for AppendLogReadLimits {
     }
 }
 
+impl AppendLogReadLimits {
+    /// The bounded retained recorder can have more segments than a generic
+    /// 64-file snapshot when duration rolling is enabled. Recovery and export
+    /// admit the full durable clock registry plus the active log, with room
+    /// for the recorder's state/lease/staging directory entries. Byte, record
+    /// and individual payload limits remain unchanged and independently apply.
+    #[must_use]
+    pub fn retained_recorder() -> Self {
+        Self {
+            max_segments: RECORDER_STATE_MAX_SEGMENTS_V1 + 1,
+            max_directory_entries: RECORDER_STATE_MAX_SEGMENTS_V1 + 32,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppendSnapshotEntry {
     name: PathBuf,
@@ -6677,7 +7045,555 @@ recorder_backend = "frankensqlite"
     const TINY_RETENTION: AppendLogRetention = AppendLogRetention {
         roll_at_bytes: 2_000,
         max_total_bytes: 6_000,
+        ..AppendLogRetention::WATCHER_DEFAULT
     };
+
+    #[cfg(unix)]
+    const AGE_RETENTION: AppendLogRetention = AppendLogRetention {
+        roll_at_bytes: u64::MAX,
+        max_total_bytes: u64::MAX,
+        max_age_ms: Some(100),
+        roll_after_ms: Some(50),
+    };
+
+    #[cfg(unix)]
+    async fn seal_one_at(storage: &AppendLogRecorderStorage, ordinal: u64, now_ms: u64) {
+        append_one(storage, ordinal).await;
+        let mut inner = storage.inner.lock().await;
+        let report = AppendLogRecorderStorage::roll_and_prune_with_clock(
+            &mut inner,
+            AppendLogRetention {
+                roll_at_bytes: 1,
+                max_total_bytes: u64::MAX,
+                ..AppendLogRetention::WATCHER_DEFAULT
+            },
+            || now_ms,
+        )
+        .unwrap();
+        assert_eq!(report.rolled_segments, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_maintenance_expires_durable_prefix_after_reopen() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            for ordinal in 0..3 {
+                seal_one_at(&storage, ordinal, 10 + ordinal * 10).await;
+            }
+            drop(storage);
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            {
+                let mut inner = storage.inner.lock().await;
+                assert_eq!(inner.sealed_metadata.len(), 3);
+                assert_eq!(inner.sealed_metadata[0].sealed_at_ms, 10);
+                let before = AppendLogRecorderStorage::maintain_retention_with_clock(
+                    &mut inner,
+                    AGE_RETENTION,
+                    || 109,
+                )
+                .unwrap();
+                assert_eq!(before.deleted_segments, 0);
+                let at_cutoff = AppendLogRecorderStorage::maintain_retention_with_clock(
+                    &mut inner,
+                    AGE_RETENTION,
+                    || 110,
+                )
+                .unwrap();
+                assert_eq!(at_cutoff.deleted_segments, 1);
+                assert_eq!(inner.next_ordinal, 3);
+            }
+            let reader =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            assert_eq!(reader.first_offset().ordinal, 1);
+            assert_eq!(
+                reader
+                    .open_cursor_from_start()
+                    .unwrap()
+                    .next_batch(8)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            drop(reader);
+            drop(storage);
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            {
+                let mut inner = storage.inner.lock().await;
+                assert_eq!(inner.sealed_metadata.len(), 2);
+                let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                    &mut inner,
+                    AGE_RETENTION,
+                    || 10_000,
+                )
+                .unwrap();
+                assert_eq!(report.deleted_segments, 1);
+                assert_eq!(inner.sealed_metadata[0].segment_id, 2);
+            }
+            assert_eq!(storage.sealed_segments().unwrap().len(), 1);
+            assert_eq!(append_one(&storage, 3).await.first_offset.ordinal, 3);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_timer_rolls_without_further_output_and_preserves_empty_anchor() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            let response = append_one(&storage, 0).await;
+            let mut inner = storage.inner.lock().await;
+            let started = inner.active_started_at_ms.unwrap();
+            let before = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || started + 49,
+            )
+            .unwrap();
+            assert_eq!(before.rolled_segments, 0);
+            let due = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || started + 50,
+            )
+            .unwrap();
+            assert_eq!(due.rolled_segments, 1);
+            assert_eq!(inner.next_offset, 0);
+            assert_eq!(inner.active_started_at_ms, None);
+            assert_eq!(inner.sealed_metadata[0].sealed_at_ms, started + 50);
+            assert_eq!(
+                AppendLogRecorderStorage::latest_offset(&inner),
+                Some(response.last_offset)
+            );
+            let idle = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || started + 10_000,
+            )
+            .unwrap();
+            assert_eq!(idle.rolled_segments, 0);
+            assert_eq!(idle.deleted_segments, 0);
+            drop(inner);
+            drop(storage);
+            let reopened = AppendLogRecorderStorage::open(config).unwrap();
+            assert_eq!(reopened.sealed_segments().unwrap().len(), 1);
+            assert_eq!(
+                reopened.inner.lock().await.sealed_metadata[0].sealed_at_ms,
+                started + 50
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_age_policy_holds_checkpoints_and_backward_clock() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let storage = AppendLogRecorderStorage::open(test_config(dir.path())).unwrap();
+            seal_one_at(&storage, 0, 1000).await;
+            seal_one_at(&storage, 1, 1010).await;
+            {
+                let mut inner = storage.inner.lock().await;
+                for now_ms in [0, 999, 1000, 1099] {
+                    let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                        &mut inner,
+                        AGE_RETENTION,
+                        || now_ms,
+                    )
+                    .unwrap();
+                    assert_eq!(report.deleted_segments, 0);
+                }
+            }
+            storage
+                .commit_checkpoint(RecorderCheckpoint {
+                    consumer: CheckpointConsumerId("held-reader".to_string()),
+                    upto_offset: storage.health().await.latest_offset.unwrap(),
+                    schema_version: "v1".to_string(),
+                    committed_at_ms: 1050,
+                })
+                .await
+                .unwrap();
+            append_one(&storage, 2).await;
+            let mut inner = storage.inner.lock().await;
+            let now_ms = inner.active_started_at_ms.unwrap() + 1000;
+            let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || now_ms,
+            )
+            .unwrap();
+            assert!(report.checkpoint_held);
+            assert_eq!(report.rolled_segments, 0);
+            assert_eq!(report.deleted_segments, 0);
+            assert_eq!(inner.segment_id, 2);
+            assert!(inner.next_offset > 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_unknown_or_mismatched_seal_age_holds_contiguous_prefix() {
+        run_async_test(async {
+            for case in ["missing", "wrong_bytes", "wrong_range", "unavailable_clock"] {
+                let dir = tempdir().unwrap();
+                let config = test_config(dir.path());
+                let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+                for ordinal in 0..3 {
+                    seal_one_at(
+                        &storage,
+                        ordinal,
+                        if case == "unavailable_clock" && ordinal == 0 {
+                            0
+                        } else {
+                            10 + ordinal
+                        },
+                    )
+                    .await;
+                }
+                drop(storage);
+                let mut state: PersistedState =
+                    serde_json::from_slice(&std::fs::read(&config.state_path).unwrap()).unwrap();
+                match case {
+                    "missing" => {
+                        state.sealed_metadata.remove(0);
+                    }
+                    "wrong_bytes" => state.sealed_metadata[0].bytes += 1,
+                    "unavailable_clock" => {}
+                    _ => {
+                        state.sealed_metadata[0].first_ordinal += 1;
+                        state.sealed_metadata[0].end_ordinal += 1;
+                    }
+                }
+                std::fs::write(&config.state_path, state.canonical_bytes().unwrap()).unwrap();
+                let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+                {
+                    let mut inner = storage.inner.lock().await;
+                    assert_eq!(inner.sealed_metadata.len(), 2);
+                    let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                        &mut inner,
+                        AGE_RETENTION,
+                        || 1000,
+                    )
+                    .unwrap();
+                    assert!(report.unknown_age_held, "{case}");
+                    assert_eq!(report.deleted_segments, 0);
+                    // Byte retention still frees the prefix; it does not need
+                    // an invented age for the legacy or mismatched segment.
+                    let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                        &mut inner,
+                        AppendLogRetention {
+                            max_total_bytes: 1,
+                            ..AGE_RETENTION
+                        },
+                        || 1000,
+                    )
+                    .unwrap();
+                    assert_eq!(report.deleted_segments, 2);
+                }
+                let reader =
+                    AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                        .unwrap();
+                assert_eq!(reader.first_offset().ordinal, 2);
+                assert_eq!(
+                    reader
+                        .open_cursor_from_start()
+                        .unwrap()
+                        .next_batch(8)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_unpublished_seal_never_authorizes_age_deletion() {
+        run_async_test(async {
+            for fail_directory in [false, true] {
+                let dir = tempdir().unwrap();
+                let storage = AppendLogRecorderStorage::open(test_config(dir.path())).unwrap();
+                seal_one_at(&storage, 0, 10).await;
+                seal_one_at(&storage, 1, 20).await;
+                append_one(&storage, 2).await;
+                let mut inner = storage.inner.lock().await;
+                if fail_directory {
+                    directory_sync_test_hook::start(Some(0));
+                } else {
+                    inner
+                        .state_file
+                        .fail_after_rename
+                        .store(true, Ordering::SeqCst);
+                }
+                let failed = AppendLogRecorderStorage::roll_and_prune_with_clock(
+                    &mut inner,
+                    AppendLogRetention {
+                        roll_at_bytes: 1,
+                        ..AGE_RETENTION
+                    },
+                    || 1000,
+                );
+                if fail_directory {
+                    assert_eq!(directory_sync_test_hook::take().len(), 1);
+                    assert!(inner.pending_seal.is_some());
+                }
+                assert!(failed.is_err());
+                assert!(inner.roll_pending);
+                assert_eq!(
+                    list_sealed_segments(&inner.data_directory, "events.log")
+                        .unwrap()
+                        .len(),
+                    3
+                );
+                assert!(matches!(
+                    AppendLogRecorderStorage::prune_sealed(&mut inner, AGE_RETENTION, 10_000),
+                    Err(RecorderStorageError::AppendLogNeedsRecovery)
+                ));
+                AppendLogRecorderStorage::settle_pending_roll_with_clock(&mut inner, || 2000)
+                    .unwrap();
+                assert!(!inner.roll_pending);
+                assert_eq!(
+                    inner.sealed_metadata.last().unwrap().sealed_at_ms,
+                    if fail_directory { 2000 } else { 1000 }
+                );
+                let report =
+                    AppendLogRecorderStorage::prune_sealed(&mut inner, AGE_RETENTION, 10_000)
+                        .unwrap();
+                assert_eq!(report.deleted_segments, 2);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_age_prune_failure_retires_only_deleted_receipts_and_recovers() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            for ordinal in 0..3 {
+                seal_one_at(&storage, ordinal, 10 + ordinal).await;
+            }
+            {
+                let mut inner = storage.inner.lock().await;
+                inner.prune_test_error_segment = Some(1);
+                assert!(
+                    AppendLogRecorderStorage::maintain_retention_with_clock(
+                        &mut inner,
+                        AGE_RETENTION,
+                        || 1000,
+                    )
+                    .is_err()
+                );
+                assert!(!inner.idempotency_cache.contains_key("roll-0"));
+                assert!(inner.idempotency_cache.contains_key("roll-1"));
+                assert!(inner.idempotency_cache.contains_key("roll-2"));
+                assert_eq!(inner.sealed_metadata[0].segment_id, 1);
+            }
+            drop(storage);
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            {
+                let mut inner = storage.inner.lock().await;
+                assert_eq!(inner.sealed_metadata[0].segment_id, 1);
+                let report = AppendLogRecorderStorage::maintain_retention_with_clock(
+                    &mut inner,
+                    AGE_RETENTION,
+                    || 1000,
+                )
+                .unwrap();
+                assert_eq!(report.deleted_segments, 1);
+            }
+            assert_eq!(append_one(&storage, 0).await.first_offset.ordinal, 3);
+            let reader =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            assert_eq!(reader.first_offset().ordinal, 2);
+            assert_eq!(
+                reader
+                    .open_cursor_from_start()
+                    .unwrap()
+                    .next_batch(8)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_age_prune_turn_is_bounded_and_continues_without_new_records() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            for ordinal in 0..40 {
+                seal_one_at(&storage, ordinal, 10 + ordinal).await;
+            }
+            let mut inner = storage.inner.lock().await;
+            let first = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || 1000,
+            )
+            .unwrap();
+            assert_eq!(first.deleted_segments, RECORDER_AGE_PRUNE_BATCH as u64);
+            let second = AppendLogRecorderStorage::maintain_retention_with_clock(
+                &mut inner,
+                AGE_RETENTION,
+                || 1000,
+            )
+            .unwrap();
+            assert_eq!(second.deleted_segments, 7);
+            assert_eq!(inner.next_ordinal, 40);
+            assert_eq!(inner.sealed_metadata[0].segment_id, 39);
+            drop(inner);
+            let reader =
+                AppendLogEventReader::open(&config.data_path, AppendLogReadLimits::default())
+                    .unwrap();
+            assert_eq!(reader.first_offset().ordinal, 39);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_retention_admission_is_cancel_correct_and_shares_flush_capacity() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let storage = AppendLogRecorderStorage::open(test_config(dir.path())).unwrap();
+            for ordinal in 0..3 {
+                seal_one_at(&storage, ordinal, 10 + ordinal).await;
+            }
+            let storage = storage.with_retention(AGE_RETENTION);
+            let cancelled = crate::cx::for_testing();
+            cancelled.cancel_with(
+                crate::outcome::CancelKind::User,
+                Some("retention pre-cancel"),
+            );
+            assert!(matches!(
+                storage.maintain_retention_with_cx(&cancelled).await,
+                Err(RecorderStorageError::BlockingOperation {
+                    operation: "retention",
+                    ..
+                })
+            ));
+            let slot = storage.try_acquire_flush_slot().unwrap();
+            let cx = crate::cx::for_testing();
+            assert!(matches!(
+                storage.maintain_retention_with_cx(&cx).await,
+                Err(RecorderStorageError::QueueFull { capacity: 1 })
+            ));
+            assert_eq!(storage.sealed_segments().unwrap().len(), 3);
+            drop(slot);
+            // Exercise the actual selected-backend API used by the runtime's
+            // idle maintenance tick, including its owned blocking worker.
+            let selected = RecorderStorageInstance::AppendLog(storage);
+            let report = selected.maintain_retention_with_cx(&cx).await.unwrap();
+            assert_eq!(report.deleted_segments, 2);
+            assert_eq!(report.rolled_segments, 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_full_clock_registry_refuses_roll_before_namespace_changes() {
+        run_async_test(async {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path());
+            let count = RECORDER_STATE_MAX_SEGMENTS_V1 as u64;
+            let mut state = PersistedState {
+                segment_id: count,
+                next_ordinal: count,
+                ..PersistedState::default()
+            };
+            for ordinal in 0..count {
+                let file_name =
+                    sealed_segment_file_name("events.log", ordinal, ordinal, ordinal + 1);
+                let bytes = write_append_snapshot_fixture(
+                    &dir.path().join(file_name),
+                    &[sample_event(
+                        &format!("registry-{ordinal}"),
+                        1,
+                        ordinal,
+                        "held",
+                    )],
+                );
+                state.sealed_metadata.push(SealedAppendLogMetadata {
+                    segment_id: ordinal,
+                    first_ordinal: ordinal,
+                    end_ordinal: ordinal + 1,
+                    bytes,
+                    sealed_at_ms: 1000,
+                });
+            }
+            std::fs::write(&config.state_path, state.canonical_bytes().unwrap()).unwrap();
+            let storage = AppendLogRecorderStorage::open(config.clone()).unwrap();
+            append_one(&storage, count).await;
+            let before = std::fs::read(&config.data_path).unwrap();
+            let mut inner = storage.inner.lock().await;
+            let result = AppendLogRecorderStorage::roll_and_prune_with_clock(
+                &mut inner,
+                AppendLogRetention {
+                    roll_at_bytes: 1,
+                    ..AGE_RETENTION
+                },
+                || 1000,
+            );
+            assert!(matches!(
+                result,
+                Err(RecorderStorageError::StateResourceLimit {
+                    resource: "sealed_segment_count",
+                    ..
+                })
+            ));
+            assert!(!inner.roll_pending);
+            assert!(inner.pending_seal.is_none());
+            assert_eq!(inner.segment_id, count);
+            assert_eq!(inner.next_ordinal, count + 1);
+            assert_eq!(inner.sealed_metadata.len(), RECORDER_STATE_MAX_SEGMENTS_V1);
+            assert_eq!(std::fs::read(&config.data_path).unwrap(), before);
+            assert!(!dir.path().join("events.log.rolling").exists());
+            AppendLogRecorderStorage::check_active_writer_identity(&inner).unwrap();
+
+            // Once the prefix expires, capacity reclamation and the post-roll
+            // pass must share one 32-segment age budget, not each consume it.
+            let report = AppendLogRecorderStorage::roll_and_prune_with_clock(
+                &mut inner,
+                AppendLogRetention {
+                    roll_at_bytes: 1,
+                    ..AGE_RETENTION
+                },
+                || 2000,
+            )
+            .unwrap();
+            assert_eq!(report.rolled_segments, 1);
+            assert_eq!(report.deleted_segments, RECORDER_AGE_PRUNE_BATCH as u64);
+            assert_eq!(
+                inner.sealed_metadata[0].segment_id,
+                RECORDER_AGE_PRUNE_BATCH as u64
+            );
+            assert_eq!(
+                inner.sealed_metadata.len(),
+                RECORDER_STATE_MAX_SEGMENTS_V1 + 1 - RECORDER_AGE_PRUNE_BATCH
+            );
+            drop(inner);
+            let retained = storage.sealed_segments().unwrap();
+            assert_eq!(
+                retained.len(),
+                RECORDER_STATE_MAX_SEGMENTS_V1 + 1 - RECORDER_AGE_PRUNE_BATCH
+            );
+            assert_eq!(retained[0].first_ordinal, RECORDER_AGE_PRUNE_BATCH as u64);
+            for pair in retained.windows(2) {
+                assert_eq!(pair[0].end_ordinal, pair[1].first_ordinal);
+            }
+            assert_eq!(retained.last().unwrap().end_ordinal, count + 1);
+        });
+    }
 
     #[test]
     fn sealed_segment_names_round_trip_and_reject_lookalikes() {
@@ -7121,6 +8037,7 @@ recorder_backend = "frankensqlite"
                 .with_retention(AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: 1,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 });
             let first = append_one(&storage, 0).await;
             let retained = append_one(&storage, 1).await;
@@ -7187,6 +8104,7 @@ recorder_backend = "frankensqlite"
                 .with_retention(AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: u64::MAX,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 });
             let first = append_one(&storage, 0).await;
             // Leave a full active log, as after a roll deferred before namespace
@@ -7196,6 +8114,7 @@ recorder_backend = "frankensqlite"
             let storage = storage.with_retention(AppendLogRetention {
                 roll_at_bytes: 1,
                 max_total_bytes: 1,
+                ..AppendLogRetention::WATCHER_DEFAULT
             });
 
             let replay = append_one(&storage, 0).await;
@@ -7237,6 +8156,7 @@ recorder_backend = "frankensqlite"
                 .with_retention(AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: u64::MAX,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 });
             append_one(&storage, 0).await;
             let retained = append_one(&storage, 1).await;
@@ -7244,6 +8164,7 @@ recorder_backend = "frankensqlite"
             let storage = storage.with_retention(AppendLogRetention {
                 roll_at_bytes: 1,
                 max_total_bytes: 1,
+                ..AppendLogRetention::WATCHER_DEFAULT
             });
             let fresh = append_one(&storage, 2).await;
             assert_eq!(fresh.first_offset.ordinal, 2);
@@ -7368,6 +8289,7 @@ recorder_backend = "frankensqlite"
                         AppendLogRetention {
                             roll_at_bytes: 1,
                             max_total_bytes: u64::MAX,
+                            ..AppendLogRetention::WATCHER_DEFAULT
                         },
                     );
                     if fail_directory_sync {
@@ -7509,6 +8431,7 @@ recorder_backend = "frankensqlite"
                         AppendLogRetention {
                             roll_at_bytes: 1,
                             max_total_bytes: u64::MAX,
+                            ..AppendLogRetention::WATCHER_DEFAULT
                         },
                     );
                     assert_eq!(directory_sync_test_hook::take().len(), 1);
@@ -7563,6 +8486,7 @@ recorder_backend = "frankensqlite"
                 let retention = AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: budget,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 };
                 for ordinal in 0..4 {
                     let storage = AppendLogRecorderStorage::open(config.clone())
@@ -7602,6 +8526,7 @@ recorder_backend = "frankensqlite"
                         AppendLogRetention {
                             roll_at_bytes: 1,
                             max_total_bytes: u64::MAX,
+                            ..AppendLogRetention::WATCHER_DEFAULT
                         }
                     ),
                     Err(RecorderStorageError::InvalidRequest { .. })
@@ -7655,6 +8580,7 @@ recorder_backend = "frankensqlite"
                 .with_retention(AppendLogRetention {
                     roll_at_bytes: 1,
                     max_total_bytes: u64::MAX,
+                    ..AppendLogRetention::WATCHER_DEFAULT
                 });
             let response = append_one(&storage, 0).await;
             assert_eq!(

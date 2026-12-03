@@ -835,6 +835,22 @@ pub const CONFIG_KEY_WIRING_INVENTORY: &[ConfigKeyWiringRecord] = &[
         validation: "positive u32 MiB threshold no greater than recorder_max_total_mb; watcher restart required",
     },
     ConfigKeyWiringRecord {
+        key: "storage.recorder_max_age_hours",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "ft watch -> append-log retention -> runtime minute maintenance",
+        evidence: "append_log_maintenance_expires_durable_prefix_after_reopen covers idle expiry using the persisted exact-segment seal clock",
+        tracking_bead: "ft-y7x56",
+        validation: "zero disables; positive values require append_log and a positive roll interval no longer than the age window; watcher restart required",
+    },
+    ConfigKeyWiringRecord {
+        key: "storage.recorder_roll_interval_secs",
+        status: ConfigKeyWiringStatus::Consumed,
+        consumer: "ft watch -> append-log retention -> runtime minute maintenance",
+        evidence: "append_log_timer_rolls_without_further_output_and_preserves_empty_anchor covers elapsed duration without a second append",
+        tracking_bead: "ft-y7x56",
+        validation: "zero disables; positive values require append_log; watcher restart required",
+    },
+    ConfigKeyWiringRecord {
         key: "search.models_dir",
         status: ConfigKeyWiringStatus::Consumed,
         consumer: "crate::search::daemon::worker::EmbedWorker::with_search_config",
@@ -1770,6 +1786,16 @@ pub struct StorageConfig {
     /// larger than `recorder_max_total_mb`; the rusqlite backend does not roll.
     pub recorder_roll_mb: u32,
 
+    /// Maximum age of sealed append-log segments in hours (0 = disabled).
+    /// Requires append_log and a positive recorder_roll_interval_secs. Consumer
+    /// checkpoints, unknown legacy ages and the newest recovery anchor can hold
+    /// data longer than this window.
+    pub recorder_max_age_hours: u32,
+
+    /// Maximum nonempty active append-log duration in seconds (0 = disabled).
+    /// Timer rolls and age pruning run on the watcher's minute maintenance tick.
+    pub recorder_roll_interval_secs: u32,
+
     /// Retention period in days (0 = no retention, keep forever).
     /// This is the global fallback; tier-specific overrides take precedence.
     pub retention_days: u32,
@@ -1894,6 +1920,8 @@ impl Default for StorageConfig {
             recorder_backend: crate::recorder_storage::RecorderBackendKind::platform_default(),
             recorder_max_total_mb: 2048,
             recorder_roll_mb: 256,
+            recorder_max_age_hours: 0,
+            recorder_roll_interval_secs: 0,
             retention_days: 30,
             retention_max_mb: 0, // No size limit by default
             checkpoint_interval_secs: 60,
@@ -2423,6 +2451,22 @@ impl StorageConfig {
                 "storage.recorder_roll_mb must be <= storage.recorder_max_total_mb".to_string(),
             );
         }
+        if (self.recorder_max_age_hours != 0 || self.recorder_roll_interval_secs != 0)
+            && self.recorder_backend != crate::recorder_storage::RecorderBackendKind::AppendLog
+        {
+            return Err(
+                "storage.recorder_max_age_hours and storage.recorder_roll_interval_secs require recorder_backend = append_log".to_string(),
+            );
+        }
+        if self.recorder_max_age_hours != 0
+            && (self.recorder_roll_interval_secs == 0
+                || u64::from(self.recorder_roll_interval_secs)
+                    > u64::from(self.recorder_max_age_hours) * 3600)
+        {
+            return Err(
+                "storage.recorder_roll_interval_secs must be positive and no longer than storage.recorder_max_age_hours when age retention is enabled".to_string(),
+            );
+        }
 
         // Widen before converting units: every u32 MiB value fits in u64 bytes.
         let max_total_bytes = u64::from(self.recorder_max_total_mb) * 1024 * 1024;
@@ -2431,6 +2475,10 @@ impl StorageConfig {
             crate::recorder_storage::AppendLogRetention {
                 max_total_bytes,
                 roll_at_bytes,
+                max_age_ms: (self.recorder_max_age_hours != 0)
+                    .then(|| u64::from(self.recorder_max_age_hours) * 3_600_000),
+                roll_after_ms: (self.recorder_roll_interval_secs != 0)
+                    .then(|| u64::from(self.recorder_roll_interval_secs) * 1000),
             },
             crate::recorder_storage::RusqliteRetention { max_total_bytes },
         ))
@@ -5461,6 +5509,16 @@ impl Config {
                 "storage.recorder_roll_mb",
                 self.storage.recorder_roll_mb,
                 new_config.storage.recorder_roll_mb,
+            ),
+            (
+                "storage.recorder_max_age_hours",
+                self.storage.recorder_max_age_hours,
+                new_config.storage.recorder_max_age_hours,
+            ),
+            (
+                "storage.recorder_roll_interval_secs",
+                self.storage.recorder_roll_interval_secs,
+                new_config.storage.recorder_roll_interval_secs,
             ),
         ] {
             if current != updated {
@@ -10536,6 +10594,63 @@ recorder_backend = "rusqlite"
                     .iter()
                     .any(|change| change.name == key && change.reason.contains("restart"))
             );
+        }
+    }
+
+    #[test]
+    fn storage_recorder_time_retention_config_requires_usable_append_log_policy() {
+        let config = Config::from_toml(
+            "[storage]\nrecorder_backend = 'append_log'\nrecorder_max_age_hours = 168\nrecorder_roll_interval_secs = 3600\n",
+        )
+        .unwrap();
+        let (policy, _) = config.storage.recorder_retention_policies().unwrap();
+        assert_eq!(policy.max_age_ms, Some(168 * 3_600_000));
+        assert_eq!(policy.roll_after_ms, Some(3_600_000));
+        assert!(policy.has_time_policy());
+        let restored = Config::from_toml(&config.to_toml().unwrap()).unwrap();
+        assert_eq!(restored.storage.recorder_max_age_hours, 168);
+        assert_eq!(restored.storage.recorder_roll_interval_secs, 3600);
+
+        for values in [
+            "recorder_backend = 'rusqlite'\nrecorder_max_age_hours = 1\nrecorder_roll_interval_secs = 1",
+            "recorder_backend = 'rusqlite'\nrecorder_roll_interval_secs = 1",
+            "recorder_backend = 'append_log'\nrecorder_max_age_hours = 1",
+            "recorder_backend = 'append_log'\nrecorder_max_age_hours = 1\nrecorder_roll_interval_secs = 3601",
+            "recorder_backend = 'append_log'\nrecorder_max_age_hours = -1",
+            "recorder_backend = 'append_log'\nrecorder_roll_interval_secs = 4294967296",
+        ] {
+            assert!(
+                Config::from_toml(&format!("[storage]\n{values}\n")).is_err(),
+                "{values}"
+            );
+        }
+
+        let largest = StorageConfig {
+            recorder_backend: crate::recorder_storage::RecorderBackendKind::AppendLog,
+            recorder_max_age_hours: u32::MAX,
+            recorder_roll_interval_secs: u32::MAX,
+            ..StorageConfig::default()
+        };
+        let (policy, _) = largest.recorder_retention_policies().unwrap();
+        assert_eq!(policy.max_age_ms, Some(u64::from(u32::MAX) * 3_600_000));
+        assert_eq!(policy.roll_after_ms, Some(u64::from(u32::MAX) * 1000));
+    }
+
+    #[test]
+    fn storage_recorder_time_retention_requires_restart_and_defaults_off() {
+        let original = Config::default();
+        let (policy, _) = original.storage.recorder_retention_policies().unwrap();
+        assert!(!policy.has_time_policy());
+        for (key, age, interval) in [
+            ("storage.recorder_max_age_hours", 1, 0),
+            ("storage.recorder_roll_interval_secs", 0, 60),
+        ] {
+            let mut changed = original.clone();
+            changed.storage.recorder_max_age_hours = age;
+            changed.storage.recorder_roll_interval_secs = interval;
+            let diff = original.diff_for_hot_reload(&changed);
+            assert!(!diff.allowed);
+            assert!(diff.forbidden.iter().any(|change| change.name == key));
         }
     }
 
