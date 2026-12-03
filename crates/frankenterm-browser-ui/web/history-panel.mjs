@@ -1,4 +1,5 @@
 import { captureSearchScope, createHistoryLibrary, createHistorySearch } from "./history-search.mjs";
+import { createListenerScope } from "./pane-output.mjs";
 
 function localTime(value) {
   if (!value) return "";
@@ -36,6 +37,10 @@ export function mountHistorySearch({
   search = createHistorySearch({ readBody }),
   library = createHistoryLibrary({ readBody }),
 } = {}) {
+  const listeners = createListenerScope();
+  const resultListeners = createListenerScope();
+  const libraryListeners = createListenerScope();
+  let disposed = false;
   const element = (id) => {
     const node = doc.getElementById(id);
     if (!node) throw new Error(`missing history control: ${id}`);
@@ -90,6 +95,8 @@ export function mountHistorySearch({
   }
 
   function hideResults() {
+    resultListeners.clear();
+    libraryListeners.clear();
     opened = false;
     viewVersion += 1;
     results.replaceChildren();
@@ -122,10 +129,11 @@ export function mountHistorySearch({
     opener.textContent = openerLabel;
     renderScope();
   }
-  function close() {
+  function close(returnFocus = true) {
+    if (disposed) return;
     reset();
     if (dialog.open) dialog.close();
-    opener.focus();
+    if (returnFocus) opener.focus();
   }
   function leaveForResult() {
     // Retain one bounded search in memory while inspecting a hit. Reopening
@@ -161,7 +169,8 @@ export function mountHistorySearch({
     query.focus();
   }
   function renderLibrary() {
-    if (!opened) return;
+    if (disposed || !opened) return;
+    libraryListeners.clear();
     const renderedVersion = ++libraryViewVersion;
     const state = library.snapshot();
     const filter = libraryFilter.value.slice(0, 256).trim().toLocaleLowerCase();
@@ -192,7 +201,7 @@ export function mountHistorySearch({
         ?? saved.unavailable ?? (localTimeValue(saved.sinceMs) === null
         ? "The saved start time is outside this viewer's date range. Review it with ft." : null);
       use.disabled = unavailable !== null;
-      use.addEventListener("click", () => {
+      libraryListeners.listen(use, "click", () => {
         const selected = opened && libraryViewVersion === renderedVersion && library.savedSearch(index, state.version);
         if (selected && !use.disabled) useSavedSearch(selected);
       });
@@ -217,7 +226,7 @@ export function mountHistorySearch({
       inspect.type = "button";
       inspect.textContent = "Open captured output";
       inspect.title = "Opens current captured output for this saved pane ID. The ID may belong to another session now.";
-      inspect.addEventListener("click", () => {
+      libraryListeners.listen(inspect, "click", () => {
         const selected = opened && libraryViewVersion === renderedVersion && library.bookmark(index, state.version);
         if (!selected) return;
         const exactPaneId = selected.paneId;
@@ -240,7 +249,8 @@ export function mountHistorySearch({
         ? " · earlier navigation was released; Search starts a new history" : ""}` : "";
   }
   function render() {
-    if (!opened) return;
+    if (disposed || !opened) return;
+    resultListeners.clear();
     renderScope();
     const renderedVersion = ++viewVersion;
     const state = search.snapshot();
@@ -273,7 +283,7 @@ export function mountHistorySearch({
       const historical = doc.createElement("button");
       historical.type = "button";
       historical.textContent = "Open captured segment";
-      historical.addEventListener("click", () => {
+      resultListeners.listen(historical, "click", () => {
         const selected = opened && viewVersion === renderedVersion && search.hit(index, state.version);
         if (!selected) return;
         const capture = { segmentId: selected.segmentId, paneId: selected.paneId,
@@ -287,7 +297,7 @@ export function mountHistorySearch({
       inspect.type = "button";
       inspect.textContent = `Open current output for pane ${hit.paneId}`;
       inspect.title = "This pane ID may belong to another session now. Opens new captured output only.";
-      inspect.addEventListener("click", () => {
+      resultListeners.listen(inspect, "click", () => {
         const selected = opened && viewVersion === renderedVersion && search.hit(index, state.version);
         if (!selected) return;
         // End the modal before moving focus into the output inspector.
@@ -303,7 +313,7 @@ export function mountHistorySearch({
       searchCapture.title = searchCapture.disabled
         ? "This result has no capture identity supported by history search."
         : "Keep this query and search only the selected captured lifetime, even if its pane ID has been reused.";
-      searchCapture.addEventListener("click", () => {
+      resultListeners.listen(searchCapture, "click", () => {
         const selected = opened && viewVersion === renderedVersion && search.hit(index, state.version);
         if (selected && !searchCapture.disabled) openCapture(selected);
       });
@@ -312,6 +322,7 @@ export function mountHistorySearch({
     }
   }
   function open() {
+    if (disposed) return;
     if (opened) { query.focus(); return; }
     dialog.showModal();
     opened = true;
@@ -321,6 +332,7 @@ export function mountHistorySearch({
     query.focus();
   }
   function openCapture(target) {
+    if (disposed) return false;
     const selected = captureSearchScope(target?.paneId, target?.paneUuid);
     if (selected === null) return false;
     search.clear();
@@ -336,7 +348,7 @@ export function mountHistorySearch({
     render();
     return true;
   }
-  clearScope.addEventListener("click", () => {
+  listeners.listen(clearScope, "click", () => {
     if (!opened || captureScope === null) return;
     search.clear();
     captureScope = null;
@@ -348,7 +360,7 @@ export function mountHistorySearch({
     render();
     query.focus();
   });
-  form.addEventListener("submit", (event) => {
+  listeners.listen(form, "submit", (event) => {
     event.preventDefault();
     if (!opened) return;
     let input;
@@ -371,7 +383,7 @@ export function mountHistorySearch({
     render();
     void pending.then(render);
   });
-  cancel.addEventListener("click", () => { search.cancel(); render(); });
+  listeners.listen(cancel, "click", () => { search.cancel(); render(); });
   function changePage(direction) {
     if (!opened || criteriaEdited || (direction === "previous" ? previousPage.disabled : nextPage.disabled)) return;
     const state = search.snapshot();
@@ -379,31 +391,40 @@ export function mountHistorySearch({
     render();
     void pending.then(render);
   }
-  previousPage.addEventListener("click", () => changePage("previous"));
-  nextPage.addEventListener("click", () => changePage("next"));
+  listeners.listen(previousPage, "click", () => changePage("previous"));
+  listeners.listen(nextPage, "click", () => changePage("next"));
   for (const field of [query, mode, pane, since, until, limit, order]) {
     const changed = () => { criteriaEdited = true; if (opened) renderPageControls(search.snapshot()); };
-    field.addEventListener("input", changed);
-    field.addEventListener("change", changed);
+    listeners.listen(field, "input", changed);
+    listeners.listen(field, "change", changed);
   }
-  libraryLoad.addEventListener("click", () => {
+  listeners.listen(libraryLoad, "click", () => {
     if (!opened) return;
     const pending = library.load();
     renderLibrary();
     void pending.then(renderLibrary);
   });
-  libraryCancel.addEventListener("click", () => { library.cancel(); renderLibrary(); });
-  libraryFilter.addEventListener("input", renderLibrary);
-  since.addEventListener("input", () => { savedSince = null; });
-  since.addEventListener("change", () => { savedSince = null; });
-  closeButton.addEventListener("click", close);
-  dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
+  listeners.listen(libraryCancel, "click", () => { library.cancel(); renderLibrary(); });
+  listeners.listen(libraryFilter, "input", renderLibrary);
+  listeners.listen(since, "input", () => { savedSince = null; });
+  listeners.listen(since, "change", () => { savedSince = null; });
+  listeners.listen(closeButton, "click", close);
+  listeners.listen(dialog, "cancel", (event) => { event.preventDefault(); close(); });
   // A result action hides the modal intentionally; external close() clears it.
   // Ignore queued close events once a newer dialog view has already opened.
-  dialog.addEventListener("close", () => { if (!dialog.open && !returningToResults) reset(); });
-  opener.addEventListener("click", open);
+  listeners.listen(dialog, "close", () => { if (!dialog.open && !returningToResults) reset(); });
+  listeners.listen(opener, "click", open);
   opener.disabled = false;
   cancel.disabled = true;
   renderScope();
-  return { open, openCapture, close, suspend: close };
+  return { open, openCapture, close, suspend: close,
+    dispose() {
+      if (disposed) return;
+      listeners.dispose();
+      resultListeners.dispose();
+      libraryListeners.dispose();
+      close(false);
+      disposed = true;
+    },
+  };
 }

@@ -3,7 +3,7 @@
 // This page owns all network I/O and DOM events. The WASM FleetViewer owns
 // state and renders frames; FrankenTermWeb paints their patches. The viewer is
 // read-only: nothing here writes to a pane.
-import { createPaneOutput, decodeFrame, mountPaneOutput, mountPinnedOutputs } from "./pane-output.mjs";
+import { createListenerScope, createPaneOutput, decodeFrame, mountPaneOutput, mountPinnedOutputs } from "./pane-output.mjs";
 import { mountHistorySearch } from "./history-panel.mjs";
 import { captureSearchScope } from "./history-search.mjs";
 
@@ -32,6 +32,8 @@ function needsAttention(target) {
 // Keep only the small display projection in tab memory. Never persist a review
 // or mark the underlying watcher event handled.
 function mountAttentionQueue(doc, inspect, now) {
+  const listeners = createListenerScope();
+  let disposed = false;
   const limit = 50;
   const list = doc.getElementById("attention-items");
   const summary = doc.getElementById("attention-summary");
@@ -53,6 +55,7 @@ function mountAttentionQueue(doc, inspect, now) {
     captureButton.disabled = !/^[0-9a-f]{32}$/.test(row?.target.paneUuid ?? "");
   }
   function render() {
+    if (disposed) return;
     const time = now();
     if (!dirty && time < staleBoundary) return;
     dirty = false;
@@ -78,23 +81,24 @@ function mountAttentionQueue(doc, inspect, now) {
     summary.textContent = "Attention (" + unread + " unread)" + (dropped ? " · " + dropped + " older items omitted" : "");
     buttons();
   }
-  list.addEventListener("change", () => { status.textContent = ""; buttons(); });
-  review.addEventListener("click", () => {
+  listeners.listen(list, "change", () => { status.textContent = ""; buttons(); });
+  listeners.listen(review, "click", () => {
     const row = selected();
     if (!row) return;
     row.reviewed = !row.reviewed;
     dirty = true;
     render();
   });
-  inspectButton.addEventListener("click", () => {
+  listeners.listen(inspectButton, "click", () => {
     const row = selected();
     if (row?.target.paneUuid) inspect(row.target);
   });
-  captureButton.addEventListener("click", () => {
+  listeners.listen(captureButton, "click", () => {
     const row = selected();
     if (row && !captureButton.disabled) inspect(row.target, true);
   });
   function insert(target, detectedAt, fromHistory) {
+    if (disposed) return;
     if (!needsAttention(target)) return;
     const key = target.epoch + ":" + target.id;
     if (items.some((row) => row.key === key)) return;
@@ -111,6 +115,7 @@ function mountAttentionQueue(doc, inspect, now) {
   }
   return {
     checkpoint(epoch) {
+      if (disposed) return;
       if (items.some((row) => row.target.epoch !== epoch)) {
         items = []; dropped = 0; dirty = true;
         status.textContent = "";
@@ -120,7 +125,7 @@ function mountAttentionQueue(doc, inspect, now) {
     snapshot(body) {
       // Admit only references from the same durable event history as the live
       // checkpoint. A ready frame triggers a refresh even on a quiet fleet.
-      if (!feedEpoch) return;
+      if (disposed || !feedEpoch) return;
       const { frame, exact } = decodeFrame(body);
       const rows = frame?.data?.events;
       if (frame?.ok !== true || !Array.isArray(rows) || rows.length > 200) return;
@@ -150,10 +155,17 @@ function mountAttentionQueue(doc, inspect, now) {
         ? detectedAt : now() - Math.max(0, sentAt - detectedAt);
       insert(target, localDetectedAt, false);
     },
-    contains(target) { return selected()?.target === target; },
-    report(message) { status.textContent = message; },
+    contains(target) { return !disposed && selected()?.target === target; },
+    report(message) { if (!disposed) status.textContent = message; },
     render,
-    clear() { items = []; feedEpoch = null; dropped = 0; dirty = true; status.textContent = ""; render(); },
+    clear() { if (!disposed) { items = []; feedEpoch = null; dropped = 0; dirty = true; status.textContent = ""; render(); } },
+    dispose() {
+      if (disposed) return;
+      listeners.dispose();
+      items = []; feedEpoch = null; dropped = 0; dirty = true; status.textContent = "";
+      render();
+      disposed = true;
+    },
   };
 }
 
@@ -345,6 +357,9 @@ export function notificationPaneExists(target, payload) {
 }
 
 function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTimer }) {
+  const listeners = createListenerScope();
+  const rowListeners = createListenerScope();
+  let disposed = false;
   const el = (name) => doc.getElementById("pane-directory" + name);
   const dialog = el(""), query = el("-query"), results = el("-results"), status = el("-status");
   const openButton = el("-open"), refreshButton = el("-refresh");
@@ -356,6 +371,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
   let revision = 0;
 
   function clear() {
+    rowListeners.clear();
     request?.abort();
     request = null;
     revision++;
@@ -366,12 +382,14 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
     previous.disabled = next.disabled = true;
   }
   function close() {
+    if (disposed) return;
     clear();
     query.value = "";
     if (dialog.open) dialog.close();
   }
   function render() {
-    if (!rows || !dialog.open || !active()) return;
+    if (disposed || !rows || !dialog.open || !active()) return;
+    rowListeners.clear();
     const revisionAtRender = ++revision;
     const terms = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const numeric = terms.length === 1 && /^[0-9]+$/.test(terms[0]);
@@ -383,7 +401,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
       button.type = "button";
       button.textContent = row.label + (row.paneUuid ? "" : " · capture identity unavailable");
       button.disabled = !row.paneUuid;
-      button.addEventListener("click", () => {
+      rowListeners.listen(button, "click", () => {
         if (revision !== revisionAtRender || !row.paneUuid || !dialog.open || !active()) return;
         close();
         inspect(row);
@@ -399,7 +417,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
   }
 
   async function refresh() {
-    if (!dialog.open || !active()) return;
+    if (disposed || !dialog.open || !active()) return;
     clear();
     const controller = new AbortController();
     request = controller;
@@ -436,19 +454,25 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
     }
   }
   openButton.disabled = false;
-  openButton.addEventListener("click", () => {
+  listeners.listen(openButton, "click", () => {
     if (!active() || dialog.open) return;
     dialog.showModal();
     query.focus();
     void refresh();
   });
-  el("-close").addEventListener("click", close);
-  dialog.addEventListener("close", () => { if (!dialog.open) close(); });
-  refreshButton.addEventListener("click", () => { void refresh(); });
-  query.addEventListener("input", () => { page = 0; render(); });
-  previous.addEventListener("click", () => { if (!previous.disabled) { page--; render(); } });
-  next.addEventListener("click", () => { if (!next.disabled) { page++; render(); } });
-  return { close };
+  listeners.listen(el("-close"), "click", close);
+  listeners.listen(dialog, "close", () => { if (!dialog.open) close(); });
+  listeners.listen(refreshButton, "click", () => { void refresh(); });
+  listeners.listen(query, "input", () => { page = 0; render(); });
+  listeners.listen(previous, "click", () => { if (!previous.disabled) { page--; render(); } });
+  listeners.listen(next, "click", () => { if (!next.disabled) { page++; render(); } });
+  return { close, dispose() {
+    if (disposed) return;
+    listeners.dispose();
+    rowListeners.dispose();
+    close();
+    disposed = true;
+  } };
 }
 
 // This feed subscribes to all panes. Retain the complete server token, and
@@ -1043,6 +1067,7 @@ export function mountFleetApp({
   now = Date.now,
   managePageLifecycle = true,
 } = {}) {
+  const listeners = createListenerScope();
   const element = (id) => doc.getElementById(id);
   const viewport = element("fleet-viewport");
   const canvas = element("terminal");
@@ -1277,7 +1302,7 @@ export function mountFleetApp({
       element("pane-output-form").requestSubmit();
     },
   });
-  captureSearchButton.addEventListener("click", () => {
+  listeners.listen(captureSearchButton, "click", () => {
     if (!active || disposed || !viewer) return;
     // Drain navigation first, then freeze both identities. Later fleet updates
     // or a reused numeric ID cannot retarget the search or its page cursors.
@@ -1294,7 +1319,7 @@ export function mountFleetApp({
     void inspectDetection();
   }, now);
 
-  detectionCaptureButton.addEventListener("click", () => {
+  listeners.listen(detectionCaptureButton, "click", () => {
     if (!active || disposed || !viewer) return;
     advance();
     const target = selectedCapture();
@@ -1417,13 +1442,13 @@ export function mountFleetApp({
       notifications.report("Return to this tab to verify the session and inspect the detection.");
     },
   });
-  notificationToggle.addEventListener("click", () => {
+  listeners.listen(notificationToggle, "click", () => {
     if (!active || !viewer || disposed || notificationsHalted) return;
     if (notifications.isEnabled()) notifications.disable();
     else void notifications.enable();
   });
 
-  host.addEventListener("keydown", (event) => {
+  listeners.listen(host, "keydown", (event) => {
     if (!active || !viewer) return;
     const target = textView() ? screenText : canvas;
     if (event.target === target && !event.metaKey && !event.ctrlKey && !event.altKey
@@ -1432,7 +1457,7 @@ export function mountFleetApp({
     catch (_) { retireRenderer(); }
     advance();
   });
-  for (const [id, key] of navigation) element(id).addEventListener("click", () => {
+  for (const [id, key] of navigation) listeners.listen(element(id), "click", () => {
     if (!active || !viewer) return;
     clearTextSelection();
     try { viewer.pushEncodedInput(JSON.stringify(keyInput({ key }, "down"))); }
@@ -1440,14 +1465,14 @@ export function mountFleetApp({
     advance();
     if (viewer?.takeRefreshRequest()) refresh();
   });
-  textToggle.addEventListener("click", () => {
+  listeners.listen(textToggle, "click", () => {
     if (!active || !viewer || !term) return;
     preferText = !preferText;
     clearTextSelection();
     updateMode();
     resize();
   });
-  doc.addEventListener("selectionchange", () => {
+  listeners.listen(doc, "selectionchange", () => {
     if (!active || !viewer || !textView()) return;
     try { mirrorText(); updateMode(); } catch (_) { failModel(); }
   });
@@ -1480,7 +1505,7 @@ export function mountFleetApp({
   }
   const resizeObserver = ResizeObserverImpl ? new ResizeObserverImpl(resize) : null;
   if (resizeObserver) resizeObserver.observe(viewport);
-  else host.addEventListener("resize", resize);
+  else listeners.listen(host, "resize", resize);
 
   function scheduleFrame() {
     const expected = activityGeneration;
@@ -1517,7 +1542,7 @@ export function mountFleetApp({
       consumedFragment = fragment;
     }
   }
-  host.addEventListener("hashchange", openPaneLink);
+  listeners.listen(host, "hashchange", openPaneLink);
 
   function resume() {
     if (active || disposed || !pagePresent || doc.visibilityState === "hidden") return;
@@ -1551,14 +1576,15 @@ export function mountFleetApp({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    listeners.dispose();
     consumedFragment = null;
-    host.removeEventListener?.("hashchange", openPaneLink);
-    attention.clear();
+    attention.dispose();
     notifications.dispose();
     suspend();
-    inspector.close();
+    inspector.dispose();
     pinnedOutputs.dispose();
-    historySearch.close();
+    historySearch.dispose();
+    paneDirectory.dispose();
     resizeObserver?.disconnect?.();
     clearTextSelection();
     retireRenderer();
@@ -1575,13 +1601,13 @@ export function mountFleetApp({
     doc.documentElement.dataset.viewerReady = "locked";
   }
   if (managePageLifecycle) {
-    host.addEventListener("pagehide", () => {
+    listeners.listen(host, "pagehide", () => {
       pagePresent = false;
       notifications.disable();
       suspend();
     });
-    host.addEventListener("pageshow", () => { pagePresent = true; resume(); });
-    doc.addEventListener("visibilitychange", () => {
+    listeners.listen(host, "pageshow", () => { pagePresent = true; resume(); });
+    listeners.listen(doc, "visibilitychange", () => {
       if (doc.visibilityState === "hidden") suspend({ keepNotifications: notifications.isEnabled() });
       else resume();
     });
@@ -1628,7 +1654,7 @@ export function mountFleetApp({
     resize();
     startFleet();
     return true;
-  }).catch(() => { failModel(); return false; });
+  }).catch(() => { if (!disposed) failModel(); return false; });
 
   const rendererReady = Promise.resolve().then(async () => {
     if (disposed) return;
@@ -1655,8 +1681,9 @@ export function mountFleetApp({
       try { candidate.destroy(); } catch (_) { /* best-effort failed initialization cleanup */ }
       throw error;
     }
-  }).catch(() => { retireRenderer(); });
-  return { ready: Promise.all([modelReady, rendererReady]), suspend, resume, dispose };
+  }).catch(() => { if (!disposed) retireRenderer(); });
+  return { ready: Promise.all([modelReady, rendererReady]),
+    suspend(options) { if (!disposed) suspend(options); }, resume, dispose };
 }
 
 // Authenticate before mounting any data consumer. Session changes retire the
@@ -1674,6 +1701,7 @@ export function mountAuthenticatedFleet({
   clearTimer = globalThis.clearTimeout,
   monotonicNow = () => globalThis.performance.now(),
 } = {}) {
+  const listeners = createListenerScope();
   const element = (id) => doc.getElementById(id);
   const panel = element("web-auth");
   const form = element("web-auth-form");
@@ -1930,7 +1958,7 @@ export function mountAuthenticatedFleet({
     }
   }
 
-  form.addEventListener("submit", async (event) => {
+  listeners.listen(form, "submit", async (event) => {
     event.preventDefault();
     if (!active || pending || !required) return;
     const secret = token.value;
@@ -1956,7 +1984,7 @@ export function mountAuthenticatedFleet({
       }
     }
   });
-  logout.addEventListener("click", async () => {
+  listeners.listen(logout, "click", async () => {
     if (!active) return;
     lock("Signing out…");
     const expected = generation;
@@ -1973,8 +2001,8 @@ export function mountAuthenticatedFleet({
       }
     }
   });
-  retry.addEventListener("click", () => { void check(); });
-  channel?.addEventListener("message", (event) => {
+  listeners.listen(retry, "click", () => { void check(); });
+  if (channel) listeners.listen(channel, "message", (event) => {
     if (required && ["signed-out", "session-changed"].includes(event.data?.type)) {
       lock("Your session changed in another tab. Check the connection or sign in to reconnect.");
     }
@@ -2005,17 +2033,19 @@ export function mountAuthenticatedFleet({
   // rendering and pane output still wait for visible-session revalidation.
   // Navigation/BFCache is a terminal retirement even if the tab was hidden first.
   function suspend() {
+    if (disposed) return;
     pagePresent = false;
     pause();
     lock("Checking your session before reconnecting…");
   }
   function resume() {
+    if (disposed) return;
     pagePresent = true;
     activate();
   }
-  host.addEventListener("pagehide", suspend);
-  host.addEventListener("pageshow", resume);
-  doc.addEventListener("visibilitychange", () => {
+  listeners.listen(host, "pagehide", suspend);
+  listeners.listen(host, "pageshow", resume);
+  listeners.listen(doc, "visibilitychange", () => {
     if (doc.visibilityState === "hidden") {
       if (backgroundNotifications && active && sessionVerified && app) {
         app.suspend({ keepNotifications: true });
@@ -2024,7 +2054,13 @@ export function mountAuthenticatedFleet({
     } else activate();
   });
   lock("Checking your session…");
-  return { ready: check(), suspend, resume, dispose() { suspend(); disposed = true; channel?.close(); } };
+  return { ready: check(), suspend, resume, dispose() {
+    if (disposed) return;
+    listeners.dispose();
+    suspend();
+    disposed = true;
+    channel?.close();
+  } };
 }
 
 if (typeof document !== "undefined") {

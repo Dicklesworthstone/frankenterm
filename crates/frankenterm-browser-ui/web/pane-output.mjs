@@ -22,6 +22,38 @@ function captureUuidOf(data) {
   throw new Error("invalid delta capture provenance");
 }
 
+// A retired owner must release its listeners and reject callbacks that were
+// already queued. Reusable row scopes advance their generation on each render.
+export function createListenerScope() {
+  let generation = 0;
+  let disposed = false;
+  let listeners = [];
+  function clear() {
+    generation += 1;
+    for (const [target, type, listener, options] of listeners) {
+      target.removeEventListener?.(type, listener, options);
+    }
+    listeners = [];
+  }
+  return {
+    listen(target, type, callback, options) {
+      if (disposed) return;
+      const expected = generation;
+      function listener(event) {
+        if (!disposed && generation === expected) return callback.call(this, event);
+      }
+      target.addEventListener(type, listener, options);
+      listeners.push([target, type, listener, options]);
+    },
+    clear,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      clear();
+    },
+  };
+}
+
 // JSON.parse converts numeric u64/i64 identities to rounded Numbers. Validate
 // the original JSON first, then quote integer tokens OUTSIDE strings. Parsing
 // the original is important: quoting alone would accept invalid {1:2} JSON.
@@ -964,6 +996,8 @@ export function mountPaneOutput({
   onOpen = () => {},
   output = createPaneOutput({ apiRoot }),
 } = {}) {
+  const listeners = createListenerScope();
+  let disposed = false;
   const element = (id) => {
     const node = doc.getElementById(id);
     if (!node) throw new Error(`missing output control: ${id}`);
@@ -1010,6 +1044,7 @@ export function mountPaneOutput({
   };
 
   function render(force = false) {
+    if (disposed) return;
     let state = output.takeUpdate() ?? (force ? output.snapshot() : null);
     if (!state) return;
     const opened = state.paneId !== null;
@@ -1116,6 +1151,7 @@ export function mountPaneOutput({
   }
 
   function show(paneId, options) {
+    if (disposed) return;
     try {
       output.select(paneId, options);
     } catch (_) {
@@ -1126,6 +1162,7 @@ export function mountPaneOutput({
   }
 
   function openPinned(source) {
+    if (disposed) return false;
     const state = source.snapshot();
     if (state.paneId === null || state.suspended) return false;
     if (state.capture !== null) return openCapture(captureTarget(state));
@@ -1138,12 +1175,14 @@ export function mountPaneOutput({
   }
 
   function fillPaneForm(paneId, paneUuid = null, epoch = null) {
+    if (disposed) return;
     paneInput.value = paneId;
     formPaneUuid = paneUuid;
     formEpoch = epoch;
   }
 
   function openCapture(hit) {
+    if (disposed) return false;
     try {
       output.selectCapture(hit);
     } catch (_) {
@@ -1155,6 +1194,7 @@ export function mountPaneOutput({
   }
 
   function openLinkedCapture(fragment) {
+    if (disposed) return false;
     const target = paneLinkTarget(fragment);
     if (!target) {
       hint.textContent = "Invalid pane link. Choose a verified pane or enter a pane ID.";
@@ -1166,12 +1206,14 @@ export function mountPaneOutput({
   }
 
   function openSelected() {
+    if (disposed) return;
     let target;
     try { target = getSelectedPane(); } catch (_) { /* finite hint below */ }
     openRegisteredPane(target);
   }
 
   function openRegisteredPane(target, recentHistory = false) {
+    if (disposed) return;
     if (typeof target?.paneId !== "string" || typeof target.paneUuid !== "string"
         || !/^[0-9a-f]{32}$/.test(target.paneUuid)) {
       hint.textContent = "Select a pane with a verified capture identity, search captured history, or enter a numeric pane ID explicitly.";
@@ -1180,7 +1222,8 @@ export function mountPaneOutput({
     show(target.paneId, { paneUuid: target.paneUuid, recentHistory });
   }
 
-  function close() {
+  function close(returnFocus = true) {
+    if (disposed) return;
     transcript.setSelectionRange(0, 0);
     output.close();
     matchAt = -1;
@@ -1189,8 +1232,10 @@ export function mountPaneOutput({
     findStatus.textContent = "";
     hint.textContent = "Captured output is read-only; no keys are sent to a pane.";
     render();
-    if (restoreFocus) restoreFocus();
-    else canvas.focus();
+    if (returnFocus) {
+      if (restoreFocus) restoreFocus();
+      else canvas.focus();
+    }
   }
 
   function find(backward = false) {
@@ -1229,20 +1274,20 @@ export function mountPaneOutput({
   }
 
   openButton.disabled = paneInput.disabled = paneSubmit.disabled = false;
-  openButton.addEventListener("click", openSelected);
-  paneInput.addEventListener("input", () => { formPaneUuid = null; formEpoch = null; });
-  paneForm.addEventListener("submit", (event) => {
+  listeners.listen(openButton, "click", openSelected);
+  listeners.listen(paneInput, "input", () => { formPaneUuid = null; formEpoch = null; });
+  listeners.listen(paneForm, "submit", (event) => {
     event.preventDefault();
     show(paneInput.value.trim(), { paneUuid: formPaneUuid, epoch: formEpoch });
   });
-  pause.addEventListener("click", () => {
+  listeners.listen(pause, "click", () => {
     if (output.snapshot().paused) {
       transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);
       output.resume();
     } else output.pause();
     render();
   });
-  historyButton.addEventListener("click", () => {
+  listeners.listen(historyButton, "click", () => {
     const state = output.snapshot();
     if (state.capture !== null) {
       if (!output.followCapture()) return;
@@ -1252,7 +1297,7 @@ export function mountPaneOutput({
       render();
     } else if (state.paneId !== null) show(state.paneId, { retainedHistory: true, paneUuid: state.paneUuid, epoch: state.expectedEpoch });
   });
-  recentButton.addEventListener("click", () => {
+  listeners.listen(recentButton, "click", () => {
     const state = output.snapshot();
     if (state.paneId !== null && !recentButton.disabled) show(state.paneId, { recentHistory: true, paneUuid: state.paneUuid, epoch: state.expectedEpoch });
   });
@@ -1263,29 +1308,29 @@ export function mountPaneOutput({
     const pending = direction === "earlier" ? output.loadEarlier() : output.loadLater();
     render();
     void pending.then((loaded) => {
-      if (output.snapshot().capture !== selected) return;
+      if (disposed || output.snapshot().capture !== selected) return;
       if (loaded) transcript.setSelectionRange(0, 0);
       render();
       if (loaded) transcript.scrollTop = 0;
     });
   }
-  earlierButton.addEventListener("click", () => navigateContext("earlier"));
-  laterButton.addEventListener("click", () => navigateContext("later"));
-  contextCancel.addEventListener("click", () => { output.cancelContext(); render(); });
-  anchorButton.addEventListener("click", () => {
+  listeners.listen(earlierButton, "click", () => navigateContext("earlier"));
+  listeners.listen(laterButton, "click", () => navigateContext("later"));
+  listeners.listen(contextCancel, "click", () => { output.cancelContext(); render(); });
+  listeners.listen(anchorButton, "click", () => {
     if (!anchorButton.disabled && output.returnToCapture()) {
       presentSelection("Reading the selected historical segment again.", false);
     }
   });
-  closeButton.addEventListener("click", close);
-  pinButton.addEventListener("click", () => {
+  listeners.listen(closeButton, "click", close);
+  listeners.listen(pinButton, "click", () => {
     const state = output.snapshot();
     if (state.paneId === null || state.suspended || (state.capture !== null
         && (state.status !== "historical" || state.context?.pageLoaded))) return;
     onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: captureTarget(state),
       forkLive: state.capture === null ? output.forkLive : null });
   });
-  follow.addEventListener("change", () => {
+  listeners.listen(follow, "change", () => {
     if (follow.checked) {
       transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);
       render(true);
@@ -1302,21 +1347,27 @@ export function mountPaneOutput({
     if (heldSelection || transcript.selectionStart !== transcript.selectionEnd) render(true);
   };
   for (const type of ["select", "selectionchange", "pointerup", "keyup"]) {
-    transcript.addEventListener(type, selectionMayHaveChanged);
+    listeners.listen(transcript, type, selectionMayHaveChanged);
   }
-  transcript.addEventListener("scroll", () => {
+  listeners.listen(transcript, "scroll", () => {
     if (transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight > 8) follow.checked = false;
   });
-  findForm.addEventListener("submit", (event) => { event.preventDefault(); find(); });
-  previous.addEventListener("click", () => find(true));
-  panel.addEventListener("keydown", (event) => {
+  listeners.listen(findForm, "submit", (event) => { event.preventDefault(); find(); });
+  listeners.listen(previous, "click", () => find(true));
+  listeners.listen(panel, "keydown", (event) => {
     if (event.key === "Escape") { event.preventDefault(); close(); }
   });
   render();
   return {
     render, openSelected, openRegisteredPane, openCapture, openPinned, openLinkedCapture, fillPaneForm, close,
-    suspend() { output.suspend(); render(); },
-    restore() { output.restore(); render(); },
+    suspend() { if (!disposed) { output.suspend(); render(); } },
+    restore() { if (!disposed) { output.restore(); render(); } },
+    dispose() {
+      if (disposed) return;
+      listeners.dispose();
+      close(false);
+      disposed = true;
+    },
   };
 }
 
@@ -1336,6 +1387,7 @@ export function mountPinnedOutputs({
   onInspect = null,
   onInspectSegment = null,
 } = {}) {
+  const listeners = createListenerScope();
   const workspace = doc.getElementById("workspace");
   const board = doc.getElementById("pinned-output");
   const title = doc.getElementById("pinned-output-title");
@@ -1408,10 +1460,10 @@ export function mountPinnedOutputs({
     inspectSegment.disabled = !onInspectSegment || !matches.has(list.value);
   }
   function updateActivity() { activityDirty = true; renderActivity(); }
-  activity.addEventListener("toggle", updateActivity);
-  filter.addEventListener("input", updateActivity);
-  list.addEventListener("change", () => { inspectSegment.disabled = !onInspectSegment || !visible.has(list.value); });
-  inspectSegment.addEventListener("click", () => {
+  listeners.listen(activity, "toggle", updateActivity);
+  listeners.listen(filter, "input", updateActivity);
+  listeners.listen(list, "change", () => { inspectSegment.disabled = !onInspectSegment || !visible.has(list.value); });
+  listeners.listen(inspectSegment, "click", () => {
     if (activity.open && !suspended && !disposed && visible.has(list.value)) onInspectSegment?.(visible.get(list.value).row);
   });
   const restoreControlFocus = () => {
@@ -1438,6 +1490,7 @@ export function mountPinnedOutputs({
   function remove(key) {
     const card = cards.get(key);
     if (!card) return;
+    card.listeners.dispose();
     card.output.close();
     card.transcript.value = "";
     card.panel.remove();
@@ -1453,6 +1506,7 @@ export function mountPinnedOutputs({
   }
   function clearAll() {
     for (const card of cards.values()) {
+      card.listeners.dispose();
       card.output.close();
       card.transcript.value = "";
       card.panel.remove();
@@ -1462,7 +1516,7 @@ export function mountPinnedOutputs({
     text(status, "");
     layout();
   }
-  clear.addEventListener("click", () => {
+  listeners.listen(clear, "click", () => {
     if (suspended || disposed) return;
     clearAll();
     restoreControlFocus();
@@ -1517,6 +1571,7 @@ export function mountPinnedOutputs({
       return false;
     }
     const panel = make("section", "pinned-output-card");
+    const cardListeners = createListenerScope();
     const controls = make("div", "output-toolbar");
     const heading = make("h3", "", capture === null ? `Pane ${pane}` : `Pane ${pane} · segment ${capture.segmentId}`);
     heading.id = `pinned-output-heading-${++nextId}`;
@@ -1608,20 +1663,20 @@ export function mountPinnedOutputs({
         else transcript.scrollTop = scrollTop;
       }
     }
-    inspect.addEventListener("click", () => {
+    cardListeners.listen(inspect, "click", () => {
       if (current() && !suspended) onInspect?.(output);
     });
-    cards.set(key, { output, panel, transcript, focus, render });
+    cards.set(key, { output, panel, transcript, focus, render, listeners: cardListeners });
     grid.append(panel);
     focused = null;
-    focus.addEventListener("click", () => {
+    cardListeners.listen(focus, "click", () => {
       if (!current() || suspended) return;
       focused = focused === key ? null : key;
       layout();
       focus.focus();
     });
-    removeButton.addEventListener("click", () => { if (current() && !suspended) remove(key); });
-    pause.addEventListener("click", () => {
+    cardListeners.listen(removeButton, "click", () => { if (current() && !suspended) remove(key); });
+    cardListeners.listen(pause, "click", () => {
       if (!current() || suspended) return;
       if (output.snapshot().paused) {
         transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);
@@ -1636,8 +1691,8 @@ export function mountPinnedOutputs({
       follow.checked = true;
       render();
     }
-    history.addEventListener("click", () => loadHistory({ retainedHistory: true }));
-    recentOutput.addEventListener("click", () => loadHistory({ recentHistory: true }));
+    cardListeners.listen(history, "click", () => loadHistory({ retainedHistory: true }));
+    cardListeners.listen(recentOutput, "click", () => loadHistory({ recentHistory: true }));
     function navigateContext(direction) {
       if (!current() || (direction === "earlier" ? earlier : later).disabled || suspended) return;
       transcript.setSelectionRange(0, 0);
@@ -1650,20 +1705,20 @@ export function mountPinnedOutputs({
         if (loaded) transcript.scrollTop = 0;
       });
     }
-    earlier.addEventListener("click", () => navigateContext("earlier"));
-    later.addEventListener("click", () => navigateContext("later"));
-    contextCancel.addEventListener("click", () => {
+    cardListeners.listen(earlier, "click", () => navigateContext("earlier"));
+    cardListeners.listen(later, "click", () => navigateContext("later"));
+    cardListeners.listen(contextCancel, "click", () => {
       if (!current() || suspended) return;
       output.cancelContext();
       render();
     });
-    anchor.addEventListener("click", () => {
+    cardListeners.listen(anchor, "click", () => {
       if (!current() || anchor.disabled || suspended || !output.returnToCapture()) return;
       transcript.setSelectionRange(0, 0);
       render();
       transcript.scrollTop = 0;
     });
-    follow.addEventListener("change", () => {
+    cardListeners.listen(follow, "change", () => {
       if (!current() || suspended || !follow.checked) return;
       transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);
       render(true);
@@ -1673,12 +1728,12 @@ export function mountPinnedOutputs({
       if (current() && (heldSelection || transcript.selectionStart !== transcript.selectionEnd)) render(true);
     };
     for (const type of ["select", "selectionchange", "pointerup", "keyup"]) {
-      transcript.addEventListener(type, selectionChanged);
+      cardListeners.listen(transcript, type, selectionChanged);
     }
-    transcript.addEventListener("scroll", () => {
+    cardListeners.listen(transcript, "scroll", () => {
       if (transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight > 8) follow.checked = false;
     });
-    panel.addEventListener("keydown", (event) => {
+    cardListeners.listen(panel, "keydown", (event) => {
       if (event.key === "Escape" && focused === key && current()) {
         event.preventDefault();
         focused = null;
@@ -1718,6 +1773,7 @@ export function mountPinnedOutputs({
     dispose() {
       if (disposed) return;
       disposed = suspended = true;
+      listeners.dispose();
       clearAll();
     },
   };

@@ -19,6 +19,7 @@ const pageEnvelope = (rows, cursor, nextCursor = null, limit = 2) => JSON.string
 class Node {
   constructor(tag = "div") { this.tag = tag; this.listeners = new Map(); this.children = []; this.attrs = {}; this.value = ""; this.textContent = ""; this.open = false; this.disabled = false; }
   addEventListener(type, callback) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(callback); }
+  removeEventListener(type, callback) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter((fn) => fn !== callback)); }
   emit(type) { const event = { target: this, prevented: false, preventDefault() { this.prevented = true; } }; for (const fn of this.listeners.get(type) ?? []) fn(event); return event; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
@@ -34,9 +35,10 @@ function fixture() {
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) nodes.set(id, new Node());
   const doc = { getElementById: (id) => nodes.get(id), createElement: (tag) => new Node(tag) };
   const calls = [], inspected = [], captures = [];
-  const panel = mountHistorySearch({ document: doc, inspectPane: (id) => inspected.push(id),
+  const mount = () => mountHistorySearch({ document: doc, inspectPane: (id) => inspected.push(id),
     inspectCapture: (capture) => captures.push(capture),
     readBody(path, signal) { let resolve; const promise = new Promise((r) => { resolve = r; }); calls.push({ path, signal, resolve }); return promise; } });
+  const panel = mount();
   const get = (id) => nodes.get(id);
   get("history-mode").value = "phrase";
   get("history-order").value = "relevance";
@@ -47,8 +49,38 @@ function fixture() {
     await flush();
   };
   panel.open();
-  return { panel, get, calls, inspected, captures, submit };
+  return { panel, get, nodes, mount, calls, inspected, captures, submit };
 }
+
+test("history disposal releases controls and rows before remount and fences old results", async () => {
+  const f = fixture();
+  await f.submit();
+  f.calls[0].resolve(envelope()); await flush();
+  const oldAction = f.get("history-results").children[0].children[2];
+  const oldActionCallback = oldAction.listeners.get("click")[0];
+  await f.submit("old pending query");
+  assert.equal(oldAction.listeners.get("click").length, 0, "replacing results releases row handlers");
+  const callbacks = [...f.nodes.values()].flatMap(node => [...node.listeners.values()].flat());
+  f.panel.dispose();
+  assert.equal(f.calls[1].signal.aborted, true);
+  assert.ok([...f.nodes.values()].every(node => [...node.listeners.values()].every(list => list.length === 0)));
+  const next = f.mount(); next.open();
+  await f.submit("current query");
+  assert.equal(f.calls.length, 3, "one active form owns one search");
+  f.calls[2].resolve(envelope([hit(9, 8, "current result")])); await flush();
+  const result = f.get("history-results").children[0];
+  const status = f.get("history-status").textContent;
+  f.calls[1].resolve(envelope([hit(5, 7, "retired result")]));
+  for (const callback of [...callbacks, oldActionCallback]) callback({ preventDefault() {} });
+  f.panel.open(); f.panel.close(); f.panel.suspend(); f.panel.dispose();
+  await flush();
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.get("history-results").children[0], result);
+  assert.equal(f.get("history-status").textContent, status);
+  assert.equal(f.get("history-query").value, "current query");
+  assert.deepEqual(f.captures, []);
+  next.dispose();
+});
 
 test("search form submits the real endpoint query and displays ranked matches", async () => {
   const f = fixture();

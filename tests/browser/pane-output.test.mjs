@@ -1076,21 +1076,55 @@ function panelFixture(options = {}) {
     set textContent(value) { this.text = value; this.writes++; }
     get textContent() { return this.text; }
     set innerHTML(_) { throw new Error("capture content must never enter innerHTML"); }
-    addEventListener(type, handler) { this.handlers.set(type, handler); }
+    addEventListener(type, handler) {
+      if (!this.handlers.has(type)) this.handlers.set(type, []);
+      this.handlers.get(type).push(handler);
+    }
+    removeEventListener(type, handler) {
+      this.handlers.set(type, (this.handlers.get(type) ?? []).filter((fn) => fn !== handler));
+    }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; }
     focus() { focused = this.id; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     emit(type, values = {}) {
       const event = { ...values, prevented: false, preventDefault() { this.prevented = true; } };
-      this.handlers.get(type)?.(event); return event;
+      for (const handler of this.handlers.get(type) ?? []) handler(event);
+      return event;
     }
   }
   const nodes = Object.fromEntries(CONTROL_IDS.map((id) => [id, new Element(id)]));
   const document = { getElementById: (id) => nodes[id] };
-  const panel = mountPaneOutput({ document, output: f.output, getSelectedPane: () => ({ paneId: selected, paneUuid: OUTPUT_EPOCH }) });
-  return { ...f, panel, nodes, focused: () => focused, selectRow: (id) => { selected = id; } };
+  const mount = (output = f.output) => mountPaneOutput({ document, output, getSelectedPane: () => ({ paneId: selected, paneUuid: OUTPUT_EPOCH }) });
+  const panel = mount();
+  return { ...f, panel, mount, nodes, focused: () => focused, selectRow: (id) => { selected = id; } };
 }
+
+test("inspector disposal retires controls and streams before remounting shared elements", () => {
+  const f = panelFixture(); f.panel.openSelected();
+  const source = f.latest(); delta(source, "1", "old capture"); f.panel.render();
+  const callbacks = Object.values(f.nodes).flatMap(node => [...node.handlers.values()].flat());
+  const focused = f.focused();
+  f.panel.dispose();
+  assert.equal(f.focused(), focused, "terminal teardown does not move shared focus");
+  assert.equal(source.closed, true);
+  assert.equal(f.nodes["pane-output-text"].value, "");
+  assert.ok(Object.values(f.nodes).every(node => [...node.handlers.values()].every(list => list.length === 0)));
+  const current = fixture({ defaultPaneUuid: OUTPUT_EPOCH });
+  const next = f.mount(current.output);
+  f.nodes["pane-output-open"].emit("click");
+  assert.equal(current.sources.length, 1);
+  delta(current.latest(), "3", "current capture"); next.render();
+  const count = f.sources.length;
+  for (const callback of callbacks) callback({ preventDefault() {} });
+  delta(source, "2", "retired capture");
+  f.panel.openSelected(); f.panel.close(); f.panel.suspend(); f.panel.restore(); f.panel.dispose(); f.panel.render(true);
+  assert.equal(f.sources.length, count);
+  assert.equal(current.sources.length, 1);
+  assert.equal(current.latest().closed, false);
+  assert.equal(f.nodes["pane-output-text"].value, "current capture");
+  next.dispose();
+});
 
 test("panel opens the selected pane, renders literal text, and is frame paced", () => {
   const f = panelFixture();

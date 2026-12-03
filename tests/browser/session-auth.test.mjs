@@ -19,6 +19,9 @@ class Events {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(listener);
   }
+  removeEventListener(type, listener) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((fn) => fn !== listener));
+  }
   emit(type, fields = {}) {
     const event = { preventDefault() {}, ...fields };
     for (const listener of this.listeners.get(type) ?? []) listener(event);
@@ -53,7 +56,7 @@ function fixture(t, initial = { required: true, authenticated: false }, { hidden
   const requests = [], apps = [], sources = [], timers = new Map();
   let sequence = 0, time = 10_000;
   let responder = async (request) => request.method === "GET" ? reply(initial) : new Response("{}");
-  const gate = mountAuthenticatedFleet({
+  const mount = () => mountAuthenticatedFleet({
     document: doc, window: host, monotonicNow: () => time,
     EventSourceImpl: class extends Events {
       static CLOSED = 2;
@@ -74,8 +77,10 @@ function fixture(t, initial = { required: true, authenticated: false }, { hidden
     setTimer: (fn, delay) => { const id = ++sequence; timers.set(id, { fn, delay }); return id; },
     clearTimer: (id) => timers.delete(id),
   });
+  const gate = mount();
   t.after(() => gate.dispose());
-  return { gate, doc, host, channels, requests, apps, sources, timers, get: doc.getElementById,
+  return { gate, doc, host, nodes, channels, requests, apps, sources, timers, get: doc.getElementById,
+    remount() { const next = mount(); t.after(() => next.dispose()); return next; },
     reloads: () => reloads, respond: (fn) => { responder = fn; },
     setTime: (value) => { time = value; },
     visibility(state) { doc.visibilityState = state; doc.emit("visibilitychange"); },
@@ -86,6 +91,50 @@ function fixture(t, initial = { required: true, authenticated: false }, { hidden
     },
   };
 }
+
+test("auth disposal releases shared controls and fences retired lifecycle and channel callbacks", async (t) => {
+  const f = fixture(t, authorized()); await f.gate.ready;
+  const oldApp = f.apps[0], oldChannel = f.channels[0];
+  const targets = [f.doc, f.host, oldChannel, ...f.nodes.values()];
+  const callbacks = targets.flatMap(target => [...target.listeners.values()].flat());
+  f.gate.dispose();
+  assert.ok(targets.every(target => [...target.listeners.values()].every(list => list.length === 0)));
+  assert.equal(oldApp.disposals, 1);
+  assert.equal(oldChannel.closed, true);
+  const next = f.remount(); await next.ready;
+  const current = f.apps[1], count = f.requests.length;
+  const status = f.get("web-auth-status").textContent;
+  for (const callback of callbacks) callback({ preventDefault() {}, data: { type: "signed-out" } });
+  f.gate.suspend(); f.gate.resume(); f.gate.dispose();
+  await flush();
+  assert.equal(f.requests.length, count);
+  assert.equal(f.apps.length, 2);
+  assert.equal(oldApp.disposals, 1);
+  assert.equal(current.disposals, 0);
+  assert.equal(f.get("workspace").hidden, false);
+  assert.equal(f.get("web-auth-status").textContent, status);
+  assert.equal(f.reloads(), 0);
+  f.get("web-auth-logout").emit("click"); await flush();
+  assert.equal(f.requests.filter(request => request.method === "DELETE").length, 1);
+  assert.equal(current.disposals, 1);
+});
+
+test("a disposed gate's late status cannot overwrite a replacement session", async (t) => {
+  const f = fixture(t, authorized()); await f.gate.ready;
+  const oldStatus = deferred();
+  f.respond(() => oldStatus.promise);
+  f.get("web-auth-retry").emit("click"); await flush();
+  const oldRequest = f.requests.at(-1);
+  f.gate.dispose();
+  assert.equal(oldRequest.signal.aborted, true);
+  f.respond(async () => reply(authorized()));
+  const next = f.remount(); await next.ready;
+  oldStatus.resolve(reply({ required: true, authenticated: false })); await flush();
+  assert.equal(f.apps.length, 2);
+  assert.equal(f.apps[1].disposals, 0);
+  assert.equal(f.get("workspace").hidden, false);
+  assert.equal(f.reloads(), 0);
+});
 
 test("sign-in gates every viewer consumer and does not weaken missing status", async (t) => {
   const f = fixture(t); await f.gate.ready;

@@ -57,6 +57,9 @@ class Events {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
+  removeEventListener(type, fn) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((listener) => listener !== fn));
+  }
   emit(type, values = {}) {
     const event = { type, target: this, prevented: false, preventDefault() { this.prevented = true; }, ...values };
     for (const fn of this.listeners.get(type) ?? []) fn(event);
@@ -206,7 +209,7 @@ function fixture(t, options = {}) {
     if (request.url.pathname.endsWith("/panes") && options.directoryReply) return options.directoryReply();
     return new Response('{"ok":true,"data":[]}');
   };
-  const app = mountFleetApp({
+  const mountOptions = {
     document: doc, window: host, fetchImpl, EventSourceImpl: Source,
     NotificationImpl: options.notifications ? Notification : undefined,
     notificationStorage: null,
@@ -221,9 +224,14 @@ function fixture(t, options = {}) {
     clearTimer: (id) => timers.delete(id),
     setRepeating: (fn, delay) => { const id = ++handle; intervals.set(id, { fn, delay }); return id; },
     clearRepeating: (id) => intervals.delete(id),
-    ResizeObserverImpl: class { constructor(fn) { this.callback = fn; observers.push(this); } observe(node) { this.node = node; } },
+    ResizeObserverImpl: options.resizeFallback ? null : class {
+      constructor(fn) { this.callback = fn; observers.push(this); }
+      observe(node) { this.node = node; }
+      disconnect() { this.disconnected = true; }
+    },
     now: options.now ?? (() => 10_000),
-  });
+  };
+  const app = mountFleetApp(mountOptions);
   t.after(() => app.dispose());
   const frame = () => {
     assert.equal(frames.size, 1);
@@ -239,7 +247,13 @@ function fixture(t, options = {}) {
       lastEventId: cursor,
     });
   };
-  return { app, doc, host, get, sources, requests, viewers, renderers, frames, timers, intervals, observers,
+  return { app, doc, host, get, nodes, sources, requests, viewers, renderers, frames, timers, intervals, observers,
+    remount(overrides = {}) {
+      const next = mountFleetApp({ ...mountOptions, loadViewer: async () => viewerModule,
+        loadRenderer: async () => rendererModule, ...overrides });
+      t.after(() => next.dispose());
+      return next;
+    },
     selection, frame, openPane, notifications, Notification,
     visibility(state) { doc.visibilityState = state; doc.emit("visibilitychange"); },
     resolveSearch: (response) => searchGate.resolve(response),
@@ -666,6 +680,77 @@ test("session disposal clears captured data and cannot resume on pageshow", asyn
   assert.equal(f.sources.length, sourceCount);
   assert.equal(f.frames.size, 0);
   assert.equal(f.get("screen-text").textContent, "");
+});
+
+test("fleet disposal releases every shared control and pin before remounting the document", async (t) => {
+  for (const resizeFallback of [false, true]) {
+    const f = fixture(t, { resizeFallback, paneSnapshot: JSON.stringify({ ok: true,
+      data: { panes: [{ pane_id: 7, pane_uuid: "a".repeat(32), title: "active pane" }] } }) });
+    await f.app.ready; await flush();
+    const shared = [f.doc, f.host, ...f.nodes.values()];
+    const countListeners = targets => targets.reduce((count, target) => count
+      + [...target.listeners.values()].reduce((total, list) => total + list.length, 0), 0);
+    const initialCount = countListeners(shared);
+    assert.ok(initialCount > 0);
+    f.get("pane-output-open").emit("click");
+    f.get("pane-output-pin").emit("click");
+    const card = pinnedTile(f);
+    const descendants = node => [node, ...node.children.flatMap(descendants)];
+    const cardTargets = descendants(card.panel);
+    assert.ok(countListeners(cardTargets) > 0);
+    const retiredCardCallbacks = cardTargets.flatMap(node => [...node.listeners.values()].flat());
+    card.remove.emit("click");
+    assert.equal(countListeners(cardTargets), 0, "removing a pin releases its controls immediately");
+    f.get("pane-output-pin").emit("click");
+    const pinnedTargets = descendants(pinnedTile(f).panel);
+    f.get("pane-directory-open").emit("click"); await flush();
+    const row = f.get("pane-directory-results").children[0].children[0];
+    const oldRowCallback = row.listeners.get("click")[0];
+    f.get("pane-directory-query").emit("input");
+    assert.equal(countListeners([row]), 0, "filtering releases old directory rows");
+    const callbacks = [...shared, ...pinnedTargets].flatMap(node => [...node.listeners.values()].flat());
+    f.app.dispose();
+    assert.equal(countListeners([...shared, ...pinnedTargets]), 0);
+    assert.ok(f.observers.every(observer => observer.disconnected));
+    assert.ok(f.sources.every(source => source.closed));
+    assert.equal(f.frames.size, 0);
+    assert.equal(f.intervals.size, 0);
+    const next = f.remount(); await next.ready; await flush();
+    assert.equal(countListeners(shared), initialCount, "only one mounted owner retains shared listeners");
+    const sourceCount = f.sources.length, requestCount = f.requests.length;
+    const mode = f.get("fleet-mode").textContent;
+    for (const callback of [...callbacks, ...retiredCardCallbacks, oldRowCallback]) callback({ preventDefault() {} });
+    f.app.suspend(); f.app.resume(); f.app.dispose(); await flush();
+    assert.equal(f.sources.length, sourceCount);
+    assert.equal(f.requests.length, requestCount);
+    assert.equal(f.get("fleet-mode").textContent, mode);
+    assert.equal(f.doc.documentElement.dataset.viewerReady, "1");
+    assert.equal(f.frames.size, 1);
+    assert.equal(f.intervals.size, 1);
+    f.get("pane-output-open").emit("click");
+    assert.equal(f.sources.length, sourceCount + 1, "a shared control opens exactly one stream");
+    next.dispose();
+    assert.equal(countListeners(shared), 0);
+  }
+});
+
+test("late initialization failure from a disposed app cannot retire a remounted fleet", async (t) => {
+  const f = fixture(t, { pendingModel: true, pendingRenderer: true }); await flush();
+  f.app.dispose();
+  const next = f.remount(); await next.ready; await flush();
+  const state = { ready: f.doc.documentElement.dataset.viewerReady,
+    mode: f.get("fleet-mode").textContent, text: f.get("screen-text").textContent,
+    sources: f.sources.length, requests: f.requests.length };
+  f.rejectModel(); f.rejectRenderer(); await f.app.ready; await flush();
+  assert.equal(f.doc.documentElement.dataset.viewerReady, state.ready);
+  assert.equal(f.get("fleet-mode").textContent, state.mode);
+  assert.equal(f.get("screen-text").textContent, state.text);
+  assert.equal(f.sources.length, state.sources);
+  assert.equal(f.requests.length, state.requests);
+  assert.equal(f.viewers.length, 1);
+  assert.equal(f.renderers[0].destroyed, 0);
+  assert.equal(f.frames.size, 1);
+  assert.equal(f.intervals.size, 1);
 });
 
 test("session disposal fences late WASM imports and pending GPU initialization", async (t) => {
