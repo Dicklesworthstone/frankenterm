@@ -308,8 +308,9 @@ async fn build_server_inner(
     // dual-era registration rejects overlapping routes permitted by the
     // existing 2024 resource specificity rules.
     let mut builder = framework_server_builder("wezterm-automata", crate::VERSION)
-        // Delivery completion currently follows the sequential 2024 response
-        // stream. Modern concurrent dispatch requires request-keyed authority.
+        .middleware(response_delivery.middleware())
+        // The split reader handles cancellation while legacy tools remain
+        // serial. Modern concurrent tools need separate per-request slots.
         .protocol_policy(FrameworkProtocolPolicy::LegacyOnly)
         .map_err(|_| crate::error::Error::RuntimeOperation {
             operation: "mcp_bridge.protocol_policy",
