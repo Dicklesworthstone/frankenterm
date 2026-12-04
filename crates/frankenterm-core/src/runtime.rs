@@ -615,29 +615,35 @@ fn prepare_runtime_recorder_delivery(
     })
 }
 
-fn append_log_contains_exact_recorder_event(
-    cx: &crate::cx::Cx,
-    path: &std::path::Path,
-    expected: &crate::recording::RecorderEvent,
-) -> std::result::Result<bool, String> {
-    use crate::recorder_storage::{
-        AppendLogEventReader, AppendLogReadLimits, RecorderEventReader as _,
-    };
-
-    // A committed append can roll into a sealed segment before its primary
-    // delivery-ledger acknowledgement. Reopening only the active pathname
-    // would mistake that already-delivered event for an absent one. Pin one
-    // bounded, coherent cut of every retained segment instead; malformed,
-    // changing, or over-budget sources cannot authorize another append.
-    let reader =
-        AppendLogEventReader::open_with_cx(cx, path, AppendLogReadLimits::retained_recorder())
-            .map_err(|error| format!("open recorder recovery snapshot: {error}"))?;
-    let first = reader.first_offset();
+fn recorder_delivery_presence_in_snapshot(
+    reader: &dyn crate::recorder_storage::RecorderEventReader,
+    first: crate::recorder_storage::RecorderOffset,
+    pending: &[crate::storage::PendingRecorderDelivery],
+) -> std::result::Result<HashSet<String>, String> {
+    // The primary ledger bounds one page to 256 obligations. Retain only
+    // these identities, never an index of the complete recorder history.
+    let mut expected_by_id = HashMap::with_capacity(pending.len());
+    for delivery in pending {
+        if expected_by_id
+            .insert(delivery.event.event_id.as_str(), &delivery.event)
+            .is_some()
+        {
+            // Two absent obligations with the same ID must not both append
+            // against the same pre-write snapshot, even if their bytes agree.
+            return Err(format!(
+                "pending recorder deliveries repeat event_id {}",
+                delivery.event.event_id
+            ));
+        }
+    }
+    let mut exact_matches = HashSet::with_capacity(pending.len());
+    if pending.is_empty() {
+        return Ok(exact_matches);
+    }
     let prefix_pruned = first.segment_id != 0 || first.ordinal != 0;
     let mut cursor = reader
         .open_cursor(first)
         .map_err(|error| format!("open recorder recovery cursor: {error}"))?;
-    let mut exact_matches = 0usize;
     loop {
         // The reader checks the caller's capability per directory entry,
         // frame, and seek; no ambient context replaces that authority
@@ -649,41 +655,72 @@ fn append_log_contains_exact_recorder_event(
             break;
         }
         for record in batch {
-            if record.event.event_id != expected.event_id {
+            let Some(expected) = expected_by_id.get(record.event.event_id.as_str()) else {
                 continue;
-            }
-            if record.event != *expected {
+            };
+            if record.event != **expected {
                 return Err(format!(
                     "append log contains event_id {} with non-canonical payload",
                     expected.event_id
                 ));
             }
-            exact_matches = exact_matches.saturating_add(1);
+            if !exact_matches.insert(record.event.event_id) {
+                return Err(format!(
+                    "append log contains 2 exact copies of recorder event {}",
+                    expected.event_id
+                ));
+            }
         }
     }
 
-    match exact_matches {
-        // A retained suffix can prove presence but not historical absence.
-        // Keep the ledger pending rather than duplicate an event whose prior
-        // delivery may have been pruned before this process recovered it.
-        0 if prefix_pruned => Err("append_log_recovery_prefix_pruned".to_string()),
-        0 => Ok(false),
-        1 => Ok(true),
-        count => Err(format!(
-            "append log contains {count} exact copies of recorder event {}",
-            expected.event_id
-        )),
+    // A retained suffix can prove presence but not historical absence. Keep
+    // the page pending rather than duplicate an event whose prior delivery
+    // may have been pruned before this process recovered it. Scan through EOF
+    // even when every ID is present: a later copy or collision still fences it.
+    if prefix_pruned && exact_matches.len() != pending.len() {
+        return Err("append_log_recovery_prefix_pruned".to_string());
     }
+    Ok(exact_matches)
 }
 
-async fn append_log_contains_exact_recorder_event_with_cx(
+async fn reconcile_append_log_recorder_deliveries_with_cx(
     cx: &crate::cx::Cx,
     path: PathBuf,
-    expected: crate::recording::RecorderEvent,
-) -> Result<bool> {
+    pending: Vec<crate::storage::PendingRecorderDelivery>,
+) -> Result<(
+    Vec<crate::storage::PendingRecorderDelivery>,
+    HashSet<String>,
+)> {
     let scan_cx = cx.clone();
-    crate::runtime_async::spawn_blocking_with_cx(cx, move || {
-        append_log_contains_exact_recorder_event(&scan_cx, &path, &expected)
+    crate::runtime_async::spawn_blocking_with_cx(cx, move || -> std::result::Result<_, String> {
+        use crate::recorder_storage::{
+            AppendLogEventReader, AppendLogReadLimits, RecorderBackendKind,
+        };
+
+        // Preserve ledger-order backend refusal: only the prefix preceding a
+        // mismatched backend is eligible to be acknowledged by this drain.
+        let prefix_len = pending
+            .iter()
+            .position(|delivery| delivery.target_backend != RecorderBackendKind::AppendLog)
+            .unwrap_or(pending.len());
+        if prefix_len == 0 {
+            return Ok((pending, HashSet::new()));
+        }
+        // A committed append can rotate before its delivery-ledger ACK. Pin
+        // every retained segment once for the entire bounded pending page;
+        // per-event snapshots multiply recovery I/O by the page size.
+        let reader = AppendLogEventReader::open_with_cx(
+            &scan_cx,
+            &path,
+            AppendLogReadLimits::retained_recorder(),
+        )
+        .map_err(|error| format!("open recorder recovery snapshot: {error}"))?;
+        let exact_matches = recorder_delivery_presence_in_snapshot(
+            &reader,
+            reader.first_offset(),
+            &pending[..prefix_len],
+        )?;
+        Ok((pending, exact_matches))
     })
     .await
     .map_err(|error| {
@@ -728,7 +765,7 @@ async fn drain_runtime_recorder_deliveries_through_with_cx(
     let selected_backend = recorder.storage.backend_kind();
     let mut acknowledged = 0usize;
     loop {
-        let pending = primary.pending_recorder_deliveries_with_cx(cx).await?;
+        let mut pending = primary.pending_recorder_deliveries_with_cx(cx).await?;
         if pending.is_empty() {
             if through_segment_id.is_some() {
                 return Err(runtime_backend_error(
@@ -738,6 +775,33 @@ async fn drain_runtime_recorder_deliveries_through_with_cx(
             }
             return Ok(acknowledged);
         }
+        if let Some(through) = through_segment_id
+            && let Some(index) = pending
+                .iter()
+                .position(|delivery| delivery.segment_id == through)
+        {
+            // A prefix drain must not inspect a later delivery's ambiguity or
+            // backend. The exact requested ID, not a numeric watermark, is
+            // still the only boundary that may finish this operation.
+            pending.truncate(index + 1);
+        }
+        let (pending, already_present) = if mode == RecorderDeliveryDrainMode::Recovery
+            && selected_backend == RecorderBackendKind::AppendLog
+        {
+            let path = recorder
+                .storage
+                .append_log_data_path()
+                .ok_or_else(|| {
+                    runtime_backend_error(
+                        "recorder.delivery.recover",
+                        "selected append-log backend exposed no data path",
+                    )
+                })?
+                .to_path_buf();
+            reconcile_append_log_recorder_deliveries_with_cx(cx, path, pending).await?
+        } else {
+            (pending, HashSet::new())
+        };
         for delivery in pending {
             if delivery.target_backend != selected_backend {
                 return Err(runtime_backend_error(
@@ -749,26 +813,7 @@ async fn drain_runtime_recorder_deliveries_through_with_cx(
                 ));
             }
 
-            let already_present = if mode == RecorderDeliveryDrainMode::Recovery
-                && selected_backend == RecorderBackendKind::AppendLog
-            {
-                let path = recorder
-                    .storage
-                    .append_log_data_path()
-                    .ok_or_else(|| {
-                        runtime_backend_error(
-                            "recorder.delivery.recover",
-                            "selected append-log backend exposed no data path",
-                        )
-                    })?
-                    .to_path_buf();
-                append_log_contains_exact_recorder_event_with_cx(cx, path, delivery.event.clone())
-                    .await?
-            } else {
-                false
-            };
-
-            if !already_present {
+            if !already_present.contains(&delivery.event.event_id) {
                 append_runtime_recorder_event_with_cx(
                     cx,
                     recorder.storage.as_ref(),
@@ -20099,6 +20144,404 @@ mod tests {
                 ));
                 assert_eq!(events, vec![expected_event]);
                 primary.shutdown().await.expect("stop reopened primary");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_delivery_recovery_scans_one_cursor_for_a_full_pending_page() {
+        use crate::recorder_storage::{
+            AppendLogEventReader, CursorRecord, EventCursorError, RecorderEventCursor,
+            RecorderEventReader, RecorderOffset,
+        };
+
+        // Count the real backend's opened cursors and decoded records rather
+        // than infer I/O from wall time or an in-memory imitation of the log.
+        struct CountingReader {
+            inner: AppendLogEventReader,
+            cursors: AtomicUsize,
+            records: Arc<AtomicUsize>,
+        }
+
+        struct CountingCursor {
+            inner: Box<dyn RecorderEventCursor>,
+            records: Arc<AtomicUsize>,
+        }
+
+        impl RecorderEventReader for CountingReader {
+            fn open_cursor(
+                &self,
+                from: RecorderOffset,
+            ) -> std::result::Result<Box<dyn RecorderEventCursor>, EventCursorError> {
+                let inner = self.inner.open_cursor(from)?;
+                self.cursors.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(CountingCursor {
+                    inner,
+                    records: Arc::clone(&self.records),
+                }))
+            }
+
+            fn head_offset(&self) -> std::result::Result<RecorderOffset, EventCursorError> {
+                self.inner.head_offset()
+            }
+        }
+
+        impl RecorderEventCursor for CountingCursor {
+            fn next_batch(
+                &mut self,
+                max: usize,
+            ) -> std::result::Result<Vec<CursorRecord>, EventCursorError> {
+                let batch = self.inner.next_batch(max)?;
+                self.records.fetch_add(batch.len(), Ordering::Relaxed);
+                Ok(batch)
+            }
+
+            fn current_offset(&self) -> RecorderOffset {
+                self.inner.current_offset()
+            }
+        }
+
+        run_async_test_isolated(|| async {
+            use crate::recorder_storage::{
+                AppendLogReadLimits, AppendLogRetention, DurabilityLevel, RecorderBackendKind,
+                bootstrap_recorder_storage,
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let primary_path = dir.path().join("primary.sqlite3");
+            let primary = StorageHandle::new(&primary_path.to_string_lossy())
+                .await
+                .unwrap();
+            let cx = crate::cx::for_testing();
+            primary.upsert_pane(test_pane_record(406)).await.unwrap();
+            for sequence in 0..256 {
+                primary
+                    .append_segment_with_recorder_delivery_for_test(
+                        &cx,
+                        406,
+                        "bounded recovery page",
+                        recorder_delivery_seed_for_test(
+                            RecorderBackendKind::AppendLog,
+                            406,
+                            sequence,
+                            "bounded recovery page",
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let pending = primary
+                .pending_recorder_deliveries_with_cx(&cx)
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 256);
+            let config =
+                recorder_delivery_config_for_test(RecorderBackendKind::AppendLog, dir.path());
+            let selected = bootstrap_recorder_storage(config.clone())
+                .unwrap()
+                .with_append_log_retention(AppendLogRetention {
+                    roll_at_bytes: 4_096,
+                    max_total_bytes: 32 * 1024 * 1024,
+                    ..AppendLogRetention::WATCHER_DEFAULT
+                });
+            for delivery in &pending[..128] {
+                append_runtime_recorder_event_with_cx(
+                    &cx,
+                    &selected,
+                    delivery.event.clone(),
+                    DurabilityLevel::Fsync,
+                )
+                .await
+                .unwrap();
+            }
+            for sequence in 10_000..10_032 {
+                let mut event = pending[0].event.clone();
+                event.sequence = sequence;
+                event.event_id = crate::event_id::generate_event_id_v1(&event);
+                append_runtime_recorder_event_with_cx(
+                    &cx,
+                    &selected,
+                    event,
+                    DurabilityLevel::Fsync,
+                )
+                .await
+                .unwrap();
+            }
+            let reader = CountingReader {
+                inner: AppendLogEventReader::open_with_cx(
+                    &cx,
+                    &config.append_log.data_path,
+                    AppendLogReadLimits::retained_recorder(),
+                )
+                .unwrap(),
+                cursors: AtomicUsize::new(0),
+                records: Arc::new(AtomicUsize::new(0)),
+            };
+            assert!(reader.head_offset().unwrap().segment_id > 0);
+            let matched = recorder_delivery_presence_in_snapshot(
+                &reader,
+                reader.inner.first_offset(),
+                &pending,
+            )
+            .unwrap();
+            assert_eq!(
+                matched,
+                pending[..128]
+                    .iter()
+                    .map(|delivery| delivery.event.event_id.clone())
+                    .collect()
+            );
+            assert_eq!(reader.cursors.load(Ordering::Relaxed), 1);
+            assert_eq!(reader.records.load(Ordering::Relaxed), 160);
+
+            // An empty page does no cursor work. Both equal and conflicting
+            // repeated pending IDs fail before any snapshot evidence is used.
+            assert!(
+                recorder_delivery_presence_in_snapshot(&reader, reader.inner.first_offset(), &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            for conflicting in [false, true] {
+                let mut repeated = pending[0].clone();
+                repeated.segment_id = pending[1].segment_id;
+                if conflicting {
+                    repeated.event.sequence += 1;
+                }
+                let error = recorder_delivery_presence_in_snapshot(
+                    &reader,
+                    reader.inner.first_offset(),
+                    &[pending[0].clone(), repeated],
+                )
+                .unwrap_err();
+                assert!(error.contains("pending recorder deliveries repeat event_id"));
+            }
+            assert_eq!(reader.cursors.load(Ordering::Relaxed), 1);
+            assert_eq!(reader.records.load(Ordering::Relaxed), 160);
+            primary.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_delivery_recovery_drains_multiple_pages_without_reappending_present_events() {
+        run_async_test_isolated(|| async {
+            use crate::recorder_storage::{
+                DurabilityLevel, RecorderBackendKind, bootstrap_recorder_storage,
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let primary_path = dir.path().join("primary.sqlite3");
+            let primary = StorageHandle::new(&primary_path.to_string_lossy())
+                .await
+                .unwrap();
+            let cx = crate::cx::for_testing();
+            primary.upsert_pane(test_pane_record(407)).await.unwrap();
+            for sequence in 0..258 {
+                primary
+                    .append_segment_with_recorder_delivery_for_test(
+                        &cx,
+                        407,
+                        "multi-page recovery",
+                        recorder_delivery_seed_for_test(
+                            RecorderBackendKind::AppendLog,
+                            407,
+                            sequence,
+                            "multi-page recovery",
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let pending = primary
+                .pending_recorder_deliveries_with_cx(&cx)
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 256, "the durable ledger bounds each page");
+            let config =
+                recorder_delivery_config_for_test(RecorderBackendKind::AppendLog, dir.path());
+            let selected = bootstrap_recorder_storage(config.clone()).unwrap();
+            for delivery in pending.iter().step_by(2) {
+                append_runtime_recorder_event_with_cx(
+                    &cx,
+                    &selected,
+                    delivery.event.clone(),
+                    DurabilityLevel::Fsync,
+                )
+                .await
+                .unwrap();
+            }
+            primary.shutdown().await.unwrap();
+            drop(selected);
+
+            let primary = StorageHandle::new(&primary_path.to_string_lossy())
+                .await
+                .unwrap();
+            let recorder = RuntimeRecorderPersistence::new(Arc::new(
+                bootstrap_recorder_storage(config.clone()).unwrap(),
+            ))
+            .unwrap();
+            assert_eq!(
+                drain_runtime_recorder_deliveries_with_cx(
+                    &cx,
+                    &primary,
+                    &recorder,
+                    RecorderDeliveryDrainMode::Recovery,
+                )
+                .await
+                .unwrap(),
+                258
+            );
+            assert!(
+                primary
+                    .pending_recorder_deliveries_with_cx(&cx)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            // Decode the physical log independently of the recovery scanner.
+            let events = recorder_delivery_events_for_test(RecorderBackendKind::AppendLog, &config);
+            assert_eq!(events.len(), 258);
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.event_id.as_str())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                258
+            );
+            let mut sequences = events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>();
+            sequences.sort_unstable();
+            assert_eq!(sequences, (0..258).collect::<Vec<_>>());
+            for event in &events {
+                assert_eq!(event.pane_id, 407);
+                assert_eq!(
+                    recorder_delivery_egress_text_and_redaction_for_test(event).0,
+                    "multi-page recovery"
+                );
+            }
+            primary.shutdown().await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_delivery_recovery_preserves_exact_prefix_and_backend_refusal_order() {
+        run_async_test_isolated(|| async {
+            use crate::recorder_storage::{
+                DurabilityLevel, RecorderBackendKind, bootstrap_recorder_storage,
+            };
+
+            for case in ["later_collision", "later_backend_mismatch"] {
+                let dir = tempfile::tempdir().unwrap();
+                let primary_path = dir.path().join("primary.sqlite3");
+                let primary = StorageHandle::new(&primary_path.to_string_lossy())
+                    .await
+                    .unwrap();
+                let cx = crate::cx::for_testing();
+                primary.upsert_pane(test_pane_record(408)).await.unwrap();
+                for sequence in 0..2 {
+                    let target = if sequence == 1 && case == "later_backend_mismatch" {
+                        RecorderBackendKind::Rusqlite
+                    } else {
+                        RecorderBackendKind::AppendLog
+                    };
+                    primary
+                        .append_segment_with_recorder_delivery_for_test(
+                            &cx,
+                            408,
+                            "exact recovery prefix",
+                            recorder_delivery_seed_for_test(
+                                target,
+                                408,
+                                sequence,
+                                "exact recovery prefix",
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                }
+                let pending = primary
+                    .pending_recorder_deliveries_with_cx(&cx)
+                    .await
+                    .unwrap();
+                assert_eq!(pending.len(), 2);
+                let config =
+                    recorder_delivery_config_for_test(RecorderBackendKind::AppendLog, dir.path());
+                let recorder = RuntimeRecorderPersistence::new(Arc::new(
+                    bootstrap_recorder_storage(config.clone()).unwrap(),
+                ))
+                .unwrap();
+                append_runtime_recorder_event_with_cx(
+                    &cx,
+                    recorder.storage.as_ref(),
+                    pending[0].event.clone(),
+                    DurabilityLevel::Fsync,
+                )
+                .await
+                .unwrap();
+                if case == "later_collision" {
+                    let mut collision = pending[1].event.clone();
+                    collision.sequence += 1;
+                    append_runtime_recorder_event_with_cx(
+                        &cx,
+                        recorder.storage.as_ref(),
+                        collision,
+                        DurabilityLevel::Fsync,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let before = recorder_delivery_latest_ordinal(&recorder).await;
+                let mut remaining = pending
+                    .iter()
+                    .map(|delivery| delivery.segment_id)
+                    .collect::<HashSet<_>>();
+                let result = drain_runtime_recorder_deliveries_through_with_cx(
+                    &cx,
+                    &primary,
+                    &recorder,
+                    RecorderDeliveryDrainMode::Recovery,
+                    (case == "later_collision").then_some(pending[0].segment_id),
+                    &mut remaining,
+                )
+                .await;
+                if case == "later_collision" {
+                    assert_eq!(result.unwrap(), 1, "a later ID is outside the exact prefix");
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("but runtime selected")
+                    );
+                }
+                assert_eq!(remaining, HashSet::from([pending[1].segment_id]));
+                assert_eq!(
+                    primary
+                        .pending_recorder_deliveries_with_cx(&cx)
+                        .await
+                        .unwrap(),
+                    pending[1..]
+                );
+                let error = drain_runtime_recorder_deliveries_with_cx(
+                    &cx,
+                    &primary,
+                    &recorder,
+                    RecorderDeliveryDrainMode::Recovery,
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains(if case == "later_collision" {
+                    "non-canonical payload"
+                } else {
+                    "but runtime selected"
+                }));
+                assert_eq!(recorder_delivery_latest_ordinal(&recorder).await, before);
+                primary.shutdown().await.unwrap();
             }
         });
     }
