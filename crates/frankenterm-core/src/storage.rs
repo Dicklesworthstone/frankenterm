@@ -11386,6 +11386,7 @@ impl StorageHandle {
                 action_kind,
                 pane_id,
                 action_fingerprint,
+                None,
                 now_ms,
             )
         })
@@ -11409,6 +11410,62 @@ impl StorageHandle {
                 action_kind,
                 pane_id,
                 action_fingerprint,
+                None,
+                now_ms,
+            )
+        })
+    }
+
+    /// Check a scoped approval bound to the complete immutable transaction.
+    /// Unbound and differently bound tokens never authorize this plan.
+    pub fn has_active_plan_approval_for_scope_blocking(
+        &self,
+        workspace_id: &str,
+        action_kind: &str,
+        pane_id: Option<u64>,
+        action_fingerprint: &str,
+        plan_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if plan_hash.is_empty() {
+            return Ok(false);
+        }
+        pooled_backend(self.db_path.as_str(), |backend| {
+            query_active_approval_for_scope_backend(
+                backend,
+                workspace_id,
+                action_kind,
+                pane_id,
+                action_fingerprint,
+                Some(plan_hash),
+                now_ms,
+            )
+        })
+    }
+
+    /// Atomically consume one exact-scope, exact-plan approval. The plan
+    /// predicate is part of the same UPDATE as the unused/expiry predicates,
+    /// so a mismatched plan cannot spend another transaction's token.
+    pub fn claim_active_plan_approval_for_scope_blocking(
+        &self,
+        workspace_id: &str,
+        action_kind: &str,
+        pane_id: Option<u64>,
+        action_fingerprint: &str,
+        plan_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<i64>> {
+        if plan_hash.is_empty() {
+            return Ok(None);
+        }
+        pooled_backend(self.db_path.as_str(), |backend| {
+            claim_active_approval_for_scope_backend(
+                backend,
+                workspace_id,
+                action_kind,
+                pane_id,
+                action_fingerprint,
+                Some(plan_hash),
                 now_ms,
             )
         })
@@ -22458,45 +22515,31 @@ fn query_active_approval_for_scope_backend(
     action_kind: &str,
     pane_id: Option<u64>,
     action_fingerprint: &str,
+    plan_hash: Option<&str>,
     now_ms: i64,
 ) -> Result<bool> {
-    let exists = if let Some(pane_id) = pane_id {
-        let pane_id = u64_to_i64(pane_id, "approval_tokens.pane_id")?;
-        row_exists_where(
-            backend,
-            "approval_tokens",
-            "workspace_id = ?1
-             AND action_kind = ?2
-             AND pane_id = ?3
-             AND action_fingerprint = ?4
-             AND used_at IS NULL
-             AND expires_at >= ?5",
-            &[
-                ToSqlValue::Text(workspace_id),
-                ToSqlValue::Text(action_kind),
-                ToSqlValue::Integer(pane_id),
-                ToSqlValue::Text(action_fingerprint),
-                ToSqlValue::Integer(now_ms),
-            ],
-        )
-    } else {
-        row_exists_where(
-            backend,
-            "approval_tokens",
-            "workspace_id = ?1
-             AND action_kind = ?2
-             AND pane_id IS NULL
-             AND action_fingerprint = ?3
-             AND used_at IS NULL
-             AND expires_at >= ?4",
-            &[
-                ToSqlValue::Text(workspace_id),
-                ToSqlValue::Text(action_kind),
-                ToSqlValue::Text(action_fingerprint),
-                ToSqlValue::Integer(now_ms),
-            ],
-        )
-    }
+    let pane_id = pane_id
+        .map(|pane_id| u64_to_i64(pane_id, "approval_tokens.pane_id"))
+        .transpose()?;
+    let exists = row_exists_where(
+        backend,
+        "approval_tokens",
+        "workspace_id = ?1
+         AND action_kind = ?2
+         AND pane_id IS ?3
+         AND action_fingerprint = ?4
+         AND used_at IS NULL
+         AND expires_at >= ?5
+         AND (?6 IS NULL OR plan_hash = ?6)",
+        &[
+            ToSqlValue::Text(workspace_id),
+            ToSqlValue::Text(action_kind),
+            pane_id.map_or(ToSqlValue::Null, ToSqlValue::Integer),
+            ToSqlValue::Text(action_fingerprint),
+            ToSqlValue::Integer(now_ms),
+            plan_hash.map_or(ToSqlValue::Null, ToSqlValue::Text),
+        ],
+    )
     .map_err(|err| storage_backend_error("Query active approval for scope", err))?;
 
     Ok(exists)
@@ -22511,44 +22554,38 @@ fn claim_active_approval_for_scope_backend(
     action_kind: &str,
     pane_id: Option<u64>,
     action_fingerprint: &str,
+    plan_hash: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<i64>> {
     let pane_id = pane_id
         .map(|pane_id| u64_to_i64(pane_id, "approval_tokens.pane_id"))
         .transpose()?;
-    let pane_clause = if pane_id.is_some() {
-        "pane_id = ?5"
-    } else {
-        "pane_id IS NULL"
-    };
-    let sql = format!(
-        "UPDATE approval_tokens
+    let sql = "UPDATE approval_tokens
          SET used_at = ?4
          WHERE id = (
              SELECT id FROM approval_tokens
              WHERE workspace_id = ?1
                AND action_kind = ?2
                AND action_fingerprint = ?3
-               AND {pane_clause}
+               AND pane_id IS ?5
                AND used_at IS NULL
                AND expires_at >= ?4
+               AND (?6 IS NULL OR plan_hash = ?6)
              ORDER BY expires_at ASC, id ASC
              LIMIT 1
          )
            AND used_at IS NULL
-         RETURNING id"
-    );
-    let mut params = vec![
+         RETURNING id";
+    let params = [
         ToSqlValue::Text(workspace_id),
         ToSqlValue::Text(action_kind),
         ToSqlValue::Text(action_fingerprint),
         ToSqlValue::Integer(now_ms),
+        pane_id.map_or(ToSqlValue::Null, ToSqlValue::Integer),
+        plan_hash.map_or(ToSqlValue::Null, ToSqlValue::Text),
     ];
-    if let Some(pane_id) = pane_id {
-        params.push(ToSqlValue::Integer(pane_id));
-    }
     let row = backend
-        .query_row_typed(&sql, &params)
+        .query_row_typed(sql, &params)
         .map_err(|err| storage_backend_error("Claim active approval for scope", err))?;
     Ok(row
         .as_deref()
