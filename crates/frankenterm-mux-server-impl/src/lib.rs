@@ -15298,27 +15298,49 @@ fn serialize_image_semantic_scrollback_line_into(
         && serialize_semantic_scrollback_payload_into(&sidecar, out)
 }
 
-/// Live images decoded rows may share, by content hash: at most this many.
+/// Live images decoded rows may share, by identity and content revision.
 const ROW_IMAGE_INTERN_ENTRIES: usize = 64;
 
+struct InternedRowImage {
+    identity: [u8; 32],
+    revision: [u8; 32],
+    image: std::sync::Weak<termwiz::image::ImageData>,
+}
+
 std::thread_local! {
-    static ROW_IMAGE_INTERN: std::cell::RefCell<Vec<([u8; 32], std::sync::Weak<termwiz::image::ImageData>)>> =
+    static ROW_IMAGE_INTERN: std::cell::RefCell<Vec<InternedRowImage>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Each durable row of a picture holds its own copy (ft-nyofz), so a picture
 /// across 16 rows decoded into 16 allocations, held as long as the rows were.
-/// Rows decoded on one thread share one object per content hash while any of
-/// them holds it, as a live picture's cells share one.
+/// Rows decoded on one thread may share the same image revision while any of
+/// them holds it. Kitty edits preserve ImageData::hash(), so stable identity
+/// alone cannot distinguish the pixels captured in different durable rows.
 fn intern_row_image(image: termwiz::image::ImageData) -> Arc<termwiz::image::ImageData> {
-    let hash = image.hash();
+    let identity = image.hash();
+    let revision = image.current_content_hash();
     ROW_IMAGE_INTERN.with(|table| {
         let mut table = table.borrow_mut();
-        table.retain(|(_, live)| live.strong_count() > 0);
+        // A shared image remains mutable after hydration. Discard a cached
+        // entry as soon as its payload changes or an edit invalidates its
+        // revision, rather than returning edited pixels for an older row.
+        // The cached probe does not wait on a live image's payload lock.
+        table.retain(|entry| {
+            entry
+                .image
+                .upgrade()
+                .is_some_and(|shared| shared.cached_content_revision_is(entry.revision))
+        });
         if let Some(shared) = table
             .iter()
-            .find(|(known, _)| *known == hash)
-            .and_then(|(_, live)| live.upgrade())
+            .filter(|entry| entry.identity == identity && entry.revision == revision)
+            .find_map(|entry| {
+                entry
+                    .image
+                    .upgrade()
+                    .filter(|shared| shared.cached_content_revision_is(revision))
+            })
         {
             return shared;
         }
@@ -15326,7 +15348,11 @@ fn intern_row_image(image: termwiz::image::ImageData) -> Arc<termwiz::image::Ima
         if table.len() >= ROW_IMAGE_INTERN_ENTRIES {
             table.remove(0);
         }
-        table.push((hash, Arc::downgrade(&shared)));
+        table.push(InternedRowImage {
+            identity,
+            revision,
+            image: Arc::downgrade(&shared),
+        });
         shared
     })
 }
@@ -26157,6 +26183,100 @@ mod tests {
             ));
             assert_eq!(before, after);
         }
+    }
+
+    #[test]
+    fn image_rows_restore_the_captured_revision_after_kitty_edits() {
+        use termwiz::image::ImageDataType;
+
+        let first_image = |line: &Line| {
+            line.visible_cells()
+                .find_map(|cell| cell.attrs().images())
+                .and_then(|images| images.first().map(|image| Arc::clone(image.image_data())))
+                .expect("an image cell")
+        };
+        let seal = |line: &Line| {
+            let mut bytes = Vec::new();
+            assert!(serialize_exact_semantic_scrollback_line_into_with(
+                line, &mut bytes, true
+            ));
+            bytes
+        };
+        let decode = |bytes: &[u8]| {
+            decode_exact_semantic_scrollback_plaintext(
+                Zeroizing::new(bytes.to_vec()),
+                LIVE_SCROLLBACK_MAX_DECODED_LINE_BYTES_USIZE,
+            )
+            .expect("decode the exact saved image row")
+            .0
+        };
+
+        let line = image_row(1, 1);
+        let source = first_image(&line);
+        let identity = source.hash();
+        let old_bytes = seal(&line);
+        let old_row = decode(&old_bytes);
+        let old_image = first_image(&old_row);
+
+        // Kitty edits the existing object, keeping its stable identity.
+        *source.data_mut() = ImageDataType::new_single_frame(1, 1, vec![9, 8, 7, 6]);
+        assert_eq!(source.hash(), identity);
+        assert_ne!(
+            source.current_content_hash(),
+            old_image.current_content_hash()
+        );
+        let new_bytes = seal(&line);
+        let new_row = decode(&new_bytes);
+        let new_image = first_image(&new_row);
+        assert_same_row_images(&line, &new_row);
+        assert!(!Arc::ptr_eq(&old_image, &new_image));
+        assert_eq!(
+            *old_image.data(),
+            ImageDataType::new_single_frame(1, 1, vec![0, 1, 2, 3]),
+            "hydrating a newer revision must preserve the older row's pixels"
+        );
+        assert!(Arc::ptr_eq(&new_image, &first_image(&decode(&new_bytes))));
+        assert!(Arc::ptr_eq(&old_image, &first_image(&decode(&old_bytes))));
+
+        // A restored object can itself be edited. Its old cache entry must
+        // not substitute those later pixels for the immutable saved row.
+        *new_image.data_mut() = ImageDataType::new_single_frame(1, 1, vec![5, 4, 3, 2]);
+        let restored = decode(&new_bytes);
+        assert_same_row_images(&line, &restored);
+        assert!(!Arc::ptr_eq(&new_image, &first_image(&restored)));
+    }
+
+    #[test]
+    fn image_row_interning_preserves_identity_and_skips_in_progress_edits() {
+        use termwiz::image::{ImageData, ImageDataType};
+
+        let captured = |identity| {
+            ImageData::with_data_and_identity(
+                ImageDataType::new_single_frame(1, 1, vec![1, 2, 3, 4]),
+                identity,
+            )
+        };
+        let first = intern_row_image(captured([1; 32]));
+        let second = intern_row_image(captured([2; 32]));
+        assert_eq!(first.current_content_hash(), second.current_content_hash());
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.hash(), [2; 32]);
+
+        let mut edit = first.data_mut();
+        // Keep the payload lock held. Interning must neither wait for it nor
+        // reuse an object whose revision is currently invalidated.
+        let independent = intern_row_image(captured([1; 32]));
+        assert!(!Arc::ptr_eq(&first, &independent));
+        *edit = ImageDataType::new_single_frame(1, 1, vec![9, 8, 7, 6]);
+        drop(edit);
+        assert_eq!(
+            *independent.data(),
+            ImageDataType::new_single_frame(1, 1, vec![1, 2, 3, 4])
+        );
+        assert!(Arc::ptr_eq(
+            &independent,
+            &intern_row_image(captured([1; 32]))
+        ));
     }
 
     /// Two images, overlapping layers in z-index order, and plain text
