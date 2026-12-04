@@ -92,23 +92,46 @@ enum FrameworkResponseDeliveryState {
     Armed(FrameworkResponseDeliveryAction),
 }
 
-/// Single-flight handoff between an MCP tool and the sequential response loop.
+#[cfg(feature = "mcp")]
+struct FrameworkResponseDeliveryRequest {
+    id: Option<fastmcp::RequestId>,
+    cancellation: fastmcp::McpRequestCancellation,
+    #[cfg(any(unix, test))]
+    cx: crate::cx::Cx,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Default)]
+struct FrameworkResponseDeliverySlot {
+    action: FrameworkResponseDeliveryState,
+    request: Option<FrameworkResponseDeliveryRequest>,
+    require_request: bool,
+    closed: bool,
+}
+
+/// Single-flight handoff between an MCP tool and its response writer.
 ///
 /// FastMCP's handler result does not carry a post-write callback and its
 /// `Middleware::on_response` hook runs before transport serialization.
-/// FrankenTerm exposes only FastMCP's sequential transport request loops, so
-/// exactly one tool response can be awaiting transport completion.
-/// This coordinator makes that invariant explicit and fails closed if it is
-/// ever violated rather than associating a delivery action with the wrong
-/// response.
+/// Legacy tools remain serialized, but the independent reader can emit control
+/// errors while a tool is running. Bind its action to the exact wire request
+/// ID and cancellation domain; an unrelated response must not complete it.
 #[cfg(feature = "mcp")]
 #[derive(Default)]
 pub(crate) struct FrameworkResponseDeliveryCoordinator {
-    state: Mutex<FrameworkResponseDeliveryState>,
+    state: Mutex<FrameworkResponseDeliverySlot>,
 }
 
 #[cfg(feature = "mcp")]
 impl FrameworkResponseDeliveryCoordinator {
+    pub(crate) fn middleware(self: &Arc<Self>) -> FrameworkResponseDeliveryMiddleware {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .require_request = true;
+        FrameworkResponseDeliveryMiddleware(Arc::clone(self))
+    }
+
     /// Prepare an action after the tool's canonical JSON envelope exists.
     ///
     /// On collision the caller receives its action back and is responsible for
@@ -121,9 +144,17 @@ impl FrameworkResponseDeliveryCoordinator {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*state {
+        if state.closed
+            || state.require_request
+                && state.request.as_ref().is_none_or(|request| {
+                    request.id.is_none() || request.cancellation.is_cancel_requested()
+                })
+        {
+            return Err(action);
+        }
+        match &state.action {
             FrameworkResponseDeliveryState::Idle => {
-                *state = FrameworkResponseDeliveryState::Prepared(action);
+                state.action = FrameworkResponseDeliveryState::Prepared(action);
                 Ok(())
             }
             FrameworkResponseDeliveryState::Prepared(_)
@@ -139,14 +170,14 @@ impl FrameworkResponseDeliveryCoordinator {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = std::mem::take(&mut *state);
+        let previous = std::mem::take(&mut state.action);
         match previous {
             FrameworkResponseDeliveryState::Prepared(action) => {
-                *state = FrameworkResponseDeliveryState::Armed(action);
+                state.action = FrameworkResponseDeliveryState::Armed(action);
                 true
             }
             other => {
-                *state = other;
+                state.action = other;
                 false
             }
         }
@@ -160,11 +191,11 @@ impl FrameworkResponseDeliveryCoordinator {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = std::mem::take(&mut *state);
+            let previous = std::mem::take(&mut state.action);
             match previous {
                 FrameworkResponseDeliveryState::Prepared(action) => Some(action),
                 other => {
-                    *state = other;
+                    state.action = other;
                     None
                 }
             }
@@ -180,26 +211,183 @@ impl FrameworkResponseDeliveryCoordinator {
         self.complete_next(FrameworkResponseDeliveryOutcome::Failed);
     }
 
-    fn complete_next(&self, outcome: FrameworkResponseDeliveryOutcome) {
-        let completion = {
+    #[cfg(unix)]
+    fn fail_transport(&self) {
+        let (previous, request) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::mem::take(&mut *state) {
-                FrameworkResponseDeliveryState::Idle => None,
-                FrameworkResponseDeliveryState::Prepared(action) => {
-                    // A response reached the transport without the formatter
-                    // arming it. Never finalize an incompletely serialized
-                    // payload.
-                    Some((action, FrameworkResponseDeliveryOutcome::Failed))
-                }
-                FrameworkResponseDeliveryState::Armed(action) => Some((action, outcome)),
-            }
+            state.closed = true;
+            (std::mem::take(&mut state.action), state.request.take())
         };
-        if let Some((action, completion_outcome)) = completion {
-            action(completion_outcome);
+        if let Some(request) = request {
+            let _ = request.cancellation.cancel();
+            // A failed control write can close stdout while a tool is still
+            // waiting. Wake its services before clearing the reader's sweep
+            // authority, without canceling the connection's parent context.
+            if request.id.is_some() {
+                request.cx.cancel_with(
+                    crate::outcome::CancelKind::Shutdown,
+                    Some("MCP response transport closed"),
+                );
+            }
         }
+        Self::complete_action(previous, FrameworkResponseDeliveryOutcome::Failed);
+    }
+
+    fn begin_request(&self, ctx: &FrameworkMcpContext, request: &fastmcp::JsonRpcRequest) {
+        let previous = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.request = Some(FrameworkResponseDeliveryRequest {
+                id: request.id.clone(),
+                cancellation: ctx.request_cancellation(),
+                #[cfg(any(unix, test))]
+                cx: ctx.cx().clone(),
+            });
+            // The dispatch worker is serial. A preceding action still here
+            // belongs to a suppressed or failed response, never to this call.
+            std::mem::take(&mut state.action)
+        };
+        Self::complete_action(previous, FrameworkResponseDeliveryOutcome::Failed);
+    }
+
+    #[cfg(any(unix, test))]
+    fn fail_cancelled(&self) {
+        let (previous, request_cx) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(request) = state.request.as_ref() else {
+                return;
+            };
+            if request.id.is_none() || !request.cancellation.is_cancel_requested() {
+                return;
+            }
+            let request_cx = request.cx.clone();
+            // Retain the canceled request so a late handler result cannot
+            // prepare another claim after cancellation won.
+            (std::mem::take(&mut state.action), request_cx)
+        };
+        // FrankenTerm's async tools pass this exact Cx into their services.
+        // FastMCP's wire token alone does not wake those Cx checkpoints. The
+        // exact-2024 adapter creates a child region per request, so this never
+        // cancels the receive pump or the next request on the connection.
+        request_cx.cancel_with(
+            crate::outcome::CancelKind::User,
+            Some("MCP request cancellation"),
+        );
+        Self::complete_action(previous, FrameworkResponseDeliveryOutcome::Failed);
+    }
+
+    fn fail_request(&self, request: &fastmcp::JsonRpcRequest) {
+        let previous = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state
+                .request
+                .as_ref()
+                .is_some_and(|active| active.id == request.id)
+            {
+                return;
+            }
+            std::mem::take(&mut state.action)
+        };
+        Self::complete_action(previous, FrameworkResponseDeliveryOutcome::Failed);
+    }
+
+    #[cfg(any(unix, test))]
+    fn complete_response(
+        &self,
+        response: &fastmcp::JsonRpcResponse,
+        outcome: FrameworkResponseDeliveryOutcome,
+    ) {
+        let (previous, outcome) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(request) = state.request.as_ref() else {
+                return;
+            };
+            if request.id.is_none() || request.id != response.id {
+                return;
+            }
+            // FastMCP serializes its reader-control responses with its dispatch
+            // commit fence. A duplicate-ID error while the tool is ACTIVE does
+            // not own its claim. A matching error after terminal arbitration
+            // does: the final liveness check can replace a successful payload
+            // after middleware has returned, without running its error hooks.
+            if response.error.is_some() && !request.cancellation.is_terminal() {
+                return;
+            }
+            let outcome = if response.error.is_some() || request.cancellation.is_cancel_requested()
+            {
+                FrameworkResponseDeliveryOutcome::Failed
+            } else {
+                outcome
+            };
+            state.request = None;
+            (std::mem::take(&mut state.action), outcome)
+        };
+        Self::complete_action(previous, outcome);
+    }
+
+    fn complete_next(&self, outcome: FrameworkResponseDeliveryOutcome) {
+        let previous = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut state.action)
+        };
+        Self::complete_action(previous, outcome);
+    }
+
+    fn complete_action(
+        action: FrameworkResponseDeliveryState,
+        outcome: FrameworkResponseDeliveryOutcome,
+    ) {
+        match action {
+            FrameworkResponseDeliveryState::Idle => {}
+            // A payload that never reached final-format serialization cannot
+            // acknowledge a durable delivery, even if some response was sent.
+            FrameworkResponseDeliveryState::Prepared(action) => {
+                action(FrameworkResponseDeliveryOutcome::Failed);
+            }
+            FrameworkResponseDeliveryState::Armed(action) => action(outcome),
+        }
+    }
+}
+
+#[cfg(feature = "mcp")]
+pub(crate) struct FrameworkResponseDeliveryMiddleware(Arc<FrameworkResponseDeliveryCoordinator>);
+
+#[cfg(feature = "mcp")]
+impl fastmcp_server::Middleware for FrameworkResponseDeliveryMiddleware {
+    fn on_request(
+        &self,
+        ctx: &FrameworkMcpContext,
+        request: &fastmcp::JsonRpcRequest,
+    ) -> FrameworkMcpResult<fastmcp_server::MiddlewareDecision> {
+        self.0.begin_request(ctx, request);
+        Ok(fastmcp_server::MiddlewareDecision::Continue)
+    }
+
+    fn on_error(
+        &self,
+        _ctx: &FrameworkMcpContext,
+        request: &fastmcp::JsonRpcRequest,
+        error: FrameworkMcpError,
+    ) -> FrameworkMcpError {
+        self.0.fail_request(request);
+        error
     }
 }
 
@@ -268,6 +456,56 @@ impl<T> FrameworkDeliveryAwareTransport<T> {
     fn new(inner: T, coordinator: Arc<FrameworkResponseDeliveryCoordinator>) -> Self {
         Self { inner, coordinator }
     }
+}
+
+#[cfg(feature = "mcp")]
+enum FrameworkIngressMessage {
+    Dispatch(FrameworkJsonRpcMessage),
+    Ignore,
+    Reject(FrameworkJsonRpcMessage),
+}
+
+#[cfg(feature = "mcp")]
+fn prepare_framework_ingress(mut message: FrameworkJsonRpcMessage) -> FrameworkIngressMessage {
+    if matches!(
+        &message,
+        FrameworkJsonRpcMessage::Request(request)
+            if request.id.is_none() && request.method == "tools/call"
+    ) {
+        tracing::warn!(
+            method = "tools/call",
+            "Ignoring id-less MCP tool invocation without a response boundary"
+        );
+        return FrameworkIngressMessage::Ignore;
+    }
+    if let FrameworkJsonRpcMessage::Request(request) = &message
+        && request.method == "initialize"
+        && request.validate().is_ok()
+        && request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("protocolVersion"))
+            .is_none_or(|version| !version.is_string())
+    {
+        // Preserve the legacy invalid-params response and keep reading. An
+        // invalid notification still has no response boundary.
+        return if request.id.is_some() {
+            FrameworkIngressMessage::Reject(FrameworkJsonRpcMessage::Response(
+                fastmcp::JsonRpcResponse::error(
+                    request.id.clone(),
+                    fastmcp::JsonRpcError {
+                        code: (-32602).into(),
+                        message: "initialize requires a string protocolVersion".to_owned(),
+                        data: None,
+                    },
+                ),
+            ))
+        } else {
+            FrameworkIngressMessage::Ignore
+        };
+    }
+    preserve_legacy_request_negotiation(&mut message);
+    FrameworkIngressMessage::Dispatch(message)
 }
 
 /// Transport contract required by claim-capable MCP server entrypoints.
@@ -448,51 +686,13 @@ impl<T: FrameworkDeliveryAcknowledgingTransport> FrameworkTransport
             // consume an undelivered action.
             self.coordinator
                 .complete_next(FrameworkResponseDeliveryOutcome::Failed);
-            let mut message = self.inner.recv(cx)?;
-            if matches!(
-                &message,
-                FrameworkJsonRpcMessage::Request(request)
-                    if request.id.is_none() && request.method == "tools/call"
-            ) {
-                // A tool invocation needs a response boundary for results,
-                // errors, audit truth, and claim completion. FastMCP assigns
-                // notifications the unbudgeted parent Cx, so dispatching an
-                // id-less long poll could also monopolize the sequential server
-                // indefinitely. Drop such invalid calls before handler dispatch.
-                tracing::warn!(
-                    method = "tools/call",
-                    "Ignoring id-less MCP tool invocation without a response boundary"
-                );
-                continue;
-            }
-            if let FrameworkJsonRpcMessage::Request(request) = &message
-                && request.method == "initialize"
-                && request.validate().is_ok()
-                && request
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("protocolVersion"))
-                    .is_none_or(|version| !version.is_string())
-            {
-                // The old parameter parser returned -32602 and kept reading.
-                // Reject this parse failure before the new era classifier can
-                // close the connection. Notifications still receive no reply.
-                if request.id.is_some() {
-                    let response =
-                        FrameworkJsonRpcMessage::Response(fastmcp::JsonRpcResponse::error(
-                            request.id.clone(),
-                            fastmcp::JsonRpcError {
-                                code: (-32602).into(),
-                                message: "initialize requires a string protocolVersion".to_owned(),
-                                data: None,
-                            },
-                        ));
+            match prepare_framework_ingress(self.inner.recv(cx)?) {
+                FrameworkIngressMessage::Dispatch(message) => return Ok(message),
+                FrameworkIngressMessage::Ignore => {}
+                FrameworkIngressMessage::Reject(response) => {
                     self.inner.send_with_delivery_ack(cx, &response)?;
                 }
-                continue;
             }
-            preserve_legacy_request_negotiation(&mut message);
-            return Ok(message);
         }
     }
 
@@ -515,6 +715,155 @@ impl<T> Drop for FrameworkDeliveryAwareTransport<T> {
         // relies on the durable lease expiry.
         self.coordinator
             .complete_next(FrameworkResponseDeliveryOutcome::Failed);
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+struct FrameworkSplitWriter<S, F> {
+    inner: S,
+    write: F,
+    coordinator: Arc<FrameworkResponseDeliveryCoordinator>,
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<S, F> Drop for FrameworkSplitWriter<S, F> {
+    fn drop(&mut self) {
+        // The receive and send owners have both settled before this shared
+        // writer disappears. This also covers EOF and unwinding paths.
+        self.coordinator.fail_transport();
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+struct FrameworkSplitSendHalf<S, F>(Arc<Mutex<FrameworkSplitWriter<S, F>>>);
+
+#[cfg(all(feature = "mcp", unix))]
+impl<S, F> Clone for FrameworkSplitSendHalf<S, F> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<S, F> FrameworkSplitSendHalf<S, F>
+where
+    S: fastmcp::TransportSendHalf,
+    F: FnMut(
+            &mut S,
+            &crate::cx::Cx,
+            &FrameworkJsonRpcMessage,
+        ) -> Result<(), FrameworkTransportError>
+        + Send,
+{
+    fn send_message(
+        &mut self,
+        cx: &crate::cx::Cx,
+        message: &FrameworkJsonRpcMessage,
+        framework_commit_fence: bool,
+    ) -> Result<(), FrameworkTransportError> {
+        let mut writer = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let FrameworkSplitWriter {
+            inner,
+            write,
+            coordinator,
+        } = &mut *writer;
+        let result = write(inner, cx, message);
+        if result.is_err() {
+            coordinator.fail_transport();
+            // An encoding/preflight failure need not close the native half.
+            // Latch it here too so the independent reader observes terminal
+            // state instead of waiting forever after the dispatch worker exits.
+            let _ = inner.close(cx);
+        } else if framework_commit_fence
+            && let FrameworkJsonRpcMessage::Response(response) = message
+        {
+            coordinator.complete_response(
+                response,
+                FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+            );
+        }
+        result
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<S, F> fastmcp::TransportSendHalf for FrameworkSplitSendHalf<S, F>
+where
+    S: fastmcp::TransportSendHalf,
+    F: FnMut(
+            &mut S,
+            &crate::cx::Cx,
+            &FrameworkJsonRpcMessage,
+        ) -> Result<(), FrameworkTransportError>
+        + Send,
+{
+    fn send(
+        &mut self,
+        cx: &crate::cx::Cx,
+        message: &FrameworkJsonRpcMessage,
+    ) -> Result<(), FrameworkTransportError> {
+        self.send_message(cx, message, true)
+    }
+
+    fn close(&mut self, cx: &crate::cx::Cx) -> Result<(), FrameworkTransportError> {
+        let mut writer = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writer.coordinator.fail_transport();
+        writer.inner.close(cx)
+    }
+}
+
+#[cfg(all(feature = "mcp", unix))]
+struct FrameworkSplitRecvHalf<R, F, S, W> {
+    inner: R,
+    receive: F,
+    writer: FrameworkSplitSendHalf<S, W>,
+    coordinator: Arc<FrameworkResponseDeliveryCoordinator>,
+}
+
+#[cfg(all(feature = "mcp", unix))]
+impl<R, F, S, W> fastmcp::TransportRecvHalf for FrameworkSplitRecvHalf<R, F, S, W>
+where
+    R: fastmcp::TransportRecvHalf,
+    F: FnMut(&mut R, &crate::cx::Cx) -> Result<FrameworkJsonRpcMessage, FrameworkTransportError>,
+    S: fastmcp::TransportSendHalf,
+    W: FnMut(
+            &mut S,
+            &crate::cx::Cx,
+            &FrameworkJsonRpcMessage,
+        ) -> Result<(), FrameworkTransportError>
+        + Send,
+{
+    fn recv(
+        &mut self,
+        cx: &crate::cx::Cx,
+    ) -> Result<FrameworkJsonRpcMessage, FrameworkTransportError> {
+        loop {
+            // The pump processes cancellation before asking for another frame.
+            // Sweep only canceled work: a live tool can be preparing its result
+            // while this independent reader waits for input.
+            self.coordinator.fail_cancelled();
+            match prepare_framework_ingress((self.receive)(&mut self.inner, cx)?) {
+                FrameworkIngressMessage::Dispatch(message) => return Ok(message),
+                FrameworkIngressMessage::Ignore => {}
+                FrameworkIngressMessage::Reject(response) => {
+                    // This compatibility reply bypasses the framework's
+                    // dispatch commit fence and can share a live request ID.
+                    // It owns no staged tool delivery, even if that tool has
+                    // already selected its final response.
+                    self.writer.send_message(cx, &response, false)?;
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, cx: &crate::cx::Cx) -> Result<(), FrameworkTransportError> {
+        self.inner.close(cx)
     }
 }
 
@@ -601,6 +950,110 @@ impl FrameworkDeliveryServer {
             FrameworkDeliveryAwareTransport::new(transport, self.coordinator),
         )
     }
+
+    /// The supplied writer must commit the complete frame before returning.
+    /// Kept private so arbitrary buffered send halves cannot acknowledge claims.
+    #[cfg(unix)]
+    fn run_split_transport_with_io<R, S, F, W>(
+        self,
+        pump_cx: &crate::cx::Cx,
+        dispatch_cx: &crate::cx::Cx,
+        receiver: R,
+        sender: S,
+        receive: F,
+        write: W,
+    ) -> FrameworkMcpResult<()>
+    where
+        R: fastmcp::TransportRecvHalf + Send + 'static,
+        S: fastmcp::TransportSendHalf + 'static,
+        F: FnMut(
+                &mut R,
+                &crate::cx::Cx,
+            ) -> Result<FrameworkJsonRpcMessage, FrameworkTransportError>
+            + Send
+            + 'static,
+        W: FnMut(
+                &mut S,
+                &crate::cx::Cx,
+                &FrameworkJsonRpcMessage,
+            ) -> Result<(), FrameworkTransportError>
+            + Send
+            + 'static,
+    {
+        let writer = FrameworkSplitSendHalf(Arc::new(Mutex::new(FrameworkSplitWriter {
+            inner: sender,
+            write,
+            coordinator: Arc::clone(&self.coordinator),
+        })));
+        let receiver = FrameworkSplitRecvHalf {
+            inner: receiver,
+            receive,
+            writer: writer.clone(),
+            coordinator: self.coordinator,
+        };
+        // The exact-2024 pump owns a serial dispatch worker and a bounded
+        // admission queue. Its reader handles notifications/cancelled while
+        // that worker is inside a long poll, and shutdown joins both owners.
+        self.inner.run_split_transport_returning_with_dispatch_cx(
+            pump_cx,
+            dispatch_cx,
+            receiver,
+            writer,
+        )
+    }
+
+    #[cfg(unix)]
+    fn run_native_stdio_transport<R, W>(
+        self,
+        cx: &crate::cx::Cx,
+        transport: fastmcp::StdioTransport<R, W>,
+    ) -> FrameworkMcpResult<()>
+    where
+        R: std::io::Read + std::os::fd::AsFd + Send + 'static,
+        W: std::io::Write + std::os::fd::AsFd + Send + 'static,
+    {
+        let request_bound = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .require_request;
+        if !request_bound {
+            // A caller without the middleware still has single-flight claim
+            // actions. Preserve their original bounded transport contract;
+            // the split writer needs exact request ownership to acknowledge
+            // those actions safely while reader-control responses interleave.
+            return self
+                .run_transport_returning_with_cx(cx, FrameworkUnixStdioTransport::new(transport));
+        }
+        let (receiver, sender) = transport.into_split();
+        let coordinator = Arc::clone(&self.coordinator);
+        self.run_split_transport_with_io(
+            cx,
+            cx,
+            receiver,
+            sender,
+            move |receiver, cx| loop {
+                coordinator.fail_cancelled();
+                // A polling slice retains an incomplete NDJSON frame. It is
+                // not an idle connection deadline and cannot discard a prefix.
+                if let Some(message) = receiver.recv_slice_or_closed(
+                    cx,
+                    std::time::Instant::now() + std::time::Duration::from_millis(50),
+                    None,
+                )? {
+                    return Ok(message);
+                }
+            },
+            |sender, cx, message| {
+                sender.send_until(
+                    cx,
+                    message,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+            },
+        )
+    }
 }
 
 #[cfg(feature = "mcp")]
@@ -626,8 +1079,13 @@ pub(crate) async fn run_framework_stdio_server(
     crate::runtime_async::spawn_blocking(move || {
         let transport = FrameworkStdioTransport::stdio();
         #[cfg(unix)]
-        let transport = FrameworkUnixStdioTransport::new(transport);
-        server.run_transport_returning_with_cx(&transport_cx, transport)
+        {
+            server.run_native_stdio_transport(&transport_cx, transport)
+        }
+        #[cfg(not(unix))]
+        {
+            server.run_transport_returning_with_cx(&transport_cx, transport)
+        }
     })
     .await
     .map_err(|_| FrameworkMcpError::internal_error("MCP transport worker failed"))?
@@ -1440,6 +1898,428 @@ mod unix_stdio_tests {
 }
 
 #[cfg(all(test, feature = "mcp"))]
+mod split_delivery_tests {
+    use super::*;
+    use serde_json::json;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn prepare_delivery(
+        coordinator: &FrameworkResponseDeliveryCoordinator,
+    ) -> mpsc::Receiver<FrameworkResponseDeliveryOutcome> {
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            coordinator
+                .try_prepare(Box::new(move |outcome| {
+                    tx.send(outcome).expect("delivery observer");
+                }))
+                .is_ok()
+        );
+        assert!(coordinator.activate_prepared());
+        rx
+    }
+
+    #[test]
+    fn split_delivery_ignores_control_errors_and_distinguishes_wire_id_types() {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let _middleware = coordinator.middleware();
+        let ctx = FrameworkMcpContext::new(crate::cx::for_testing(), 7);
+        let request = fastmcp::JsonRpcRequest::new("tools/call", None, "7");
+        coordinator.begin_request(&ctx, &request);
+        let delivery = prepare_delivery(&coordinator);
+
+        // A reader-side duplicate-ID error has the same ID as the still-live
+        // tool. It cannot fail or acknowledge that tool's durable claim.
+        coordinator.complete_response(
+            &fastmcp::JsonRpcResponse::error(
+                request.id.clone(),
+                fastmcp::JsonRpcError {
+                    code: (-32600).into(),
+                    message: "Request id is already active".to_owned(),
+                    data: None,
+                },
+            ),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+        );
+        coordinator.complete_response(
+            &fastmcp::JsonRpcResponse::success(fastmcp::RequestId::Number(7), json!({})),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+        );
+        assert!(delivery.try_recv().is_err());
+
+        coordinator.complete_response(
+            &fastmcp::JsonRpcResponse::success(
+                fastmcp::RequestId::String("7".to_owned()),
+                json!({}),
+            ),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+        );
+        assert_eq!(
+            delivery.recv_timeout(Duration::from_secs(1)).unwrap(),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged
+        );
+        coordinator.fail_all();
+        assert!(delivery.try_recv().is_err(), "complete the claim once");
+    }
+
+    #[test]
+    fn split_cancellation_releases_claim_and_cannot_poison_reused_id() {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let _middleware = coordinator.middleware();
+        let cancellation = fastmcp::McpRequestCancellation::new();
+        let ctx = FrameworkMcpContext::new(crate::cx::for_testing(), 1)
+            .with_request_cancellation(cancellation.clone());
+        let request = fastmcp::JsonRpcRequest::new("tools/call", None, "reused");
+        coordinator.begin_request(&ctx, &request);
+        let first = prepare_delivery(&coordinator);
+        assert!(cancellation.cancel_by_peer());
+        coordinator.fail_cancelled();
+        assert_eq!(
+            first.recv_timeout(Duration::from_secs(1)).unwrap(),
+            FrameworkResponseDeliveryOutcome::Failed
+        );
+        assert!(ctx.cx().checkpoint().is_err(), "propagate to async tool Cx");
+        let late_action: FrameworkResponseDeliveryAction = Box::new(|_| {});
+        assert!(coordinator.try_prepare(late_action).is_err());
+
+        let next_ctx = FrameworkMcpContext::new(crate::cx::for_testing(), 1);
+        coordinator.begin_request(&next_ctx, &request);
+        let next = prepare_delivery(&coordinator);
+        coordinator.fail_cancelled();
+        assert!(next.try_recv().is_err());
+        assert!(
+            next_ctx.cx().checkpoint().is_ok(),
+            "isolate the next request"
+        );
+        coordinator.complete_response(
+            &fastmcp::JsonRpcResponse::success(
+                fastmcp::RequestId::String("reused".to_owned()),
+                json!({}),
+            ),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+        );
+        assert_eq!(
+            next.recv_timeout(Duration::from_secs(1)).unwrap(),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged
+        );
+    }
+
+    #[test]
+    fn split_terminal_error_releases_claim_after_successful_middleware() {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let _middleware = coordinator.middleware();
+        let cancellation = fastmcp::McpRequestCancellation::new();
+        let ctx = FrameworkMcpContext::new(crate::cx::for_testing(), 1)
+            .with_request_cancellation(cancellation.clone());
+        let request = fastmcp::JsonRpcRequest::new("tools/call", None, "late-timeout");
+        coordinator.begin_request(&ctx, &request);
+        let delivery = prepare_delivery(&coordinator);
+        // The framework owns its writer fence before the final cancellation
+        // CAS. A subsequent deadline check may still select an error response.
+        assert!(cancellation.begin_finalization());
+        coordinator.complete_response(
+            &fastmcp::JsonRpcResponse::error(
+                request.id.clone(),
+                fastmcp::JsonRpcError {
+                    code: (-32603).into(),
+                    message: "request deadline elapsed before response commit".to_owned(),
+                    data: None,
+                },
+            ),
+            FrameworkResponseDeliveryOutcome::DeliveryAcknowledged,
+        );
+        assert_eq!(
+            delivery.recv_timeout(Duration::from_secs(1)).unwrap(),
+            FrameworkResponseDeliveryOutcome::Failed
+        );
+    }
+
+    #[cfg(unix)]
+    struct CancellationWaitTool {
+        coordinator: Arc<FrameworkResponseDeliveryCoordinator>,
+        entered: mpsc::SyncSender<()>,
+        cancelled: mpsc::SyncSender<()>,
+        delivered: mpsc::SyncSender<FrameworkResponseDeliveryOutcome>,
+    }
+
+    #[cfg(unix)]
+    impl FrameworkToolHandler for CancellationWaitTool {
+        fn definition(&self) -> FrameworkTool {
+            FrameworkTool {
+                name: "test.wait_for_cancellation".to_owned(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: Vec::new(),
+                annotations: None,
+            }
+        }
+
+        fn call(
+            &self,
+            ctx: &FrameworkMcpContext,
+            _arguments: serde_json::Value,
+        ) -> FrameworkMcpResult<Vec<FrameworkContent>> {
+            let delivered = self.delivered.clone();
+            if let Err(action) = self.coordinator.try_prepare(Box::new(move |outcome| {
+                let _ = delivered.send(outcome);
+            })) {
+                action(FrameworkResponseDeliveryOutcome::Failed);
+                return Err(FrameworkMcpError::internal_error("claim staging failed"));
+            }
+            assert!(self.coordinator.activate_prepared());
+            self.entered.send(()).expect("handler entry observer");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            // Real wa.await_event services receive ctx.cx(), not McpContext.
+            // Prove in-band cancellation reaches that downstream authority.
+            while ctx.cx().checkpoint().is_ok() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(FrameworkMcpError::internal_error(
+                        "peer cancellation did not reach the active tool",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.cancelled.send(()).expect("cancellation observer");
+            Err(FrameworkMcpError::request_cancelled())
+        }
+    }
+
+    #[cfg(unix)]
+    type NativeTestClient = FrameworkStdioTransport<UnixStream, UnixStream>;
+
+    #[cfg(unix)]
+    fn with_native_stdio_server(
+        server: FrameworkDeliveryServer,
+        exercise: impl FnOnce(&mut NativeTestClient, &crate::cx::Cx) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use crate::runtime_async::CompatRuntime;
+
+        let (client_writer, server_reader) = UnixStream::pair().expect("stdin socket pair");
+        let (server_writer, client_reader) = UnixStream::pair().expect("stdout socket pair");
+        client_reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client = FrameworkStdioTransport::new(client_reader, client_writer);
+        let transport = FrameworkStdioTransport::new(server_reader, server_writer);
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = crate::runtime_async::RuntimeBuilder::current_thread()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let cx = crate::cx::Cx::current().expect("runtime owner");
+                owner_tx.send(cx.clone()).unwrap();
+                crate::runtime_async::spawn_blocking(move || {
+                    server.run_native_stdio_transport(&cx, transport)
+                })
+                .await
+                .expect("join transport")
+            })
+        });
+        let cx = owner_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = (|| -> Result<(), String> {
+            let initialize = fastmcp::JsonRpcRequest::new(
+                "initialize",
+                Some(json!({
+                    "protocolVersion": "2024-11-05",
+                    "clientInfo": {"name": "native-test-client", "version": "1"},
+                    "capabilities": {}
+                })),
+                1,
+            );
+            client
+                .send(&cx, &FrameworkJsonRpcMessage::Request(initialize))
+                .map_err(|error| error.to_string())?;
+            client.recv(&cx).map_err(|error| error.to_string())?;
+            client
+                .send(
+                    &cx,
+                    &FrameworkJsonRpcMessage::Request(
+                        fastmcp::JsonRpcRequest::initialized_notification(),
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+            exercise(&mut client, &cx)
+        })();
+        // Always settle the worker, including assertion/error paths. Closing
+        // both socket owners exposes EOF to the native receive loop.
+        drop(client);
+        if result.is_err() {
+            cx.set_cancel_requested(true);
+        }
+        let settled = worker.join().expect("transport thread completes");
+        result?;
+        settled.map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_split_stdio_cancels_active_tool_and_serves_next_request() {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
+        let (delivered_tx, delivered_rx) = mpsc::sync_channel(1);
+        let inner = framework_server_builder("cancel-test", "1")
+            .middleware(coordinator.middleware())
+            .request_timeout(30)
+            .tool(CancellationWaitTool {
+                coordinator: Arc::clone(&coordinator),
+                entered: entered_tx,
+                cancelled: cancelled_tx,
+                delivered: delivered_tx,
+            })
+            .build();
+        let server = FrameworkDeliveryServer::new(inner, coordinator);
+        with_native_stdio_server(server, |client, cx| {
+            client
+                .send(
+                    cx,
+                    &FrameworkJsonRpcMessage::Request(fastmcp::JsonRpcRequest::new(
+                        "tools/call",
+                        Some(json!({"name": "test.wait_for_cancellation", "arguments": {}})),
+                        "waiting",
+                    )),
+                )
+                .map_err(|error| error.to_string())?;
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+            let mut cancel = fastmcp::JsonRpcRequest::new(
+                "notifications/cancelled",
+                Some(json!({"requestId": "waiting"})),
+                0,
+            );
+            cancel.id = None;
+            client
+                .send(cx, &FrameworkJsonRpcMessage::Request(cancel))
+                .map_err(|error| error.to_string())?;
+            client
+                .send(
+                    cx,
+                    &FrameworkJsonRpcMessage::Request(fastmcp::JsonRpcRequest::new(
+                        "ping",
+                        None,
+                        "after-cancel",
+                    )),
+                )
+                .map_err(|error| error.to_string())?;
+            cancelled_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+            let response = client.recv(cx).map_err(|error| error.to_string())?;
+            let response = serde_json::to_value(response).map_err(|error| error.to_string())?;
+            if response["id"] != "after-cancel"
+                || response.get("error").is_some_and(|error| !error.is_null())
+            {
+                return Err(format!(
+                    "unexpected response after cancellation: {response}"
+                ));
+            }
+            let delivery = delivered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+            if delivery != FrameworkResponseDeliveryOutcome::Failed {
+                return Err("a canceled result acknowledged its claim".to_owned());
+            }
+            Ok(())
+        })
+        .expect("in-band cancellation reaches the active tool and preserves the connection");
+    }
+
+    #[cfg(unix)]
+    struct ImmediateClaimTool {
+        coordinator: Arc<FrameworkResponseDeliveryCoordinator>,
+        delivered: mpsc::SyncSender<FrameworkResponseDeliveryOutcome>,
+    }
+
+    #[cfg(unix)]
+    impl FrameworkToolHandler for ImmediateClaimTool {
+        fn definition(&self) -> FrameworkTool {
+            FrameworkTool {
+                name: "test.claimed_response".to_owned(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: Vec::new(),
+                annotations: None,
+            }
+        }
+
+        fn call(
+            &self,
+            _ctx: &FrameworkMcpContext,
+            _arguments: serde_json::Value,
+        ) -> FrameworkMcpResult<Vec<FrameworkContent>> {
+            let delivered = self.delivered.clone();
+            if let Err(action) = self.coordinator.try_prepare(Box::new(move |outcome| {
+                let _ = delivered.send(outcome);
+            })) {
+                action(FrameworkResponseDeliveryOutcome::Failed);
+                return Err(FrameworkMcpError::internal_error("claim staging failed"));
+            }
+            assert!(self.coordinator.activate_prepared());
+            Ok(vec![FrameworkContent::Text {
+                text: "claimed response".to_owned(),
+            }])
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_stdio_without_request_middleware_acknowledges_each_claimed_response() {
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let (delivered_tx, delivered_rx) = mpsc::sync_channel(1);
+        let inner = framework_server_builder("unbound-claim-test", "1")
+            .tool(ImmediateClaimTool {
+                coordinator: Arc::clone(&coordinator),
+                delivered: delivered_tx,
+            })
+            .build();
+        let server = FrameworkDeliveryServer::new(inner, coordinator);
+        with_native_stdio_server(server, |client, cx| {
+            for id in ["first-claim", "second-claim"] {
+                client
+                    .send(
+                        cx,
+                        &FrameworkJsonRpcMessage::Request(fastmcp::JsonRpcRequest::new(
+                            "tools/call",
+                            Some(json!({"name": "test.claimed_response", "arguments": {}})),
+                            id,
+                        )),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let response = client.recv(cx).map_err(|error| error.to_string())?;
+                let response = serde_json::to_value(response).map_err(|error| error.to_string())?;
+                if response["id"] != id
+                    || response["result"]["content"][0]["text"] != "claimed response"
+                    || response.get("error").is_some_and(|error| !error.is_null())
+                {
+                    return Err(format!("unexpected claimed response: {response}"));
+                }
+                let delivery = delivered_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|error| error.to_string())?;
+                if delivery != FrameworkResponseDeliveryOutcome::DeliveryAcknowledged {
+                    return Err(format!("claim delivery was not acknowledged: {delivery:?}"));
+                }
+            }
+            if delivered_rx.try_recv().is_ok() {
+                return Err("a claimed response completed more than once".to_owned());
+            }
+            Ok(())
+        })
+        .expect("callers without request middleware retain native claim delivery");
+    }
+}
+
+#[cfg(all(test, feature = "mcp"))]
 mod server_compat_tests {
     use super::*;
     use serde_json::{Value, json};
@@ -1502,15 +2382,15 @@ mod server_compat_tests {
     fn with_bounded_server(
         exercise: impl FnOnce(&mut fastmcp::memory::MemoryTransport, &crate::cx::Cx) + Send + 'static,
     ) {
-        let inner = framework_server_builder("term-compat", "1").build();
+        let coordinator = Arc::new(FrameworkResponseDeliveryCoordinator::default());
+        let inner = framework_server_builder("term-compat", "1")
+            .middleware(coordinator.middleware())
+            .build();
         assert_eq!(
             inner.protocol_policy(),
             fastmcp::protocol_policy::ProtocolPolicy::LegacyOnly
         );
-        let server = FrameworkDeliveryServer::new(
-            inner,
-            Arc::new(FrameworkResponseDeliveryCoordinator::default()),
-        );
+        let server = FrameworkDeliveryServer::new(inner, coordinator);
         let (mut client, transport) = framework_create_memory_transport_pair();
         let (owner_tx, owner_rx) = std::sync::mpsc::channel();
         let server_worker = std::thread::spawn(move || {
