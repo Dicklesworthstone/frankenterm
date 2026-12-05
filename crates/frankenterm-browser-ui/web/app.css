@@ -97,6 +97,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, #terminal:foc
   unicode-bidi: isolate;
 }
 #native-observer-screen:focus-visible { outline: 2px solid #5fafff; outline-offset: -2px; }
+#native-observer-text { overflow: auto; max-height: 65vh; white-space: pre; user-select: text; unicode-bidi: plaintext; }
 .native-terminal-row { white-space: nowrap; height: 1.4em; min-width: max-content; }
 .native-terminal-cell { display: inline-block; height: 1.4em; white-space: pre; vertical-align: top; overflow: hidden; unicode-bidi: isolate; }
 .native-terminal-width-1 { width: 1ch; }

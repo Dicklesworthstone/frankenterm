@@ -556,9 +556,12 @@ test("mounted native controls require selection, render only after Attach, and c
     return nodes.get(id);
   } };
   const get = document.getElementById;
+  const liveRow = { ...row, cells: cells.map(cell => ({ ...cell })) };
+  liveRow.cells[0].text = "e\u0301\u202e";
+  liveRow.cells[3] = { ...cells[3], text: "secret", style: { ...style, attributes: 32 } };
   const mounted = mountNativeObserver({ document, asset, sessionEpoch: epoch,
     apiRoot: new URL("https://example.test/prefix/"), makeId: () => "mounted-hello",
-    now: () => 10, loadClient: async () => modelFactory(models),
+    now: () => 10, loadClient: async () => modelFactory(models, { screenRow: liveRow }),
     setTimer(fn, delay) { const handle = ++timerId; timers.set(handle, { fn, delay }); return handle; },
     clearTimer(handle) { timers.delete(handle); },
     fetchImpl: async (url, init) => {
@@ -579,10 +582,36 @@ test("mounted native controls require selection, render only after Attach, and c
   assert.equal(requests.length, 2); assert.equal(get("native-observer-screen").hidden, false);
   assert.equal(get("native-observer-screen").children[0].children[1].textContent, "👩‍💻");
   assert.match(get("native-observer-details").textContent, /Alternate screen · cursor row 1, column 3/);
+  const read = get("native-observer-read"), text = get("native-observer-text");
+  const tick = async () => {
+    const [handle, { fn }] = [...timers].find(([, item]) => item.delay === 500);
+    timers.delete(handle); fn(); await flush();
+  };
+  assert.equal(read.disabled, false);
+  read.emit("click");
+  const held = text.textContent;
+  assert.equal(held, "e\u0301\uFFFD👩‍💻 ", "copy only displayed glyphs, masking concealed cells and direction controls");
+  liveRow.cells[0].text = "x";
+  assert.equal(text.hidden, false);
+  assert.equal(get("native-observer-screen").children.length, 0);
+  await tick();
+  assert.equal(text.textContent, held);
+  assert.match(get("native-observer-status").textContent, /fixed snapshot/);
+  assert.equal(get("native-observer-screen").hidden, true);
+  read.emit("click");
+  assert.equal(text.textContent, "");
+  assert.equal(text.hidden, true);
+  await tick();
+  assert.equal(get("native-observer-screen").hidden, false);
+  assert.equal(get("native-observer-screen").children[0].children[0].textContent, "x");
+  read.emit("click");
   disconnected = true;
   const refresh = [...timers].find(([, item]) => item.delay === 500);
   timers.delete(refresh[0]); refresh[1].fn(); await flush();
   assert.match(get("native-observer-status").textContent, /Reconnecting/);
+  assert.equal(text.hidden, true);
+  assert.equal(text.textContent, "", "a disconnected snapshot is retired immediately");
+  assert.equal(read.disabled, true);
   assert.equal(get("native-observer-screen").hidden, true);
   assert.equal(get("native-observer-screen").children.length, 0);
   assert.equal(get("native-observer-details").textContent, "");
@@ -594,7 +623,7 @@ test("mounted native controls require selection, render only after Attach, and c
   assert.equal(get("native-observer").open, false); assert.equal(get("native-observer-screen").children.length, 0);
   assert.equal(timers.size, 0);
   get("native-observer-open").emit("click");
-  assert.equal(requests.length, 3, "reopening does not reattach");
+  assert.equal(requests.length, 5, "reopening does not reattach");
   mounted.suspend(); mounted.resume();
   assert.equal(get("native-observer-panes").children.length, 0);
   mounted.dispose();
@@ -612,5 +641,7 @@ test("the actual viewer imports and packages the observer, with explicit control
   assert.match(app, /nativeSessionEpoch: appEpoch/);
   for (const lifecycle of ["resume", "suspend", "dispose"]) assert.ok(app.includes(`nativeObserver.${lifecycle}()`));
   assert.match(html, /id="native-observer-attach"[^>]*>Attach read-only/);
+  assert.match(html, /id="native-observer-read"[^>]*>Read snapshot as text/);
+  assert.match(html, /<pre id="native-observer-text"[^>]*hidden/);
   assert.match(build, /cp "\$crate_dir\/web\/terminal-observer\.mjs" "\$out\/site\/"/);
 });

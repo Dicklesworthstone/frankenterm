@@ -481,6 +481,9 @@ export function mountNativeObserver({ document: doc, ...options }) {
   const close = doc.getElementById("native-observer-close"), status = doc.getElementById("native-observer-status");
   const screen = doc.getElementById("native-observer-screen"), details = doc.getElementById("native-observer-details");
   let active = false, disposed = false, busy = false, attached = false;
+  const read = doc.getElementById("native-observer-read"), text = doc.getElementById("native-observer-text");
+  const readingStatus = "Reading a fixed snapshot. Return to the live screen for new output.";
+  let reading = false;
   let presentation = null;
   const update = () => {
     open.disabled = !active || !observer.enabled;
@@ -488,6 +491,8 @@ export function mountNativeObserver({ document: doc, ...options }) {
     list.disabled = !active || busy || list.children.length === 0;
     attach.disabled = !active || busy || !list.value || attached;
     detach.disabled = !active || !attached;
+    read.disabled = !active || !attached || (!presentation && !reading);
+    read.textContent = reading ? "Return to live screen" : "Read snapshot as text";
   };
   const observer = createNativeObserver({ ...options,
     onInventory(panes) {
@@ -500,17 +505,24 @@ export function mountNativeObserver({ document: doc, ...options }) {
       update();
     },
     onScreen(snapshot) {
+      if (reading) return;
       presentation = renderNativeScreen(doc, screen, snapshot, presentation);
       const cursor = snapshot.metadata.cursor;
       details.textContent = `${snapshot.metadata.modes?.alternate_screen ? "Alternate" : "Primary"} screen`
         + (cursor?.visible ? ` · cursor row ${cursor.row + 1}, column ${cursor.column + 1}` : " · cursor hidden");
       screen.hidden = false;
     },
-    onClear() { presentation = null; screen.replaceChildren(); screen.hidden = true; details.textContent = ""; },
+    onClear() {
+      reading = false; presentation = null;
+      text.textContent = ""; text.hidden = true;
+      screen.replaceChildren(); screen.hidden = true; details.textContent = "";
+    },
     onStatus(value) {
       busy = ["loading", "connecting"].includes(value.state);
       attached = ["connecting", "live", "waiting", "reconnecting"].includes(value.state);
-      status.textContent = value.message; update();
+      const message = reading && value.state === "live" ? readingStatus : value.message;
+      if (status.textContent !== message) status.textContent = message;
+      update();
     },
   });
   listeners.listen(open, "click", () => {
@@ -522,6 +534,27 @@ export function mountNativeObserver({ document: doc, ...options }) {
   listeners.listen(list, "change", update);
   listeners.listen(attach, "click", () => { if (!attach.disabled) observer.attach(list.value); });
   listeners.listen(detach, "click", () => observer.detach());
+  listeners.listen(read, "click", () => {
+    if (read.disabled) return;
+    if (reading) {
+      reading = false;
+      text.textContent = ""; text.hidden = true; details.textContent = "";
+      status.textContent = "Waiting for the next live screen…";
+    } else {
+      // Use the rendered glyphs. Wide continuations have no node and concealed
+      // cells already contain spaces. No raw snapshot history is retained.
+      const displayed = presentation.lines.map(({ node }) =>
+        Array.from(node.children, cell => cell.textContent).join("")).join("\n");
+      // A direction override confined to one terminal cell must not reorder
+      // adjacent text when that cell is copied into a plain-text paragraph.
+      text.textContent = displayed.replace(/\p{Bidi_Control}/gu, "\uFFFD");
+      details.textContent = `Pane ${presentation.paneId} · ${details.textContent}`;
+      reading = true; presentation = null;
+      screen.replaceChildren(); screen.hidden = true;
+      text.hidden = false; status.textContent = readingStatus; text.focus();
+    }
+    update();
+  });
   const closePanel = () => { observer.detach(); if (panel.open) panel.close(); };
   listeners.listen(close, "click", closePanel);
   listeners.listen(panel, "close", () => observer.detach());

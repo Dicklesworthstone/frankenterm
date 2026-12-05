@@ -133,11 +133,13 @@
     <label for="native-observer-panes">Native pane</label>
     <select id="native-observer-panes" disabled></select>
     <button id="native-observer-attach" type="button" disabled>Attach read-only</button>
+    <button id="native-observer-read" type="button" disabled>Read snapshot as text</button>
     <button id="native-observer-detach" type="button" disabled>Detach</button>
   </div>
   <p id="native-observer-status" role="status" aria-live="polite"></p>
   <p id="native-observer-details"></p>
   <div id="native-observer-screen" tabindex="0" role="region" aria-label="Current native terminal screen, read-only" aria-describedby="native-observer-status native-observer-details" hidden></div>
+  <pre id="native-observer-text" tabindex="0" role="region" aria-label="Native terminal text snapshot" aria-describedby="native-observer-status native-observer-details" hidden></pre>
 </dialog>
 <dialog id="pane-directory" aria-labelledby="pane-directory-title">
   <div class="output-toolbar">
