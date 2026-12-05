@@ -130,9 +130,15 @@ pub struct RenderedEvent {
 }
 
 /// Registry for event templates.
+///
+/// Templates are keyed by event type, and pack rules also get one keyed by
+/// rule id. Several agents share an event type (`usage.reached` is reported by
+/// Claude Code, Codex and Gemini), so rendering looks the rule up first and
+/// only falls back to the event type for events no single rule owns.
 #[derive(Debug, Clone)]
 pub struct TemplateRegistry {
     templates: HashMap<String, EventTemplate>,
+    by_rule: HashMap<String, EventTemplate>,
     fallback: EventTemplate,
 }
 
@@ -141,13 +147,31 @@ impl TemplateRegistry {
     pub fn new(templates: HashMap<String, EventTemplate>, fallback: EventTemplate) -> Self {
         Self {
             templates,
+            by_rule: HashMap::new(),
             fallback,
         }
+    }
+
+    /// Templates for individual rules, keyed by rule id, consulted before the
+    /// event-type templates when an event names its rule.
+    #[must_use]
+    pub fn with_rule_templates(mut self, by_rule: HashMap<String, EventTemplate>) -> Self {
+        self.by_rule = by_rule;
+        self
     }
 
     #[must_use]
     pub fn get(&self, event_type: &str) -> &EventTemplate {
         self.templates.get(event_type).unwrap_or(&self.fallback)
+    }
+
+    /// The template for an event raised by `rule_id`: the rule's own template
+    /// when there is one, otherwise the template for its event type.
+    #[must_use]
+    pub fn get_for_rule(&self, rule_id: &str, event_type: &str) -> &EventTemplate {
+        self.by_rule
+            .get(rule_id)
+            .unwrap_or_else(|| self.get(event_type))
     }
 
     #[must_use]
@@ -156,8 +180,13 @@ impl TemplateRegistry {
     }
 
     #[must_use]
+    pub fn has_rule_template(&self, rule_id: &str) -> bool {
+        self.by_rule.contains_key(rule_id)
+    }
+
+    #[must_use]
     pub fn render(&self, event: &StoredEvent) -> RenderedEvent {
-        let template = self.get(&event.event_type);
+        let template = self.get_for_rule(&event.rule_id, &event.event_type);
         let context = event_context(event);
 
         RenderedEvent {
@@ -189,8 +218,12 @@ pub fn render_event(event: &StoredEvent) -> RenderedEvent {
 fn build_registry() -> TemplateRegistry {
     let engine = PatternEngine::new();
     let mut templates = HashMap::new();
+    let mut by_rule = HashMap::new();
 
     for rule in engine.rules() {
+        // Each rule renders with its own description; the event-type entry
+        // stays for callers that only know the type.
+        by_rule.insert(rule.id.clone(), template_from_rule(rule));
         templates
             .entry(rule.event_type.clone())
             .or_insert_with(|| template_from_rule(rule));
@@ -231,7 +264,7 @@ fn build_registry() -> TemplateRegistry {
         Severity::Info,
     );
 
-    TemplateRegistry::new(templates, fallback)
+    TemplateRegistry::new(templates, fallback).with_rule_templates(by_rule)
 }
 
 fn template_from_rule(rule: &RuleDef) -> EventTemplate {
@@ -485,6 +518,103 @@ mod tests {
                 rule.event_type
             );
         }
+    }
+
+    #[test]
+    fn registry_covers_builtin_rule_ids() {
+        let engine = PatternEngine::new();
+        let registry = build_registry();
+        for rule in engine.rules() {
+            assert!(
+                registry.has_rule_template(&rule.id),
+                "Missing template for rule {}",
+                rule.id
+            );
+        }
+    }
+
+    /// ft-kdlacb: `usage.reached` is shared by Claude Code, Codex and Gemini.
+    /// Each event must render with its own rule's description, not the first
+    /// rule that registered the event type.
+    #[test]
+    fn shared_event_type_renders_each_rule_description() {
+        let engine = PatternEngine::new();
+        let mut by_event: HashMap<&str, Vec<&RuleDef>> = HashMap::new();
+        for rule in engine.rules() {
+            by_event
+                .entry(rule.event_type.as_str())
+                .or_default()
+                .push(rule);
+        }
+        let shared: Vec<&RuleDef> = by_event
+            .values()
+            .filter(|rules| {
+                rules.len() > 1 && rules.iter().any(|r| r.description != rules[0].description)
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert!(
+            shared.iter().any(|r| r.id == "codex.usage.reached"),
+            "expected codex.usage.reached to share its event type with other agents"
+        );
+
+        for rule in shared {
+            let event = StoredEvent {
+                id: 1,
+                pane_id: 7,
+                rule_id: rule.id.clone(),
+                agent_type: rule.agent_type.to_string(),
+                event_type: rule.event_type.clone(),
+                severity: "critical".to_string(),
+                confidence: 0.95,
+                extracted: None,
+                matched_text: None,
+                segment_id: None,
+                detected_at: 0,
+                dedupe_key: None,
+                handled_at: None,
+                handled_by_workflow_id: None,
+                handled_status: None,
+            };
+            assert_eq!(
+                render_event(&event).summary,
+                rule.description,
+                "{} rendered another rule's summary",
+                rule.id
+            );
+        }
+    }
+
+    #[test]
+    fn render_event_falls_back_to_event_type_without_a_rule_template() {
+        let mut templates = HashMap::new();
+        let by_type = EventTemplate::new("shared.type", "By type", "", Severity::Info);
+        templates.insert(by_type.event_type.clone(), by_type);
+        let mut by_rule = HashMap::new();
+        by_rule.insert(
+            "agent_a.shared".to_string(),
+            EventTemplate::new("shared.type", "Agent A", "", Severity::Info),
+        );
+        let fallback = EventTemplate::new("unknown", "Unknown", "", Severity::Info);
+        let registry = TemplateRegistry::new(templates, fallback).with_rule_templates(by_rule);
+
+        assert_eq!(
+            registry
+                .get_for_rule("agent_a.shared", "shared.type")
+                .summary,
+            "Agent A"
+        );
+        assert_eq!(
+            registry
+                .get_for_rule("agent_b.shared", "shared.type")
+                .summary,
+            "By type"
+        );
+        assert_eq!(
+            registry.get_for_rule("agent_b.other", "other.type").summary,
+            "Unknown"
+        );
     }
 
     #[test]
