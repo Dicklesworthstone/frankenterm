@@ -249,22 +249,151 @@ test("refresh is serial and each capacity retry is bounded and visibly attached 
   held.resolve(new Response("sensitive overload body", { status: 503 })); await flush();
   assert.equal(f.statuses.at(-1).state, "waiting");
   f.respond(async () => new Response("private", { status: 429 }));
-  for (const delay of [1000, 2000, 3000]) { f.timer(delay); await flush(); }
+  for (const delay of [1000, 2000, 4000]) { f.timer(delay); await flush(); }
   assert.equal(f.statuses.at(-1).state, "stopped"); assert.equal(f.timers.size, 0);
   assert.ok(f.requests.slice(1).every(request => request.url.searchParams.get("incarnation") === identity.incarnation));
   assert.ok(!JSON.stringify(f.statuses).includes("private"));
   assert.ok(f.models.every(model => model.freed === 1));
 });
 
-test("request deadline and monotonic regression stop a read without a late screen or retry", async t => {
-  for (const regress of [false, true]) {
-    const f = fixture(t); await f.list(); const held = deferred();
-    f.respond(() => held.promise); f.observer.attach(target.pane_id); await flush();
-    if (regress) f.setTime(9); else f.timer(5000);
-    held.resolve(reply(publication("hello-1"))); await flush();
-    assert.equal(f.screens.length, 0); assert.equal(f.timers.size, 0);
-    assert.equal(f.models[0].freed, 1); assert.equal(f.statuses.at(-1).state, "stopped");
+test("monotonic regression stops a read without a late screen or retry", async t => {
+  const f = fixture(t); await f.list(); const held = deferred();
+  f.respond(() => held.promise); f.observer.attach(target.pane_id); await flush();
+  f.setTime(9);
+  held.resolve(reply(publication("hello-1"))); await flush();
+  assert.equal(f.screens.length, 0); assert.equal(f.timers.size, 0);
+  assert.equal(f.models[0].freed, 1); assert.equal(f.statuses.at(-1).state, "stopped");
+});
+
+test("a network interruption clears the screen and reconnects only to the explicitly selected registration", async t => {
+  const f = fixture(t); await f.list(); await f.attach();
+  const before = f.clears();
+  f.respond(async () => { throw new TypeError("private transport address"); });
+  f.timer(500); await flush();
+  assert.ok(f.clears() > before, "disconnected pixels are immediately cleared");
+  assert.equal(f.screens.length, 1);
+  assert.equal(f.statuses.at(-1).state, "reconnecting");
+  assert.match(f.statuses.at(-1).message, /1\/3/);
+  assert.deepEqual(f.inventories.at(-1), [target], "reconnect keeps its existing explicit grant");
+  assert.equal(f.timers.size, 1);
+  assert.ok(!JSON.stringify(f.statuses).includes("private"));
+
+  f.respond(async request => reply(publication(JSON.parse(new TextDecoder().decode(request.body)).message.payload.hello_id)));
+  f.timer(1000); await flush();
+  assert.equal(f.screens.length, 2); assert.equal(f.statuses.at(-1).state, "live");
+  const reads = f.requests.filter(request => request.method === "POST");
+  assert.equal(reads.length, 3);
+  assert.ok(reads.every(request => request.url.searchParams.get("pane_id") === target.pane_id
+    && request.url.searchParams.get("incarnation") === identity.incarnation
+    && request.headers["x-ft-session-epoch"] === epoch));
+  const hellos = reads.map(request => JSON.parse(new TextDecoder().decode(request.body)).message.payload);
+  assert.equal(new Set(hellos.map(hello => hello.hello_id)).size, 3);
+  assert.ok(hellos.every(hello => hello.host === identity.host && hello.asset === asset));
+  assert.ok(f.models.every(model => model.freed === 1));
+  assert.equal(f.requests.filter(request => request.method === "GET").length, 1, "reconnect never refreshes authority or probes another pane");
+
+  f.respond(async () => { throw new TypeError("another interruption"); });
+  f.timer(500); await flush();
+  assert.match(f.statuses.at(-1).message, /1\/3/, "a fully applied snapshot resets the retry budget");
+  assert.ok([...f.timers.values()].some(item => item.delay === 1000));
+});
+
+test("transport deadlines abort waiting Fetch and body reads, fence late replies, and reconnect coherently", async t => {
+  for (const waitingBody of [false, true]) {
+    const f = fixture(t); await f.list(); await f.attach();
+    const held = deferred(); let cancelled = 0;
+    f.respond(waitingBody ? async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"ok":true,"data":')); },
+      cancel() { cancelled++; },
+    })) : () => held.promise);
+    f.timer(500); await flush();
+    const request = f.requests.at(-1);
+    f.timer(5000); await flush();
+    assert.equal(request.signal.aborted, true);
+    assert.equal(f.statuses.at(-1).state, "reconnecting");
+    assert.equal(f.screens.length, 1);
+    assert.equal(f.models.at(-1).freed, 1);
+    if (waitingBody) assert.equal(cancelled, 1);
+    else {
+      held.resolve(reply(publication("hello-2"))); await flush();
+      assert.equal(f.screens.length, 1, "a late timed-out response cannot publish or consume the retry");
+      assert.equal(f.timers.size, 1);
+    }
+    f.respond(async request => reply(publication(JSON.parse(new TextDecoder().decode(request.body)).message.payload.hello_id)));
+    f.timer(1000); await flush();
+    assert.equal(f.screens.length, 2); assert.equal(f.statuses.at(-1).state, "live");
+    assert.ok(f.models.every(model => model.freed === 1));
   }
+});
+
+test("a broken response stream can retry, while malformed UTF-8, JSON and model failures cannot", async t => {
+  const f = fixture(t); await f.list(); await f.attach();
+  f.respond(async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new TypeError("private stream failure")); },
+  })));
+  f.timer(500); await flush();
+  assert.equal(f.statuses.at(-1).state, "reconnecting");
+  assert.ok(!JSON.stringify(f.statuses).includes("private"));
+  for (const body of [new Uint8Array([0xc3, 0x28]), new Uint8Array([0xc3]), '{"ok":true,"data":',
+    JSON.stringify({ ok: true, data: { ...publication("hello-1"), schema: "wrong" } })]) {
+    const invalid = fixture(t); await invalid.list();
+    invalid.respond(async () => new Response(body)); await invalid.attach();
+    assert.equal(invalid.statuses.at(-1).state, "stopped");
+    assert.equal(invalid.timers.size, 0); assert.equal(invalid.screens.length, 0);
+    assert.ok(invalid.models.every(model => model.freed === 1));
+  }
+});
+
+test("alternating transport and capacity failures share a bounded retry budget", async t => {
+  const f = fixture(t); await f.list(); await f.attach(); let attempt = 0;
+  f.respond(async () => {
+    if (++attempt % 2) throw new TypeError("offline");
+    return new Response("busy", { status: 503 });
+  });
+  f.timer(500); await flush();
+  for (const delay of [1000, 2000, 4000]) { f.timer(delay); await flush(); }
+  assert.equal(attempt, 4);
+  assert.equal(f.statuses.at(-1).state, "stopped");
+  assert.equal(f.screens.length, 1); assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.inventories.at(-1), []);
+  assert.ok(f.models.every(model => model.freed === 1));
+});
+
+test("detach, hidden pages, disposal and explicit relisting cancel reconnects and fence stale timer callbacks", async t => {
+  for (const action of ["detach", "suspend", "dispose", "list"]) {
+    const f = fixture(t); await f.list(); await f.attach();
+    f.respond(async () => { throw new TypeError("offline"); });
+    f.timer(500); await flush();
+    const stale = [...f.timers.values()].find(item => item.delay === 1000).fn;
+    f.respond(async request => request.url.pathname.endsWith("/panes") ? reply(bootstrap())
+      : reply(publication(JSON.parse(new TextDecoder().decode(request.body)).message.payload.hello_id)));
+    await f.observer[action](); await flush();
+    assert.equal(f.timers.size, 0);
+    const count = f.requests.length;
+    stale(); await flush();
+    assert.equal(f.requests.length, count);
+    if (action === "list") {
+      await f.attach();
+      assert.equal(f.timers.size, 1);
+      stale(); await flush();
+      f.observer.detach();
+      assert.equal(f.timers.size, 0, "an obsolete callback cannot hide the replacement attachment's timer");
+    } else {
+      f.observer.resume(); await flush();
+      assert.equal(f.requests.length, count, "returning does not restore raw-screen authority");
+    }
+  }
+});
+
+test("WASM initialization deadlines remain terminal and cannot create reconnect storms", async t => {
+  const held = deferred(), models = [];
+  const f = fixture(t, { loadClient: () => held.promise }); await f.list();
+  f.observer.attach(target.pane_id); await flush();
+  f.timer(5000); await flush();
+  assert.equal(f.statuses.at(-1).state, "stopped");
+  assert.equal(f.timers.size, 0); assert.equal(f.requests.length, 1);
+  held.resolve(modelFactory(models)); await flush();
+  assert.equal(models.length, 0); assert.equal(f.requests.length, 1);
 });
 
 test("response bounds apply before JSON or WASM decoding, with stream cancellation and finite diagnostics", async t => {
@@ -282,7 +411,7 @@ test("response bounds apply before JSON or WASM decoding, with stream cancellati
 });
 
 test("raw view refusal and pane replacement clear the prior screen without probing another pane", async t => {
-  for (const status of [401, 403, 404, 409, 410, 422]) {
+  for (const status of [400, 401, 403, 404, 409, 410, 422, 500, 502, 504]) {
     const f = fixture(t); await f.list(); await f.attach(); const before = f.clears();
     f.respond(async () => new Response("token or terminal detail", { status })); f.timer(500); await flush();
     assert.ok(f.clears() > before); assert.equal(f.screens.length, 1);
@@ -292,6 +421,18 @@ test("raw view refusal and pane replacement clear the prior screen without probi
     if (status === 410) assert.match(f.statuses.at(-1).message, /operator must restart/);
     if (status === 422) assert.match(f.statuses.at(-1).message, /supported features or finite limits/);
   }
+});
+
+test("authorization refusal during reconnection retires the old grant without further attempts", async t => {
+  const f = fixture(t); await f.list(); await f.attach();
+  f.respond(async () => { throw new TypeError("offline"); }); f.timer(500); await flush();
+  f.respond(async () => new Response("private authorization body", { status: 403 }));
+  f.timer(1000); await flush();
+  assert.equal(f.statuses.at(-1).state, "denied");
+  assert.equal(f.screens.length, 1); assert.deepEqual(f.inventories.at(-1), []);
+  assert.equal(f.timers.size, 0);
+  f.observer.attach(target.pane_id); await flush();
+  assert.equal(f.requests.length, 4); assert.equal(f.timers.size, 0);
 });
 
 class Element {
@@ -409,7 +550,7 @@ test("styled cells preserve reverse, underline, decorations and custom RGB throu
 
 test("mounted native controls require selection, render only after Attach, and clear on close or session disposal", async t => {
   const nodes = new Map(), models = [], requests = [], timers = new Map();
-  let timerId = 0;
+  let timerId = 0, disconnected = false;
   const document = { createElement: tag => new Element(tag), getElementById(id) {
     if (!nodes.has(id)) nodes.set(id, new Element("div"));
     return nodes.get(id);
@@ -422,6 +563,7 @@ test("mounted native controls require selection, render only after Attach, and c
     clearTimer(handle) { timers.delete(handle); },
     fetchImpl: async (url, init) => {
       requests.push({ url: new URL(url), ...init });
+      if (disconnected) throw new TypeError("offline");
       return reply(new URL(url).pathname.endsWith("/panes") ? bootstrap() : publication("mounted-hello"));
     },
   });
@@ -437,11 +579,22 @@ test("mounted native controls require selection, render only after Attach, and c
   assert.equal(requests.length, 2); assert.equal(get("native-observer-screen").hidden, false);
   assert.equal(get("native-observer-screen").children[0].children[1].textContent, "👩‍💻");
   assert.match(get("native-observer-details").textContent, /Alternate screen · cursor row 1, column 3/);
+  disconnected = true;
+  const refresh = [...timers].find(([, item]) => item.delay === 500);
+  timers.delete(refresh[0]); refresh[1].fn(); await flush();
+  assert.match(get("native-observer-status").textContent, /Reconnecting/);
+  assert.equal(get("native-observer-screen").hidden, true);
+  assert.equal(get("native-observer-screen").children.length, 0);
+  assert.equal(get("native-observer-details").textContent, "");
+  assert.equal(get("native-observer-detach").disabled, false, "reconnection remains explicitly detachable");
+  assert.equal(get("native-observer-attach").disabled, true, "a retry cannot overlap another attachment");
+  get("native-observer-detach").emit("click");
+  assert.equal(timers.size, 0); assert.equal(get("native-observer-detach").disabled, true);
   get("native-observer-close").emit("click");
   assert.equal(get("native-observer").open, false); assert.equal(get("native-observer-screen").children.length, 0);
   assert.equal(timers.size, 0);
   get("native-observer-open").emit("click");
-  assert.equal(requests.length, 2, "reopening does not reattach");
+  assert.equal(requests.length, 3, "reopening does not reattach");
   mounted.suspend(); mounted.resume();
   assert.equal(get("native-observer-panes").children.length, 0);
   mounted.dispose();

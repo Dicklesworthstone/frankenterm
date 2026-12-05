@@ -7,6 +7,7 @@ export const NATIVE_RESPONSE_MAX_BYTES = 4 * 1024 * 1024 + 16 * 1024;
 const INVENTORY_MAX_BYTES = 256 * 1024;
 const FRAME_MAX_BYTES = 256 * 1024;
 const REQUEST_MS = 5_000;
+const RETRY_LIMIT = 3;
 const SCHEMA = "ft.native-observer.v1";
 const PROTOCOL = "ft.terminal.v1";
 const encoder = new TextEncoder();
@@ -46,16 +47,23 @@ async function boundedJson(response, limit, signal) {
   try {
     while (true) {
       if (signal.aborted) fail("cancelled");
-      const { done, value } = await reader.read();
+      let chunk;
+      try { chunk = await reader.read(); }
+      catch (_) { fail(signal.aborted ? "cancelled" : "transport"); }
+      const { done, value } = chunk;
       if (signal.aborted) fail("cancelled");
       if (done) break;
       if (!(value instanceof Uint8Array) || value.length > limit - total) fail("large");
       total += value.length;
-      part += decoder.decode(value, { stream: true });
+      try { part += decoder.decode(value, { stream: true }); }
+      catch (_) { fail("invalid"); }
       if (part.length >= 64 * 1024) { parts.push(part); part = ""; }
     }
-    parts.push(part + decoder.decode());
-    const reply = JSON.parse(parts.join(""));
+    let reply;
+    try {
+      parts.push(part + decoder.decode());
+      reply = JSON.parse(parts.join(""));
+    } catch (_) { fail("invalid"); }
     if (reply?.ok !== true || reply.data?.schema !== SCHEMA) fail("invalid");
     return reply.data;
   } finally {
@@ -163,20 +171,32 @@ export function createNativeObserver({
     onClear();
   }
   function current(expected) { return active && !disposed && generation === expected; }
+  function scheduleRefresh(expected, delay) {
+    const scheduled = setTimer(() => {
+      if (timer !== scheduled) return;
+      timer = null;
+      if (current(expected)) void refresh();
+    }, delay);
+    timer = scheduled;
+  }
   async function request(path, init, maxBytes, expected, work) {
     if (!current(expected) || pending) fail("cancelled");
     const controller = new AbortController(); pending = controller;
     const started = now();
+    let timedOut = false, receiving = false;
+    const cancellation = () => new ObserverError(timedOut && receiving ? "timeout" : "cancelled");
     let abortListener;
     const aborted = new Promise((_, reject) => {
-      abortListener = () => reject(new ObserverError("cancelled"));
+      abortListener = () => reject(cancellation());
       controller.signal.addEventListener("abort", abortListener, { once: true });
     });
-    const timeout = setTimer(() => controller.abort(), REQUEST_MS);
+    const timeout = setTimer(() => { timedOut = true; controller.abort(); }, REQUEST_MS);
     const checkpoint = () => {
       const time = now();
-      if (!current(expected) || controller.signal.aborted || !Number.isFinite(time)
-          || time < started || time - started >= REQUEST_MS) fail("cancelled");
+      if (!current(expected)) fail("cancelled");
+      if (controller.signal.aborted) throw cancellation();
+      if (!Number.isFinite(time) || time < started) fail("invalid");
+      if (time - started >= REQUEST_MS) fail(receiving ? "timeout" : "cancelled");
       return time;
     };
     try {
@@ -184,24 +204,35 @@ export function createNativeObserver({
         checkpoint();
         const requestInit = work ? await work(checkpoint) : init;
         checkpoint();
-        const response = await fetchImpl(new URL(path, apiRoot), {
-          ...requestInit, credentials: "same-origin", cache: "no-store", redirect: "error",
-          signal: controller.signal,
-          headers: { accept: "application/json", "x-ft-session-epoch": sessionEpoch,
-            ...(requestInit?.body ? { "content-type": "application/json" } : {}) },
-        });
-        try { checkpoint(); }
-        catch (error) { void response.body?.cancel().catch(() => {}); throw error; }
-        if (!response.ok) {
-          void response.body?.cancel().catch(() => {});
-          fail([429, 503].includes(response.status) ? "busy"
-            : [401, 403].includes(response.status) ? "denied"
-              : response.status === 410 ? "ended" : response.status === 409 ? "replaced"
-                : response.status === 422 ? "unsupported" : response.status === 404 ? "unavailable" : "network");
+        receiving = true;
+        try {
+          let response;
+          try {
+            response = await fetchImpl(new URL(path, apiRoot), {
+              ...requestInit, credentials: "same-origin", cache: "no-store", redirect: "error",
+              signal: controller.signal,
+              headers: { accept: "application/json", "x-ft-session-epoch": sessionEpoch,
+                ...(requestInit?.body ? { "content-type": "application/json" } : {}) },
+            });
+          } catch (_) {
+            if (controller.signal.aborted) throw cancellation();
+            fail("transport");
+          }
+          try { checkpoint(); }
+          catch (error) { void response.body?.cancel().catch(() => {}); throw error; }
+          if (!response.ok) {
+            void response.body?.cancel().catch(() => {});
+            fail([429, 503].includes(response.status) ? "busy"
+              : [401, 403].includes(response.status) ? "denied"
+                : response.status === 410 ? "ended" : response.status === 409 ? "replaced"
+                  : response.status === 422 ? "unsupported" : response.status === 404 ? "unavailable" : "network");
+          }
+          const data = await boundedJson(response, maxBytes, controller.signal);
+          checkpoint();
+          return { data, checkpoint };
+        } finally {
+          receiving = false;
         }
-        const data = await boundedJson(response, maxBytes, controller.signal);
-        checkpoint();
-        return { data, checkpoint };
       })(), aborted]);
     } finally {
       clearTimer(timeout);
@@ -222,6 +253,8 @@ export function createNativeObserver({
       invalid: "The native snapshot could not be validated. Load available panes and attach again.",
       identity: "The native pane identity changed. Load available panes and attach again.",
       network: "The native screen could not be read. Load available panes and attach again.",
+      transport: "The native screen could not reconnect. Load available panes and attach again.",
+      timeout: "The native screen requests kept timing out. Load available panes and attach again.",
       cancelled: "The native screen request timed out. Load available panes and attach again.",
       busy: "Native snapshot capacity is still busy. Load available panes to try again.",
     };
@@ -267,13 +300,19 @@ export function createNativeObserver({
       if (!current(expected)) return;
       failures = 0;
       status("live", `Live native snapshot · read only · pane ${selected.pane_id} · ${screen.metadata.dimensions.columns} × ${screen.metadata.dimensions.rows}`);
-      timer = setTimer(() => { timer = null; if (current(expected)) void refresh(); }, known.refreshMs);
+      scheduleRefresh(expected, known.refreshMs);
     } catch (error) {
       if (!current(expected)) return;
       onClear();
-      if (error instanceof ObserverError && error.code === "busy" && ++failures <= 3) {
-        status("waiting", "Native snapshot capacity is busy. Retrying this same pane…");
-        timer = setTimer(() => { timer = null; if (current(expected)) void refresh(); }, 1_000 * failures);
+      // Only transport interruption, a transport deadline, or explicit capacity
+      // refusal may retry. Protocol/model/auth failures require a new explicit
+      // attachment. Never rediscover or substitute a registration while retrying.
+      if (error instanceof ObserverError && ["busy", "transport", "timeout"].includes(error.code)
+          && ++failures <= RETRY_LIMIT) {
+        status(error.code === "busy" ? "waiting" : "reconnecting", error.code === "busy"
+          ? "Native snapshot capacity is busy. Retrying this same pane…"
+          : `Native screen disconnected. Reconnecting to this same pane (${failures}/${RETRY_LIMIT})…`);
+        scheduleRefresh(expected, 1_000 * 2 ** (failures - 1));
       } else { target = null; known = null; onInventory([]); report(error); }
     } finally {
       if (model === candidate) clearModel();
@@ -470,7 +509,7 @@ export function mountNativeObserver({ document: doc, ...options }) {
     onClear() { presentation = null; screen.replaceChildren(); screen.hidden = true; details.textContent = ""; },
     onStatus(value) {
       busy = ["loading", "connecting"].includes(value.state);
-      attached = ["connecting", "live", "waiting"].includes(value.state);
+      attached = ["connecting", "live", "waiting", "reconnecting"].includes(value.state);
       status.textContent = value.message; update();
     },
   });
