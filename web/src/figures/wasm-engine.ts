@@ -221,8 +221,15 @@ function wasi(host: Host): Record<string, (...args: never[]) => number | void> {
       throw new WasiExit(code);
     },
   };
+  // WebAssembly passes i32 arguments to JavaScript as signed numbers, so a pointer past 2 GiB would arrive negative.
+  // Every import here takes pointers, lengths, descriptors or clock ids, all unsigned; the one i64 comes as a BigInt.
+  const unsigned = (f: (...args: never[]) => number | void) =>
+    (...args: unknown[]) => (f as (...a: unknown[]) => number | void)(...args.map((a) => (typeof a === "number" ? a >>> 0 : a)));
+  const table = Object.fromEntries(
+    Object.entries(fns as Record<string, (...args: never[]) => number | void>).map(([k, f]) => [k, unsigned(f)]),
+  ) as Record<string, (...args: never[]) => number | void>;
   // Anything else preview1 offers is refused, so a rebuilt module with one more import still links.
-  return new Proxy(fns as Record<string, (...args: never[]) => number | void>, {
+  return new Proxy(table, {
     get: (target, name) => (typeof name === "string" && name in target ? target[name] : () => E.NOSYS),
   });
 }
@@ -255,7 +262,27 @@ async function instantiate(source: Response | WebAssembly.Module, imports: WebAs
  * Fetch, compile and start the engine. `source` is the module's address (for example
  * `/wasm/ft-engine.wasm?v=<hash>`) or a `Response` already in hand.
  */
-export async function loadEngine(source: string | URL | Response | PromiseLike<Response>): Promise<Engine> {
+/**
+ * Figures on one page load the same module by address; they share one instance rather than each compiling the
+ * module and building the pattern index again (about 6 MiB and 130 ms apiece). Sharing is safe: every call runs
+ * alloc, the export and the read-back synchronously once the instance is ready, so calls never interleave.
+ */
+const shared = new Map<string, Promise<Engine>>();
+
+export function loadEngine(source: string | URL | Response | PromiseLike<Response>): Promise<Engine> {
+  if (typeof source !== "string" && !(source instanceof URL)) return createEngine(source);
+  const key = String(source);
+  let engine = shared.get(key);
+  if (!engine) {
+    engine = createEngine(source);
+    shared.set(key, engine);
+    // A failed load is not cached, so a later figure can try again.
+    engine.catch(() => shared.delete(key));
+  }
+  return engine;
+}
+
+async function createEngine(source: string | URL | Response | PromiseLike<Response>): Promise<Engine> {
   const host: Host = {
     memory: () => {
       if (!exports) throw new EngineError("ft-engine.wasm used its memory before it was instantiated");

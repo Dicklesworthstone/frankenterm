@@ -183,16 +183,14 @@ function wasi(memory: () => WebAssembly.Memory, log: (fd: number, text: string) 
   };
 }
 
-async function compile(source: string | URL | ArrayBuffer | Uint8Array | Response, imports: WebAssembly.Imports) {
-  if (source instanceof ArrayBuffer || source instanceof Uint8Array) {
-    return WebAssembly.instantiate(await WebAssembly.compile(source as BufferSource), imports);
-  }
+async function compile(source: string | URL | ArrayBuffer | Uint8Array | Response): Promise<WebAssembly.Module> {
+  if (source instanceof ArrayBuffer || source instanceof Uint8Array) return WebAssembly.compile(source as BufferSource);
   const response = source instanceof Response ? source : await fetch(source);
   if (!response.ok) throw Error(`ft-term.wasm: ${response.status} ${response.statusText}`);
   if (typeof WebAssembly.compileStreaming === "function" && response.headers.get("content-type") === "application/wasm") {
-    return WebAssembly.instantiate(await WebAssembly.compileStreaming(response), imports);
+    return WebAssembly.compileStreaming(response);
   }
-  return WebAssembly.instantiate(await WebAssembly.compile(await response.arrayBuffer()), imports);
+  return WebAssembly.compile(await response.arrayBuffer());
 }
 
 /** Fetch (or take) ft-term.wasm and instantiate it. A terminal of 80x24 exists until `create` is called. */
@@ -203,12 +201,36 @@ export async function loadTerm(source: string | URL | ArrayBuffer | Uint8Array |
     output += text;
     if (fd === 2 && typeof console === "object") console.warn("[ft-term.wasm]", text.trimEnd());
   };
-  const instance = await compile(source, {
-    wasi_snapshot_preview1: wasi(() => exports!.memory, log),
-  });
-  exports = instance.exports as unknown as Exports;
-  const x = exports;
-  x._initialize?.();
+  const imports = { wasi_snapshot_preview1: wasi(() => exports!.memory, log) };
+  const module = await compile(source);
+  let x!: Exports;
+  const boot = (instance: WebAssembly.Instance) => {
+    exports = x = instance.exports as unknown as Exports;
+    x._initialize?.();
+  };
+  boot(await WebAssembly.instantiate(module, imports));
+  /**
+   * A trap (a panic, with panic=abort) leaves the module's allocator and terminal half-updated, so every later call
+   * would run on a broken instance. Start a fresh one from the compiled module, then let the caller see the error.
+   */
+  const guarded = <T>(f: () => T): T => {
+    try {
+      return f();
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError || error instanceof WasiExit) {
+        try {
+          boot(new WebAssembly.Instance(module, imports));
+          x.term_new(80, 24);
+        } catch {
+          void WebAssembly.instantiate(module, imports).then((instance) => {
+            boot(instance);
+            x.term_new(80, 24);
+          });
+        }
+      }
+      throw error;
+    }
+  };
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -228,17 +250,17 @@ export async function loadTerm(source: string | URL | ArrayBuffer | Uint8Array |
 
   const term: Term = {
     create(cols, rows) {
-      check(x.term_new(cols, rows), `term_new(${cols}, ${rows})`);
+      guarded(() => check(x.term_new(cols, rows), `term_new(${cols}, ${rows})`));
     },
     feed(data) {
       const bytes = typeof data === "string" ? encoder.encode(data) : data;
-      if (bytes.length) check(withInput(bytes, (p, n) => x.term_feed(p, n)), "term_feed");
+      if (bytes.length) guarded(() => check(withInput(bytes, (p, n) => x.term_feed(p, n)), "term_feed"));
     },
-    screenJson: () => out(x.term_screen()),
+    screenJson: () => guarded(() => out(x.term_screen())),
     screen: () => JSON.parse(term.screenJson()) as Screen,
-    title: () => out(x.term_title()),
+    title: () => guarded(() => out(x.term_title())),
     bench(data, iterations) {
-      const us = withInput(data, (p, n) => x.term_bench(p, n, iterations));
+      const us = guarded(() => withInput(data, (p, n) => x.term_bench(p, n, iterations)));
       if (us < 0) throw Error("ft-term.wasm: term_bench failed");
       return { us, bytes: data.length, iterations, mbps: (data.length * iterations) / us };
     },
