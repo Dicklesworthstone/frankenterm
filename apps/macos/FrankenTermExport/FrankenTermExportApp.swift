@@ -9,6 +9,11 @@ import FrankenTermKit
 
 private typealias SourceKeyUnlockRequest = OpenSSHSourceKeyUnlocker<AppleCryptography>.Request
 
+/// "1 key", "2 keys": a count with its noun in agreement.
+private func counted(_ count: Int, _ noun: String) -> String {
+    "\(count) \(noun)\(count == 1 ? "" : "s")"
+}
+
 private enum ExportSourceSheet: Identifiable {
     case sshHosts(UUID), keyUnlock(SourceKeyUnlockRequest), recipientCamera(UUID)
     var id: UUID {
@@ -1177,7 +1182,7 @@ private final class MacExportModel {
             try requireCurrentWork(operation)
             apply(result.state)
             let machines = result.state.selection.workspace.machines.count
-            var text = "Loaded \(machines) machines from \(result.inventory) with the \(result.state.loadedFingerprints.count) keys this Mac uses for them."
+            var text = "Loaded \(counted(machines, "machine")) from \(result.inventory) with the \(counted(result.state.loadedFingerprints.count, "key")) this Mac uses for them."
             if !result.unresolved.isEmpty {
                 text += " Still to decide: " + result.unresolved.map(\.reason).joined(separator: "; ") + "."
             }
@@ -2079,7 +2084,7 @@ private struct MacExportView: View {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(prepared.isReplay ? "Replay encrypted transfer" : "Send to your iPhone").font(.title.bold())
-                            Text("Package prepared · \(ByteCountFormatter.string(fromByteCount: Int64(prepared.bytes), countStyle: .file)) · \(prepared.pages) pages")
+                            Text("Package prepared · \(ByteCountFormatter.string(fromByteCount: Int64(prepared.bytes), countStyle: .file)) · \(counted(prepared.pages, "page"))")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -2293,7 +2298,7 @@ private struct MacExportView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Send your machines to your iPhone").font(.title.bold())
-                Text("\(selection.orderedMachines.count) machines and \(review.includedIdentityCount) keys from \(selection.workspace.name)")
+                Text("\(counted(selection.orderedMachines.count, "machine")) and \(counted(review.includedIdentityCount, "key")) from \(selection.workspace.name)")
                     .font(.title3).foregroundStyle(.secondary)
             }
             if let scope = review.findings.first(where: { $0.setting == MachineCompanionSource.desktopScopeSetting }) {
