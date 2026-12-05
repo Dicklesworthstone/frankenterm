@@ -161,6 +161,35 @@ pub(crate) struct MetalBlinkPhase {
     rapid_due: Option<Instant>,
 }
 
+/// A frame uses the platform motion preference captured on the GUI thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MetalBlinkMode {
+    Animated,
+    Steady,
+    Pinned(f32),
+}
+
+impl MetalBlinkMode {
+    pub(crate) fn for_frame(reduced_motion: bool, snapshot_pin: Option<f32>) -> Self {
+        match snapshot_pin {
+            Some(level) => Self::Pinned(level),
+            None if reduced_motion => Self::Steady,
+            None => Self::Animated,
+        }
+    }
+
+    fn sample(self, clock: &mut ColorEase) -> Option<(f32, Option<Instant>)> {
+        match self {
+            Self::Steady => None,
+            Self::Pinned(level) => Some((level, None)),
+            Self::Animated => {
+                let (level, due) = clock.intensity_continuous();
+                Some((level, Some(due)))
+            }
+        }
+    }
+}
+
 impl MetalBlinkClocks {
     pub(crate) fn new(config: &ConfigHandle) -> Self {
         Self {
@@ -191,40 +220,44 @@ impl MetalBlinkClocks {
 
     /// The text blink levels now (`intensity_continuous`, as WebGpu reads
     /// them while shaping blinking text), from clocks rebuilt first if
-    /// `config` changed, or `pin`, a render snapshot's pinned level, which
-    /// does not move. A blink rate of 0 does not blink.
+    /// `config` changed. Steady text has no blink level or repaint deadline.
     pub(crate) fn text_phase(
         &mut self,
         config: &ConfigHandle,
-        pin: Option<f32>,
+        mode: MetalBlinkMode,
     ) -> MetalBlinkPhase {
         if self.generation != config.generation() {
             *self = Self::new(config);
         }
-        let level = |ease: &mut ColorEase| match pin {
-            Some(level) => (level, Instant::now() + std::time::Duration::from_secs(3600)),
-            None => ease.intensity_continuous(),
+        let slow = if config.text_blink_rate != 0 {
+            mode.sample(&mut self.slow)
+        } else {
+            None
         };
-        let slow = (config.text_blink_rate != 0).then(|| level(&mut self.slow));
-        let rapid = (config.text_blink_rate_rapid != 0).then(|| level(&mut self.rapid));
+        let rapid = if config.text_blink_rate_rapid != 0 {
+            mode.sample(&mut self.rapid)
+        } else {
+            None
+        };
         MetalBlinkPhase {
             levels: BlinkLevels {
                 slow: slow.map(|(level, _)| level),
                 rapid: rapid.map(|(level, _)| level),
             },
-            slow_due: slow.map(|(_, due)| due),
-            rapid_due: rapid.map(|(_, due)| due),
+            slow_due: slow.and_then(|(_, due)| due),
+            rapid_due: rapid.and_then(|(_, due)| due),
         }
     }
 
     /// The blink level of a cursor that last moved at `moved`, and when it
-    /// next changes, as WebGpu's `compute_cell_fg_bg` reads it, or `pin`.
-    fn cursor_level(&mut self, moved: Instant, pin: Option<f32>) -> (f32, Instant) {
+    /// next changes, as WebGpu's `compute_cell_fg_bg` reads it.
+    fn cursor_level(
+        &mut self,
+        moved: Instant,
+        mode: MetalBlinkMode,
+    ) -> Option<(f32, Option<Instant>)> {
         self.cursor.update_start(moved);
-        match pin {
-            Some(level) => (level, Instant::now() + std::time::Duration::from_secs(3600)),
-            None => self.cursor.intensity_continuous(),
-        }
+        mode.sample(&mut self.cursor)
     }
 }
 
@@ -273,8 +306,7 @@ pub(crate) struct MetalFrameInputs {
     pub(crate) bell_cursor: Option<f32>,
     /// The window's repaint when a fallback font resolves.
     pub(crate) fallback_ready: Option<FallbackReady>,
-    /// The level a render snapshot pins every blink at.
-    pub(crate) blink_pin: Option<f32>,
+    pub(crate) blink_mode: MetalBlinkMode,
     /// The pane reports password input (`detect_password_input`): its
     /// cursor is drawn as the lock glyph.
     pub(crate) password_input: bool,
@@ -437,12 +469,16 @@ impl MetalFrame {
             lock: inputs.password_input,
         });
         // Any other focused cursor blinks as WebGpu's `blinking` does.
-        let cursor_blink = (solid.is_none()
+        let cursor_blink = if solid.is_none()
             && focused_and_active
             && shape.is_blinking()
             && config.cursor_blink_rate != 0
-            && cursor.visibility == CursorVisibility::Visible)
-            .then(|| clocks.cursor_level(frame.cursor_moved, inputs.blink_pin));
+            && cursor.visibility == CursorVisibility::Visible
+        {
+            clocks.cursor_level(frame.cursor_moved, inputs.blink_mode)
+        } else {
+            None
+        };
         // A focused cursor is in the cursor color, or in its cell's
         // foreground where the reverse-video cursor applies to the cell; a
         // blinking one moves toward its cell's background by its level.
@@ -564,7 +600,7 @@ impl MetalFrame {
             },
             rows_rebuilt: update.rows_rebuilt,
             blinking: frame.scene.blinking(),
-            cursor_due: cursor_blink.map(|(_, due)| due),
+            cursor_due: cursor_blink.and_then(|(_, due)| due),
             image_due,
             images_loading,
         };
@@ -674,27 +710,36 @@ mod tests {
         // a later `start` made `due >= start` fail on a loaded machine.
         let start = Instant::now();
         let mut clocks = MetalBlinkClocks::new(&config);
-        let phase = clocks.text_phase(&config, None);
+        let phase = clocks.text_phase(&config, MetalBlinkMode::Animated);
         for level in [phase.levels.slow, phase.levels.rapid] {
             let level = level.expect("the default rates blink");
             assert!((0.0..=1.0).contains(&level), "{level}");
         }
         assert!(phase.due((true, true)).is_some_and(|due| due >= start));
-        let (level, due) = clocks.cursor_level(Instant::now(), None);
+        let (level, due) = clocks
+            .cursor_level(Instant::now(), MetalBlinkMode::Animated)
+            .unwrap();
         assert!((0.0..=1.0).contains(&level), "{level}");
-        assert!(due >= start);
+        assert!(due.is_some_and(|due| due >= start));
 
-        // A render snapshot's pin is every level, and does not move soon.
-        let pinned = clocks.text_phase(&config, Some(0.25));
+        let steady = MetalBlinkMode::for_frame(true, None);
+        let phase = clocks.text_phase(&config, steady);
+        assert_eq!((phase.levels.slow, phase.levels.rapid), (None, None));
+        assert_eq!(phase.due((true, true)), None);
+        assert_eq!(clocks.cursor_level(start, steady), None);
+        assert_eq!(
+            MetalBlinkMode::for_frame(false, None),
+            MetalBlinkMode::Animated
+        );
+
+        // Snapshot levels remain reproducible on a reduced-motion host.
+        let pin = MetalBlinkMode::for_frame(true, Some(0.25));
+        let pinned = clocks.text_phase(&config, pin);
         assert_eq!(
             (pinned.levels.slow, pinned.levels.rapid),
             (Some(0.25), Some(0.25))
         );
-        assert!(
-            pinned
-                .due((true, true))
-                .is_some_and(|due| due > start + std::time::Duration::from_secs(60))
-        );
-        assert_eq!(clocks.cursor_level(Instant::now(), Some(0.75)).0, 0.75);
+        assert_eq!(pinned.due((true, true)), None);
+        assert_eq!(clocks.cursor_level(start, pin), Some((0.25, None)));
     }
 }

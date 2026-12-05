@@ -21,7 +21,7 @@
 //! not change rebuilds no row, and the renderer uploads none of its rows.
 
 use super::metal_cells::{
-    MetalBlinkClocks, MetalBlinkPhase, MetalCompose, MetalFrame, MetalFrameInputs,
+    MetalBlinkClocks, MetalBlinkMode, MetalBlinkPhase, MetalCompose, MetalFrame, MetalFrameInputs,
 };
 use super::metal_glyphs::FallbackReady;
 use super::metal_hyperlinks::MetalHyperlinks;
@@ -426,7 +426,11 @@ impl TermWindow {
                         VisualBellTarget::CursorColor,
                     ),
                     fallback_ready: Some(self.metal_fallback_ready()),
-                    blink_pin: self.snapshot_blink_level(),
+                    blink_mode: MetalBlinkMode::for_frame(
+                        self.frame_budget_reduce_motion_state()
+                            == frankenterm_core::frame_budget_a11y_gate::ReduceMotionState::On,
+                        self.snapshot_blink_level(),
+                    ),
                     password_input: self.config.detect_password_input
                         && reports_password_input(&*pos.pane),
                     pane: Some(pos.pane),
@@ -572,7 +576,7 @@ impl MetalPanes {
         let phase = panes.first().map_or_else(MetalBlinkPhase::default, |pane| {
             self.blink
                 .get_or_insert_with(|| MetalBlinkClocks::new(&pane.inputs.config))
-                .text_phase(&pane.inputs.config, pane.inputs.blink_pin)
+                .text_phase(&pane.inputs.config, pane.inputs.blink_mode)
         });
         let mut blinking = (false, false);
         let mut cursor_due = None;

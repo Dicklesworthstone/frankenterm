@@ -986,7 +986,7 @@ mod presentation_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::termwindow::metal_cells::MetalFrameInputs;
+    use crate::termwindow::metal_cells::{MetalBlinkMode, MetalFrameInputs};
     use frankenterm_renderer_metal::PixelRect;
     use mux::pane::Pane;
 
@@ -1052,7 +1052,7 @@ mod tests {
                 compose: None,
                 bell_cursor: None,
                 fallback_ready: None,
-                blink_pin: None,
+                blink_mode: MetalBlinkMode::Animated,
                 password_input: false,
             },
             rect,
