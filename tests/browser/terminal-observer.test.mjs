@@ -298,9 +298,18 @@ class Element {
   constructor(tag) {
     this.tag = tag; this.style = {}; this.children = []; this.textContent = "";
     this.listeners = new Map(); this.value = ""; this.open = false;
+    this.classList = {
+      add: name => { this.className += ` ${name}`; },
+      remove: name => { this.className = this.className.split(" ").filter(value => value !== name).join(" "); },
+    };
   }
   append(child) { this.children.push(child); }
   replaceChildren(...children) { this.children = children; }
+  replaceChild(node, old) {
+    const index = this.children.indexOf(old);
+    assert.notEqual(index, -1);
+    this.children[index] = node;
+  }
   addEventListener(type, listener) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(listener);
@@ -331,6 +340,58 @@ test("native presentation preserves full graphemes and server widths, masks conc
     { ...cells[0], text: "\u001b]52;secret" }, ...cells.slice(1),
   ] }] }));
   assert.equal(screen.children, before, "an invalid candidate cannot partially replace a screen");
+});
+
+test("native polling preserves selected text nodes on unaffected rows and cursor-only updates", () => {
+  const screen = new Element("div");
+  const second = { ...structuredClone(row), row: 1, stable_row: "9007199254741000" };
+  const snap = { paneId: target.pane_id, metadata: { ...metadata, dimensions: { ...dimensions, rows: 2 } }, rows: [row, second] };
+  const first = renderNativeScreen(doc, screen, snap);
+  const selectedRow = screen.children[0];
+  const selected = selectedRow.children[1];
+  const other = screen.children[1];
+  assert.match(selected.className, /cursor-bar/);
+  const refresh = structuredClone(snap);
+  refresh.metadata.scope.epoch = "9007199254740996";
+  refresh.metadata.cursor = { ...cursor, shape: "block", row: 1 };
+  const next = renderNativeScreen(doc, screen, refresh, first);
+  assert.equal(screen.children[0], selectedRow);
+  assert.equal(screen.children[0].children[1], selected);
+  assert.equal(screen.children[1], other);
+  assert.doesNotMatch(selected.className, /cursor/);
+  assert.match(other.children[1].className, /cursor-block/);
+  const output = structuredClone(refresh);
+  output.rows[1].cells[0].text = "x";
+  const changed = renderNativeScreen(doc, screen, output, next);
+  assert.equal(screen.children[0].children[1], selected);
+  assert.notEqual(screen.children[1], other);
+  assert.equal(screen.children[1].children[0].textContent, "x");
+  assert.match(screen.children[1].children[1].className, /cursor-block/);
+
+  const invalid = structuredClone(output);
+  invalid.rows[0].cells[0].text = "z";
+  invalid.rows[1].cells[0].text = "\n";
+  const original = [...screen.children];
+  assert.throws(() => renderNativeScreen(doc, screen, invalid, changed));
+  assert.equal(screen.children[0], original[0]); assert.equal(screen.children[1], original[1]);
+  assert.equal(screen.children[0].children[0].textContent, "é");
+});
+
+test("native row reuse is fenced by registration, buffer, geometry, and stable row identity", () => {
+  for (const update of [
+    next => { next.metadata.scope.identity.incarnation = "replacement"; },
+    next => { next.metadata.modes.alternate_screen = false; },
+    next => { next.metadata.dimensions.columns = 5; next.rows[0].cells.push({ ...cells[0], column: 4 }); },
+    next => { next.rows[0].stable_row = "9007199254741001"; },
+  ]) {
+    const screen = new Element("div");
+    const snap = { metadata, rows: [row], paneId: target.pane_id };
+    const previous = renderNativeScreen(doc, screen, snap);
+    const original = screen.children[0];
+    const next = structuredClone(snap); update(next);
+    renderNativeScreen(doc, screen, next, previous);
+    assert.notEqual(screen.children[0], original);
+  }
 });
 
 test("styled cells preserve reverse, underline, decorations and custom RGB through text-only spans", () => {

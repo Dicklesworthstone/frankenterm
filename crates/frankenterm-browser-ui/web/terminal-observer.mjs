@@ -343,48 +343,95 @@ function terminalColor(color, fallback) {
   fail("invalid");
 }
 
-// Detached nodes make each screen replacement atomic. Native widths determine
-// cell boxes; the browser never recomputes grapheme width or executes OSC links.
-export function renderNativeScreen(doc, container, screen) {
-  const { metadata, rows } = screen;
-  const cursor = metadata.cursor;
-  const elements = [];
-  for (const row of rows) {
-    const line = doc.createElement("div"); line.className = "native-terminal-row";
-    for (const [column, cell] of row.cells.entries()) {
-      if (cell.column !== column || ![0, 1, 2].includes(cell.width) || typeof cell.text !== "string"
-          || cell.text.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(cell.text)) fail("invalid");
-      if (cell.width === 0) continue;
-      const node = doc.createElement("span");
-      node.className = `native-terminal-cell native-terminal-width-${cell.width}`;
-      const style = cell.style, flags = style?.attributes;
-      if (!Number.isInteger(flags) || flags < 0 || flags > 255) fail("invalid");
-      let foreground = terminalColor(style.foreground, "#cccccc"), background = terminalColor(style.background, "#0a0a0a");
-      if (flags & 16) [foreground, background] = [background, foreground];
-      node.style.color = foreground; node.style.backgroundColor = background;
-      if (flags & 1) node.style.fontWeight = "bold";
-      if (flags & 2) node.style.opacity = "0.6";
-      if (flags & 4) node.style.fontStyle = "italic";
-      const decorations = [];
-      if (style.underline !== "none") decorations.push("underline");
-      if (flags & 64) decorations.push("line-through");
-      if (flags & 128) decorations.push("overline");
-      node.style.textDecorationLine = decorations.join(" ") || "none";
-      const underlines = { none: "solid", single: "solid", double: "double", curly: "wavy", dotted: "dotted", dashed: "dashed" };
-      if (!Object.hasOwn(underlines, style.underline)) fail("invalid");
-      node.style.textDecorationStyle = underlines[style.underline];
-      node.style.textDecorationColor = terminalColor(style.underline_color, foreground);
-      // Concealed cells remain concealed in native copying/accessibility too.
-      node.textContent = flags & 32 ? " ".repeat(cell.width) : cell.text;
-      if (cursor?.visible && cursor.row === row.row && cursor.column >= column && cursor.column < column + cell.width) {
-        if (!["block", "bar", "underline"].includes(cursor.shape)) fail("invalid");
-        node.className += ` native-terminal-cursor-${cursor.shape}`;
-      }
-      line.append(node);
-    }
-    elements.push(line);
+function validCellText(text) {
+  return typeof text === "string" && text.length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/u.test(text);
+}
+
+// Native widths determine cell boxes, including the continuation of wide glyphs.
+function renderNativeRow(doc, row) {
+  const line = doc.createElement("div"); line.className = "native-terminal-row";
+  for (const [column, cell] of row.cells.entries()) {
+    if (cell.column !== column || ![0, 1, 2].includes(cell.width) || !validCellText(cell.text)) fail("invalid");
+    if (cell.width === 0) continue;
+    const node = doc.createElement("span");
+    node.className = `native-terminal-cell native-terminal-width-${cell.width}`;
+    const style = cell.style, flags = style?.attributes;
+    if (!Number.isInteger(flags) || flags < 0 || flags > 255) fail("invalid");
+    let foreground = terminalColor(style.foreground, "#cccccc"), background = terminalColor(style.background, "#0a0a0a");
+    if (flags & 16) [foreground, background] = [background, foreground];
+    node.style.color = foreground; node.style.backgroundColor = background;
+    if (flags & 1) node.style.fontWeight = "bold";
+    if (flags & 2) node.style.opacity = "0.6";
+    if (flags & 4) node.style.fontStyle = "italic";
+    const decorations = [];
+    if (style.underline !== "none") decorations.push("underline");
+    if (flags & 64) decorations.push("line-through");
+    if (flags & 128) decorations.push("overline");
+    node.style.textDecorationLine = decorations.join(" ") || "none";
+    const underlines = { none: "solid", single: "solid", double: "double", curly: "wavy", dotted: "dotted", dashed: "dashed" };
+    if (!Object.hasOwn(underlines, style.underline)) fail("invalid");
+    node.style.textDecorationStyle = underlines[style.underline];
+    node.style.textDecorationColor = terminalColor(style.underline_color, foreground);
+    // Concealed cells remain concealed in native copying/accessibility too.
+    node.textContent = flags & 32 ? " ".repeat(cell.width) : cell.text;
+    line.append(node);
   }
-  container.replaceChildren(...elements);
+  return line;
+}
+
+// Keep a browser selection anchored to the original text nodes across polls.
+// Every publication has a fresh wire epoch. DOM reuse is scoped to the pane
+// registration and buffer, and requires identical contents and stable row ID.
+export function renderNativeScreen(doc, container, screen, previous = null) {
+  const { metadata, rows } = screen;
+  const identity = metadata.scope.identity;
+  const alternate = metadata.modes?.alternate_screen;
+  const columns = metadata.dimensions.columns;
+  const reuse = previous && sameIdentity(identity, previous.identity)
+    && screen.paneId === previous.paneId && alternate === previous.alternate
+    && columns === previous.columns && rows.length === previous.lines.length;
+  const lines = rows.map((row, index) => {
+    // Keep concealed source text out of the retained presentation cache.
+    const cells = row.cells.some(cell => cell.style?.attributes & 32)
+      ? row.cells.map(cell => {
+        if (!(cell.style?.attributes & 32)) return cell;
+        if (!validCellText(cell.text)) fail("invalid");
+        return { ...cell, text: "" };
+      }) : row.cells;
+    const key = JSON.stringify([row.stable_row, cells]);
+    const old = reuse && previous.lines[index];
+    return old && old.key === key ? old : { key, node: renderNativeRow(doc, row) };
+  });
+  let cursorNode = null, cursorClass = null;
+  const cursor = metadata.cursor;
+  if (cursor?.visible) {
+    if (!["block", "bar", "underline"].includes(cursor.shape)) fail("invalid");
+    const cells = rows[cursor.row]?.cells;
+    if (!cells || !Number.isInteger(cursor.column) || cursor.column < 0 || cursor.column >= cells.length) fail("invalid");
+    let span = 0;
+    for (const cell of cells) {
+      if (cell.width === 0) continue;
+      if (cursor.column < cell.column + cell.width) {
+        cursorNode = lines[cursor.row].node.children[span];
+        break;
+      }
+      span++;
+    }
+    if (!cursorNode) fail("invalid");
+    cursorClass = `native-terminal-cursor-${cursor.shape}`;
+  }
+
+  // Build and validate every changed row before touching the live screen.
+  if (!reuse) container.replaceChildren(...lines.map(line => line.node));
+  else lines.forEach((line, index) => {
+    const old = previous.lines[index];
+    if (old !== line) container.replaceChild(line.node, old.node);
+  });
+  if (cursorNode !== previous?.cursorNode || cursorClass !== previous?.cursorClass) {
+    previous?.cursorNode?.classList.remove(previous.cursorClass);
+    cursorNode?.classList.add(cursorClass);
+  }
+  return { identity, paneId: screen.paneId, alternate, columns, lines, cursorNode, cursorClass };
 }
 
 export function mountNativeObserver({ document: doc, ...options }) {
@@ -395,6 +442,7 @@ export function mountNativeObserver({ document: doc, ...options }) {
   const close = doc.getElementById("native-observer-close"), status = doc.getElementById("native-observer-status");
   const screen = doc.getElementById("native-observer-screen"), details = doc.getElementById("native-observer-details");
   let active = false, disposed = false, busy = false, attached = false;
+  let presentation = null;
   const update = () => {
     open.disabled = !active || !observer.enabled;
     load.disabled = !active || busy || !observer.enabled;
@@ -413,13 +461,13 @@ export function mountNativeObserver({ document: doc, ...options }) {
       update();
     },
     onScreen(snapshot) {
-      renderNativeScreen(doc, screen, snapshot);
+      presentation = renderNativeScreen(doc, screen, snapshot, presentation);
       const cursor = snapshot.metadata.cursor;
       details.textContent = `${snapshot.metadata.modes?.alternate_screen ? "Alternate" : "Primary"} screen`
         + (cursor?.visible ? ` · cursor row ${cursor.row + 1}, column ${cursor.column + 1}` : " · cursor hidden");
       screen.hidden = false;
     },
-    onClear() { screen.replaceChildren(); screen.hidden = true; details.textContent = ""; },
+    onClear() { presentation = null; screen.replaceChildren(); screen.hidden = true; details.textContent = ""; },
     onStatus(value) {
       busy = ["loading", "connecting"].includes(value.state);
       attached = ["connecting", "live", "waiting"].includes(value.state);
