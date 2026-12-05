@@ -1,0 +1,84 @@
+# Per-package rustflags (nightly; the repo pins a nightly toolchain) are used for
+# exactly one crate below.
+cargo-features = ["profile-rustflags"]
+
+[package]
+name = "ft-term-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FrankenTerm's real terminal engine (frankenterm-term) behind a tiny C ABI, for the browser"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The shipped parser and screen model, unmodified. Its `workspace = true`
+# dependencies resolve through the FrankenTerm root workspace manifest.
+frankenterm-term = { path = "../../../frankenterm/term", default-features = false }
+# Only for the CursorShape/CursorVisibility types in CursorPosition.
+frankenterm-surface = { path = "../../../frankenterm/surface" }
+
+# Standalone: not a member of the FrankenTerm workspace.
+[workspace]
+
+# termwiz depends unconditionally on FrankenTerm's `filedescriptor` crate
+# (pipes/sockets/poll), which only defines its types for unix and windows.
+# Replace it with a stub that carries the one item termwiz uses off those
+# platforms (its Error type). The path dependency's source URL is patched.
+[patch."file:///Users/jemanuel/projects/frankenterm/frankenterm/filedescriptor"]
+filedescriptor = { path = "wasi-stubs/filedescriptor" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+debug = false
+# wasm32 std is built with panic=abort; a panic traps after printing to stderr.
+panic = "abort"
+
+# Same code with the wasm name section kept, for size attribution
+# (bun sizes.ts <wasm>).
+[profile.release-names]
+inherits = "release"
+strip = "none"
+
+# Comparison point only. Measured 2026-12-04 after wasm-opt -Oz: about 5%
+# smaller than "s" (2.80 vs 2.97 MB) and 15-20% slower to parse, so release
+# keeps "s".
+[profile.release-z]
+inherits = "release"
+opt-level = "z"
+
+# frankenterm-term enables termwiz/use_image, which forces
+# frankenterm-escape-parser/kitty-shm. That feature's
+# `read_shared_memory_data` (Kitty graphics read from POSIX shared memory) is
+# defined only for cfg(unix) and cfg(windows), so the crate does not compile
+# for wasm32. These flags select the existing Android variant of that one
+# function, which returns io::ErrorKind::Unsupported. They are the only
+# platform cfgs in that crate (src/apc.rs:339/410/420/560); no source changes.
+# Like the [patch] above, these apply only inside this workspace.
+# native-parity/ is a workspace of its own, so the native side of parity.ts
+# builds escape-parser, termwiz and filedescriptor without them, as FrankenTerm
+# ships them; its byte-for-byte match with the wasm screens covers these
+# overrides too.
+[profile.release.package.frankenterm-escape-parser]
+rustflags = [
+    "--cfg", "unix",
+    "--cfg", 'target_os="android"',
+    "-A", "explicit_builtin_cfgs_in_flags",
+]
+
+# termwiz's tty `Terminal` device, `SystemTerminal` and `TerminalWaker` exist
+# for unix and windows; the shipped iOS build (which also has no controlling
+# tty) gets a no-op `TerminalWaker` and no tty device instead. Select that
+# existing iOS shape. Affected sites: src/terminal/mod.rs and
+# src/lineedit/mod.rs (tty line editor). Parser, surface and cell code are
+# untouched.
+[profile.release.package.termwiz]
+rustflags = [
+    "--cfg", 'target_os="ios"',
+    "-A", "explicit_builtin_cfgs_in_flags",
+]

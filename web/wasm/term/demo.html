@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ft-term.wasm: FrankenTerm's terminal engine in the browser</title>
+<style>
+  @font-face { font-family: Pragmasevka; src: url(/static/fonts/pragmasevka-regular.woff2) format("woff2"); font-weight: 400; }
+  @font-face { font-family: Pragmasevka; src: url(/static/fonts/pragmasevka-bold.woff2) format("woff2"); font-weight: 700; }
+  body { margin: 24px; background: #111; color: #ccc; font: 14px/1.4 system-ui, sans-serif; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: #999; }
+  figure { margin: 0 0 16px; }
+  figcaption { font-size: 12px; color: #888; margin-top: 4px; }
+  canvas { display: block; border-radius: 6px; box-shadow: 0 0 0 1px #333; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; }
+  .row canvas { width: 640px !important; height: auto !important; }
+  pre { font: 13px/1.5 Pragmasevka, "JetBrains Mono", ui-monospace, monospace; color: #b2b2b2; background: #000; padding: 12px; border-radius: 6px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>ft-term.wasm</h1>
+<p>FrankenTerm's escape parser and screen model (the frankenterm-term crate), compiled to WebAssembly, replaying recorded agent sessions at 120x36.</p>
+<figure><canvas id="claude"></canvas><figcaption id="claude-cap">claude</figcaption></figure>
+<div class="row">
+  <figure><canvas id="codex"></canvas><figcaption id="codex-cap">codex</figcaption></figure>
+  <figure><canvas id="gemini"></canvas><figcaption id="gemini-cap">gemini</figcaption></figure>
+</div>
+<figure><canvas id="card"></canvas><figcaption id="card-cap">test card</figcaption></figure>
+<figure><canvas id="torture"></canvas><figcaption id="torture-cap">torture stream</figcaption></figure>
+<pre id="results">loading…</pre>
+<script type="module" src="./demo.ts"></script>
+</body>
+</html>

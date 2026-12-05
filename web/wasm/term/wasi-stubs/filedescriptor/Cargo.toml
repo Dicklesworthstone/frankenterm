@@ -1,0 +1,9 @@
+[package]
+name = "filedescriptor"
+version = "0.8.3"
+edition = "2018"
+publish = false
+description = "wasm-only stand-in for FrankenTerm's filedescriptor crate: just its Error type"
+
+[dependencies]
+thiserror = "2.0.18"

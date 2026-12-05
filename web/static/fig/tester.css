@@ -1,0 +1,401 @@
+/* "Try the rules": samples and a text box on one side, the engine's three stages on the other. */
+/* JetBrains Mono (--mono) joins -- into one long dash and -> into an arrow; commands here must show what you would
+   type. The font shorthand used below resets this property with more specificity, hence !important. */
+#fig-tester,
+#fig-tester * {
+  font-variant-ligatures: none !important;
+}
+#fig-tester > .fig-body {
+  container-type: inline-size;
+}
+#fig-tester .tt-grid {
+  display: grid;
+  gap: 1.2rem;
+}
+@container (min-width: 860px) {
+  #fig-tester .tt-grid {
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+    gap: 1.5rem;
+    align-items: start;
+  }
+}
+#fig-tester .tt-in {
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+  min-width: 0;
+}
+#fig-tester .tt-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+#fig-tester .tt-picks .tag {
+  min-height: 2.35rem;
+  padding-inline: 0.75rem;
+  font-size: 0.74rem;
+  color: var(--soft);
+}
+#fig-tester .tt-picks .tag:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+#fig-tester .tt-select,
+#fig-tester .tt-box {
+  display: block;
+}
+#fig-tester .tt-select > span,
+#fig-tester .tt-label {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+#fig-tester select {
+  appearance: none;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 2.4rem 0.5rem 0.9rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.75rem;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2398aba1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E")
+      right 0.75rem center / 1.1rem no-repeat,
+    #030806;
+  font: 400 0.84rem/1.3 var(--term);
+  color: var(--text);
+  cursor: pointer;
+}
+#fig-tester select:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+#fig-tester textarea {
+  display: block;
+  width: 100%;
+  min-height: 10.5rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: #030806;
+  font: 400 0.84rem/1.6 var(--term);
+  color: #e6f3ea;
+  resize: vertical;
+  transition: border-color 0.2s;
+}
+#fig-tester textarea:focus-visible,
+#fig-tester select:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 2px;
+  border-color: transparent;
+}
+#fig-tester .tt-expect {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+#fig-tester .tt-expect code {
+  font: 500 0.8rem var(--term);
+  color: var(--soft);
+}
+#fig-tester .tt-expect.same::before,
+#fig-tester .tt-expect.differs::before {
+  content: "✓";
+  display: inline-grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-right: 0.45rem;
+  border-radius: 50%;
+  background: rgb(74 222 128 / 0.16);
+  font-size: 0.7rem;
+  color: var(--life);
+  vertical-align: 0.05em;
+}
+#fig-tester .tt-expect.differs::before {
+  content: "!";
+  background: rgb(251 191 36 / 0.16);
+  color: var(--amber);
+}
+
+/* ---------- The engine's stages ---------- */
+#fig-tester .tt-out {
+  min-width: 0;
+  min-height: 25rem;
+  padding: 1.1rem 1.15rem 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+}
+/* Which engine answered: the real one, once it has loaded. */
+#fig-tester .tt-real,
+.tt-badge-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  margin: 0 0 0.9rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+#fig-tester .tt-real[data-on] {
+  color: var(--soft);
+}
+.tt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid rgb(244 114 182 / 0.45);
+  border-radius: 99rem;
+  background: rgb(244 114 182 / 0.1);
+  font: 600 0.66rem/1.2 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #fbcfe8;
+}
+/* The timing inside a badge keeps its case: "µs" would otherwise become a capital Greek mu. */
+.tt-badge [data-us] {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+}
+/* Holds the timing's room until the engine has measured it, so the line never rewraps. */
+.tt-badge .tt-pending {
+  visibility: hidden;
+}
+.tt-badge::before {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: #f472b6;
+  box-shadow: 0 0 8px #f472b6;
+}
+#fig-tester .tt-sum {
+  margin: 0 0 1rem;
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+#fig-tester .tt-stages {
+  margin: 0;
+}
+#fig-tester .tt-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1.75rem minmax(0, 1fr);
+  gap: 0.8rem;
+  padding-bottom: 1.05rem;
+}
+#fig-tester .tt-stage:last-child {
+  padding-bottom: 0;
+}
+#fig-tester .tt-stage:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: calc(0.875rem - 0.5px);
+  top: 1.9rem;
+  bottom: 0.15rem;
+  width: 1px;
+  background: var(--line-2);
+}
+#fig-tester .tt-n {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  font: 600 0.74rem/1 var(--mono);
+  color: var(--muted);
+}
+#fig-tester .tt-stage.pass .tt-n {
+  border-color: rgb(74 222 128 / 0.5);
+  background: rgb(74 222 128 / 0.14);
+  color: var(--life-2);
+}
+#fig-tester .tt-stage.stop .tt-n {
+  border-color: rgb(251 191 36 / 0.5);
+  background: rgb(251 191 36 / 0.12);
+  color: var(--amber);
+}
+#fig-tester .tt-stage.off {
+  opacity: 0.5;
+}
+#fig-tester .tt-stage h4 {
+  margin: 0.2rem 0 0.3rem;
+  font-size: 0.95rem;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  color: #fff;
+}
+#fig-tester .tt-stage p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+#fig-tester q {
+  quotes: "“" "”";
+  font: 400 0.82rem var(--term);
+  color: #e6f3ea;
+}
+#fig-tester .tt-skip {
+  color: var(--faint) !important;
+}
+#fig-tester .tt-cands {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.6rem;
+}
+#fig-tester .tt-cand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.7rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  font: 400 0.76rem/1.4 var(--term);
+}
+#fig-tester .tt-cand code {
+  font: inherit;
+  color: #fff;
+}
+#fig-tester .tt-anchor {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#fig-tester .tt-anchor q {
+  font-size: inherit;
+  color: var(--soft);
+}
+#fig-tester .tt-re {
+  margin-left: auto;
+  font: 600 0.62rem/1.4 var(--mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+#fig-tester .tt-cand.match .tt-re {
+  color: var(--life);
+}
+#fig-tester .tt-cand.miss {
+  border-style: dashed;
+}
+#fig-tester .tt-cand.miss .tt-re {
+  color: var(--coral);
+}
+#fig-tester .tt-cand.none .tt-re,
+#fig-tester .tt-cand.skipped .tt-re {
+  color: var(--sky);
+}
+#fig-tester .tt-dets {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 0.15rem;
+}
+#fig-tester .tt-det {
+  --sev: var(--info);
+  padding: 0.8rem 0.9rem 0.85rem;
+  border: 1px solid color-mix(in srgb, var(--sev) 45%, transparent);
+  border-radius: 0.85rem;
+  background: linear-gradient(150deg, color-mix(in srgb, var(--sev) 9%, transparent), transparent 70%);
+}
+#fig-tester .tt-det[data-sev="warning"] {
+  --sev: var(--warning);
+}
+#fig-tester .tt-det[data-sev="critical"] {
+  --sev: var(--critical);
+}
+#fig-tester .tt-det-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+}
+#fig-tester .tt-det-head code {
+  font: 600 0.84rem/1.3 var(--term);
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+#fig-tester .tt-sev {
+  padding: 0.16rem 0.45rem;
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, var(--sev) 18%, transparent);
+  font: 600 0.62rem/1.3 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sev);
+}
+#fig-tester .tt-det .tt-desc {
+  margin-top: 0.3rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+#fig-tester .tt-kv {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0.6rem 0 0;
+}
+#fig-tester .tt-kv > div {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, max-content) minmax(0, 1fr);
+  gap: 0.8rem;
+  font: 400 0.78rem/1.45 var(--term);
+}
+#fig-tester .tt-kv dt {
+  color: var(--faint);
+}
+#fig-tester .tt-kv dd {
+  margin: 0;
+  color: #eaf6ee;
+  overflow-wrap: anywhere;
+}
+#fig-tester .tt-wf {
+  margin-top: 0.55rem !important;
+  font-size: 0.82rem !important;
+  color: var(--muted) !important;
+}
+#fig-tester .tt-wf code {
+  font: 500 0.78rem var(--term);
+  color: var(--life-2);
+}
+#fig-tester .tt-ctl {
+  padding: 0 0.2em;
+  border-radius: 0.2em;
+  background: rgb(251 191 36 / 0.16);
+  font-size: 0.85em;
+  color: var(--amber);
+}
+@container (max-width: 559px) {
+  #fig-tester .tt-picks .tag {
+    min-height: 2.75rem;
+  }
+  #fig-tester textarea {
+    min-height: 7.5rem;
+  }
+  #fig-tester .tt-out {
+    min-height: 0;
+    padding: 0.95rem 0.9rem 1rem;
+  }
+  #fig-tester .tt-kv > div {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  #fig-tester .tt-kv > div + div {
+    margin-top: 0.25rem;
+  }
+}
+/* Finger-sized on any touch screen, a tablet's wide layout included. */
+@media (pointer: coarse) {
+  #fig-tester .tt-picks .tag {
+    min-height: 2.75rem;
+  }
+}

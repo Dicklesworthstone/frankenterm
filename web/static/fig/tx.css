@@ -1,0 +1,305 @@
+/* A transaction across four panes: the phases, each step and its undo, the events and the ledger. */
+#fig-tx {
+  --ok: var(--life);
+  --bad: var(--critical);
+  --warn: var(--warning);
+}
+#fig-tx .tx-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 0.8rem 1.2rem;
+}
+#fig-tx .tx-pick {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+}
+#fig-tx .seg button {
+  min-height: 2.75rem;
+}
+#fig-tx .tx-replay {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.3rem 1rem 0.3rem 0.85rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  background: none;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--soft);
+  transition: border-color 0.2s, color 0.2s;
+}
+#fig-tx .tx-replay:hover {
+  border-color: var(--chapter);
+  color: #fff;
+}
+#fig-tx .tx-replay svg {
+  width: 1rem;
+  height: 1rem;
+}
+#fig-tx .tx-cmd {
+  font: 400 0.8rem/1.5 var(--term);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+#fig-tx .tx-cmd .dim {
+  color: var(--faint);
+}
+#fig-tx .tx-grid {
+  display: grid;
+  gap: 1.3rem;
+  align-items: start;
+}
+@media (min-width: 1000px) {
+  #fig-tx .tx-grid {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 1.6rem;
+  }
+}
+#fig-tx .tx-left,
+#fig-tx .tx-right {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+/* ---------- Phases ---------- */
+#fig-tx .tx-phases {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.35rem;
+}
+#fig-tx .tx-phases li {
+  position: relative;
+  padding: 0.55rem 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  font: 500 0.74rem/1.2 var(--mono);
+  text-align: center;
+  color: var(--faint);
+  transition: border-color 0.3s, background-color 0.3s, color 0.3s;
+}
+#fig-tx .tx-phases li[data-on="past"] {
+  color: var(--soft);
+  border-color: var(--line-2);
+}
+#fig-tx .tx-phases li[data-on="now"] {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+  color: #fff;
+}
+#fig-tx .tx-state {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+#fig-tx .tx-state b {
+  margin-left: 0.4rem;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.45rem;
+  font: 600 0.78rem/1.4 var(--mono);
+  color: #fff;
+}
+
+/* ---------- Steps ---------- */
+#fig-tx .tx-steps {
+  display: grid;
+  gap: 0.4rem;
+}
+#fig-tx .tx-steps li {
+  display: grid;
+  grid-template-columns: 1.3rem minmax(0, 1fr) 6.2rem;
+  gap: 0.7rem;
+  align-items: center;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(255 255 255 / 0.015);
+  transition: border-color 0.3s, background-color 0.3s;
+  --k: var(--faint);
+}
+#fig-tx .tx-n {
+  font: 500 0.72rem/1 var(--mono);
+  color: var(--faint);
+  text-align: right;
+}
+#fig-tx .tx-act {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+#fig-tx .tx-act small {
+  font: 500 0.7rem/1.3 var(--mono);
+  color: var(--faint);
+}
+#fig-tx .tx-act code {
+  font: 400 0.8rem/1.45 var(--term);
+  color: #d6e8dc;
+  overflow-wrap: anywhere;
+}
+#fig-tx .tx-act .tx-undo {
+  font-size: 0.74rem;
+  color: var(--faint);
+  transition: color 0.3s;
+}
+#fig-tx .tx-st {
+  justify-self: end;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--k) 50%, transparent);
+  border-radius: 0.45rem;
+  font: 600 0.7rem/1.2 var(--mono);
+  color: var(--k);
+  white-space: nowrap;
+  transition: color 0.3s, border-color 0.3s, background-color 0.3s;
+}
+#fig-tx .tx-steps li[data-st="ready"] {
+  --k: var(--soft);
+}
+#fig-tx .tx-steps li[data-st="committed"] {
+  --k: var(--ok);
+}
+#fig-tx .tx-steps li[data-st="failed"] {
+  --k: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+  background: color-mix(in srgb, var(--bad) 8%, transparent);
+}
+#fig-tx .tx-steps li[data-st="skipped"] {
+  --k: var(--warn);
+  opacity: 0.7;
+}
+#fig-tx .tx-steps li[data-st="skipped"] .tx-act code:first-of-type {
+  text-decoration: line-through;
+  text-decoration-color: var(--faint);
+}
+#fig-tx .tx-steps li[data-st="compensated"] {
+  --k: var(--chapter);
+  border-color: color-mix(in srgb, var(--chapter) 45%, transparent);
+}
+#fig-tx .tx-steps li[data-undone] .tx-undo {
+  color: color-mix(in srgb, var(--chapter) 60%, #fff);
+}
+#fig-tx .tx-steps li[data-st="compensated"] .tx-st {
+  background: color-mix(in srgb, var(--chapter) 14%, transparent);
+}
+
+/* ---------- Events and ledger ---------- */
+#fig-tx .tx-log {
+  display: block;
+  /* .term-body grows with flex: 1, whose zero basis would override this height. */
+  flex: none;
+  height: 15.5rem;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: 0.76rem;
+  line-height: 1.55;
+}
+#fig-tx .tx-log li {
+  padding: 0.12rem 0;
+}
+#fig-tx .tx-log li b {
+  font-weight: 500;
+  color: #e7fbe9;
+}
+#fig-tx .tx-log li span {
+  color: var(--faint);
+}
+#fig-tx .tx-log li.ok b {
+  color: var(--ok);
+}
+#fig-tx .tx-log li.bad b,
+#fig-tx .tx-log li.bad span {
+  color: var(--bad);
+}
+#fig-tx .tx-log li.warn b {
+  color: var(--warn);
+}
+#fig-tx .tx-log li.dim b {
+  color: var(--soft);
+}
+#fig-tx .tx-led {
+  display: grid;
+  gap: 0.5rem;
+}
+/* A set height that scrolls, so that records arriving never move the page. */
+#fig-tx .tx-ledger {
+  display: grid;
+  align-content: start;
+  gap: 0.25rem;
+  height: 12.5rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+@media (max-width: 640px) {
+  #fig-tx .tx-pick {
+    flex: 1 1 100%;
+  }
+  #fig-tx [data-seg="tx-fail"] {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  #fig-tx [data-seg="tx-fail"] button {
+    padding-inline: 0.2rem;
+    font-size: 0.8rem;
+  }
+}
+#fig-tx .tx-ledger li {
+  display: grid;
+  grid-template-columns: 1.2rem auto minmax(0, 1fr) auto;
+  gap: 0.15rem 0.6rem;
+  align-items: baseline;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  font: 500 0.72rem/1.35 var(--mono);
+  color: var(--soft);
+}
+#fig-tx .tx-ledger code {
+  font: inherit;
+  color: #e7fbe9;
+}
+#fig-tx .tx-ledger .tx-prev {
+  grid-column: 2 / -1;
+  color: var(--faint);
+}
+#fig-tx .tx-o {
+  color: var(--ok);
+}
+#fig-tx .tx-o[data-o="failed"] {
+  color: var(--bad);
+}
+#fig-tx .tx-o[data-o="compensated"] {
+  color: color-mix(in srgb, var(--chapter) 60%, #fff);
+}
+#fig-tx .tx-ledger .tx-empty {
+  display: block;
+  border-style: dashed;
+  color: var(--faint);
+}
+@media (max-width: 520px) {
+  #fig-tx .tx-ledger li {
+    grid-template-columns: 1.2rem minmax(0, 1fr) auto;
+  }
+  #fig-tx .tx-ledger li > span:nth-of-type(2) {
+    grid-column: 2;
+  }
+  #fig-tx .tx-steps li {
+    grid-template-columns: 1.1rem minmax(0, 1fr);
+  }
+  #fig-tx .tx-st {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #fig-tx .tx-steps li,
+  #fig-tx .tx-st,
+  #fig-tx .tx-phases li,
+  #fig-tx .tx-undo {
+    transition: none;
+  }
+}

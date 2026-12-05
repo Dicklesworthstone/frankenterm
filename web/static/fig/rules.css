@@ -1,0 +1,301 @@
+/* The rule catalogue. */
+/* JetBrains Mono (--mono) joins -- into one long dash and -> into an arrow; commands here must show what you would
+   type. The font shorthand used below resets this property with more specificity, hence !important. */
+#fig-rules,
+#fig-rules * {
+  font-variant-ligatures: none !important;
+}
+#fig-rules > .fig-body {
+  container-type: inline-size;
+}
+#fig-rules .rl-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+}
+#fig-rules .seg b,
+#fig-rules .rl-sv b {
+  margin-left: 0.25rem;
+  font: 500 0.72rem/1 var(--mono);
+  color: var(--faint);
+}
+#fig-rules .seg button[aria-pressed="true"] b {
+  color: color-mix(in srgb, var(--chapter) 60%, #fff);
+}
+#fig-rules .rl-sevs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+#fig-rules .rl-sv {
+  --sev: var(--info);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.85rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  background: none;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--soft);
+  text-transform: capitalize;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s,
+    opacity 0.2s;
+}
+#fig-rules .rl-sv[data-sev="warning"] {
+  --sev: var(--warning);
+}
+#fig-rules .rl-sv[data-sev="critical"] {
+  --sev: var(--critical);
+}
+#fig-rules .rl-sv i {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--sev);
+}
+#fig-rules .rl-sv[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--sev) 50%, transparent);
+  background: color-mix(in srgb, var(--sev) 9%, transparent);
+  color: #fff;
+}
+#fig-rules .rl-sv[aria-pressed="false"] {
+  opacity: 0.55;
+}
+#fig-rules .rl-sv[aria-pressed="false"] i {
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--sev);
+}
+#fig-rules .rl-count {
+  margin: 1rem 0 0.6rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+#fig-rules .fig-body > .rl-count {
+  margin-top: 1rem;
+}
+#fig-rules .fig-body > .rl-scroll {
+  margin-top: 0;
+}
+#fig-rules .rl-scroll {
+  max-height: 38rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-3) transparent;
+}
+#fig-rules .rl-scroll:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 2px;
+}
+#fig-rules .rl-list {
+  margin: 0;
+}
+#fig-rules .rl-row {
+  --sev: var(--info);
+  display: grid;
+  gap: 0.7rem 1.3rem;
+  padding: 0.95rem 1.1rem;
+  border-top: 1px solid var(--line);
+}
+#fig-rules .rl-row:first-child {
+  border-top: 0;
+}
+#fig-rules .rl-row[data-sev="warning"] {
+  --sev: var(--warning);
+}
+#fig-rules .rl-row[data-sev="critical"] {
+  --sev: var(--critical);
+}
+#fig-rules .rl-row[hidden] {
+  display: none;
+}
+@container (min-width: 820px) {
+  #fig-rules .rl-row {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 14rem;
+    align-items: center;
+  }
+}
+#fig-rules .rl-main,
+#fig-rules .rl-anchors,
+#fig-rules .rl-side {
+  min-width: 0;
+}
+#fig-rules .rl-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.55rem;
+  margin: 0;
+}
+#fig-rules .rl-dot {
+  flex: none;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--sev);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--sev) 60%, transparent);
+}
+#fig-rules .rl-id code {
+  font: 600 0.86rem/1.3 var(--term);
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+#fig-rules .rl-sev {
+  font: 600 0.6rem/1 var(--mono);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--sev);
+}
+#fig-rules .rl-desc {
+  margin: 0.3rem 0 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+#fig-rules .rl-anchors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+#fig-rules .rl-k {
+  font: 600 0.58rem/1 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+#fig-rules .rl-k:first-child {
+  margin-right: 0.15rem;
+}
+#fig-rules .rl-k:last-child {
+  margin-left: 0.2rem;
+}
+#fig-rules .rl-a {
+  max-width: 100%;
+  padding: 0.14rem 0.42rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.4rem;
+  font: 400 0.72rem/1.35 var(--term);
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+#fig-rules .rl-more {
+  font: 500 0.7rem/1 var(--mono);
+  color: var(--faint);
+}
+#fig-rules .rl-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.7rem;
+}
+@container (min-width: 820px) {
+  #fig-rules .rl-side {
+    justify-content: flex-end;
+    text-align: right;
+  }
+}
+#fig-rules .rl-wf {
+  margin: 0;
+  font: 500 0.76rem/1.3 var(--term);
+}
+#fig-rules .rl-wf code {
+  font: inherit;
+  color: var(--life-2);
+}
+#fig-rules .rl-wf span,
+#fig-rules .rl-nofix {
+  margin: 0;
+  font: 400 0.74rem/1.3 var(--term);
+  color: var(--faint);
+}
+#fig-rules .rl-try {
+  min-height: 2.4rem;
+  padding-inline: 0.85rem;
+}
+#fig-rules .rl-n {
+  flex-basis: 100%;
+  margin: 0;
+  font: 400 0.7rem/1 var(--mono);
+  color: var(--faint);
+}
+@container (max-width: 559px) {
+  #fig-rules .seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  #fig-rules .seg button:first-child {
+    grid-column: span 2;
+  }
+  #fig-rules .rl-sevs {
+    width: 100%;
+  }
+  #fig-rules .rl-sv {
+    flex: 1;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding-inline: 0.5rem;
+  }
+  #fig-rules .rl-scroll {
+    max-height: 32rem;
+  }
+  #fig-rules .rl-row {
+    padding: 0.85rem 0.9rem;
+  }
+  #fig-rules .rl-side {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "wf try"
+      "n try";
+    gap: 0.3rem 0.8rem;
+  }
+  #fig-rules .rl-wf,
+  #fig-rules .rl-nofix {
+    grid-area: wf;
+  }
+  #fig-rules .rl-n {
+    grid-area: n;
+  }
+  #fig-rules .rl-try {
+    grid-area: try;
+    min-height: 2.75rem;
+  }
+}
+
+/* Finger-sized on any touch screen, a tablet's wide layout included. */
+@media (pointer: coarse) {
+  #fig-rules .rl-sv,
+  #fig-rules .rl-try {
+    min-height: 2.75rem;
+  }
+}
+
+/* A phone does not get a scroll box inside the page: the list runs at full length, opening with six rules. */
+#fig-rules .rl-show {
+  display: none;
+  margin-top: 0.9rem;
+}
+@container (max-width: 559px) {
+  #fig-rules .rl-scroll {
+    max-height: none;
+    overflow: visible;
+  }
+  .js #fig-rules .rl-row.later {
+    display: none;
+  }
+  .js #fig-rules .rl-show:not([hidden]) {
+    display: block;
+  }
+}

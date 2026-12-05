@@ -1,0 +1,731 @@
+/* Real screenshots and the pictures built around them: the app window frame, the hero's detection chips, the
+   survival timeline, the scrollback store, the render pipeline, the before-and-after numbers, the iPhone frames and
+   the camera-transfer storyboard. */
+
+/* ---------- A Mac window around a screenshot ---------- */
+.win {
+  position: relative;
+  border: 1px solid rgb(160 190 255 / 0.16);
+  border-radius: 0.9rem;
+  background: rgb(11 19 28);
+  box-shadow:
+    0 50px 120px -30px rgb(0 0 0 / 0.85),
+    0 0 0 1px rgb(0 0 0 / 0.5),
+    0 0 90px -20px rgb(56 140 255 / 0.22),
+    inset 0 1px 0 rgb(255 255 255 / 0.07);
+  overflow: hidden;
+}
+.win-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: 1.9rem;
+  padding: 0 0.8rem;
+  background: linear-gradient(180deg, rgb(28 36 48), rgb(19 26 36));
+  border-bottom: 1px solid rgb(0 0 0 / 0.55);
+}
+.win-bar i {
+  width: 0.72rem;
+  height: 0.72rem;
+  border-radius: 50%;
+  background: #ff5f57;
+  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.25);
+}
+.win-bar i:nth-child(2) {
+  background: #febc2e;
+}
+.win-bar i:nth-child(3) {
+  background: #28c840;
+}
+.win-bar span {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font: 600 0.75rem/1 var(--sans);
+  color: rgb(205 215 230 / 0.72);
+  pointer-events: none;
+}
+.win-body {
+  position: relative;
+  container-type: inline-size;
+}
+.win-body img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* ---------- Hero window and its chips ---------- */
+.hero-shot .win {
+  border-radius: 0.9rem;
+}
+@media (max-width: 699px) {
+  .hero-shot .win {
+    border-radius: 0;
+    border-inline: 0;
+  }
+}
+@media (min-width: 1100px) {
+  .hero-shot .win {
+    border-radius: 0.9rem 0 0 0.9rem;
+    border-right: 0;
+  }
+}
+.chip {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0.42em 0.5em 0.42em 0.7em;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  border-radius: 99rem;
+  background: rgb(6 10 14 / 0.84);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 14px 34px -12px rgb(0 0 0 / 0.9);
+  font: 500 clamp(0.58rem, 1.15cqi, 0.8rem) / 1 var(--mono);
+  white-space: nowrap;
+  color: var(--soft);
+  --c: var(--critical);
+}
+.chip.warning {
+  --c: var(--warning);
+}
+.chip i {
+  position: relative;
+  width: 0.55em;
+  height: 0.55em;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0.9em var(--c);
+}
+.chip code {
+  font: inherit;
+  color: #fff;
+}
+.chip b {
+  font-weight: 500;
+  color: var(--muted);
+}
+.chip em {
+  padding: 0.3em 0.55em;
+  border: 1px solid color-mix(in srgb, var(--c) 55%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--c) 12%, transparent);
+  font-style: normal;
+  font-size: 0.82em;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--c);
+}
+/* Over a narrow window a chip keeps its dot and rule; the picture's description carries the rest. */
+@container (max-width: 760px) {
+  .chip b {
+    display: none;
+  }
+}
+@container (max-width: 520px) {
+  .chip em {
+    display: none;
+  }
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js .chip {
+    opacity: 0;
+    translate: 0 0.6rem;
+    animation: chip-in 0.7s var(--ease) forwards;
+  }
+  .js .chip:nth-of-type(1) {
+    animation-delay: 0.7s;
+  }
+  .js .chip:nth-of-type(2) {
+    animation-delay: 1.05s;
+  }
+  .js .chip:nth-of-type(3) {
+    animation-delay: 1.4s;
+  }
+  .chip i::after {
+    content: "";
+    position: absolute;
+    inset: -0.35em;
+    border-radius: 50%;
+    border: 1px solid var(--c);
+    animation: chip-ping 2.4s ease-out infinite;
+  }
+}
+@keyframes chip-in {
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+@keyframes chip-ping {
+  0% {
+    opacity: 0.9;
+    scale: 0.6;
+  }
+  70%,
+  100% {
+    opacity: 0;
+    scale: 1.9;
+  }
+}
+
+/* ---------- A screenshot figure (the Metal render) ---------- */
+.shotfig {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.shotfig .fig-foot {
+  margin-top: 1rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: center;
+}
+
+/* ---------- Survival timeline ---------- */
+.survival {
+  padding: var(--inset);
+  --lab: 12.5rem;
+}
+.sv-axis {
+  position: relative;
+  height: 2.4rem;
+  margin-left: var(--lab);
+}
+.sv-event {
+  position: absolute;
+  bottom: 0.55rem;
+  translate: -50% 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  font: 600 0.66rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sky);
+  white-space: nowrap;
+}
+.sv-event.kill {
+  color: var(--critical);
+}
+.sv-event i {
+  order: 2;
+  width: 1px;
+  height: 0.5rem;
+  background: currentColor;
+}
+.sv-lanes {
+  display: grid;
+  gap: 0.9rem;
+}
+.sv-lane {
+  display: grid;
+  grid-template-columns: var(--lab) 1fr;
+  align-items: center;
+}
+.sv-lane p {
+  display: grid;
+  gap: 0.15rem;
+  padding-right: 1rem;
+}
+.sv-lane b {
+  font-size: 0.92rem;
+  color: var(--text);
+}
+.sv-lane span {
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+.sv-track {
+  position: relative;
+  height: 0.9rem;
+  border-radius: 99rem;
+  background: rgb(255 255 255 / 0.04);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.sv-bar {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  --c: var(--life);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--c) 55%, transparent), var(--c));
+  box-shadow: 0 0 22px -4px color-mix(in srgb, var(--c) 60%, transparent);
+}
+.sv-lane.mux .sv-bar {
+  --c: #64748b;
+}
+.sv-lane.guard .sv-bar {
+  --c: var(--teal);
+}
+.sv-lane.app .sv-bar {
+  --c: var(--sky);
+}
+/* Where the mux is down: a break in its bar, struck through for a kill. */
+.sv-gap {
+  position: absolute;
+  top: -0.2rem;
+  bottom: -0.2rem;
+  width: 3.2%;
+  translate: -50% 0;
+  background: var(--raise);
+  border-inline: 1px dashed var(--line-3);
+}
+.sv-gap.kill {
+  border-color: var(--critical);
+  background: repeating-linear-gradient(135deg, rgb(251 113 133 / 0.32) 0 3px, transparent 3px 7px), var(--raise);
+}
+/* The app's reconnects: a short dimming, never a gap. */
+.sv-blip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.2%;
+  translate: -50% 0;
+  background: rgb(108 200 247 / 0.35);
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .sv-lane.panes .sv-bar {
+    background-image:
+      linear-gradient(90deg, transparent 0 40%, rgb(255 255 255 / 0.35) 50%, transparent 60% 100%),
+      linear-gradient(90deg, color-mix(in srgb, var(--c) 55%, transparent), var(--c));
+    background-size:
+      40% 100%,
+      100% 100%;
+    background-repeat: no-repeat;
+    animation: sv-flow 3.4s linear infinite;
+  }
+}
+@keyframes sv-flow {
+  from {
+    background-position:
+      -60% 0,
+      0 0;
+  }
+  to {
+    background-position:
+      160% 0,
+      0 0;
+  }
+}
+.sv-runs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+  gap: 1px;
+  margin-top: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius) - 0.35rem);
+  background: var(--line);
+  overflow: hidden;
+}
+.sv-runs li {
+  display: grid;
+  align-content: start;
+  gap: 0.3rem;
+  padding: 1.1rem 1.1rem 1.25rem;
+  background: rgb(6 13 10);
+}
+.sv-runs b {
+  font-size: clamp(1.6rem, 2.4vw, 2.1rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+.sv-runs strong {
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--coral);
+}
+.sv-runs span {
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+@media (max-width: 719px) {
+  .survival {
+    --lab: 0px;
+  }
+  .sv-axis {
+    margin-left: 0;
+  }
+  .sv-event {
+    font-size: 0.56rem;
+    letter-spacing: 0.02em;
+  }
+  .sv-lane {
+    grid-template-columns: 1fr;
+    gap: 0.4rem;
+  }
+  .sv-lane p {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.6rem;
+  }
+}
+
+/* ---------- The three processes ---------- */
+.sv-roles {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1.4rem;
+}
+@media (min-width: 800px) {
+  .sv-roles {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+.sv-roles li {
+  position: relative;
+  padding: 1.25rem 1.3rem 1.35rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgb(255 255 255 / 0.015);
+}
+.sv-roles .num,
+.pipe .num,
+.tr-step .num {
+  display: inline-grid;
+  place-items: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 45%, transparent);
+  border-radius: 50%;
+  font: 600 0.7rem/1 var(--mono);
+  color: var(--chapter);
+}
+.sv-roles h4 {
+  margin: 0.8rem 0 0.35rem;
+  font-size: 1.02rem;
+}
+.sv-roles p {
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/* ---------- The scrollback store ---------- */
+.store {
+  display: grid;
+  gap: 1.2rem;
+}
+.store-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgb(255 255 255 / 0.015);
+}
+.store-flow span {
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.6rem;
+  font: 500 0.76rem/1.2 var(--mono);
+  color: var(--soft);
+}
+.store-flow span.seal {
+  border-color: color-mix(in srgb, var(--chapter) 55%, transparent);
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+  color: #fff;
+}
+.store-flow i {
+  width: 1.1rem;
+  height: 1px;
+  background: var(--line-3);
+}
+.store-stats {
+  display: grid;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--line);
+  overflow: hidden;
+}
+.store-stats li {
+  display: grid;
+  grid-template-columns: 6.6rem 1fr;
+  align-items: baseline;
+  gap: 1rem;
+  padding: 1rem 1.2rem;
+  background: rgb(6 13 10);
+}
+.store-stats b {
+  font-size: 1.7rem;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+.store-stats span {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* ---------- The render pipeline ---------- */
+.pipe {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: clamp(1.6rem, 3vw, 2.4rem);
+  counter-reset: pipe;
+}
+@media (min-width: 640px) {
+  .pipe {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (min-width: 900px) {
+  .pipe {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+@media (min-width: 1240px) {
+  .pipe {
+    grid-template-columns: repeat(6, 1fr);
+  }
+  .pipe li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    top: 1.95rem;
+    right: -0.75rem;
+    width: 0.75rem;
+    height: 1px;
+    background: var(--line-3);
+  }
+}
+.pipe li {
+  position: relative;
+  padding: 1.1rem 1.1rem 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 0.015);
+}
+.pipe li.hot {
+  border-color: color-mix(in srgb, var(--chapter) 40%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 9%, transparent), transparent 70%);
+}
+.pipe h4 {
+  margin: 0.7rem 0 0.3rem;
+  font-size: 0.95rem;
+}
+.pipe p {
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* ---------- Before and after ---------- */
+.deltas,
+.speeds {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+}
+.speeds {
+  margin-top: 1rem;
+}
+.deltas li,
+.speeds li {
+  display: grid;
+  align-content: start;
+  gap: 0.35rem;
+  padding: 1.35rem 1.35rem 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--chapter) 9%, transparent), transparent 60%),
+    rgb(255 255 255 / 0.012);
+}
+.dl-pair {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.4rem;
+}
+.dl-pair s {
+  font: 600 1rem/1 var(--mono);
+  color: var(--faint);
+  text-decoration-color: rgb(251 113 133 / 0.7);
+}
+.dl-pair i {
+  width: 1.4rem;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-3), var(--chapter));
+}
+.dl-pair b,
+.speeds b {
+  font-size: clamp(1.9rem, 3vw, 2.5rem);
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+.deltas strong,
+.speeds strong {
+  font-size: 0.86rem;
+  font-weight: 650;
+  color: var(--chapter);
+}
+.deltas span,
+.speeds span {
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/* ---------- iPhone frames ---------- */
+.iphone {
+  position: relative;
+  padding: 0.42rem;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  border-radius: 2.55rem;
+  background: linear-gradient(160deg, #2a2f36, #0d1013 40%, #1a1e23);
+  box-shadow:
+    0 40px 80px -36px rgb(0 0 0 / 0.95),
+    inset 0 0 0 1px rgb(0 0 0 / 0.6);
+}
+.iphone img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 2.15rem;
+  background: #000;
+}
+.phones {
+  display: grid;
+  gap: clamp(1.5rem, 3vw, 2.5rem);
+}
+.phones li {
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+}
+.phones .iphone {
+  width: min(100%, 18.5rem);
+  margin: 0 auto 1rem;
+}
+.phones h4 {
+  font-size: 1.05rem;
+  text-align: center;
+}
+.phones p {
+  max-width: 22rem;
+  margin-inline: auto;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  text-align: center;
+  color: var(--muted);
+}
+@media (min-width: 860px) {
+  .phones {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  /* The middle phone stands forward. */
+  .phones li:nth-child(2) .iphone {
+    translate: 0 -1.2rem;
+  }
+}
+@media (max-width: 859px) {
+  /* A row to swipe through, one phone and the edge of the next in view. */
+  .phones {
+    grid-auto-flow: column;
+    grid-auto-columns: min(78vw, 19rem);
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    margin-inline: calc(-1 * var(--gutter));
+    padding: 1.2rem var(--gutter) 0.6rem;
+    scrollbar-width: none;
+  }
+  .phones::-webkit-scrollbar {
+    display: none;
+  }
+  .phones li {
+    scroll-snap-align: center;
+  }
+}
+
+/* ---------- Camera transfer, in four steps ---------- */
+.transfer {
+  display: grid;
+  gap: clamp(1.4rem, 2.4vw, 1.8rem);
+  counter-reset: step;
+}
+@media (min-width: 640px) {
+  .transfer {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (min-width: 1100px) {
+  .transfer {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+.transfer li {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  gap: 0.5rem;
+}
+.tr-media {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1 / 1.08;
+  margin-bottom: 0.6rem;
+  padding: 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(90% 70% at 50% 40%, color-mix(in srgb, var(--chapter) 14%, transparent), transparent 70%),
+    rgb(255 255 255 / 0.015);
+  overflow: hidden;
+}
+.tr-media > img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 18px 30px rgb(0 0 0 / 0.55));
+}
+/* The phone fills the box's height: 0.46 of its width is a phone's width at the box's height. */
+.tr-media.is-phone .iphone {
+  width: 44%;
+  padding: 0.28rem;
+  border-radius: 1.35rem;
+}
+.tr-media.is-phone .iphone img {
+  border-radius: 1.12rem;
+}
+@media (max-width: 639px) {
+  /* One step per row: each picture at its own height, the phone at a readable size. */
+  .tr-media {
+    aspect-ratio: auto;
+  }
+  .tr-media.is-phone .iphone {
+    width: min(60%, 13rem);
+  }
+}
+.tr-step {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 1.02rem;
+  font-weight: 650;
+  color: var(--text);
+}
+.transfer li > p:last-child {
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--muted);
+}

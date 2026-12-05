@@ -1,0 +1,74 @@
+/* The TOON lab: JSON in, TOON out, and what the encoding saved. */
+#fig-toon .fig-body {
+  display: grid;
+  gap: 1rem;
+}
+.tl-panes {
+  display: grid;
+  gap: 1rem;
+}
+@media (min-width: 900px) {
+  .tl-panes {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+}
+.tl-panes .term-body {
+  height: 22rem;
+  margin: 0;
+  overflow: auto;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+#fig-toon .tl-in textarea {
+  display: block;
+  height: 22rem;
+  min-height: 10rem;
+  width: 100%;
+  border: 0;
+  resize: vertical;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+}
+.tl-out .term-body {
+  color: #bbf7d0;
+}
+@media (max-width: 899px) {
+  #fig-toon .tl-in textarea,
+  .tl-panes .term-body {
+    height: 15rem;
+  }
+}
+.tl-bad .tl-in {
+  border-color: rgb(251 113 133 / 0.6);
+}
+.tl-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: var(--line);
+  overflow: hidden;
+}
+.tl-stats div {
+  padding: 0.8rem 1rem;
+  background: var(--raise);
+}
+.tl-stats dt {
+  font: 500 0.64rem/1.2 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.tl-stats dd {
+  margin-top: 0.3rem;
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+.tl-stats .tl-save dd {
+  color: var(--chapter);
+}

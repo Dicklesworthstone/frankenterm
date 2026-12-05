@@ -1,0 +1,35 @@
+/* The engineering numbers and practices, in the Proof chapter's amber. */
+[data-chapter="proof"] .numbers {
+  gap: 0 1.2rem;
+}
+[data-chapter="proof"] .numbers li {
+  position: relative;
+}
+[data-chapter="proof"] .numbers li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1.6rem;
+  height: 2px;
+  background: var(--chapter);
+  opacity: 0.8;
+}
+[data-chapter="proof"] .practices li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 1.3rem;
+  width: 2px;
+  height: 1.3rem;
+  border-radius: 2px;
+  background: var(--chapter);
+}
+[data-chapter="proof"] .practices h4 {
+  font-size: 1.04rem;
+}
+@media (min-width: 1100px) {
+  [data-chapter="proof"] .practices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -1,0 +1,357 @@
+/* The capture loop: a pane's output as a tape, and what each poll stores. */
+/* JetBrains Mono (--mono) joins -- into one long dash and -> into an arrow; commands here must show what you would
+   type. The font shorthand used below resets this property with more specificity, hence !important. */
+#fig-delta,
+#fig-delta * {
+  font-variant-ligatures: none !important;
+}
+#fig-delta > .fig-body {
+  container-type: inline-size;
+}
+#fig-delta .dl-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.9rem 1.4rem;
+}
+#fig-delta .dl-pick {
+  min-width: 0;
+}
+#fig-delta .dl-ask {
+  margin: 0 0 0.5rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+#fig-delta .dl-buttons {
+  display: flex;
+  gap: 0.5rem;
+}
+#fig-delta .dl-buttons .btn {
+  min-height: 2.75rem;
+}
+#fig-delta .btn.ghost {
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+#fig-delta .btn.ghost:hover {
+  color: #fff;
+  border-color: var(--line-2);
+}
+#fig-delta .dl-view {
+  display: grid;
+  gap: 1rem;
+}
+@container (min-width: 720px) {
+  #fig-delta .dl-view {
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+    gap: 1.2rem;
+    align-items: start;
+  }
+}
+
+/* ---------- The tape ---------- */
+#fig-delta .dl-pane {
+  min-width: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: #030806;
+  overflow: hidden;
+}
+#fig-delta .dl-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+  margin: 0;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+  font: 500 0.72rem/1.2 var(--mono);
+  color: var(--faint);
+}
+#fig-delta .dl-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+#fig-delta .dl-key i {
+  width: 3px;
+  height: 0.85rem;
+  border-radius: 2px;
+}
+#fig-delta .dl-key i + i,
+#fig-delta .dl-key .k-cur {
+  margin-left: 0.5rem;
+}
+#fig-delta .k-prev {
+  background: rgb(190 240 212 / 0.4);
+}
+#fig-delta .k-cur {
+  background: var(--life);
+}
+#fig-delta .dl-tape {
+  margin: 0;
+  padding: 0.45rem 0;
+}
+#fig-delta .dl-row {
+  display: grid;
+  grid-template-columns: 1.7rem minmax(0, 1fr) auto;
+  align-items: center;
+  height: 1.5rem;
+  padding-right: 0.7rem;
+  font: 400 0.78rem/1 var(--term);
+  /* Lines outside both reads: dimmer than the rest, still above 4.5:1. */
+  color: var(--faint);
+  transition:
+    background-color 0.3s,
+    color 0.3s;
+}
+#fig-delta .dl-row.in-prev,
+#fig-delta .dl-row.in-cur {
+  color: var(--soft);
+}
+#fig-delta .dl-t {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#fig-delta .dl-g {
+  display: flex;
+  gap: 3px;
+  justify-content: center;
+  height: 100%;
+}
+#fig-delta .dl-g i {
+  width: 3px;
+  height: 100%;
+}
+#fig-delta .dl-row.in-prev .dl-g i:first-child {
+  background: rgb(190 240 212 / 0.4);
+}
+#fig-delta .dl-row.in-cur .dl-g i:last-child {
+  background: var(--life);
+}
+#fig-delta .dl-row.snap .dl-g i:last-child {
+  background: var(--coral);
+}
+#fig-delta .dl-row.new {
+  background: linear-gradient(90deg, rgb(74 222 128 / 0.17), rgb(74 222 128 / 0.03) 85%);
+  color: #fff;
+}
+#fig-delta .dl-row.snap {
+  background: linear-gradient(90deg, rgb(251 113 133 / 0.14), rgb(251 113 133 / 0.02) 85%);
+  color: #fff;
+}
+#fig-delta .dl-row.missed {
+  color: color-mix(in srgb, var(--coral) 70%, var(--faint));
+}
+#fig-delta .dl-row.missed .dl-t {
+  text-decoration: line-through;
+  text-decoration-color: rgb(251 113 133 / 0.55);
+}
+#fig-delta .dl-tag {
+  padding: 0.18rem 0.42rem;
+  border-radius: 0.35rem;
+  font: 600 0.6rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+#fig-delta .dl-row.new .dl-tag {
+  background: rgb(74 222 128 / 0.16);
+  color: var(--life-2);
+}
+#fig-delta .dl-row.missed .dl-tag {
+  background: rgb(251 113 133 / 0.14);
+  color: #fda4af;
+}
+#fig-delta .dl-row.clear {
+  grid-template-columns: 1.7rem minmax(0, 1fr);
+  color: var(--amber);
+}
+#fig-delta .dl-row.clear .dl-t {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font: 600 0.62rem/1 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+#fig-delta .dl-row.clear .dl-t::after {
+  content: "";
+  flex: 1;
+  border-top: 1px dashed rgb(251 191 36 / 0.45);
+}
+
+/* ---------- What was stored ---------- */
+#fig-delta .dl-side {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+#fig-delta .dl-verdict {
+  min-height: 8.6rem;
+  padding: 1rem 1.1rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 0.02);
+}
+#fig-delta .dl-verdict.content {
+  border-color: rgb(74 222 128 / 0.3);
+  background: linear-gradient(150deg, rgb(74 222 128 / 0.08), rgb(74 222 128 / 0.01));
+}
+#fig-delta .dl-verdict.gap {
+  border-color: rgb(251 113 133 / 0.34);
+  background: linear-gradient(150deg, rgb(251 113 133 / 0.09), rgb(251 113 133 / 0.01));
+}
+#fig-delta .dl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.7rem;
+  margin: 0 0 0.45rem;
+}
+#fig-delta .dl-head b {
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+#fig-delta .dl-head code {
+  font: 500 0.76rem/1.2 var(--term);
+  color: #fda4af;
+}
+#fig-delta .dl-verdict > p:last-child {
+  margin: 0;
+  font-size: 0.93rem;
+  line-height: 1.55;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+#fig-delta .dl-log {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(5 * 2.05rem);
+  margin: 0;
+}
+/* The ledger keeps room for five segments so nothing below it moves; until they arrive, the room says what it is for. */
+#fig-delta .dl-log:not(:has(> :nth-child(5)))::after {
+  content: "Each poll adds a row here";
+  flex: 1;
+  display: grid;
+  place-items: center;
+  margin-top: 0.45rem;
+  border: 1px dashed var(--line);
+  border-radius: 0.6rem;
+  font: 400 0.72rem/1.3 var(--term);
+  color: var(--faint);
+}
+#fig-delta .dl-seg {
+  display: grid;
+  grid-template-columns: 2.4rem 3.6rem minmax(0, 1fr) auto;
+  gap: 0.6rem;
+  align-items: center;
+  height: 2.05rem;
+  border-top: 1px solid var(--line);
+  font: 400 0.76rem/1 var(--term);
+  color: var(--soft);
+}
+#fig-delta .dl-seg:first-child {
+  border-top: 0;
+}
+#fig-delta .dl-seq {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+#fig-delta .dl-kind {
+  justify-self: start;
+  padding: 0.2rem 0.45rem;
+  border-radius: 0.35rem;
+  font: 600 0.6rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: rgb(190 240 212 / 0.08);
+  color: var(--muted);
+}
+#fig-delta .dl-seg.delta .dl-kind,
+#fig-delta .dl-seg.first .dl-kind {
+  background: rgb(74 222 128 / 0.14);
+  color: var(--life-2);
+}
+#fig-delta .dl-seg.gap .dl-kind {
+  background: rgb(251 113 133 / 0.14);
+  color: #fda4af;
+}
+#fig-delta .dl-what {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#fig-delta .dl-b {
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+#fig-delta .dl-sum {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+#fig-delta .dl-sum p {
+  margin: 0;
+  padding: 0.7rem 0.85rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.22);
+}
+#fig-delta .dl-sum small {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--faint);
+}
+#fig-delta .dl-sum b {
+  display: block;
+  margin-top: 0.15rem;
+  font: 500 1.08rem/1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #fig-delta .dl-row.new,
+  #fig-delta .dl-row.snap {
+    animation: dl-in 0.6s var(--ease);
+  }
+}
+@keyframes dl-in {
+  from {
+    background-color: rgb(255 255 255 / 0.08);
+  }
+}
+@container (max-width: 559px) {
+  #fig-delta .dl-pick,
+  #fig-delta .dl-pick .seg {
+    width: 100%;
+  }
+  #fig-delta .dl-pick .seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@container (max-width: 479px) {
+  #fig-delta .dl-row {
+    height: 1.38rem;
+    font-size: 0.72rem;
+  }
+  #fig-delta .dl-seg {
+    grid-template-columns: 2.1rem 3.4rem minmax(0, 1fr) auto;
+    gap: 0.45rem;
+    font-size: 0.72rem;
+  }
+  #fig-delta .dl-buttons {
+    width: 100%;
+  }
+  #fig-delta .dl-buttons .btn {
+    flex: 1;
+  }
+}

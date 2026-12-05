@@ -1,0 +1,65 @@
+[package]
+name = "ft-site-engine"
+description = "FrankenTerm's shipped pattern engine, secret redactor and TOON encoder, compiled to WebAssembly for frankenterm.com"
+version = "0.15.21"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+# Standalone: the repository's root workspace must not claim this crate, and its
+# [patch] and [profile] tables must not apply to it.
+[workspace]
+
+[lib]
+# cdylib is the .wasm the site loads; rlib lets the native parity test and the
+# native CLI call the same `api` module the WebAssembly exports call.
+crate-type = ["cdylib", "rlib"]
+# A lib unit-test build would compile `#[cfg(test)] mod tests` inside the
+# included patterns.rs, which needs frankenterm-core's whole test tree.
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+# Native twin of the WebAssembly exports, for the wasm-vs-native parity script.
+name = "ft-site-engine-native"
+path = "src/bin/native.rs"
+required-features = ["cli"]
+
+[features]
+cli = []
+
+# Versions and features mirror the root Cargo.toml [workspace.dependencies] and
+# frankenterm-core's own dependency lines; Cargo.lock was seeded from the root
+# lock so the resolved versions are the ones `ft` ships with.
+[dependencies]
+aho-corasick = "1.1.4"
+memchr = "2.8.2"
+fancy-regex = { version = "0.20.0", default-features = false }
+regex = "1.12.4"
+bloomfilter = "3.0.1"
+sha2 = { version = "0.11.0", features = ["zeroize"] }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std", "alloc"] }
+# The `ft` binary's resolved serde_json features (cargo tree -p frankenterm -e
+# features,normal -i serde_json): float_roundtrip from the workspace line,
+# preserve_order from toon_rust, arbitrary_precision and raw_value from fastmcp.
+# They change number text and key order in JSON and TOON output, so they are
+# repeated here rather than left to whatever this smaller graph would unify to.
+serde_json = { version = "1.0.150", features = ["float_roundtrip", "preserve_order", "arbitrary_precision", "raw_value"] }
+serde_yaml = "0.9.34"
+toml = "1.1.2"
+tracing = "0.1.44"
+thiserror = "2.0.18"
+toon_rust = { version = "0.2.0", git = "https://github.com/Dicklesworthstone/toon_rust", rev = "5be0992fb978faef6f8f1aabc9ea38dbee4ec56f", package = "tru" }
+# Real crates from the repository, by path.
+frankenterm-redactor = { path = "../../../crates/frankenterm-redactor" }
+frankenterm-core-config-types = { path = "../../../crates/frankenterm-core-config-types" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false

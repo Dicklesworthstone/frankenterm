@@ -1,0 +1,163 @@
+/* The redactor: text as a pane printed it, the same text as ft keeps it, and which patterns fired. */
+#fig-redact .rd-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.2rem;
+}
+#fig-redact .presets .tag {
+  min-height: 2.75rem;
+  padding-inline: 0.85rem;
+  font: 600 0.82rem/1.2 var(--sans);
+}
+#fig-redact .toggle {
+  min-height: 2.75rem;
+}
+#fig-redact .rd-panes {
+  display: grid;
+  gap: 0.9rem;
+}
+@media (min-width: 900px) {
+  #fig-redact .rd-panes {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+#fig-redact .term-bar span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#fig-redact .term-bar em {
+  flex: none;
+  margin-left: auto;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font-style: normal;
+  font-size: 0.66rem;
+  color: var(--muted);
+}
+#fig-redact .rd-in,
+#fig-redact .rd-out {
+  transition: border-color 0.2s;
+}
+/* The text box draws no outline of its own, so its pane carries the focus ring. */
+#fig-redact .rd-in:focus-within {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+  outline: 2px solid var(--chapter);
+  outline-offset: 2px;
+}
+#fig-redact .rd-out {
+  border-color: color-mix(in srgb, var(--chapter) 30%, var(--line-2));
+}
+#fig-redact .term-bar {
+  min-height: 2.6rem;
+  padding-block: 0.4rem;
+}
+#fig-redact .rd-in .term-body,
+#fig-redact .rd-out .term-body {
+  /* A set height, not the flex share .term-body takes: a textarea's own height is two rows. */
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 14rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  font-variant-ligatures: none;
+}
+@media (min-width: 900px) {
+  #fig-redact .rd-in .term-body,
+  #fig-redact .rd-out .term-body {
+    height: 15.5rem;
+  }
+}
+#fig-redact textarea.term-body {
+  display: block;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+}
+#fig-redact textarea.term-body::placeholder {
+  color: var(--faint);
+}
+#fig-redact .rd-out mark {
+  padding: 0.05em 0.2em;
+  border-radius: 0.3em;
+  background: color-mix(in srgb, var(--chapter) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--chapter) 45%, transparent);
+  color: #fff;
+}
+#fig-redact .rd-say {
+  min-height: 1.5em;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+
+/* ---------- The catalog ---------- */
+#fig-redact .rd-cat {
+  display: grid;
+  gap: 0.7rem;
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--line);
+}
+#fig-redact .rd-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+#fig-redact .rd-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 1.8rem;
+  padding: 0.15rem 0.55rem 0.15rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  font: 500 0.7rem/1.2 var(--mono);
+  color: var(--faint);
+  transition:
+    border-color 0.25s,
+    background-color 0.25s,
+    color 0.25s;
+}
+#fig-redact .rd-list .n {
+  min-width: 1.1rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  opacity: 0.7;
+}
+#fig-redact .rd-list code {
+  font: inherit;
+}
+#fig-redact .rd-list b {
+  font-weight: 600;
+  color: #fff;
+}
+#fig-redact .rd-list b:empty {
+  display: none;
+}
+#fig-redact .rd-list li.on {
+  border-color: color-mix(in srgb, var(--chapter) 55%, transparent);
+  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+  color: #fff;
+}
+@media (max-width: 640px) {
+  #fig-redact .rd-top .presets {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  #fig-redact .rd-list li {
+    font-size: 0.66rem;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #fig-redact .rd-list li {
+    transition: none;
+  }
+}

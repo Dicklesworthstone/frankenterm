@@ -1,0 +1,141 @@
+/* The MCP tools, by area, with how to start the server. */
+.mcp {
+  display: grid;
+  gap: 1.2rem;
+}
+.mcp-start {
+  display: grid;
+  gap: 1rem;
+  padding: 1.1rem 1.2rem 1.2rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.1rem;
+  background: rgb(6 14 10 / 0.86);
+}
+@media (min-width: 900px) {
+  .mcp-start {
+    grid-template-columns: minmax(0, 0.6fr) minmax(0, 1.4fr);
+    align-items: end;
+  }
+}
+.mcp-step {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.mcp-cli {
+  margin: 0;
+  padding: 0.75rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: #030806;
+  font: 400 0.82rem/1.6 var(--term);
+  color: #e7fbe9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-cli .ps {
+  color: var(--chapter);
+}
+.mcp-cli .key {
+  color: #93c5fd;
+}
+.mcp-cli .s {
+  color: #bef264;
+}
+/* Columns, not a grid, so that the short areas stack under the long ones without gaps. */
+.mcp-areas {
+  columns: 22rem 3;
+  column-gap: 1rem;
+  margin-bottom: -1rem;
+}
+.mcp-area {
+  break-inside: avoid;
+  margin-bottom: 1rem;
+  padding: 1rem 1.1rem 1.05rem;
+  border: 1px solid var(--line);
+  border-radius: 1.1rem;
+  background: var(--raise);
+}
+/* Each group folds from its heading. All start open; on a phone the script closes all but the first. */
+.mcp-area summary {
+  list-style: none;
+  cursor: pointer;
+  border-radius: 0.5rem;
+}
+.mcp-area summary::-webkit-details-marker {
+  display: none;
+}
+.mcp-area:not([open]) h4 {
+  padding-bottom: 0;
+  border-bottom-color: transparent;
+}
+.mcp-area h4::after {
+  content: "";
+  flex: none;
+  width: 0.42rem;
+  height: 0.42rem;
+  margin: 0 0.15rem 0.15rem 0;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-135deg);
+  transition: transform 0.2s;
+}
+.mcp-area:not([open]) h4::after {
+  transform: rotate(45deg);
+}
+.mcp-area summary:hover h4::after {
+  border-color: #fff;
+}
+.mcp-area h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.98rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.mcp-area h4 span {
+  margin-left: auto;
+  font: 500 0.74rem/1 var(--mono);
+  color: var(--chapter);
+}
+.mcp-area ul {
+  display: grid;
+  gap: 0.15rem;
+  margin-top: 0.55rem;
+}
+.mcp-area li {
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.35rem 0;
+}
+.mcp-area li + li {
+  border-top: 1px dashed var(--line);
+}
+.mcp-area code {
+  font: 600 0.8rem/1.4 var(--term);
+  color: color-mix(in srgb, var(--chapter) 55%, #fff);
+}
+.mcp-area li span {
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+/* Pragmasevka draws "--" as one long dash, which would misprint every flag.
+   Last, because the font shorthands above reset both properties. */
+.mcp-cli,
+.mcp-area code {
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0, "liga" 0;
+}
+/* A group's heading is the control that opens it: finger-sized on a phone or any touch screen. */
+@media (max-width: 699px), (pointer: coarse) {
+  .mcp-area summary h4 {
+    min-height: 2.75rem;
+  }
+}

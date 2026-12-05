@@ -1,0 +1,130 @@
+/* The comparison matrix in the Why chapter: FrankenTerm's column lit, the others quiet. */
+.cmp {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--raise);
+  scrollbar-width: thin;
+}
+.cmp table {
+  width: 100%;
+  min-width: 46rem;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.cmp th,
+.cmp td {
+  padding: 0.85rem 1.1rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: middle;
+}
+.cmp tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.cmp thead th {
+  padding-block: 1rem;
+  font: 600 0.7rem/1.2 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.cmp tbody th {
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+.cmp td {
+  color: var(--faint);
+}
+.cmp .us {
+  position: relative;
+  background: color-mix(in srgb, var(--chapter) 7%, transparent);
+  color: #fff;
+}
+.cmp thead .us {
+  color: var(--chapter);
+}
+.cmp td.us {
+  font-weight: 550;
+}
+.cmp .yes {
+  display: inline-grid;
+  place-items: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-right: 0.55rem;
+  vertical-align: -0.28rem;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--chapter) 22%, transparent);
+  color: var(--chapter);
+}
+.cmp .yes svg {
+  width: 0.8rem;
+  height: 0.8rem;
+  stroke-width: 2.6;
+}
+.cmp .no {
+  display: inline-block;
+  width: 0.55rem;
+  height: 1px;
+  margin-right: 0.55rem;
+  vertical-align: middle;
+  background: var(--line-3);
+}
+/* On a phone each row is a card: the feature, FrankenTerm's answer, and one line for the other three, which the
+   README gives the same answer in every row. */
+@media (max-width: 699px) {
+  .cmp {
+    overflow: visible;
+    border: 0;
+    background: none;
+  }
+  .cmp table,
+  .cmp tbody,
+  .cmp tr,
+  .cmp th,
+  .cmp td {
+    display: block;
+    min-width: 0;
+  }
+  .cmp thead {
+    display: none;
+  }
+  .cmp tbody {
+    display: grid;
+    gap: 0.6rem;
+  }
+  .cmp tr {
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: var(--raise);
+  }
+  .cmp th,
+  .cmp td {
+    padding: 0.7rem 1rem;
+    border: 0;
+  }
+  .cmp tbody th {
+    padding-bottom: 0.2rem;
+    white-space: normal;
+  }
+  .cmp td.us {
+    background: none;
+  }
+  .cmp td:not(.us):not(.o1) {
+    display: none;
+  }
+  .cmp td.o1 {
+    padding-top: 0;
+    font-size: 0.8rem;
+  }
+  .cmp td.o1::before {
+    content: "WezTerm, Zellij, Ghostty: ";
+    color: var(--muted);
+  }
+  .cmp td.o1 .no {
+    display: none;
+  }
+}

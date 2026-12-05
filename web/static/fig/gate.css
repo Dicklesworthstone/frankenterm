@@ -1,0 +1,323 @@
+/* The policy gate: controls, the checks lighting in order, and the decision ft returns. */
+#fig-gate .gate-grid {
+  display: grid;
+  gap: 1.6rem;
+  align-items: start;
+}
+@media (min-width: 1000px) {
+  #fig-gate .gate-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  #fig-gate .gate-controls {
+    grid-row: span 2;
+  }
+}
+@media (min-width: 1240px) {
+  #fig-gate .gate-grid {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.8fr) minmax(0, 1.15fr);
+  }
+  #fig-gate .gate-controls {
+    grid-row: auto;
+  }
+}
+/* On a tall enough desktop window the decision stays beside the controls while they scroll. */
+@media (min-width: 1240px) and (min-height: 760px) {
+  #fig-gate .gate-decision {
+    position: sticky;
+    top: 6rem;
+  }
+}
+
+/* ---------- Controls ---------- */
+#fig-gate .gate-controls {
+  display: grid;
+  gap: 1.3rem;
+  min-width: 0;
+}
+#fig-gate .gc-group {
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+}
+#fig-gate .gc-row {
+  display: grid;
+  gap: 0.35rem;
+}
+#fig-gate .gc-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+#fig-gate .seg {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr));
+}
+#fig-gate [data-seg="gate-actor"],
+#fig-gate [data-seg="gate-text"] {
+  --cols: 2;
+}
+#fig-gate .seg button {
+  min-height: 2.75rem;
+  padding-inline: 0.55rem;
+  line-height: 1.25;
+  white-space: normal;
+}
+#fig-gate [data-seg="gate-text"] button {
+  font: 500 0.8rem/1.3 var(--term);
+}
+#fig-gate .gc-trust {
+  min-height: 2.9em;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+#fig-gate .toggles .toggle {
+  min-height: 2.75rem;
+}
+
+/* On a phone the verdict follows the controls down the screen. */
+#fig-gate .gate-strip {
+  position: sticky;
+  bottom: calc(var(--dock) + 0.75rem);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.9rem;
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--k);
+  border-radius: 0.9rem;
+  background: color-mix(in srgb, var(--k) 12%, #04100a);
+  box-shadow: 0 12px 30px -10px rgb(0 0 0 / 0.8);
+  font: 600 0.82rem/1.35 var(--mono);
+  color: #fff;
+  overflow-wrap: anywhere;
+  --k: var(--life);
+}
+#fig-gate .gate-strip i {
+  flex: none;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--k);
+  box-shadow: 0 0 10px var(--k);
+}
+@media (min-width: 1000px) {
+  #fig-gate .gate-strip {
+    display: none;
+  }
+}
+
+/* ---------- The checks ---------- */
+#fig-gate .gate-steps {
+  min-width: 0;
+}
+#fig-gate .gate-steps ol {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.6rem;
+  counter-reset: none;
+}
+#fig-gate .gs {
+  display: grid;
+  grid-template-columns: 1.6rem minmax(0, 1fr) 1.7rem;
+  gap: 0.7rem;
+  align-items: center;
+  min-height: 3.1rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(255 255 255 / 0.015);
+  transition:
+    border-color 0.3s,
+    background-color 0.3s,
+    opacity 0.3s;
+  --k: var(--life);
+}
+#fig-gate .gs-n {
+  font: 500 0.74rem/1 var(--mono);
+  color: var(--faint);
+  text-align: center;
+}
+#fig-gate .gs-main {
+  display: grid;
+  min-width: 0;
+}
+#fig-gate .gs-main b {
+  font-size: 0.9rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: #fff;
+}
+#fig-gate .gs-note {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#fig-gate .gs-mark {
+  display: grid;
+  place-items: center;
+  width: 1.7rem;
+  height: 1.7rem;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-2);
+}
+#fig-gate .gs-mark svg {
+  display: none;
+  width: 0.95rem;
+  height: 0.95rem;
+  fill: none;
+  stroke: var(--k);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#fig-gate .gs[data-status="pass"] .i-pass,
+#fig-gate .gs[data-status="deny"] .i-deny,
+#fig-gate .gs[data-status="approve"] .i-approve {
+  display: block;
+}
+#fig-gate .gs[data-status="pass"] .gs-mark {
+  border-color: color-mix(in srgb, var(--life) 45%, transparent);
+  background: rgb(74 222 128 / 0.08);
+}
+#fig-gate .gs[data-status="deny"],
+#fig-gate .gs[data-status="approve"] {
+  border-color: var(--k);
+  background: color-mix(in srgb, var(--k) 9%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--k) 30%, transparent);
+}
+#fig-gate .gs[data-status="deny"] {
+  --k: var(--critical);
+}
+#fig-gate .gs[data-status="approve"] {
+  --k: var(--warning);
+}
+#fig-gate .gs[data-status="deny"] .gs-mark,
+#fig-gate .gs[data-status="approve"] .gs-mark {
+  border-color: var(--k);
+}
+#fig-gate .gs[data-status="deny"] .gs-note,
+#fig-gate .gs[data-status="approve"] .gs-note {
+  font-family: var(--term);
+  color: color-mix(in srgb, var(--k) 45%, #fff);
+}
+#fig-gate .gs[data-status="idle"] {
+  opacity: 0.6;
+}
+#fig-gate .gs[data-status="idle"] .gs-mark {
+  border-style: dashed;
+}
+
+/* ---------- The decision ---------- */
+#fig-gate .gate-decision {
+  display: grid;
+  gap: 0.8rem;
+  min-width: 0;
+  padding: 1.1rem 1.15rem 1.2rem;
+  border: 1px solid color-mix(in srgb, var(--k) 45%, transparent);
+  border-radius: 1.1rem;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--k) 10%, transparent), transparent 60%), #030806;
+  transition:
+    border-color 0.35s,
+    background-color 0.35s;
+  --k: var(--life);
+}
+@media (min-width: 1000px) and (max-width: 1239px) {
+  #fig-gate .gate-decision {
+    grid-column: 2;
+  }
+}
+#fig-gate .gd-label {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: clamp(1.5rem, 2.4vw, 1.9rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  color: #fff;
+}
+#fig-gate .gd-label i {
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--k);
+  box-shadow: 0 0 14px var(--k);
+}
+#fig-gate .gd-say {
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+/* One line of JSON per block, so a long value wraps under itself and not back to the margin. */
+#fig-gate .gd-json .ln {
+  display: block;
+  padding-left: calc((var(--i, 0) + 2) * 1ch);
+  text-indent: -2ch;
+}
+#fig-gate .gd-json,
+#fig-gate .gd-cli {
+  margin: 0;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.35);
+  font: 400 0.78rem/1.6 var(--term);
+  color: #cfe5d7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#fig-gate .gd-json .key {
+  color: #93c5fd;
+}
+#fig-gate .gd-json .s {
+  color: #bef264;
+}
+#fig-gate .gd-json .n {
+  color: #fbbf24;
+}
+#fig-gate .gd-json .code .s {
+  padding: 0.05em 0.3em;
+  border-radius: 0.3em;
+  background: color-mix(in srgb, var(--warning) 22%, transparent);
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+#fig-gate .gd-next {
+  display: grid;
+  gap: 0.45rem;
+}
+#fig-gate .gd-next[hidden] {
+  display: none;
+}
+#fig-gate .gd-cli {
+  color: #e7fbe9;
+}
+#fig-gate .gd-cli .ps {
+  color: var(--warning);
+}
+#fig-gate .gd-cli .dim {
+  color: var(--faint);
+}
+
+/* Last, so that the verdict outranks each element's own default. */
+#fig-gate [data-verdict="deny"] {
+  --k: var(--critical);
+}
+#fig-gate [data-verdict="approve"] {
+  --k: var(--warning);
+}
+
+/* Pragmasevka draws "--" as one long dash, which would misprint every flag.
+   Last, because the font shorthands above reset both properties. */
+#fig-gate .gd-json,
+#fig-gate .gd-cli,
+#fig-gate .gs-note,
+#fig-gate [data-seg="gate-text"] button {
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0, "liga" 0;
+}

@@ -1,0 +1,25 @@
+[package]
+name = "ft-term-native-parity"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of ft-term-wasm's snapshot code, to compare its screens with the wasm module's"
+
+[[bin]]
+name = "ft-term-native"
+path = "src/main.rs"
+
+[dependencies]
+ft-term-wasm = { path = ".." }
+
+# Its own workspace root, so none of ../Cargo.toml's wasm-only [patch] or
+# per-package rustflags apply: frankenterm-term and its dependencies build
+# exactly as they do for native FrankenTerm (real filedescriptor, termwiz's
+# unix tty, escape-parser's POSIX shared-memory path).
+[workspace]
+
+[profile.release]
+# Like FrankenTerm's release-interactive profile.
+opt-level = 3
+lto = true
+codegen-units = 1

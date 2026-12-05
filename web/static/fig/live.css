@@ -1,0 +1,300 @@
+/* The live fleet: six panes painted by the real terminal engine, outlined when the real detection engine fires. */
+.live {
+  --sev: var(--line-2);
+  padding: 0;
+  overflow: hidden;
+}
+.lv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem 1.2rem;
+  padding: 0.9rem var(--inset);
+  border-bottom: 1px solid var(--line);
+  background: rgb(255 255 255 / 0.015);
+}
+.lv-live {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font: 600 0.72rem/1.2 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.lv-live i {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.live[data-running] .lv-live i {
+  background: var(--life);
+  box-shadow: 0 0 10px var(--life);
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .live[data-running] .lv-live i {
+    animation: lv-pulse 1.6s ease-in-out infinite;
+  }
+}
+@keyframes lv-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.lv-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.lv-body {
+  display: grid;
+  gap: var(--inset);
+  padding: var(--inset);
+}
+@media (min-width: 1180px) {
+  .lv-body {
+    grid-template-columns: minmax(0, 1fr) 19rem;
+  }
+}
+.lv-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+}
+/* Two panes a row: wide enough that the terminals' text is read, not squinted at. */
+@media (min-width: 900px) {
+  .lv-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.lv-pane {
+  --sev: var(--line-2);
+  border: 1px solid var(--sev);
+  border-radius: 0.8rem;
+  background: rgb(11 19 28);
+  overflow: hidden;
+  transition:
+    border-color 0.3s,
+    box-shadow 0.3s;
+}
+.lv-pane[data-sev] {
+  box-shadow:
+    0 0 0 1px var(--sev),
+    0 0 34px -8px var(--sev);
+}
+.lv-pane[data-sev="critical"] {
+  --sev: var(--critical);
+}
+.lv-pane[data-sev="warning"] {
+  --sev: var(--warning);
+}
+.lv-pane[data-sev="info"] {
+  --sev: var(--info);
+}
+.lv-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2.2rem;
+  padding: 0 0.65rem;
+  white-space: nowrap;
+  border-bottom: 1px solid rgb(255 255 255 / 0.06);
+  background: rgb(255 255 255 / 0.025);
+  font: 500 0.72rem/1.2 var(--mono);
+  color: var(--muted);
+}
+.lv-bar b {
+  font-weight: 600;
+  color: var(--soft);
+}
+.lv-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+}
+.lv-dot.claude_code {
+  background: #d97757;
+}
+.lv-dot.codex {
+  background: #e5e7eb;
+}
+.lv-dot.gemini {
+  background: #8ab4f8;
+}
+.lv-hit {
+  margin-left: auto;
+  overflow: hidden;
+  padding: 0.18rem 0.5rem;
+  border: 1px solid var(--sev);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--sev) 14%, transparent);
+  font-size: 0.66rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #fff;
+}
+.lv-hit.calm {
+  border-color: var(--line-3);
+  background: none;
+  color: var(--muted);
+}
+/* A fixed box a little taller than any painted 60 × 14 grid (1.68 to 1.86 wide per tall, by the font's pixel
+   rounding), so the page never moves when the terminal is drawn; the canvas sits in its middle. */
+.lv-screen-box {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1.64;
+  overflow: hidden;
+}
+.lv-screen {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+}
+@media (max-width: 899px) {
+  /* A row to swipe through on a phone: one pane wide enough to read, the edge of the next in view. */
+  .lv-grid {
+    grid-auto-flow: column;
+    grid-template-columns: none;
+    grid-auto-columns: min(86vw, 26rem);
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    margin-inline: calc(-1 * var(--inset));
+    padding-inline: var(--inset);
+    scrollbar-width: none;
+  }
+  .lv-grid::-webkit-scrollbar {
+    display: none;
+  }
+  .lv-pane {
+    scroll-snap-align: center;
+  }
+}
+
+/* ---------- Meters and the event log ---------- */
+.lv-side {
+  display: grid;
+  align-content: start;
+  gap: 0.9rem;
+  min-width: 0;
+}
+.lv-meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: var(--line);
+  overflow: hidden;
+}
+@media (min-width: 640px) and (max-width: 1179px) {
+  .lv-meters {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.lv-meters div {
+  padding: 0.75rem 0.85rem;
+  background: var(--raise);
+}
+.lv-meters dt,
+.lv-flood dt {
+  font: 500 0.62rem/1.2 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.lv-meters dd {
+  margin-top: 0.3rem;
+  font-size: 1.35rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+.lv-log-head {
+  font: 600 0.66rem/1.2 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+/* A fixed height, so the page below never moves while events arrive. */
+.lv-log {
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+  height: 17rem;
+  overflow-y: auto;
+}
+@media (min-width: 1180px) {
+  .lv-log {
+    height: 21rem;
+  }
+}
+.lv-log li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.15rem 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--sev);
+  border-radius: 0.6rem;
+  background: rgb(255 255 255 / 0.015);
+  font: 500 0.72rem/1.35 var(--mono);
+  color: var(--muted);
+}
+.lv-log li[data-sev="critical"] {
+  --sev: var(--critical);
+}
+.lv-log li[data-sev="warning"] {
+  --sev: var(--warning);
+}
+.lv-log li[data-sev="info"] {
+  --sev: var(--info);
+}
+.lv-log code {
+  overflow: hidden;
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #fff;
+}
+.lv-log .x {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+  color: var(--soft);
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .lv-log li {
+    animation: lv-in 0.45s var(--ease);
+  }
+}
+@keyframes lv-in {
+  from {
+    opacity: 0;
+    translate: 0.6rem 0;
+  }
+}
+.lv-flood dl {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+.lv-flood div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--life) 30%, transparent);
+  border-radius: 0.6rem;
+  background: rgb(74 222 128 / 0.05);
+}
+.lv-flood dd {
+  font-size: 1.05rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
