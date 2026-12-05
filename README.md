@@ -12,6 +12,7 @@
 
 <div align="center">
 
+[![Website](https://img.shields.io/badge/website-frankenterm.com-brightgreen.svg)](https://frankenterm.com)
 [![License: MIT+Rider](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-yellow.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-nightly%202024-orange.svg)](https://www.rust-lang.org/)
 [![Async runtime](https://img.shields.io/badge/runtime-asupersync%20(Cx--first)-purple.svg)](#engineering-discipline)
