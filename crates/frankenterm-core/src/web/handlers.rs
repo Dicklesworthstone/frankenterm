@@ -398,9 +398,9 @@ pub(super) fn handle_events(
                 }
                 let mut views: Vec<EventView> = Vec::with_capacity(total);
                 for row in events {
-                    let annotations = annotations_by_id
-                        .remove(&row.event.id)
-                        .map(|annotations| EventAnnotationsView::from_stored(annotations, &redactor));
+                    let annotations = annotations_by_id.remove(&row.event.id).map(|annotations| {
+                        EventAnnotationsView::from_stored(annotations, &redactor)
+                    });
                     let mut view = EventView::from_stored(row.event, &redactor, annotations);
                     view.event_cursor = row.event_cursor;
                     view.pane_uuid = row.pane_uuid;
@@ -544,7 +544,8 @@ fn search_failure(error: crate::error::Error) -> Response {
             if message == CAPTURE_SEARCH_CURSOR_EXPIRED =>
         {
             json_err(
-                StatusCode::CONFLICT,
+                // 409 Conflict. The pinned fastapi revision has no CONFLICT constant.
+                StatusCode::from_u16(409),
                 "search_cursor_expired",
                 "The capture database changed. Run the search again.",
             )
@@ -1507,7 +1508,11 @@ mod tests {
 
             let json = response_json(response);
             assert_eq!(json["data"]["total"], 2);
-            assert!(json["data"]["observed_at"].as_i64().is_some_and(|ms| ms > 0));
+            assert!(
+                json["data"]["observed_at"]
+                    .as_i64()
+                    .is_some_and(|ms| ms > 0)
+            );
             let epoch = storage
                 .get_event_retention_snapshot()
                 .await
@@ -2082,7 +2087,7 @@ mod tests {
                 Some(replacement.clone()),
             ))
             .await;
-            assert_eq!(replay.status(), StatusCode::CONFLICT);
+            assert_eq!(replay.status(), StatusCode::from_u16(409));
             assert_eq!(response_json(replay)["error_code"], "search_cursor_expired");
             storage.shutdown().await.unwrap();
             replacement.shutdown().await.unwrap();

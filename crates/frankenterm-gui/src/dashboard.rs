@@ -113,7 +113,7 @@ impl AgentOutputObservations {
         {
             let _ = output
                 .count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     count.checked_add(1)
                 });
         }
@@ -152,13 +152,7 @@ pub struct LiveAgentActivity {
 }
 
 impl LiveAgentActivity {
-    pub fn observe(
-        &mut self,
-        pane_id: PaneId,
-        registration: [u8; 16],
-        title: &str,
-        now_ms: u64,
-    ) {
+    pub fn observe(&mut self, pane_id: PaneId, registration: [u8; 16], title: &str, now_ms: u64) {
         if !self.panes.contains_key(&pane_id) && self.panes.len() >= MAX_LIVE_DASHBOARD_PANES {
             return;
         }
@@ -439,7 +433,7 @@ impl LivePaneDashboard {
                             .activity
                             .as_ref()
                             .is_some_and(AgentActivityHint::needs_attention)))
-                    .then_some(index)
+                .then_some(index)
             })
             .collect()
     }
@@ -805,7 +799,12 @@ mod tests {
 
         output.record(1, [1; 16]);
         activity.observe(1, [1; 16], "claude", 10);
-        assert!(activity.hint(1, [1; 16], 10, &config).unwrap().recent_output);
+        assert!(
+            activity
+                .hint(1, [1; 16], 10, &config)
+                .unwrap()
+                .recent_output
+        );
         input(&mut activity, 1, 1, 11);
         assert_eq!(
             activity.hint(1, [1; 16], 5_011, &config).unwrap().state,
@@ -879,7 +878,12 @@ mod tests {
             activity.hint(1, [1; 16], 5_010, &config).unwrap().state,
             Some(AgentPaneState::Thinking),
         );
-        assert!(activity.hint(1, [1; 16], 30_010, &config).unwrap().needs_attention());
+        assert!(
+            activity
+                .hint(1, [1; 16], 30_010, &config)
+                .unwrap()
+                .needs_attention()
+        );
     }
 
     #[test]
@@ -897,7 +901,11 @@ mod tests {
         activity.record_input(pending_input, 3);
         output.record(7, [1; 16]);
         // Also cover an already-running callback that retained the prior index.
-        old_index.get(&7).unwrap().count.fetch_add(1, Ordering::Relaxed);
+        old_index
+            .get(&7)
+            .unwrap()
+            .count
+            .fetch_add(1, Ordering::Relaxed);
         assert!(activity.input_observation(7, [1; 16]).is_none());
         assert!(activity.hint(7, [1; 16], 30_002, &config).is_none());
         let replacement = activity.hint(7, [2; 16], 30_002, &config).unwrap();
@@ -1000,7 +1008,11 @@ mod tests {
         assert!(panel.attention_only());
         assert_eq!(panel.matching_indices(), vec![1]);
         assert_eq!(panel.selected_registration(), Some([2; 16]));
-        assert!(panel.panes()[1].label().contains("codex? · no response observed"));
+        assert!(
+            panel.panes()[1]
+                .label()
+                .contains("codex? · no response observed")
+        );
         quiet.activity = None;
         panel.replace_panes(vec![spoofed, quiet], false);
         assert!(panel.matching_indices().is_empty());

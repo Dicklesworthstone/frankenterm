@@ -54,3 +54,9 @@ updates:
       # proxy uses zvariant too). Linux-only build break; port by hand.
       - dependency-name: "zbus"
         versions: [">=6"]
+      # The pinned fastmcp, fastapi and frankensearch revisions use asupersync
+      # 0.6.2. Any other workspace version puts two incompatible runtimes in one
+      # graph and frankenterm-core stops compiling (b0dabae29 did with 0.7.0).
+      # Bump by hand, together with those revisions.
+      - dependency-name: "asupersync"
+      - dependency-name: "asupersync-macros"

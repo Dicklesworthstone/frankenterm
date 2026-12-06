@@ -81,9 +81,8 @@ fn startup_error(code: &'static str) -> crate::Error {
     crate::Error::runtime_backend("native terminal observer startup", code)
 }
 
-type CaptureFuture<'a> = Pin<
-    Box<dyn Future<Output = Result<FrozenSnapshot, TerminalProjectionError>> + Send + 'a>,
->;
+type CaptureFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<FrozenSnapshot, TerminalProjectionError>> + Send + 'a>>;
 
 /// The only backend operation available to the HTTP observer is a pinned read.
 /// Keeping the narrow boundary here also lets tests count real handler reads.
@@ -153,7 +152,7 @@ impl Capacity {
 
     fn reserve(self: &Arc<Self>, amount: usize) -> Option<Reservation> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(amount).filter(|next| *next <= self.limit)
             })
             .ok()?;
@@ -208,11 +207,7 @@ impl std::fmt::Debug for NativeTerminalObserver {
 impl NativeTerminalObserver {
     /// Pin all configured native identities before the HTTP listener opens.
     /// Any unavailable/unsupported pane fails the complete explicit grant.
-    pub async fn from_config_with_cx(
-        cx: &Cx,
-        bytes: &[u8],
-        asset: Sha256,
-    ) -> crate::Result<Self> {
+    pub async fn from_config_with_cx(cx: &Cx, bytes: &[u8], asset: Sha256) -> crate::Result<Self> {
         let config = ObserverConfig::parse(bytes)?;
         let host = Id::new(&config.host_id)
             .map_err(|_| startup_error("native_observer_invalid_config"))?;
@@ -301,8 +296,14 @@ impl NativeTerminalObserver {
         if hello.host != self.host
             || hello.asset != self.asset
             || hello.required.len() != 2
-            || !hello.required.as_slice().contains(&Capability::TerminalState)
-            || !hello.required.as_slice().contains(&Capability::ResourceReferences)
+            || !hello
+                .required
+                .as_slice()
+                .contains(&Capability::TerminalState)
+            || !hello
+                .required
+                .as_slice()
+                .contains(&Capability::ResourceReferences)
             || !hello.optional.is_empty()
         {
             return Err(ObserverError::Protocol);
@@ -336,7 +337,11 @@ impl NativeTerminalObserver {
     ) -> Result<Arc<CachedPublication>, ObserverError> {
         let now = Instant::now();
         {
-            let state = request.pane.state.lock().map_err(|_| ObserverError::Unavailable)?;
+            let state = request
+                .pane
+                .state
+                .lock()
+                .map_err(|_| ObserverError::Unavailable)?;
             if state.revoked {
                 return Err(ObserverError::Gone);
             }
@@ -361,7 +366,11 @@ impl NativeTerminalObserver {
             _global: global,
         };
         let epoch = {
-            let mut state = request.pane.state.lock().map_err(|_| ObserverError::Unavailable)?;
+            let mut state = request
+                .pane
+                .state
+                .lock()
+                .map_err(|_| ObserverError::Unavailable)?;
             if state.revoked {
                 return Err(ObserverError::Gone);
             }
@@ -402,16 +411,24 @@ impl NativeTerminalObserver {
             .await
         {
             Ok(snapshot) => snapshot,
-            Err(TerminalProjectionError::IdentityChanged
-                | TerminalProjectionError::IdentityUnavailable) => {
-                let mut state = request.pane.state.lock().map_err(|_| ObserverError::Unavailable)?;
+            Err(
+                TerminalProjectionError::IdentityChanged
+                | TerminalProjectionError::IdentityUnavailable,
+            ) => {
+                let mut state = request
+                    .pane
+                    .state
+                    .lock()
+                    .map_err(|_| ObserverError::Unavailable)?;
                 state.revoked = true;
                 state.cached = None;
                 return Err(ObserverError::Gone);
             }
-            Err(TerminalProjectionError::LimitExceeded
+            Err(
+                TerminalProjectionError::LimitExceeded
                 | TerminalProjectionError::Unsupported(_)
-                | TerminalProjectionError::UnsupportedPane) => return Err(ObserverError::Unsupported),
+                | TerminalProjectionError::UnsupportedPane,
+            ) => return Err(ObserverError::Unsupported),
             Err(_) => return Err(ObserverError::Unavailable),
         };
         if snapshot.scope != scope || snapshot.snapshot_id != WireU64(epoch) {
@@ -427,12 +444,14 @@ impl NativeTerminalObserver {
         let mut server = self.session(session.clone())?;
         server.negotiate(&request.hello)?;
         server.bind_scope(scope.clone(), dimensions.clone(), WireU64(0))?;
-        let publication = server.encode_snapshot(snapshot).map_err(|error| match error {
-            wire::WireError::FrameTooLarge | wire::WireError::LimitExceeded => {
-                ObserverError::Unsupported
-            }
-            _ => ObserverError::Unavailable,
-        })?;
+        let publication = server
+            .encode_snapshot(snapshot)
+            .map_err(|error| match error {
+                wire::WireError::FrameTooLarge | wire::WireError::LimitExceeded => {
+                    ObserverError::Unsupported
+                }
+                _ => ObserverError::Unavailable,
+            })?;
         if publication.wire_bytes() > MAX_PUBLICATION_BYTES {
             return Err(ObserverError::Unsupported);
         }
@@ -449,7 +468,11 @@ impl NativeTerminalObserver {
             sequence,
             frames,
         });
-        let mut state = request.pane.state.lock().map_err(|_| ObserverError::Unavailable)?;
+        let mut state = request
+            .pane
+            .state
+            .lock()
+            .map_err(|_| ObserverError::Unavailable)?;
         if state.revoked {
             return Err(ObserverError::Gone);
         }
@@ -763,9 +786,7 @@ mod tests {
     use super::*;
     use crate::runtime_async::CompatRuntime;
     use crate::web::auth::{SessionAuthMiddleware, WebSessionAuth, handle_login};
-    use crate::web_framework::{
-        ControlFlow, Method, Middleware, RequestContext, ResponseBody,
-    };
+    use crate::web_framework::{ControlFlow, Method, Middleware, RequestContext, ResponseBody};
     use std::task::{Context, Waker};
 
     const HOST: &str = "e5a0473d-17b2-4370-a110-5d74ddcf21a3";
@@ -944,7 +965,9 @@ mod tests {
             middleware.bind_listener("127.0.0.1:4321".parse().unwrap());
             let mut login = Request::new(Method::Post, "/auth/session");
             browser_headers(&mut login);
-            login.headers_mut().insert("content-type", b"application/json".to_vec());
+            login
+                .headers_mut()
+                .insert("content-type", b"application/json".to_vec());
             login.set_body(FrameworkRequestBody::Bytes(
                 serde_json::to_vec(&serde_json::json!({"token": SECRET})).unwrap(),
             ));
@@ -967,13 +990,18 @@ mod tests {
                 .unwrap()
                 .as_bytes()
                 .to_vec();
-            Self { middleware, cookie, epoch }
+            Self {
+                middleware,
+                cookie,
+                epoch,
+            }
         }
 
         async fn admit(&self, cx: &Cx, req: &mut Request) {
             browser_headers(req);
             req.headers_mut().insert("cookie", self.cookie.clone());
-            req.headers_mut().insert("x-ft-session-epoch", self.epoch.clone());
+            req.headers_mut()
+                .insert("x-ft-session-epoch", self.epoch.clone());
             let context = RequestContext::new(cx.clone(), 2);
             assert!(matches!(
                 self.middleware.before(&context, req).await,
@@ -984,7 +1012,8 @@ mod tests {
 
     fn browser_headers(req: &mut Request) {
         req.headers_mut().insert("host", b"localhost:4321".to_vec());
-        req.headers_mut().insert("origin", b"http://localhost:4321".to_vec());
+        req.headers_mut()
+            .insert("origin", b"http://localhost:4321".to_vec());
     }
 
     async fn collect_json(response: Response) -> serde_json::Value {
@@ -1054,7 +1083,9 @@ mod tests {
             let (observer, source) = observer();
             let req = snapshot_request(&observer, hello(&observer, "anonymous"));
             assert_eq!(
-                handle_snapshot(&cx, &req, Arc::clone(&observer)).await.status(),
+                handle_snapshot(&cx, &req, Arc::clone(&observer))
+                    .await
+                    .status(),
                 StatusCode::UNAUTHORIZED
             );
             let viewer = AuthenticatedViewer::new(&cx).await;
@@ -1068,7 +1099,9 @@ mod tests {
                 let mut req = snapshot_request(&observer, proposed);
                 viewer.admit(&cx, &mut req).await;
                 assert_eq!(
-                    handle_snapshot(&cx, &req, Arc::clone(&observer)).await.status(),
+                    handle_snapshot(&cx, &req, Arc::clone(&observer))
+                        .await
+                        .status(),
                     StatusCode::BAD_REQUEST
                 );
             }
@@ -1111,22 +1144,31 @@ mod tests {
                 assert_eq!(subscribed.request_id, proposed.hello_id);
                 assert_eq!(subscribed.scope.identity, observer.panes[0].identity);
                 assert_eq!(subscribed.sequence, WireU64(TEST_PANE));
-                browser.bind_scope(
-                    subscribed.scope,
-                    subscribed.dimensions,
-                    subscribed.sequence,
-                ).unwrap();
+                browser
+                    .bind_scope(subscribed.scope, subscribed.dimensions, subscribed.sequence)
+                    .unwrap();
                 let messages = frames[2..]
                     .iter()
                     .map(|frame| browser.decode_response(frame.as_bytes()).unwrap().message)
                     .collect::<Vec<_>>();
-                assert!(matches!(messages.first(), Some(ServerMessage::SnapshotStart(_))));
-                assert!(matches!(messages.last(), Some(ServerMessage::SnapshotEnd(_))));
-                let text = messages.iter().filter_map(|message| match message {
-                    ServerMessage::SnapshotChunk(chunk) => Some(chunk.patch.lines.as_slice()),
-                    _ => None,
-                }).flatten().flat_map(|line| line.cells.as_slice())
-                    .map(|cell| cell.text.as_str()).collect::<String>();
+                assert!(matches!(
+                    messages.first(),
+                    Some(ServerMessage::SnapshotStart(_))
+                ));
+                assert!(matches!(
+                    messages.last(),
+                    Some(ServerMessage::SnapshotEnd(_))
+                ));
+                let text = messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        ServerMessage::SnapshotChunk(chunk) => Some(chunk.patch.lines.as_slice()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .flat_map(|line| line.cells.as_slice())
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>();
                 assert_eq!(text, "Ae\u{301}\"");
                 if let Some(previous) = prior_snapshot_frames.as_ref() {
                     assert_eq!(&frames[2..], previous);
@@ -1139,7 +1181,10 @@ mod tests {
             let mut req = Request::new(Method::Get, "/terminal/panes");
             viewer.admit(&cx, &mut req).await;
             let inventory = collect_json(handle_panes(&cx, &req, Arc::clone(&observer))).await;
-            assert_eq!(inventory["data"]["panes"][0]["pane_id"], TEST_PANE.to_string());
+            assert_eq!(
+                inventory["data"]["panes"][0]["pane_id"],
+                TEST_PANE.to_string()
+            );
             assert_eq!(inventory["data"]["refresh_ms"], 500);
             assert_eq!(source.captures.load(Ordering::SeqCst), 1);
         });
@@ -1159,9 +1204,15 @@ mod tests {
                 state.last_started = None;
             }
             source.mode.store(1, Ordering::SeqCst);
-            assert!(matches!(observer.publication(&cx, &request).await, Err(ObserverError::Gone)));
+            assert!(matches!(
+                observer.publication(&cx, &request).await,
+                Err(ObserverError::Gone)
+            ));
             source.mode.store(0, Ordering::SeqCst);
-            assert!(matches!(observer.publication(&cx, &request).await, Err(ObserverError::Gone)));
+            assert!(matches!(
+                observer.publication(&cx, &request).await,
+                Err(ObserverError::Gone)
+            ));
             assert_eq!(source.captures.load(Ordering::SeqCst), 2);
             assert!(observer.panes[0].state.lock().unwrap().cached.is_none());
         });
@@ -1178,7 +1229,10 @@ mod tests {
         let mut task = Context::from_waker(Waker::noop());
         assert!(capture.as_mut().poll(&mut task).is_pending());
         let mut competing = Box::pin(observer.publication(&cx, &request));
-        assert!(matches!(competing.as_mut().poll(&mut task), Poll::Ready(Err(ObserverError::Busy))));
+        assert!(matches!(
+            competing.as_mut().poll(&mut task),
+            Poll::Ready(Err(ObserverError::Busy))
+        ));
         drop(competing);
         assert_eq!(source.captures.load(Ordering::SeqCst), 1);
         assert_eq!(observer.captures.used.load(Ordering::Acquire), 1);
@@ -1193,15 +1247,21 @@ mod tests {
         run_async_test(async {
             let cx = crate::cx::for_request();
             let (mut observer, source) = observer();
-            Arc::get_mut(&mut observer).unwrap().response_storage = Capacity::new(MAX_RESPONSE_BYTES);
+            Arc::get_mut(&mut observer).unwrap().response_storage =
+                Capacity::new(MAX_RESPONSE_BYTES);
             let viewer = AuthenticatedViewer::new(&cx).await;
             let mut req = snapshot_request(&observer, hello(&observer, "slow"));
             viewer.admit(&cx, &mut req).await;
             let held = handle_snapshot(&cx, &req, Arc::clone(&observer)).await;
             assert_eq!(held.status(), StatusCode::OK);
-            assert_eq!(observer.response_storage.used.load(Ordering::Acquire), MAX_RESPONSE_BYTES);
             assert_eq!(
-                handle_snapshot(&cx, &req, Arc::clone(&observer)).await.status(),
+                observer.response_storage.used.load(Ordering::Acquire),
+                MAX_RESPONSE_BYTES
+            );
+            assert_eq!(
+                handle_snapshot(&cx, &req, Arc::clone(&observer))
+                    .await
+                    .status(),
                 StatusCode::TOO_MANY_REQUESTS
             );
             assert_eq!(source.captures.load(Ordering::SeqCst), 1);
@@ -1216,7 +1276,10 @@ mod tests {
 
     #[test]
     fn bounded_envelope_writer_refuses_escaped_overflow_before_growth() {
-        let mut writer = ResponseWriter { bytes: Vec::with_capacity(32), limit: 32 };
+        let mut writer = ResponseWriter {
+            bytes: Vec::with_capacity(32),
+            limit: 32,
+        };
         assert!(serde_json::to_writer(&mut writer, &"\"".repeat(32)).is_err());
         assert!(writer.bytes.len() <= 32);
         assert_eq!(writer.bytes.capacity(), 32);

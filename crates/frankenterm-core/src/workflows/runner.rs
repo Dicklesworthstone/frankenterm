@@ -204,9 +204,10 @@ impl<'a> WorkflowWaitSource<'a> {
                 .read_with_cx(cx)
                 .await
                 .map_err(|_| workflow_budget_error("workflow_wait_source_unavailable"))?;
-            if !registry.get_entry(self.pane_id).is_some_and(|entry| {
-                entry.should_observe() && entry.pane_uuid == *expected
-            }) {
+            if !registry
+                .get_entry(self.pane_id)
+                .is_some_and(|entry| entry.should_observe() && entry.pane_uuid == *expected)
+            {
                 return Err(workflow_budget_error("workflow_wait_source_changed"));
             }
         }
@@ -227,7 +228,9 @@ impl<'a> WorkflowWaitSource<'a> {
             .pane_native_identity_with_cx(cx, pane_id)
             .await?;
         if current != Some(self.native_identity) {
-            return Err(workflow_budget_error("workflow_wait_native_identity_changed"));
+            return Err(workflow_budget_error(
+                "workflow_wait_native_identity_changed",
+            ));
         }
         if self.execution_pane_id != pane_id {
             let execution_identity = self
@@ -237,7 +240,9 @@ impl<'a> WorkflowWaitSource<'a> {
                 .pane_native_identity_with_cx(cx, self.execution_pane_id)
                 .await?;
             if execution_identity != Some(self.execution_native_identity) {
-                return Err(workflow_budget_error("workflow_wait_native_identity_changed"));
+                return Err(workflow_budget_error(
+                    "workflow_wait_native_identity_changed",
+                ));
             }
         }
         self.check_registry(cx).await
@@ -273,11 +278,8 @@ async fn bounded_workflow_observation<T>(
     if timeout.is_zero() {
         return Err(workflow_budget_error("workflow_wait_timed_out"));
     }
-    let deadline = wait_deadline_after(
-        crate::runtime_async::timer_now_with_cx(cx),
-        timeout,
-        label,
-    )?;
+    let deadline =
+        wait_deadline_after(crate::runtime_async::timer_now_with_cx(cx), timeout, label)?;
     let bounded = async {
         let result = match crate::runtime_async::until_cancelled(
             cx,
@@ -294,9 +296,7 @@ async fn bounded_workflow_observation<T>(
         if owner.is_some_and(|owner| owner.stop_reason().is_some()) {
             return Err(workflow_budget_error("workflow_stop_requested"));
         }
-        if result.is_ok()
-            && wait_timed_out(deadline, crate::runtime_async::timer_now_with_cx(cx))
-        {
+        if result.is_ok() && wait_timed_out(deadline, crate::runtime_async::timer_now_with_cx(cx)) {
             return Err(workflow_budget_error("workflow_wait_timed_out"));
         }
         result
@@ -351,8 +351,12 @@ impl PaneTextSource for WorkflowWaitSource<'_> {
         escapes: bool,
         tail_lines: usize,
     ) -> BoxFuture<'a, crate::Result<String>>
+    // No `Sync` bound here, though the trait method has one: as a where-clause it shadows
+    // the auto-trait impl when rustc proves this future Send, ties the struct's lifetime
+    // to 'static and fails ("higher-ranked lifetime error"). WorkflowWaitSource is Sync
+    // through its fields, which is what the proof needs.
     where
-        Self: 'a + Sync,
+        Self: 'a,
     {
         Box::pin(async move {
             self.check_identity(cx, pane_id).await?;
@@ -404,17 +408,17 @@ impl PaneIdleSource for WorkflowWaitSource<'_> {
             let cursor_row = pane
                 .cursor_y
                 .ok_or_else(|| workflow_budget_error("workflow_wait_cursor_unavailable"))?;
-            let evidence = LivePromptEvidence::from_semantic_zones(
-                &snapshot,
-                Some(i64::from(cursor_row)),
-            );
+            let evidence =
+                LivePromptEvidence::from_semantic_zones(&snapshot, Some(i64::from(cursor_row)));
             self.check_identity(cx, pane_id).await?;
             match evidence.shell_state {
                 LiveShellState::Prompt | LiveShellState::Input => {
                     Ok((true, format!("live_osc133:{:?}", evidence.shell_state)))
                 }
                 LiveShellState::CommandRunning => Ok((false, "live_osc133:running".to_string())),
-                _ => Err(workflow_budget_error("workflow_wait_prompt_evidence_unavailable")),
+                _ => Err(workflow_budget_error(
+                    "workflow_wait_prompt_evidence_unavailable",
+                )),
             }
         })
     }
@@ -1779,7 +1783,9 @@ impl WorkflowRunner {
                         workflow_budget_error("workflow_wait_pattern_engine_unavailable")
                     })?;
                     if !patterns.rules().iter().any(|rule| rule.id == *rule_id) {
-                        return Err(workflow_budget_error("workflow_wait_pattern_rule_unavailable"));
+                        return Err(workflow_budget_error(
+                            "workflow_wait_pattern_rule_unavailable",
+                        ));
                     }
                 }
                 WaitCondition::TextMatch { matcher, .. } => {
@@ -1832,16 +1838,15 @@ impl WorkflowRunner {
         cx.checkpoint()
             .map_err(|error| workflow_wait_aborted(label, error))?;
         if matches!(condition, WaitCondition::Pattern { .. }) && self.wait_patterns.is_none() {
-            return Err(workflow_budget_error("workflow_wait_pattern_engine_unavailable"));
+            return Err(workflow_budget_error(
+                "workflow_wait_pattern_engine_unavailable",
+            ));
         }
         if timeout.is_zero() {
             return Err(workflow_budget_error("workflow_wait_timed_out"));
         }
-        let deadline = wait_deadline_after(
-            crate::runtime_async::timer_now_with_cx(cx),
-            timeout,
-            label,
-        )?;
+        let deadline =
+            wait_deadline_after(crate::runtime_async::timer_now_with_cx(cx), timeout, label)?;
         let observe = async {
             let bound_source = if prepared_source.is_none() {
                 self.prepare_wait_source_with_cx(
@@ -1892,9 +1897,9 @@ impl WorkflowRunner {
                 WaitConditionResult::TimedOut { .. } => {
                     Err(workflow_budget_error("workflow_wait_timed_out"))
                 }
-                WaitConditionResult::Unsupported { reason } => {
-                    Err(crate::Error::Workflow(crate::error::WorkflowError::Aborted(reason)))
-                }
+                WaitConditionResult::Unsupported { reason } => Err(crate::Error::Workflow(
+                    crate::error::WorkflowError::Aborted(reason),
+                )),
             }
         };
         bounded_workflow_observation(cx, timeout, label, owner, observe).await
@@ -3056,13 +3061,8 @@ impl WorkflowRunner {
                     &budget,
                     budget_observed_at,
                 );
-                if let Err(error) = wait_duration_with_stop(
-                    cx,
-                    wait,
-                    "workflow retry backoff",
-                    Some(owner),
-                )
-                .await
+                if let Err(error) =
+                    wait_duration_with_stop(cx, wait, "workflow retry backoff", Some(owner)).await
                 {
                     if let Some(reason) = owner.stop_reason() {
                         operator_stop = Some(reason);
@@ -3131,7 +3131,10 @@ impl WorkflowRunner {
                     if reason == "workflow_source_identity_mismatch")
                 {
                     // A refused attempt has no authority to settle the execution.
-                    return workflow_execution_error(execution_id, "workflow_source_identity_mismatch");
+                    return workflow_execution_error(
+                        execution_id,
+                        "workflow_source_identity_mismatch",
+                    );
                 }
                 return self
                     .settle_budget_write_failure(
@@ -3453,8 +3456,9 @@ impl WorkflowRunner {
                     {
                         Ok(action_id) => Some(action_id),
                         Err(error) => {
-                            let reason =
-                                format!("Workflow step audit failed at step {current_step}: {error}");
+                            let reason = format!(
+                                "Workflow step audit failed at step {current_step}: {error}"
+                            );
                             let error = self
                                 .persist_failure_with_fresh_cx(execution_id, &reason, "error")
                                 .await;
@@ -3499,8 +3503,10 @@ impl WorkflowRunner {
             // requested stop prevents the next effect, including a SendText
             // result that the runner has not injected yet. Natural terminal
             // results retain their own outcome when completion wins the race.
-            if !matches!(&step_result, StepResult::Done { .. } | StepResult::Abort { .. })
-                && let Some(reason) = owner.stop_reason()
+            if !matches!(
+                &step_result,
+                StepResult::Done { .. } | StepResult::Abort { .. }
+            ) && let Some(reason) = owner.stop_reason()
             {
                 operator_stop = Some(reason);
                 break;
@@ -3930,17 +3936,18 @@ impl WorkflowRunner {
                     let timeout =
                         cap_wait_by_workflow_deadline(timeout, &budget, budget_observed_at);
 
-                    if let Err(e) = self.wait_for_condition_with_cx(
-                        cx,
-                        &condition,
-                        pane_id,
-                        source_uuid.as_deref(),
-                        timeout,
-                        "workflow wait condition",
-                        Some(owner),
-                        None,
-                    )
-                    .await
+                    if let Err(e) = self
+                        .wait_for_condition_with_cx(
+                            cx,
+                            &condition,
+                            pane_id,
+                            source_uuid.as_deref(),
+                            timeout,
+                            "workflow wait condition",
+                            Some(owner),
+                            None,
+                        )
+                        .await
                     {
                         if let Some(reason) = owner.stop_reason() {
                             operator_stop = Some(reason);
@@ -4070,11 +4077,8 @@ impl WorkflowRunner {
                             || Duration::from_millis(self.config.step_timeout_ms),
                             Duration::from_millis,
                         );
-                        let timeout = cap_wait_by_workflow_deadline(
-                            timeout,
-                            &budget,
-                            budget_observed_at,
-                        );
+                        let timeout =
+                            cap_wait_by_workflow_deadline(timeout, &budget, budget_observed_at);
                         let prepared = self
                             .prepare_wait_source_with_cx(
                                 cx,
@@ -4251,17 +4255,18 @@ impl WorkflowRunner {
                                     budget_observed_at,
                                 );
 
-                                if let Err(e) = self.wait_for_condition_with_cx(
-                                    cx,
-                                    &condition,
-                                    pane_id,
-                                    source_uuid.as_deref(),
-                                    timeout,
-                                    "workflow send-text verification wait",
-                                    Some(owner),
-                                    verification_source.as_ref(),
-                                )
-                                .await
+                                if let Err(e) = self
+                                    .wait_for_condition_with_cx(
+                                        cx,
+                                        &condition,
+                                        pane_id,
+                                        source_uuid.as_deref(),
+                                        timeout,
+                                        "workflow send-text verification wait",
+                                        Some(owner),
+                                        verification_source.as_ref(),
+                                    )
+                                    .await
                                 {
                                     if let Some(reason) = owner.stop_reason() {
                                         operator_stop = Some(reason);
@@ -4303,7 +4308,8 @@ impl WorkflowRunner {
                                         };
                                     }
 
-                                    let reason = format!("Workflow verification observation failed: {e}");
+                                    let reason =
+                                        format!("Workflow verification observation failed: {e}");
                                     let mut reported_error = reason.clone();
                                     if let Err(cleanup_error) = self
                                         .persist_terminal_failure_with_fresh_cx(
@@ -4683,9 +4689,10 @@ impl WorkflowRunner {
         let owner = Arc::new(LiveWorkflowExecution {
             pane_id,
             workflow_name: workflow.name().to_string(),
-            locked_at_ms: self.lock_manager.is_locked(pane_id).and_then(|lock| {
-                (lock.execution_id == execution_id).then_some(lock.locked_at_ms)
-            }),
+            locked_at_ms: self
+                .lock_manager
+                .is_locked(pane_id)
+                .and_then(|lock| (lock.execution_id == execution_id).then_some(lock.locked_at_ms)),
             state: Mutex::new(LiveWorkflowState::default()),
         });
         {
@@ -6274,9 +6281,7 @@ impl WorkflowRunner {
                 {
                     let aborted_at = current.completed_at.and_then(|at| u64::try_from(at).ok());
                     match (settlement, current.status.as_str()) {
-                        (LiveWorkflowSettlement::Aborted, "aborted")
-                            if aborted_at.is_some() =>
-                        {
+                        (LiveWorkflowSettlement::Aborted, "aborted") if aborted_at.is_some() => {
                             response.aborted = true;
                             response.aborted_at_step = current.current_step;
                             response.aborted_at = aborted_at;
@@ -6585,9 +6590,8 @@ mod tests {
                 }],
             )])
             .unwrap();
-            let runner = runner.with_wait_pattern_engine(Arc::new(
-                crate::runtime_async::RwLock::new(patterns),
-            ));
+            let runner = runner
+                .with_wait_pattern_engine(Arc::new(crate::runtime_async::RwLock::new(patterns)));
             mock.inject_output(77, "WORKSPACE_READY\n").await.unwrap();
             mock.set_semantic_observation_for_test(77, Some((wait_test_prompt(), Some(0))));
             let cx = crate::cx::for_testing();
@@ -6615,10 +6619,13 @@ mod tests {
                 )
                 .await
                 .expect("observed wait must settle");
-                assert!(matches!(
-                    outcome,
-                    ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
-                ), "{outcome:?}");
+                assert!(
+                    matches!(
+                        outcome,
+                        ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Completed { .. })
+                    ),
+                    "{outcome:?}"
+                );
                 assert_eq!(probe.later_steps.load(Ordering::SeqCst), 1);
                 let record = storage.get_workflow(&execution_id).await.unwrap().unwrap();
                 assert_eq!(record.status, "completed");
@@ -6686,7 +6693,9 @@ mod tests {
             .enumerate()
             .map(|(index, (result, expected))| (index, result, expected))
             {
-                let path = directory.path().join(format!("failed-observation-{index}.db"));
+                let path = directory
+                    .path()
+                    .join(format!("failed-observation-{index}.db"));
                 let (storage, runner, mock) = native_wait_runner(path.to_str().unwrap()).await;
                 let probe = Arc::new(LiveStopProbeWorkflow::new(result));
                 probe.release();
@@ -6699,14 +6708,26 @@ mod tests {
                 )
                 .await
                 .expect("a failed observation must settle");
-                assert!(matches!(
-                    outcome,
-                    ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. }
-                        | WorkflowExecutionResult::Error { .. })
-                ), "{outcome:?}");
+                assert!(
+                    matches!(
+                        outcome,
+                        ManualWorkflowRunOutcome::Ran(
+                            WorkflowExecutionResult::Aborted { .. }
+                                | WorkflowExecutionResult::Error { .. }
+                        )
+                    ),
+                    "{outcome:?}"
+                );
                 let record = storage.get_workflow("failed-wait").await.unwrap().unwrap();
                 assert_eq!(record.status, "failed");
-                assert!(record.error.as_deref().unwrap_or_default().contains(expected), "{record:?}");
+                assert!(
+                    record
+                        .error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(expected),
+                    "{record:?}"
+                );
                 assert!(record.completed_at.is_some());
                 assert_eq!(probe.later_steps.load(Ordering::SeqCst), 0);
                 assert!(runner.lock_manager.is_locked(77).is_none());
@@ -6739,7 +6760,13 @@ mod tests {
                 };
                 let source = runner
                     .prepare_wait_source_with_cx(
-                        &cx, &condition, 77, None, Duration::from_secs(1), "pre-send", None,
+                        &cx,
+                        &condition,
+                        77,
+                        None,
+                        Duration::from_secs(1),
+                        "pre-send",
+                        None,
                     )
                     .await
                     .unwrap();
@@ -6758,18 +6785,34 @@ mod tests {
                     .unwrap();
                 let error = runner
                     .wait_for_condition_with_cx(
-                        &cx, &condition, 77, None, Duration::from_secs(1),
-                        "post-send", None, source.as_ref(),
+                        &cx,
+                        &condition,
+                        77,
+                        None,
+                        Duration::from_secs(1),
+                        "post-send",
+                        None,
+                        source.as_ref(),
                     )
                     .await
                     .unwrap_err();
-                assert!(error.to_string().contains("workflow_wait_native_identity_changed"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("workflow_wait_native_identity_changed")
+                );
                 // The text really matches on the successor. A standalone
                 // newly bound wait may succeed; the old send may not use it.
                 runner
                     .wait_for_condition_with_cx(
-                        &cx, &condition, 77, None, Duration::from_secs(1),
-                        "new wait", None, None,
+                        &cx,
+                        &condition,
+                        77,
+                        None,
+                        Duration::from_secs(1),
+                        "new wait",
+                        None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -6787,15 +6830,27 @@ mod tests {
             let cx = crate::cx::for_testing();
             let condition = WaitCondition::text_match(TextMatch::substring("READY"));
             mock.inject_output(77, "READY").await.unwrap();
-            mock.set_pane_native_identity_with_cx(&cx, 77, None).await.unwrap();
+            mock.set_pane_native_identity_with_cx(&cx, 77, None)
+                .await
+                .unwrap();
             let error = runner
                 .wait_for_condition_with_cx(
-                    &cx, &condition, 77, None, Duration::from_secs(1),
-                    "missing identity", None, None,
+                    &cx,
+                    &condition,
+                    77,
+                    None,
+                    Duration::from_secs(1),
+                    "missing identity",
+                    None,
+                    None,
                 )
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("workflow_wait_native_identity_unavailable"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("workflow_wait_native_identity_unavailable")
+            );
             mock.set_pane_native_identity_with_cx(&cx, 77, Some(wait_test_identity(77, 1)))
                 .await
                 .unwrap();
@@ -6803,28 +6858,58 @@ mod tests {
             let runner = runner.with_watcher_registry(Arc::clone(&registry));
             let source = runner
                 .prepare_wait_source_with_cx(
-                    &cx, &condition, 77, Some("pane-77"), Duration::from_secs(1),
-                    "watcher source", None,
+                    &cx,
+                    &condition,
+                    77,
+                    Some("pane-77"),
+                    Duration::from_secs(1),
+                    "watcher source",
+                    None,
                 )
                 .await
                 .unwrap();
-            registry.write_with_cx(&cx).await.unwrap()
-                .get_entry_mut(77).unwrap().pane_uuid = "replacement".to_string();
-            assert!(runner
-                .wait_for_condition_with_cx(
-                    &cx, &condition, 77, Some("pane-77"), Duration::from_secs(1),
-                    "stale watcher", None, source.as_ref(),
-                )
+            registry
+                .write_with_cx(&cx)
                 .await
-                .is_err());
-            registry.write_with_cx(&cx).await.unwrap().update(Vec::new());
-            assert!(runner
-                .wait_for_condition_with_cx(
-                    &cx, &condition, 77, None, Duration::from_secs(1),
-                    "inactive watcher", None, None,
-                )
+                .unwrap()
+                .get_entry_mut(77)
+                .unwrap()
+                .pane_uuid = "replacement".to_string();
+            assert!(
+                runner
+                    .wait_for_condition_with_cx(
+                        &cx,
+                        &condition,
+                        77,
+                        Some("pane-77"),
+                        Duration::from_secs(1),
+                        "stale watcher",
+                        None,
+                        source.as_ref(),
+                    )
+                    .await
+                    .is_err()
+            );
+            registry
+                .write_with_cx(&cx)
                 .await
-                .is_err());
+                .unwrap()
+                .update(Vec::new());
+            assert!(
+                runner
+                    .wait_for_condition_with_cx(
+                        &cx,
+                        &condition,
+                        77,
+                        None,
+                        Duration::from_secs(1),
+                        "inactive watcher",
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
             storage.shutdown().await.unwrap();
         });
     }
@@ -6852,7 +6937,8 @@ mod tests {
                     if cancel_caller {
                         cx.cancel_with(crate::outcome::CancelKind::User, Some("cancel wait"));
                     } else {
-                        owner.state.lock().unwrap().stop_reason = Some("stop only this wait".to_string());
+                        owner.state.lock().unwrap().stop_reason =
+                            Some("stop only this wait".to_string());
                     }
                 };
                 let (result, ()) = crate::runtime_async::timeout_with_cx(
@@ -6861,8 +6947,14 @@ mod tests {
                     async {
                         futures::join!(
                             runner.wait_for_condition_with_cx(
-                                &cx, &condition, 77, None, Duration::from_secs(60),
-                                "terminal wait", Some(&owner), None,
+                                &cx,
+                                &condition,
+                                77,
+                                None,
+                                Duration::from_secs(60),
+                                "terminal wait",
+                                Some(&owner),
+                                None,
                             ),
                             control,
                         )
@@ -6875,7 +6967,10 @@ mod tests {
                     assert!(error.contains("cancel"), "{error}");
                 } else {
                     assert!(error.contains("workflow_stop_requested"), "{error}");
-                    assert!(cx.checkpoint().is_ok(), "cooperative stop must not cancel its parent");
+                    assert!(
+                        cx.checkpoint().is_ok(),
+                        "cooperative stop must not cancel its parent"
+                    );
                 }
             }
             storage.shutdown().await.unwrap();
@@ -6939,8 +7034,10 @@ mod tests {
                         0,
                     )
                     .await;
-                assert!(matches!(duplicate, WorkflowExecutionResult::Error { error, .. }
-                    if error == "workflow_execution_already_live"));
+                assert!(
+                    matches!(duplicate, WorkflowExecutionResult::Error { error, .. }
+                    if error == "workflow_execution_already_live")
+                );
 
                 for reason in ["operator stop", "later request must not replace reason"] {
                     let pending = runner
@@ -6970,10 +7067,8 @@ mod tests {
                 probe.release();
                 sibling.release();
             };
-            let (target, sibling_result, ()) = crate::runtime_async::timeout_with_cx(
-                &cx,
-                Duration::from_secs(5),
-                async {
+            let (target, sibling_result, ()) =
+                crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
                     futures::join!(
                         child.run_workflow_manual_with_cx(
                             &target_cx,
@@ -6991,10 +7086,9 @@ mod tests {
                         ),
                         control,
                     )
-                },
-            )
-            .await
-            .expect("both live owners must enter and settle");
+                })
+                .await
+                .expect("both live owners must enter and settle");
             assert!(matches!(
                 target,
                 ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
@@ -7068,18 +7162,21 @@ mod tests {
                     .await
                     .unwrap()
                 };
-                let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
-                    &cx,
-                    Duration::from_secs(5),
-                    async {
+                let (outcome, acknowledgement) =
+                    crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
                         futures::join!(
-                            runner.run_workflow_manual_with_cx(&cx, 77, workflow, "stop-race", None),
+                            runner.run_workflow_manual_with_cx(
+                                &cx,
+                                77,
+                                workflow,
+                                "stop-race",
+                                None
+                            ),
                             control,
                         )
-                    },
-                )
-                .await
-                .expect("the owner must enter its callback and settle the stop race");
+                    })
+                    .await
+                    .expect("the owner must enter its callback and settle the stop race");
                 if completes {
                     assert!(matches!(
                         outcome,
@@ -7185,7 +7282,11 @@ mod tests {
                 .unwrap();
             assert_eq!(after.revision, before.revision);
             assert_eq!(after.phase, WorkflowAttemptPhase::InFlight);
-            let record = storage.get_workflow("dropped-owner").await.unwrap().unwrap();
+            let record = storage
+                .get_workflow("dropped-owner")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(record.status, "running");
             assert_eq!(probe.cleanups.load(Ordering::SeqCst), 0);
             storage.shutdown().await.unwrap();
@@ -7225,10 +7326,8 @@ mod tests {
                     .await
                     .unwrap()
             };
-            let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
-                &cx,
-                Duration::from_secs(5),
-                async {
+            let (outcome, acknowledgement) =
+                crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
                     futures::join!(
                         runner.run_workflow_manual_with_cx(
                             &cx,
@@ -7239,10 +7338,9 @@ mod tests {
                         ),
                         control,
                     )
-                },
-            )
-            .await
-            .expect("a cooperative stop must not wait for the 60-second observation delay");
+                })
+                .await
+                .expect("a cooperative stop must not wait for the 60-second observation delay");
             assert!(matches!(
                 outcome,
                 ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
@@ -7856,8 +7954,7 @@ mod tests {
                     .join("optional_step_audit.db")
                     .to_string_lossy()
                     .to_string();
-                let storage =
-                    Arc::new(crate::storage::StorageHandle::new(&db_path).await.unwrap());
+                let storage = Arc::new(crate::storage::StorageHandle::new(&db_path).await.unwrap());
                 seed_test_pane(&storage, 77, now_ms()).await;
                 let handle: crate::wezterm::WeztermHandle =
                     Arc::new(crate::wezterm::MockWezterm::new());
@@ -7872,7 +7969,10 @@ mod tests {
                     injector,
                     WorkflowRunnerConfig::default(),
                 );
-                assert!(runner.audit_steps, "default retains descriptive step audits");
+                assert!(
+                    runner.audit_steps,
+                    "default retains descriptive step audits"
+                );
                 let runner = runner.with_step_auditing(audit_steps);
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let workflow: Arc<dyn Workflow> = Arc::new(CompletionPersistenceProbeWorkflow {
@@ -7920,7 +8020,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(audit.iter().any(|row| row.action_kind == "workflow_start"));
-                assert!(audit.iter().any(|row| row.action_kind == "workflow_completed"));
+                assert!(
+                    audit
+                        .iter()
+                        .any(|row| row.action_kind == "workflow_completed")
+                );
                 assert_eq!(
                     audit
                         .iter()
@@ -8009,7 +8113,11 @@ steps:
                 .unwrap();
             assert!(audit.iter().any(|row| row.action_kind == "send_text"));
             assert!(audit.iter().any(|row| row.action_kind == "workflow_start"));
-            assert!(audit.iter().any(|row| row.action_kind == "workflow_aborted"));
+            assert!(
+                audit
+                    .iter()
+                    .any(|row| row.action_kind == "workflow_aborted")
+            );
             assert!(!audit.iter().any(|row| row.action_kind == "workflow_step"));
             storage.shutdown().await.unwrap();
         });
@@ -9770,34 +9878,70 @@ steps:
             runner.register_workflow(probe.clone());
             let cx = crate::cx::for_testing();
             let event_id = persist_durable_ingress_detection(&storage, 78).await;
-            let events = storage.get_events(crate::storage::EventQuery::default()).await.unwrap();
+            let events = storage
+                .get_events(crate::storage::EventQuery::default())
+                .await
+                .unwrap();
             let event = events.iter().find(|row| row.id == event_id).unwrap();
             let detection = workflow_detection_from_stored(event).unwrap();
             let source = RecoveredWorkflowSource {
                 pane_uuid: "pane-78".to_string(),
-                event_epoch: storage.get_event_retention_snapshot_with_cx(&cx).await.unwrap().cursor_epoch,
+                event_epoch: storage
+                    .get_event_retention_snapshot_with_cx(&cx)
+                    .await
+                    .unwrap()
+                    .cursor_epoch,
                 detected_at: event.detected_at,
             };
-            let start = runner.handle_detection_for_source_with_cx(
-                &cx, 78, &detection, Some(event_id), Some(&source),
-            ).await;
+            let start = runner
+                .handle_detection_for_source_with_cx(
+                    &cx,
+                    78,
+                    &detection,
+                    Some(event_id),
+                    Some(&source),
+                )
+                .await;
             let execution_id = start.execution_id().expect("admitted trigger").to_owned();
             // Discovery has published the replacement but the DB still holds
             // the original pane. Neither the queued child nor a restart may run.
-            assert!(registry.write_with_cx(&cx).await.unwrap().adopt_uuid(78, "replacement".to_string()));
-            let first = runner.run_workflow_with_cx(&cx, 78, probe.clone(), &execution_id, 0).await;
+            assert!(
+                registry
+                    .write_with_cx(&cx)
+                    .await
+                    .unwrap()
+                    .adopt_uuid(78, "replacement".to_string())
+            );
+            let first = runner
+                .run_workflow_with_cx(&cx, 78, probe.clone(), &execution_id, 0)
+                .await;
             assert!(matches!(first, WorkflowExecutionResult::Error { error, .. }
                 if error == "workflow_source_identity_mismatch"));
             let resumed = runner.resume_incomplete_with_cx(&cx).await;
-            assert!(matches!(resumed.as_slice(), [WorkflowExecutionResult::Error { error, .. }]
-                if error == "workflow_source_identity_mismatch"));
+            assert!(
+                matches!(resumed.as_slice(), [WorkflowExecutionResult::Error { error, .. }]
+                if error == "workflow_source_identity_mismatch")
+            );
             assert!(probe.executions.lock().unwrap().is_empty());
-            let budget = storage.get_workflow_budget_with_cx(&cx, &execution_id).await.unwrap().unwrap();
+            let budget = storage
+                .get_workflow_budget_with_cx(&cx, &execution_id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(budget.revision, 0);
             assert_eq!(locks.active_count(), 0);
-            assert!(registry.write_with_cx(&cx).await.unwrap().adopt_uuid(78, "pane-78".to_string()));
+            assert!(
+                registry
+                    .write_with_cx(&cx)
+                    .await
+                    .unwrap()
+                    .adopt_uuid(78, "pane-78".to_string())
+            );
             let resumed = runner.resume_incomplete_with_cx(&cx).await;
-            assert!(matches!(resumed.as_slice(), [WorkflowExecutionResult::Completed { .. }]));
+            assert!(matches!(
+                resumed.as_slice(),
+                [WorkflowExecutionResult::Completed { .. }]
+            ));
             assert_eq!(*probe.executions.lock().unwrap(), vec![(78, execution_id)]);
             storage.shutdown().await.unwrap();
         });
@@ -11616,7 +11760,12 @@ steps:
                     "test-idle",
                 )
                 .await;
-                assert!(result.unwrap_err().to_string().contains("requires a live observation source"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires a live observation source")
+                );
             });
         }
 
@@ -11634,7 +11783,12 @@ steps:
                     "test-tail",
                 )
                 .await;
-                assert!(result.unwrap_err().to_string().contains("requires a live observation source"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires a live observation source")
+                );
             });
         }
 
@@ -11643,8 +11797,14 @@ steps:
             run_async_test(async {
                 let cx = crate::cx::for_testing();
                 for (condition, expected_reason) in [
-                    (WaitCondition::pane_idle(60), "pane idle wait requires a live observation source"),
-                    (WaitCondition::stable_tail(60), "stable tail wait requires a live observation source"),
+                    (
+                        WaitCondition::pane_idle(60),
+                        "pane idle wait requires a live observation source",
+                    ),
+                    (
+                        WaitCondition::stable_tail(60),
+                        "stable tail wait requires a live observation source",
+                    ),
                 ] {
                     let start = std::time::Instant::now();
                     let err = wait_condition_pause_with_cx(

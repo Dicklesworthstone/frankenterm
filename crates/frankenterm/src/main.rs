@@ -85460,7 +85460,8 @@ fn run_mission_schedule(
             message: "The schedule request does not match the required JSON schema.".to_string(),
             hint: Some("Use ft mission schedule --help for the request shape.".to_string()),
         })?;
-    let input_sha256 = format!("{:x}", sha2::Sha256::digest(raw.as_bytes()));
+    // sha2 0.11's digest output has no LowerHex impl; hex::encode is the idiom used elsewhere here.
+    let input_sha256 = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
     let now_ms = mission_now_ms();
     let plan = schedule_mission_pass(&input, max_assignments as usize, now_ms)
         .map_err(mission_schedule_error)?;

@@ -2,6 +2,9 @@
 // Keep this in sync with Cargo.toml: the vendored GUI crate is not yet a
 // pedantic-clean primary lint target.
 #![allow(clippy::all, clippy::pedantic, clippy::nursery)]
+// As in gui_main_target.rs: proving the dashboard's activity task Send walks the IPC
+// client's nested async fns deeper than the default limit of 128.
+#![recursion_limit = "256"]
 
 pub mod accessibility_preferences;
 pub mod adaptive_fps_loop;

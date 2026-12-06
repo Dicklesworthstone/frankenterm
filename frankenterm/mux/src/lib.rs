@@ -5246,10 +5246,16 @@ mod pane_registration_handle {
             if self.exact_tab(tab_id).is_err() {
                 return Ok(crate::pane::GridResizeAdmission::Unavailable);
             }
-            self.pane.resize_if_grid(size, crate::pane::ExpectedPaneGrid {
-                rows, cols, tab_id, durable_id,
-                registration: self.registration.wire_identity(),
-            })
+            self.pane.resize_if_grid(
+                size,
+                crate::pane::ExpectedPaneGrid {
+                    rows,
+                    cols,
+                    tab_id,
+                    durable_id,
+                    registration: self.registration.wire_identity(),
+                },
+            )
         }
 
         pub fn resize_in_tab(&self, tab_id: TabId, size: TerminalSize) -> anyhow::Result<()> {
@@ -11350,8 +11356,7 @@ impl ReliablePaneWriteSettlement {
     /// different pane registration must never inherit this result. Repeating
     /// the same proof is harmless, while a conflicting proof is refused.
     pub fn settle_applied_prefix(&self, bytes: usize) -> bool {
-        let ReliableInputPayloadFingerprint::PaneWrite { data_len, .. } =
-            &self.fingerprint.payload
+        let ReliableInputPayloadFingerprint::PaneWrite { data_len, .. } = &self.fingerprint.payload
         else {
             return false;
         };
@@ -11370,16 +11375,17 @@ impl ReliablePaneWriteSettlement {
             pending.settled_pane_write_bytes = Some(bytes);
             return true;
         }
-        if let Some(terminal) = client.terminal.as_mut()
-            && self.matches(&terminal.fingerprint)
-        {
-            let effect = ReliableInputAppliedEffect::PaneWritePrefix { bytes };
-            if matches!(terminal.outcome, ReliableInputTerminalOutcome::Applied(known) if known != effect)
-            {
-                return false;
+        // This crate is edition 2018, which has no let chains: nested ifs.
+        if let Some(terminal) = client.terminal.as_mut() {
+            if self.matches(&terminal.fingerprint) {
+                let effect = ReliableInputAppliedEffect::PaneWritePrefix { bytes };
+                if matches!(terminal.outcome, ReliableInputTerminalOutcome::Applied(known) if known != effect)
+                {
+                    return false;
+                }
+                terminal.outcome = ReliableInputTerminalOutcome::Applied(effect);
+                return true;
             }
-            terminal.outcome = ReliableInputTerminalOutcome::Applied(effect);
-            return true;
         }
         false
     }
@@ -11398,13 +11404,15 @@ impl ReliablePaneWriteSettlement {
                 .then_some(pending.settled_pane_write_bytes)
                 .flatten();
         }
-        if let Some(terminal) = &client.terminal
-            && self.matches(&terminal.fingerprint)
-            && let ReliableInputTerminalOutcome::Applied(
-                ReliableInputAppliedEffect::PaneWritePrefix { bytes },
-            ) = terminal.outcome
-        {
-            return Some(bytes);
+        if let Some(terminal) = &client.terminal {
+            if self.matches(&terminal.fingerprint) {
+                if let ReliableInputTerminalOutcome::Applied(
+                    ReliableInputAppliedEffect::PaneWritePrefix { bytes },
+                ) = terminal.outcome
+                {
+                    return Some(bytes);
+                }
+            }
         }
         None
     }
@@ -11648,9 +11656,9 @@ impl Drop for ReliableInputCommitPermit {
         client.terminal = Some(ReliableInputTerminal {
             fingerprint: pending.fingerprint,
             outcome: if let Some(bytes) = pending.settled_pane_write_bytes {
-                ReliableInputTerminalOutcome::Applied(
-                    ReliableInputAppliedEffect::PaneWritePrefix { bytes },
-                )
+                ReliableInputTerminalOutcome::Applied(ReliableInputAppliedEffect::PaneWritePrefix {
+                    bytes,
+                })
             } else if pending.side_effect_started {
                 ReliableInputTerminalOutcome::OutcomeUnknown
             } else {
@@ -16151,6 +16159,13 @@ impl Mux {
         &self,
     ) -> Result<(MuxSessionIncarnation, TopologyRevision), TopologyRevisionExhausted> {
         self.topology.lock().snapshot()
+    }
+
+    /// The session incarnation this mux was created with. It never changes for the
+    /// life of the mux, so unlike [`Self::topology_snapshot_authority`] it cannot fail
+    /// once topology revisions run out. The GUI keys native pane activity by it.
+    pub fn session_incarnation(&self) -> MuxSessionIncarnation {
+        self.topology.lock().session_incarnation
     }
 
     /// The session this mux continues, if whole-mux recovery restored it
@@ -31851,8 +31866,7 @@ mod tests {
                 assert!(settlement.settle_applied_prefix(bytes));
             }
             assert_eq!(permit.commit_pane_write_indeterminate(), early_prefix);
-            let duplicate =
-                mux.claim_reliable_pane_write(Some(&client), &registration, 91, data);
+            let duplicate = mux.claim_reliable_pane_write(Some(&client), &registration, 91, data);
             if early_prefix.is_some() {
                 assert!(matches!(
                     duplicate,
@@ -31861,7 +31875,10 @@ mod tests {
                     )
                 ));
             } else {
-                assert!(matches!(duplicate, ReliableInputClaimOutcome::OutcomeUnknown));
+                assert!(matches!(
+                    duplicate,
+                    ReliableInputClaimOutcome::OutcomeUnknown
+                ));
             }
             assert!(settlement.settle_applied_prefix(2));
             assert!(matches!(
@@ -31898,7 +31915,10 @@ mod tests {
         assert!(!settlement.settle_applied_prefix(0));
         assert!(!settlement.settle_applied_prefix(data.len() + 1));
         assert!(settlement.settle_applied_prefix(2));
-        assert!(settlement.settle_applied_prefix(2), "same proof is idempotent");
+        assert!(
+            settlement.settle_applied_prefix(2),
+            "same proof is idempotent"
+        );
         assert!(
             !settlement.settle_applied_prefix(3),
             "conflicting proof is refused"
@@ -36415,7 +36435,11 @@ mod tests {
         executor.run_until(Duration::from_secs(30), || mux.get_pane(123).is_none());
 
         assert_eq!(reads.load(Ordering::SeqCst), 4, "reader reaches true EOF");
-        assert_eq!(actions.load(Ordering::SeqCst), 1, "output reaches the parser");
+        assert_eq!(
+            actions.load(Ordering::SeqCst),
+            1,
+            "output reaches the parser"
+        );
         Mux::shutdown();
     }
 
