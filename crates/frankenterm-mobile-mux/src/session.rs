@@ -4418,7 +4418,11 @@ mod owned_pointer_tests {
         let movement = accept_mouse(&mut session);
         let up = accept_mouse(&mut session);
         assert_eq!(
-            [down.input_serial, movement.input_serial, up.input_serial],
+            [
+                down.input_serial.get(),
+                movement.input_serial.get(),
+                up.input_serial.get()
+            ],
             [1, 2, 3]
         );
         assert_eq!(
@@ -4436,8 +4440,8 @@ mod owned_pointer_tests {
         );
         for body in [&down, &movement, &up] {
             assert_eq!(body.pane_id, 10);
-            assert_eq!(body.pane_registration, [7; 16]);
-            assert_eq!(body.session_incarnation, [0x1c; 16]);
+            assert_eq!(body.pane_registration.as_bytes(), [7; 16]);
+            assert_eq!(body.session_incarnation.as_bytes(), [0x1c; 16]);
             assert_eq!(event(body).button, NativeButton::Left);
         }
         assert!(!session.unanswered_input(10));
@@ -4495,15 +4499,15 @@ mod owned_pointer_tests {
         let mut previous = 1;
         for _ in 0..MAX_QUEUED_INPUT_OPERATIONS - 1 {
             let body = accept_mouse(&mut session);
-            assert!(body.input_serial > previous);
-            previous = body.input_serial;
+            assert!(body.input_serial.get() > previous);
+            previous = body.input_serial.get();
             assert_eq!(body.pane_id, 20);
             assert!(matches!(event(&body).button, NativeButton::WheelDown(1)));
         }
         let up = accept_mouse(&mut session);
-        assert!(up.input_serial > previous);
+        assert!(up.input_serial.get() > previous);
         assert_eq!(up.pane_id, 10);
-        assert_eq!(up.pane_registration, [7; 16]);
+        assert_eq!(up.pane_registration.as_bytes(), [7; 16]);
         assert_eq!(event(&up).kind, NativePhase::Release);
         assert!(!session.unanswered_input(10));
     }
@@ -4531,7 +4535,11 @@ mod owned_pointer_tests {
         let movement = accept_mouse(&mut session);
         let up = accept_mouse(&mut session);
         assert_eq!(
-            [down.input_serial, movement.input_serial, up.input_serial],
+            [
+                down.input_serial.get(),
+                movement.input_serial.get(),
+                up.input_serial.get()
+            ],
             [u64::MAX - 2, u64::MAX - 1, u64::MAX]
         );
         assert!(!session.unanswered_input(10));
