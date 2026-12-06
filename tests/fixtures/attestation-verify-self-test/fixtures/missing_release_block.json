@@ -6,9 +6,11 @@
       "media_type": "application/json",
       "path": "docs/perf/headline-claims.json",
       "produced_by_bead": "ft-syqcz.3",
-      "proof_categories": [5],
-      "sha256": "efcbd1f4ec5bfdab0ea6371af70480074325b4dd6d0014811456a6aa3845e8f2",
-      "size_bytes": 5985
+      "proof_categories": [
+        5
+      ],
+      "sha256": "311c85c3a39bcdf2b193f06a143165f1ed38f664794642530a6d6a1fa9a3fd3f",
+      "size_bytes": 6004
     },
     {
       "category": "perf/headline-claims",
@@ -16,7 +18,10 @@
       "media_type": "application/json",
       "path": "docs/attestations/perf/swarm-capacity-envelope.json",
       "produced_by_bead": "ft-b94bx.8",
-      "proof_categories": [4, 5],
+      "proof_categories": [
+        4,
+        5
+      ],
       "sha256": "d38b124d923a5245febd03b34d86068f3397ec6ca533fcf61a317ddda871c15d",
       "size_bytes": 4719
     },
@@ -26,19 +31,12 @@
       "media_type": "application/json",
       "path": "docs/perf/competitor-matrix.json",
       "produced_by_bead": "ft-e87u6.9",
-      "proof_categories": [9, 5],
-      "sha256": "468042a8265f5a582a1408e7506e999f780150cff6e6650ec113c39baf99ac63",
-      "size_bytes": 6947
-    },
-    {
-      "category": "perf/lindley-bounds",
-      "description": "Lindley/min-plus algebra bounds derived from latency_stages.rs (G3). Original substrate via crates/frankenterm-core/examples/lindley_bounds_build.rs (br-ft-43x69); ft-7h5da.10.2 refreshes the published capture slice against the W9.1 append_segment group-commit storage service curve.",
-      "media_type": "application/json",
-      "path": "docs/attestations/perf/lindley-bounds.json",
-      "produced_by_bead": "ft-7h5da.10.2",
-      "proof_categories": [8],
-      "sha256": "ea35d5fbd30aa8b2ebdc16e9b17c428a453a9194de2048f1017aa6864bffd262",
-      "size_bytes": 3206
+      "proof_categories": [
+        9,
+        5
+      ],
+      "sha256": "8d2a578c866276cf7533a4e19b6b0df20e2a03144141b767303d6877a09fde3c",
+      "size_bytes": 6857
     },
     {
       "category": "tui/render-parity",
@@ -46,19 +44,25 @@
       "media_type": "application/json",
       "path": "docs/attestations/tui/render-parity.json",
       "produced_by_bead": "ft-35yac.2",
-      "proof_categories": [4, 9],
-      "sha256": "d61178dcb0948b6870eef2b4ff2a46a8017a1468028aeb4082acb1b4f80ed0fc",
-      "size_bytes": 17234
+      "proof_categories": [
+        4,
+        9
+      ],
+      "sha256": "4c1f021dc76400a18954dbc2c7fdefc5c3b12e95884d2bd138ba8f36a2162396",
+      "size_bytes": 17178
     },
     {
       "category": "tui/render-parity",
-      "description": "Headless GPU-renderer visual parity contract for the G5 render-parity category. Runtime runs emit target/gpu-regression/<runner>/render-parity-gpu.json beside summary.json; the full ratatui<->ftui byte-level report remains ft-35yac.2.",
+      "description": "Headless GPU-renderer parity contract scaffold for G5, not an executed verdict. scripts/test-gpu-harness.sh emits render-parity-gpu.json beside summary.json in GPU_HARNESS_RUN_DIR or its per-run temporary directory. Native release evidence is retained through DSR; the ratatui<->ftui byte-level report remains ft-35yac.2.",
       "media_type": "application/json",
       "path": "docs/attestations/tui/render-parity-gpu.json",
       "produced_by_bead": "ft-35yac.1.2",
-      "proof_categories": [4, 9],
-      "sha256": "961df8a9d5f9addb82455269496ee6ff187cbdbe141bdad2b82001395e67baf8",
-      "size_bytes": 1727
+      "proof_categories": [
+        4,
+        9
+      ],
+      "sha256": "8b3d05f9af2ff57a111fccbbaea0aadf5dc705f7063301874e30b770a8c2f626",
+      "size_bytes": 1837
     },
     {
       "category": "tui/render-parity",
@@ -66,7 +70,9 @@
       "media_type": "application/json",
       "path": "docs/attestations/tui/wezterm-divergence.json",
       "produced_by_bead": "ft-tf6g3.21",
-      "proof_categories": [9],
+      "proof_categories": [
+        9
+      ],
       "sha256": "1a6fbb5766cc3dc0c31967d966e7bd355d75cb659d594c8fc25cd699c1eed5a9",
       "size_bytes": 1072
     },
@@ -76,9 +82,11 @@
       "media_type": "application/json",
       "path": "docs/attestations/tui/topology-parity.json",
       "produced_by_bead": "ft-tf6g3.24",
-      "proof_categories": [11],
-      "sha256": "3a2198d2e2a4b0d031c0ace02e3d9eac4f887e7d8f6d8ef45d1abf8297365fec",
-      "size_bytes": 4082
+      "proof_categories": [
+        11
+      ],
+      "sha256": "6867b7468c2a378b7572ba2ae2b653e1cdb994f19986b51277004cb1399bc86b",
+      "size_bytes": 4046
     },
     {
       "category": "security/passive-watch",
@@ -86,9 +94,12 @@
       "media_type": "application/json",
       "path": "docs/security/passive-watch-attestation.json",
       "produced_by_bead": "ft-x0666.1",
-      "proof_categories": [2, 4],
-      "sha256": "64fdd114f81412fd3fedce561e11c922127231f0cd439616b883da5f885b7af9",
-      "size_bytes": 5846
+      "proof_categories": [
+        2,
+        4
+      ],
+      "sha256": "0741cc8fd9fa77c5bcc932dc8b70f8933e46085c76118553ef59a74af5f747ce",
+      "size_bytes": 5810
     },
     {
       "category": "security/redactor-coverage",
@@ -96,19 +107,12 @@
       "media_type": "application/json",
       "path": "docs/security/redactor-coverage.json",
       "produced_by_bead": "ft-x0666.2",
-      "proof_categories": [7, 9],
-      "sha256": "56d6e13038689879d4cfbea8b0c35f658bafd2985c348cd5f9baf4b42fe52bd8",
-      "size_bytes": 17695
-    },
-    {
-      "category": "security/redaction-hygiene",
-      "description": "Temporal redaction hygiene (G10.5): catalog-versioned segment stamping (output_segments.redaction_catalog_version, schema v29) + catalog-aware backfill receipts (maintenance_log event_type='redaction_backfill').",
-      "media_type": "application/json",
-      "path": "docs/security/redaction-hygiene.json",
-      "produced_by_bead": "ft-7h5da.1.5",
-      "proof_categories": [7, 9],
-      "sha256": "1999ebfc7483695c27a3112330ea9f51ee358cdb152b2691f4dfe63b02c39c3b",
-      "size_bytes": 4209
+      "proof_categories": [
+        7,
+        9
+      ],
+      "sha256": "d31fd96b6e4a77dd972f40fc3eb8f053f065340b960244efbbd3f728a3955041",
+      "size_bytes": 18235
     },
     {
       "category": "security/distributed-threat-model",
@@ -116,7 +120,10 @@
       "media_type": "text/markdown",
       "path": "docs/security/distributed-threat-model.md",
       "produced_by_bead": "ft-x0666.3",
-      "proof_categories": [9, 4],
+      "proof_categories": [
+        9,
+        4
+      ],
       "sha256": "29591922bb9b9ff6a46744a63c0b68c32ea7b0525fc6a5eb5f46f302029fcc53",
       "size_bytes": 7050
     },
@@ -126,9 +133,11 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/loom-runtime-async.json",
       "produced_by_bead": "ft-e87u6.12",
-      "proof_categories": [3],
-      "sha256": "f79b31f4b62f1d46b3973a9dd823e88142f6d5d8ae63d6ae6866c4000acf070a",
-      "size_bytes": 10091
+      "proof_categories": [
+        3
+      ],
+      "sha256": "f4260c116b80acf3f7b2d19e19fad4b46f1acfd5c5dd0b414d0a8bf99ec0a034",
+      "size_bytes": 10047
     },
     {
       "category": "proofs/loom-runtime-async",
@@ -136,7 +145,10 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/runtime-async-cancel-traces.json",
       "produced_by_bead": "ft-tf6g3.6",
-      "proof_categories": [3, 6],
+      "proof_categories": [
+        3,
+        6
+      ],
       "sha256": "35dc228f87a19c6bd9115dd61fae265780f007ae157687b6a7dd474da6f235c0",
       "size_bytes": 13728
     },
@@ -146,9 +158,11 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/runtime-proof-trait.json",
       "produced_by_bead": "ft-i2eni.1",
-      "proof_categories": [1],
-      "sha256": "1048904e8b4e20e78e81d5d66d9f5dacc0c153620c510b955fed4325b2f50cf5",
-      "size_bytes": 4730
+      "proof_categories": [
+        1
+      ],
+      "sha256": "411a574e8119d1291ad40df7ade77d04f903e97266cdee186e4b37601d80f692",
+      "size_bytes": 4718
     },
     {
       "category": "proofs/runtime-proof-trait",
@@ -156,9 +170,12 @@
       "media_type": "application/json",
       "path": "docs/attestations/doctrine/tokio-eradication-status.json",
       "produced_by_bead": "ft-tf6g3.7",
-      "proof_categories": [1, 5],
-      "sha256": "c36b6d0e50bdc5aba37fc39f6539104b6eedbd0a99d6457bd1d344f939a54cc9",
-      "size_bytes": 3518
+      "proof_categories": [
+        1,
+        5
+      ],
+      "sha256": "98f09ce511bf15b50971438ebc7d1b6e38f72b3985a83d1f144f7f97908524b4",
+      "size_bytes": 3494
     },
     {
       "category": "proofs/robot-contracts",
@@ -166,9 +183,12 @@
       "media_type": "application/json",
       "path": "crates/frankenterm-core/tests/golden_robot_envelope/control_plane_golden_matrix.json",
       "produced_by_bead": "ft-0elb9",
-      "proof_categories": [4, 2],
-      "sha256": "3103e220f887ae776e25eac2b54a3832d88bed0f97738c4cc3589ea5f68aa90b",
-      "size_bytes": 75138
+      "proof_categories": [
+        4,
+        2
+      ],
+      "sha256": "e7564144a1c8560e49040e2e5089811ba305008887c6dd01e6ff9779e5f2c376",
+      "size_bytes": 75102
     },
     {
       "category": "proofs/robot-contracts",
@@ -176,19 +196,24 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/mission-objective-plan.json",
       "produced_by_bead": "ft-auy2g.7",
-      "proof_categories": [4],
+      "proof_categories": [
+        4
+      ],
       "sha256": "40e0f3517ed95abee96e653e9ffed9f5d70a4790c963aaef110cdd6f560d169a",
       "size_bytes": 8981
     },
     {
       "category": "proofs/robot-contracts",
-      "description": "Operating-envelope convergence/no-verdict artifact for the ft.operating_envelope.v1 fail-closed admission contract, retained fixture/proof-calendar corpus, operator runbook, and release-attestation posture. Uses the existing robot-contracts release category because this is a schema-backed read-only planning contract; it records that target-class capacity remains blocked while resource-cockpit target-class evidence is skipped_not_proven.",
+      "description": "Scoped remote operating-envelope read-only admission and fixture-calendar contract proof. Target-class production capacity remains skipped and unproven; this artifact does not authorize service mutation or promote capacity claims.",
       "media_type": "application/json",
       "path": "docs/attestations/proofs/operating-envelope.json",
       "produced_by_bead": "ft-booek.7",
-      "proof_categories": [4, 5],
-      "sha256": "d0004a4bbaf827654f5b0927d3289eb2092218a53172aa3fee1f25f32b88c189",
-      "size_bytes": 11341
+      "proof_categories": [
+        4,
+        5
+      ],
+      "sha256": "ae3049d3d8364404397c66afc20827447eb35bde3c897e023093c0f0ea281beb",
+      "size_bytes": 31856
     },
     {
       "category": "proofs/robot-contracts",
@@ -196,7 +221,9 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/mission-twin.json",
       "produced_by_bead": "ft-u7r37.8",
-      "proof_categories": [4],
+      "proof_categories": [
+        4
+      ],
       "sha256": "f18ddb4430340ec1f947a0721966f8aedfd508ce02038d8d6c08a449458cf2bf",
       "size_bytes": 13073
     },
@@ -206,7 +233,10 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/swarm-capacity-readiness.json",
       "produced_by_bead": "ft-b94bx.10",
-      "proof_categories": [4, 5],
+      "proof_categories": [
+        4,
+        5
+      ],
       "sha256": "2cec8e0f2cbf7b5eb26f2b2693c9c0896d964c5d48bc361a8127e6373b204e7f",
       "size_bytes": 19353
     },
@@ -216,9 +246,11 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/flight-recorder-incident-replay.json",
       "produced_by_bead": "ft-ogr3n.8",
-      "proof_categories": [4],
-      "sha256": "e1e1277ea09491f8d5db0e9d8e2dfee366ff8e7b180abe079867ed85f8978d8f",
-      "size_bytes": 20703
+      "proof_categories": [
+        4
+      ],
+      "sha256": "45237647ee2146aaf9389054bc97fd4fc087c6eb65a878bbe8585502e1fb7a0d",
+      "size_bytes": 20687
     },
     {
       "category": "proofs/robot-contracts",
@@ -226,7 +258,9 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/deferred-proof-replay.json",
       "produced_by_bead": "ft-zbnz4.7",
-      "proof_categories": [4],
+      "proof_categories": [
+        4
+      ],
       "sha256": "e3e95437beed2f9fa589b84c30060be20a565cec4dafcf20736ec6b67b7ca2cd",
       "size_bytes": 15151
     },
@@ -236,19 +270,12 @@
       "media_type": "application/json",
       "path": "docs/attestations/doctrine/wiring-status.json",
       "produced_by_bead": "ft-7h5da.5.5",
-      "proof_categories": [4, 11],
-      "sha256": "0924112562acf1f3bd86c4ac4e9fc30c41d9e19b97212a1cbdc5de13309103a7",
-      "size_bytes": 4454
-    },
-    {
-      "category": "proofs/robot-contracts",
-      "description": "Unified Robot/MCP Contract Doctor verdict for the ft.robot_contract_doctor.v1 release contract. The artifact ties ApiSurface::ALL, the API-surface ledger, the six-dimension Contract Doctor matrix, MCP dispatch registry checks, tracked gap beads, CI workflow wiring, and the narrow RCH cargo proof into the proofs/robot-contracts category without promoting tracked exceptions to green claims.",
-      "media_type": "application/json",
-      "path": "docs/attestations/proofs/robot-contract-doctor.json",
-      "produced_by_bead": "ft-7h5da.13.7",
-      "proof_categories": [4],
-      "sha256": "c5941826e1e3d560dfe55df8eae009cd321aa774a6f898cdfc8174f925184f47",
-      "size_bytes": 6081
+      "proof_categories": [
+        4,
+        11
+      ],
+      "sha256": "6bace9992ecbd5829f8486ef52f6761c0a0c410691b541b08f6b769e7cb40d5b",
+      "size_bytes": 4398
     },
     {
       "category": "proofs/rehearsal-score",
@@ -256,9 +283,11 @@
       "media_type": "application/json",
       "path": "crates/frankenterm-core/tests/fixtures/rehearsal_score_receipt_golden_matrix.json",
       "produced_by_bead": "ft-oohsx.5",
-      "proof_categories": [4],
-      "sha256": "64322c734e7166ff826230f2ce77f4af93d6069895d230f67073e40079bbf74d",
-      "size_bytes": 26761
+      "proof_categories": [
+        4
+      ],
+      "sha256": "ed26097aaa1871518ad66555fd2228834a99339149a2349e51e9c7098b9427a4",
+      "size_bytes": 26073
     },
     {
       "category": "proofs/tx-killswitch",
@@ -266,9 +295,25 @@
       "media_type": "application/json",
       "path": "docs/attestations/proofs/tx-killswitch.json",
       "produced_by_bead": "ft-tf6g3.12",
-      "proof_categories": [6, 2],
+      "proof_categories": [
+        6,
+        2
+      ],
       "sha256": "c6cb5180cb3219df614ce52dc00f0058c7880fe2106261c9752776bd72fba824",
       "size_bytes": 2734
+    },
+    {
+      "category": "proofs/killswitch-tier-enforcement",
+      "description": "Operator kill-switch tier x ActionKind conformance matrix (disarmed/soft_stop/hard_stop/emergency_halt, with and without a pane) regenerated by crates/frankenterm-core/tests/killswitch_tier_matrix.rs and asserted equal to the live PolicyEngine; closes ft-l59nq.",
+      "media_type": "application/json",
+      "path": "docs/attestations/proofs/killswitch-tier-enforcement.json",
+      "produced_by_bead": "ft-xxfwy.14",
+      "proof_categories": [
+        2,
+        4
+      ],
+      "sha256": "22577584dcd9569c57f9cb7b8ccfb6d3b2607ecad677d5b66a8ef388b2b40c7a",
+      "size_bytes": 38231
     },
     {
       "category": "doctrine/agents-md-counts",
@@ -276,9 +321,11 @@
       "media_type": "application/json",
       "path": "docs/attestations/doctrine/agents-md-counts.json",
       "produced_by_bead": "ft-tf6g3.2",
-      "proof_categories": [5],
-      "sha256": "286bbfc8726692b3b6bde18f0d14372c29d7e247b9db5d38a85325ff0510a179",
-      "size_bytes": 11320
+      "proof_categories": [
+        5
+      ],
+      "sha256": "ac4954e29a076c462490c9203ee74d9695e444b7b9c9c6b5132b73268cd98b7a",
+      "size_bytes": 11302
     },
     {
       "category": "doctrine/vendored-provenance",
@@ -286,9 +333,11 @@
       "media_type": "application/json",
       "path": "frankenterm/PROVENANCE.json",
       "produced_by_bead": "ft-i2eni.6",
-      "proof_categories": [10],
-      "sha256": "a1f45b172c15980b3940814f7566f708e5d7111f4b8679e1fe57b0a024465c6a",
-      "size_bytes": 31070
+      "proof_categories": [
+        10
+      ],
+      "sha256": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
+      "size_bytes": 36247
     },
     {
       "category": "doctrine/cx-propagation",
@@ -296,9 +345,12 @@
       "media_type": "application/json",
       "path": "docs/runtime/cx-propagation.json",
       "produced_by_bead": "ft-q0tz3",
-      "proof_categories": [1, 5],
-      "sha256": "24f7ed41bf8a7adbe1a57c9db2c1a3f263859768e6fd11937679f6de16d6a5fb",
-      "size_bytes": 4928
+      "proof_categories": [
+        1,
+        5
+      ],
+      "sha256": "3e029aad6b02a2d03eff3e8cb727eaf497861346763b3918327ad8650bf13166",
+      "size_bytes": 5487
     },
     {
       "category": "perf/atlas-packing",
@@ -306,7 +358,9 @@
       "media_type": "application/json",
       "path": "docs/perf/atlas-packing.json",
       "produced_by_bead": "ft-gtcm9.5",
-      "proof_categories": [5],
+      "proof_categories": [
+        5
+      ],
       "sha256": "bbe66c14c5f4d900e54c0649d6b2ec6dcf7f3a087f10deea21aabcddfa7bb8ba",
       "size_bytes": 3537
     }
@@ -328,7 +382,7 @@
           "unit": "delivered_artifacts",
           "value": 3
         },
-        "source_artifact_hash": "c36b6d0e50bdc5aba37fc39f6539104b6eedbd0a99d6457bd1d344f939a54cc9",
+        "source_artifact_hash": "98f09ce511bf15b50971438ebc7d1b6e38f72b3985a83d1f144f7f97908524b4",
         "source_artifact_path": "docs/attestations/doctrine/tokio-eradication-status.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -349,9 +403,9 @@
         "sample_size_or_state_count": {
           "kind": "artifact_count",
           "unit": "delivered_artifacts",
-          "value": 3
+          "value": 4
         },
-        "source_artifact_hash": "3103e220f887ae776e25eac2b54a3832d88bed0f97738c4cc3589ea5f68aa90b",
+        "source_artifact_hash": "e7564144a1c8560e49040e2e5089811ba305008887c6dd01e6ff9779e5f2c376",
         "source_artifact_path": "crates/frankenterm-core/tests/golden_robot_envelope/control_plane_golden_matrix.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -374,7 +428,7 @@
           "unit": "delivered_artifacts",
           "value": 2
         },
-        "source_artifact_hash": "f79b31f4b62f1d46b3973a9dd823e88142f6d5d8ae63d6ae6866c4000acf070a",
+        "source_artifact_hash": "f4260c116b80acf3f7b2d19e19fad4b46f1acfd5c5dd0b414d0a8bf99ec0a034",
         "source_artifact_path": "docs/attestations/proofs/loom-runtime-async.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -397,7 +451,7 @@
           "unit": "delivered_artifacts",
           "value": 15
         },
-        "source_artifact_hash": "64322c734e7166ff826230f2ce77f4af93d6069895d230f67073e40079bbf74d",
+        "source_artifact_hash": "ed26097aaa1871518ad66555fd2228834a99339149a2349e51e9c7098b9427a4",
         "source_artifact_path": "crates/frankenterm-core/tests/fixtures/rehearsal_score_receipt_golden_matrix.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -420,7 +474,7 @@
           "unit": "delivered_artifacts",
           "value": 9
         },
-        "source_artifact_hash": "286bbfc8726692b3b6bde18f0d14372c29d7e247b9db5d38a85325ff0510a179",
+        "source_artifact_hash": "ac4954e29a076c462490c9203ee74d9695e444b7b9c9c6b5132b73268cd98b7a",
         "source_artifact_path": "docs/attestations/doctrine/agents-md-counts.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -455,42 +509,19 @@
         "claim": "Best available confidence for Information-Theoretic Bound in this release bundle.",
         "confidence_type": "formal",
         "confidence_value": {
-          "reason": "Source artifact is attested by hash but does not yet publish a canonical numeric confidence record.",
+          "reason": "Redactor coverage publishes the 99% recall sample floor but is under-sampled: current minimum 3 positive vectors per class; required 459.",
           "status": "not_quantified"
         },
-        "methodology_url": "docs/proof-taxonomy.json#information-theoretic",
+        "methodology_url": "docs/security/redactor-recall-derivation.md",
         "proof_category": 7,
         "proof_id": "release-bundle.information-theoretic.best-confidence",
         "sample_size_or_state_count": {
-          "kind": "artifact_count",
-          "unit": "delivered_artifacts",
-          "value": 2
+          "kind": "sample_size",
+          "unit": "positive_examples_per_secret_class_floor",
+          "value": 459
         },
-        "source_artifact_hash": "1999ebfc7483695c27a3112330ea9f51ee358cdb152b2691f4dfe63b02c39c3b",
-        "source_artifact_path": "docs/security/redaction-hygiene.json",
-        "time_budget_consumed": {
-          "budget_seconds": null,
-          "seconds": 0,
-          "status": "not_reported"
-        }
-      },
-      {
-        "claim": "Best available confidence for Network Calculus Bound in this release bundle.",
-        "confidence_type": "formal",
-        "confidence_value": {
-          "reason": "Source artifact is attested by hash but does not yet publish a canonical numeric confidence record.",
-          "status": "not_quantified"
-        },
-        "methodology_url": "docs/proof-taxonomy.json#network-calculus",
-        "proof_category": 8,
-        "proof_id": "release-bundle.network-calculus.best-confidence",
-        "sample_size_or_state_count": {
-          "kind": "artifact_count",
-          "unit": "delivered_artifacts",
-          "value": 1
-        },
-        "source_artifact_hash": "ea35d5fbd30aa8b2ebdc16e9b17c428a453a9194de2048f1017aa6864bffd262",
-        "source_artifact_path": "docs/attestations/perf/lindley-bounds.json",
+        "source_artifact_hash": "d31fd96b6e4a77dd972f40fc3eb8f053f065340b960244efbbd3f728a3955041",
+        "source_artifact_path": "docs/security/redactor-coverage.json",
         "time_budget_consumed": {
           "budget_seconds": null,
           "seconds": 0,
@@ -510,9 +541,9 @@
         "sample_size_or_state_count": {
           "kind": "artifact_count",
           "unit": "delivered_artifacts",
-          "value": 7
+          "value": 6
         },
-        "source_artifact_hash": "961df8a9d5f9addb82455269496ee6ff187cbdbe141bdad2b82001395e67baf8",
+        "source_artifact_hash": "8b3d05f9af2ff57a111fccbbaea0aadf5dc705f7063301874e30b770a8c2f626",
         "source_artifact_path": "docs/attestations/tui/render-parity-gpu.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -535,7 +566,7 @@
           "unit": "delivered_artifacts",
           "value": 1
         },
-        "source_artifact_hash": "a1f45b172c15980b3940814f7566f708e5d7111f4b8679e1fe57b0a024465c6a",
+        "source_artifact_hash": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
         "source_artifact_path": "frankenterm/PROVENANCE.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -558,7 +589,7 @@
           "unit": "delivered_artifacts",
           "value": 2
         },
-        "source_artifact_hash": "0924112562acf1f3bd86c4ac4e9fc30c41d9e19b97212a1cbdc5de13309103a7",
+        "source_artifact_hash": "6bace9992ecbd5829f8486ef52f6761c0a0c410691b541b08f6b769e7cb40d5b",
         "source_artifact_path": "docs/attestations/doctrine/wiring-status.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -583,7 +614,7 @@
           "unit": "delivered_artifacts",
           "value": 3
         },
-        "source_artifact_hash": "c36b6d0e50bdc5aba37fc39f6539104b6eedbd0a99d6457bd1d344f939a54cc9",
+        "source_artifact_hash": "98f09ce511bf15b50971438ebc7d1b6e38f72b3985a83d1f144f7f97908524b4",
         "source_artifact_path": "docs/attestations/doctrine/tokio-eradication-status.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -604,9 +635,9 @@
         "sample_size_or_state_count": {
           "kind": "artifact_count",
           "unit": "delivered_artifacts",
-          "value": 3
+          "value": 4
         },
-        "source_artifact_hash": "3103e220f887ae776e25eac2b54a3832d88bed0f97738c4cc3589ea5f68aa90b",
+        "source_artifact_hash": "e7564144a1c8560e49040e2e5089811ba305008887c6dd01e6ff9779e5f2c376",
         "source_artifact_path": "crates/frankenterm-core/tests/golden_robot_envelope/control_plane_golden_matrix.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -629,7 +660,7 @@
           "unit": "delivered_artifacts",
           "value": 2
         },
-        "source_artifact_hash": "f79b31f4b62f1d46b3973a9dd823e88142f6d5d8ae63d6ae6866c4000acf070a",
+        "source_artifact_hash": "f4260c116b80acf3f7b2d19e19fad4b46f1acfd5c5dd0b414d0a8bf99ec0a034",
         "source_artifact_path": "docs/attestations/proofs/loom-runtime-async.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -652,7 +683,7 @@
           "unit": "delivered_artifacts",
           "value": 15
         },
-        "source_artifact_hash": "64322c734e7166ff826230f2ce77f4af93d6069895d230f67073e40079bbf74d",
+        "source_artifact_hash": "ed26097aaa1871518ad66555fd2228834a99339149a2349e51e9c7098b9427a4",
         "source_artifact_path": "crates/frankenterm-core/tests/fixtures/rehearsal_score_receipt_golden_matrix.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -675,7 +706,7 @@
           "unit": "delivered_artifacts",
           "value": 9
         },
-        "source_artifact_hash": "286bbfc8726692b3b6bde18f0d14372c29d7e247b9db5d38a85325ff0510a179",
+        "source_artifact_hash": "ac4954e29a076c462490c9203ee74d9695e444b7b9c9c6b5132b73268cd98b7a",
         "source_artifact_path": "docs/attestations/doctrine/agents-md-counts.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -710,42 +741,19 @@
         "claim": "Best available confidence for Information-Theoretic Bound in this release bundle.",
         "confidence_type": "formal",
         "confidence_value": {
-          "reason": "Source artifact is attested by hash but does not yet publish a canonical numeric confidence record.",
+          "reason": "Redactor coverage publishes the 99% recall sample floor but is under-sampled: current minimum 3 positive vectors per class; required 459.",
           "status": "not_quantified"
         },
-        "methodology_url": "docs/proof-taxonomy.json#information-theoretic",
+        "methodology_url": "docs/security/redactor-recall-derivation.md",
         "proof_category": 7,
         "proof_id": "release-bundle.information-theoretic.best-confidence",
         "sample_size_or_state_count": {
-          "kind": "artifact_count",
-          "unit": "delivered_artifacts",
-          "value": 2
+          "kind": "sample_size",
+          "unit": "positive_examples_per_secret_class_floor",
+          "value": 459
         },
-        "source_artifact_hash": "1999ebfc7483695c27a3112330ea9f51ee358cdb152b2691f4dfe63b02c39c3b",
-        "source_artifact_path": "docs/security/redaction-hygiene.json",
-        "time_budget_consumed": {
-          "budget_seconds": null,
-          "seconds": 0,
-          "status": "not_reported"
-        }
-      },
-      {
-        "claim": "Best available confidence for Network Calculus Bound in this release bundle.",
-        "confidence_type": "formal",
-        "confidence_value": {
-          "reason": "Source artifact is attested by hash but does not yet publish a canonical numeric confidence record.",
-          "status": "not_quantified"
-        },
-        "methodology_url": "docs/proof-taxonomy.json#network-calculus",
-        "proof_category": 8,
-        "proof_id": "release-bundle.network-calculus.best-confidence",
-        "sample_size_or_state_count": {
-          "kind": "artifact_count",
-          "unit": "delivered_artifacts",
-          "value": 1
-        },
-        "source_artifact_hash": "ea35d5fbd30aa8b2ebdc16e9b17c428a453a9194de2048f1017aa6864bffd262",
-        "source_artifact_path": "docs/attestations/perf/lindley-bounds.json",
+        "source_artifact_hash": "d31fd96b6e4a77dd972f40fc3eb8f053f065340b960244efbbd3f728a3955041",
+        "source_artifact_path": "docs/security/redactor-coverage.json",
         "time_budget_consumed": {
           "budget_seconds": null,
           "seconds": 0,
@@ -765,9 +773,9 @@
         "sample_size_or_state_count": {
           "kind": "artifact_count",
           "unit": "delivered_artifacts",
-          "value": 7
+          "value": 6
         },
-        "source_artifact_hash": "961df8a9d5f9addb82455269496ee6ff187cbdbe141bdad2b82001395e67baf8",
+        "source_artifact_hash": "8b3d05f9af2ff57a111fccbbaea0aadf5dc705f7063301874e30b770a8c2f626",
         "source_artifact_path": "docs/attestations/tui/render-parity-gpu.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -790,7 +798,7 @@
           "unit": "delivered_artifacts",
           "value": 1
         },
-        "source_artifact_hash": "a1f45b172c15980b3940814f7566f708e5d7111f4b8679e1fe57b0a024465c6a",
+        "source_artifact_hash": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
         "source_artifact_path": "frankenterm/PROVENANCE.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -813,7 +821,7 @@
           "unit": "delivered_artifacts",
           "value": 2
         },
-        "source_artifact_hash": "0924112562acf1f3bd86c4ac4e9fc30c41d9e19b97212a1cbdc5de13309103a7",
+        "source_artifact_hash": "6bace9992ecbd5829f8486ef52f6761c0a0c410691b541b08f6b769e7cb40d5b",
         "source_artifact_path": "docs/attestations/doctrine/wiring-status.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -825,21 +833,55 @@
     "schema_path": "docs/proofs/confidence-format-schema.json",
     "schema_version": "1.0.0"
   },
-  "deferred_slots": [],
-  "generated_at": "2026-08-31T06:09:29Z",
+  "deferred_slots": [
+    {
+      "category": "perf/lindley-bounds",
+      "deferred_reason": "The W9.2 producer is blocked and has not closed its target-class re-derivation contract. The retained JSON is not current release evidence and must remain outside the bundle until that Bead closes.",
+      "deferred_to_bead": "ft-7h5da.10.2",
+      "description": "Deferred Lindley/min-plus algebra re-derivation for the W9.1 append_segment group-commit storage service curve. The older retained artifact remains on disk for diagnosis but is not bundled as current proof.",
+      "media_type": "application/json",
+      "produced_by_bead": "ft-7h5da.10.2",
+      "proof_categories": [
+        8
+      ]
+    },
+    {
+      "category": "security/redaction-hygiene",
+      "deferred_reason": "Scoped redaction regression receipts are retained in docs/security/redaction-hygiene.json, but the producer remains in progress. Complete the producing-bead checklist and final artifact bundle verification before resolving this slot; retained tests do not establish deployment corpus cleanliness.",
+      "deferred_to_bead": "ft-7h5da.1.5",
+      "description": "Scoped remote regression evidence for expression-sensitive catalog identity and atomic redaction maintenance receipts. Does not certify deployment corpus cleanliness or external index rebuilds; final signed release qualification remains separate.",
+      "media_type": "application/json",
+      "produced_by_bead": "ft-7h5da.1.5",
+      "proof_categories": [
+        7,
+        9
+      ]
+    },
+    {
+      "category": "proofs/robot-contracts",
+      "deferred_reason": "The retained Doctor artifact reports pending final qualification and the producer remains in progress. Retain the final strict Cargo verdict, updated golden proof and artifact bundle round-trip required by the producing-bead checklist before resolving this slot; the covered inventory alone is not release qualification.",
+      "deferred_to_bead": "ft-7h5da.13.7",
+      "description": "Unified Robot/MCP Contract Doctor inventory with scoped remote policy and actual CLI/MCP parity evidence. All234 matrix cells are covered; final immutable-source DSR test, snapshot and signed-bundle qualification remain required.",
+      "media_type": "application/json",
+      "produced_by_bead": "ft-7h5da.13.7",
+      "proof_categories": [
+        4
+      ]
+    }
+  ],
+  "generated_at": "2026-11-22T10:38:17Z",
   "generator": {
     "name": "scripts/attestation-build.sh",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "git": {
     "branch": "main",
-    "commit": "f458f852e29b1c4522ff52fd04172d102a3b2799",
-    "tree": "e31a74e7039ac3a1d4a9d2094bfed18ec653f9d4"
+    "commit": "6393ab1cc9f5df310c7106706175b42750affc00",
+    "tree": "dbe6d6bd3338c9f54f62974252c63f3cf8050f22"
   },
   "required_categories": [
     "perf/headline-claims",
     "perf/competitor-matrix",
-    "perf/lindley-bounds",
     "tui/render-parity",
     "security/passive-watch",
     "security/redactor-coverage",
@@ -848,15 +890,16 @@
     "proofs/runtime-proof-trait",
     "proofs/robot-contracts",
     "proofs/tx-killswitch",
+    "proofs/killswitch-tier-enforcement",
     "doctrine/agents-md-counts",
     "doctrine/cx-propagation"
   ],
   "retractions": [],
   "schema_version": "1.0.0",
   "signature": {
-    "canonical_sha256": "d18baeed42baed578be943baef35bc1155dd07651e4c77b4f8f0039554a06b81",
+    "canonical_sha256": "5178419067cde73066e639cfbc0b7a19ab4f44d9f865a521260e36a28e2eab90",
     "method": "unsigned",
-    "reason": "dev channel bundle — production releases must use --sign cosign or --sign ed25519"
+    "reason": "dev channel bundle tracked by ft-e87u6.2 — production releases must use --sign cosign or --sign ed25519"
   },
   "taxonomy_coverage": {
     "below_threshold_count": 0,
@@ -871,7 +914,7 @@
         "slug": "type-level"
       },
       {
-        "artifact_count": 3,
+        "artifact_count": 4,
         "below_threshold": false,
         "bridge_plan_core": true,
         "deferred_slot_count": 0,
@@ -892,7 +935,7 @@
         "artifact_count": 15,
         "below_threshold": false,
         "bridge_plan_core": true,
-        "deferred_slot_count": 0,
+        "deferred_slot_count": 1,
         "id": 4,
         "name": "Conformance Artifact",
         "slug": "conformance"
@@ -916,28 +959,28 @@
         "slug": "formal-method"
       },
       {
-        "artifact_count": 2,
+        "artifact_count": 1,
         "below_threshold": false,
         "bridge_plan_core": true,
-        "deferred_slot_count": 0,
+        "deferred_slot_count": 1,
         "id": 7,
         "name": "Information-Theoretic Bound",
         "slug": "information-theoretic"
       },
       {
-        "artifact_count": 1,
+        "artifact_count": 0,
         "below_threshold": false,
         "bridge_plan_core": true,
-        "deferred_slot_count": 0,
+        "deferred_slot_count": 1,
         "id": 8,
         "name": "Network Calculus Bound",
         "slug": "network-calculus"
       },
       {
-        "artifact_count": 7,
+        "artifact_count": 6,
         "below_threshold": false,
         "bridge_plan_core": true,
-        "deferred_slot_count": 0,
+        "deferred_slot_count": 1,
         "id": 9,
         "name": "Differential Comparison",
         "slug": "differential"
@@ -970,7 +1013,7 @@
           "slug": "type-level"
         },
         {
-          "artifact_delta": 3,
+          "artifact_delta": 4,
           "deferred_slot_delta": 0,
           "id": 2,
           "slug": "property"
@@ -983,7 +1026,7 @@
         },
         {
           "artifact_delta": 15,
-          "deferred_slot_delta": 0,
+          "deferred_slot_delta": 1,
           "id": 4,
           "slug": "conformance"
         },
@@ -1000,20 +1043,20 @@
           "slug": "formal-method"
         },
         {
-          "artifact_delta": 2,
-          "deferred_slot_delta": 0,
+          "artifact_delta": 1,
+          "deferred_slot_delta": 1,
           "id": 7,
           "slug": "information-theoretic"
         },
         {
-          "artifact_delta": 1,
-          "deferred_slot_delta": 0,
+          "artifact_delta": 0,
+          "deferred_slot_delta": 1,
           "id": 8,
           "slug": "network-calculus"
         },
         {
-          "artifact_delta": 7,
-          "deferred_slot_delta": 0,
+          "artifact_delta": 6,
+          "deferred_slot_delta": 1,
           "id": 9,
           "slug": "differential"
         },

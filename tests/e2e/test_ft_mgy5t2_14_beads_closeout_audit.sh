@@ -127,6 +127,58 @@ with tempfile.TemporaryDirectory(prefix="ft-rc4-g99-test-") as td:
         "verdict": "pass" if ok4 else "fail",
     })
 
+# 5. Live post-sweep repo .beads/issues.jsonl verification (AC #5: open_p0 <= 25, stale_gt_14d == 0, active_cycles == 0)
+p5 = subprocess.run(
+    ["bash", str(audit_sh), "--enforce-budget", "--json"],
+    capture_output=True, text=True,
+)
+out5 = json.loads(p5.stdout) if p5.stdout.strip().startswith("{") else {}
+p_cyc = subprocess.run(
+    ["br", "dep", "cycles", "--json"],
+    cwd=str(root), capture_output=True, text=True,
+)
+cyc_out = json.loads(p_cyc.stdout) if p_cyc.stdout.strip().startswith("{") else {}
+active_cycles = cyc_out.get("active_count", -1)
+open_p0 = out5.get("open_p0_count", -1)
+stale_gt_14d = out5.get("counts", {}).get("stale_abandoned", -1)
+ok5 = (
+    p5.returncode == 0
+    and out5.get("ok") is True
+    and isinstance(open_p0, int)
+    and 0 <= open_p0 <= 25
+    and stale_gt_14d == 0
+    and p_cyc.returncode == 0
+    and active_cycles == 0
+)
+results.append({
+    "case_id": "pos_live_repo_post_sweep_envelope",
+    "open_p0": open_p0,
+    "stale_gt_14d": stale_gt_14d,
+    "active_cycles": active_cycles,
+    "actual_exit": p5.returncode,
+    "verdict": "pass" if ok5 else "fail",
+})
+
+# 6. Live reality-check-status.sh --enforce-budget wires closeout_health and passes cleanly
+p6 = subprocess.run(
+    ["bash", str(root / "scripts/reality-check-status.sh"), "--enforce-budget", "--date", "2026-11-20", "--epic", "ft-mgy5t2", "--json"],
+    cwd=str(root), capture_output=True, text=True,
+)
+out6 = json.loads(p6.stdout) if p6.stdout.strip().startswith("{") else {}
+ch6 = out6.get("closeout_health") or {}
+ok6 = (
+    p6.returncode == 0
+    and isinstance(ch6, dict)
+    and ch6.get("open_p0_count") == open_p0
+    and (ch6.get("budget_violations") or []) == []
+)
+results.append({
+    "case_id": "pos_reality_check_status_enforce_budget",
+    "actual_exit": p6.returncode,
+    "open_p0": ch6.get("open_p0_count"),
+    "verdict": "pass" if ok6 else "fail",
+})
+
 all_ok = all(r["verdict"] == "pass" for r in results)
 print(json.dumps({
     "schema_version": "frankenterm.test_receipt.v1",

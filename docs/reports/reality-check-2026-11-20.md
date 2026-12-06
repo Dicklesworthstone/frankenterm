@@ -1,16 +1,25 @@
 # Reality-Check Drumbeat — 2026-11-20
 
-_Generated 2026-11-21T01:28:16Z by [`scripts/reality-check-status.sh`](../../scripts/reality-check-status.sh)._
+_Generated 2026-11-21T23:27:11Z by [`scripts/reality-check-status.sh`](../../scripts/reality-check-status.sh)._
 _Bead: `ft-at08r` (BR-RC-WEEKLY-DRUMBEAT)._
 
 ## Headline rollup
 
 | Status | Count |
 | ------ | ----- |
-| open | 64 |
-| in_progress | 33 |
-| closed | 254 |
+| open | 81 |
+| in_progress | 8 |
+| closed | 262 |
 | **total** | **351** |
+
+## WIP & P0 hygiene envelope (ft-mgy5t2.13)
+
+| Metric | Value | Threshold |
+| ------ | ----- | --------- |
+| open P0 count | 13 | <= 25 |
+| stale in_progress (>14d) | 0 | 0 |
+| total in_progress | 46 | — |
+| budget violations | none | none |
 
 ## By epic
 
@@ -185,7 +194,7 @@ _Bead: `ft-at08r` (BR-RC-WEEKLY-DRUMBEAT)._
 | closed | ft-tf6g3.9 | [reality-check-2026-05-12 G24] Fano-inequality redaction recall lower bound + per-release publish |
 | open | ft-tf6g3 | [reality-check-2026-05-12] Final-mile convergence epic — close attestation graph, headline-claim artifact links, renderer SLO suite, round-3 elevations |
 
-### RC3-ft-xxfwy — 26 open / 22 in_progress / 30 closed (78 total)
+### RC3-ft-xxfwy — 45 open / 3 in_progress / 30 closed (78 total)
 
 | Status | ID | Title |
 | ------ | -- | ----- |
@@ -219,71 +228,74 @@ _Bead: `ft-at08r` (BR-RC-WEEKLY-DRUMBEAT)._
 | closed | ft-xxfwy.63 | [RC3] Retain E2E evidence and isolate generated tmux actor ownership |
 | closed | ft-xxfwy.63.1 | [RC3 verification] Verify retained E2E evidence and private tmux ownership |
 | closed | ft-xxfwy.7 | [RC3.G51/G66] Typed robot.mux_version_skew + doctor pairing row + installer pairing guidance |
-| in_progress | ft-xxfwy.1 | [RC3.G50] Sign DSR release artifacts with minisign; manifest signed:true; release verify fails on unsigned |
-| in_progress | ft-xxfwy.17 | [RC3.G59] Test-suite status artifact per release; fix ft-ziprn TMPDIR at source; burn down ft-nam3s 85-failure baseline |
-| in_progress | ft-xxfwy.22 | [RC3.G61] Documentation truth sweep (live schema, reality-check verbs, detector, metrics feature, DB path, counts, Stateright wording) |
-| in_progress | ft-xxfwy.4 | [RC3.G50.T] Installer activation e2e: idle activation, live-host hold, failpoint rollback, --activate |
-| in_progress | ft-xxfwy.42 | [RC3.G81] Enforce later cross-process kill-switch trips in a running watcher |
-| in_progress | ft-xxfwy.42.1 | [RC3 verification] Verify cross-process kill-switch fences and lifecycle tiers |
-| in_progress | ft-xxfwy.44 | [RC3.G82] Expose native OSC 52 policy and implement authorized deferred prompts |
-| in_progress | ft-xxfwy.44.1 | [RC3 verification] Verify native OSC 52 configuration and deferred consent |
-| in_progress | ft-xxfwy.47 | [RC3.G84] Wire real connector host transport, completion receipts, and live ingress |
-| in_progress | ft-xxfwy.48 | [RC3.G85] Serialize and durably persist concurrent mission lifecycle updates |
-| in_progress | ft-xxfwy.48.1 | [RC3 verification] Verify serializable mission mutations and crash durability |
-| in_progress | ft-xxfwy.49 | [RC3.G86] Verify release attestations against external trust and exact release policy |
-| in_progress | ft-xxfwy.49.1 | [RC3 verification] Verify attestation trust roots and exact release binding |
 | in_progress | ft-xxfwy.51 | [RC3 integration] Wire cursor-based VC export and verify external collector consumption |
-| in_progress | ft-xxfwy.52 | [RC3 integration] Expose policy-gated workflow code scanning through the real UBS adapter |
-| in_progress | ft-xxfwy.52.1 | [RC3 verification] Verify scoped UBS invocation and honest product scan results |
-| in_progress | ft-xxfwy.53 | [RC3 integration] Connect graph scoring to observable work selection |
-| in_progress | ft-xxfwy.53.1 | [RC3 verification] Verify dependency-aware work selection from complete graph input |
 | in_progress | ft-xxfwy.54 | [RC3 integration] Wire actual Mermaid rendering to the promised product surface |
 | in_progress | ft-xxfwy.57 | [RC3 integration] Wire process-triage snapshot, plan, authorized apply and verify |
-| in_progress | ft-xxfwy.62 | [RC3][IPC] Bound robot subprocess lifetime and output with explicit effect settlement |
-| in_progress | ft-xxfwy.62.1 | [RC3][verify] Prove IPC child cancellation, bounded drains and effect settlement |
 | open | ft-xxfwy | [reality-check-2026-09-01] Entry-ramp truth epic — signed install, GUI attach, live-loop proof, real attestation bundle, program-health reset |
+| open | ft-xxfwy.1 | [RC3.G50] Sign DSR release artifacts with minisign; manifest signed:true; release verify fails on unsigned |
 | open | ft-xxfwy.10 | [RC3.G52] Live-loop proof tiers 2/3: 20 and 50 live panes with authoritative gates; retire false-green 50-pane assertions |
 | open | ft-xxfwy.11 | [RC3.G53] Dogfood status gate: dogfood-status.sh, launchd watcher template, doctrine/dogfood-status attestation slot |
 | open | ft-xxfwy.15 | [RC3.G54] First real signed release attestation bundle (0.15.2.json) + DSR quality verifier wiring + README bundle-path fix |
 | open | ft-xxfwy.16 | [RC3.G54] Retire .github/workflows under Rule 0.1 (owner authorization) and port residual gates to DSR |
+| open | ft-xxfwy.17 | [RC3.G59] Test-suite status artifact per release; fix ft-ziprn TMPDIR at source; burn down ft-nam3s 85-failure baseline |
 | open | ft-xxfwy.2 | [RC3.G50] Publish signed v0.15.2 as latest + clean-host installer e2e (macOS arm64 + Linux amd64) |
 | open | ft-xxfwy.20 | [RC3.G58] Measured headline claims per release: headline-run.sh, real-pipeline load rig, cockpit bench lane |
 | open | ft-xxfwy.21 | [RC3.G60] README demo recordings: render demo.gif, gate demo-full embed, check-readme-assets.sh |
+| open | ft-xxfwy.22 | [RC3.G61] Documentation truth sweep (live schema, reality-check verbs, detector, metrics feature, DB path, counts, Stateright wording) |
 | open | ft-xxfwy.24 | [RC3.G63] Program-health reset: P0 renormalization (<=25), stale in_progress release, first-vertical-slice rule, health report |
 | open | ft-xxfwy.26 | [RC3.G65] Split 129k-line main.rs isomorphically into commands/<family> modules with golden-matrix proof |
 | open | ft-xxfwy.27 | [RC3.G67] Rule-pack currency: fixture provenance, corpus-age check, monthly refresh, BOCPD candidate-rule queue |
 | open | ft-xxfwy.28 | [RC3.G68/G69] Verification sweep of unverified Supported surfaces -> surface-verification-2026-09.json + README matrix truth |
 | open | ft-xxfwy.29 | [RC3.G70] Formal-method lanes in DSR quality (Lean, TLC, Loom) + formal-lanes.json + Stateright wording |
 | open | ft-xxfwy.30 | [RC3.FINAL] README Quick Install + 10-Minute Tour run verbatim on clean macOS and Linux hosts (acceptance gate) |
+| open | ft-xxfwy.4 | [RC3.G50.T] Installer activation e2e: idle activation, live-host hold, failpoint rollback, --activate |
+| open | ft-xxfwy.42 | [RC3.G81] Enforce later cross-process kill-switch trips in a running watcher |
+| open | ft-xxfwy.42.1 | [RC3 verification] Verify cross-process kill-switch fences and lifecycle tiers |
+| open | ft-xxfwy.44 | [RC3.G82] Expose native OSC 52 policy and implement authorized deferred prompts |
+| open | ft-xxfwy.44.1 | [RC3 verification] Verify native OSC 52 configuration and deferred consent |
+| open | ft-xxfwy.47 | [RC3.G84] Wire real connector host transport, completion receipts, and live ingress |
 | open | ft-xxfwy.47.1 | [RC3 verification] Verify real connector transport receipts and durable ingress |
+| open | ft-xxfwy.48 | [RC3.G85] Serialize and durably persist concurrent mission lifecycle updates |
+| open | ft-xxfwy.48.1 | [RC3 verification] Verify serializable mission mutations and crash durability |
+| open | ft-xxfwy.49 | [RC3.G86] Verify release attestations against external trust and exact release policy |
+| open | ft-xxfwy.49.1 | [RC3 verification] Verify attestation trust roots and exact release binding |
 | open | ft-xxfwy.50 | [RC3 integration] Connect optional Redis session store to a real product path |
 | open | ft-xxfwy.50.1 | [RC3 verification] Verify Redis-backed session lifecycle through the product |
 | open | ft-xxfwy.51.1 | [RC3 verification] Verify VC export cursors and real collector consumption |
+| open | ft-xxfwy.52 | [RC3 integration] Expose policy-gated workflow code scanning through the real UBS adapter |
+| open | ft-xxfwy.52.1 | [RC3 verification] Verify scoped UBS invocation and honest product scan results |
+| open | ft-xxfwy.53 | [RC3 integration] Connect graph scoring to observable work selection |
+| open | ft-xxfwy.53.1 | [RC3 verification] Verify dependency-aware work selection from complete graph input |
 | open | ft-xxfwy.54.1 | [RC3 verification] Verify real Mermaid rendering and consumer delivery |
 | open | ft-xxfwy.55 | [RC3 integration] Deliver authenticated HTTP mutations, terminal WebSocket and OpenAPI |
 | open | ft-xxfwy.55.1 | [RC3 verification] Verify authenticated HTTP effects, WebSocket bounds and OpenAPI |
 | open | ft-xxfwy.56 | [RC3 integration] Convert real recorder events into CASR conversations |
 | open | ft-xxfwy.56.1 | [RC3 verification] Verify recorder-to-CASR conversion and real provider resume |
 | open | ft-xxfwy.57.1 | [RC3 verification] Verify process-triage provider plans and authorized owned effects |
+| open | ft-xxfwy.62 | [RC3][IPC] Bound robot subprocess lifetime and output with explicit effect settlement |
+| open | ft-xxfwy.62.1 | [RC3][verify] Prove IPC child cancellation, bounded drains and effect settlement |
 | open | ft-xxfwy.8 | [RC3.G51] Native macOS e2e: ft attaches to running FrankenTerm.app (state/get-text/search) with retained artifact |
 | open | ft-xxfwy.9 | [RC3.G52] Live-loop proof tier 1: 3 real agent panes observe->detect->react->audit with signed artifact |
 
-### RC4-ft-mgy5t2 — 31 open / 3 in_progress / 0 closed (34 total)
+### RC4-ft-mgy5t2 — 23 open / 3 in_progress / 8 closed (34 total)
 
 | Status | ID | Title |
 | ------ | -- | ----- |
+| closed | ft-mgy5t2.10 | [RC4.G98.T] Synthetic mass-restore git fixture tests for check-reality-check-due.sh & reality-check-status.sh |
+| closed | ft-mgy5t2.13 | [RC4.G99] November proof-attached bead closeout sweep, scripts/beads-closeout-audit.sh, stale in_progress reclamation & P0<=25 ratchet |
+| closed | ft-mgy5t2.14 | [RC4.G99.T] Beads closeout-audit classifier & P0/WIP invariant fixture tests |
+| closed | ft-mgy5t2.32 | [RC4.G94a] Release-channel split tooling: verify-release.sh --channel, install.sh prerelease guard & Linux GLIBC_2.35 pre-publish gate |
+| closed | ft-mgy5t2.33 | [RC4.G94a.T] Offline fixture & planted-negative tests for verify-release.sh --channel, Linux ABI floor & install.sh rollback |
+| closed | ft-mgy5t2.7 | [RC4.G97] Unified 4-surface README.md + AGENTS.md + headline-claims.json convergence & check-readme-consistency.sh gate |
+| closed | ft-mgy5t2.8 | [RC4.G97.T] Documentation contradiction-guard unit/fixture tests (planted drift & missing-crate negatives) |
+| closed | ft-mgy5t2.9 | [RC4.G98] Mass-restore-immune check-reality-check-due.sh Baseline-commit anchor & multi-epic reality-check-status.sh |
+| in_progress | ft-mgy5t2.11 | [RC4.G100] Read-only fleet-proof-preflight.sh, DSR/RCH 7-host remediation playbook & trj canonical/alias recovery |
 | in_progress | ft-mgy5t2.15 | [RC4.G101] Fix duplicate ftui in ft doctor (main.rs:102645), add per-domain tiered-scrollback diagnostics & activate launchd ft watch dogfooding |
-| in_progress | ft-mgy5t2.32 | [RC4.G94a] Release-channel split tooling: verify-release.sh --channel, install.sh prerelease guard & Linux GLIBC_2.35 pre-publish gate |
-| in_progress | ft-mgy5t2.9 | [RC4.G98] Mass-restore-immune check-reality-check-due.sh Baseline-commit anchor & multi-epic reality-check-status.sh |
+| in_progress | ft-mgy5t2.17 | [RC4.G102] Converge 19 ParsedButUnconsumed config keys (wire or remove) + README ft.toml wiring gate |
 | open | ft-mgy5t2 | [reality-check-2026-11-20] Four-Surface Truth, Cross-Platform Release, Attestation Unblock & Proof-Closeout Convergence |
 | open | ft-mgy5t2.1 | [RC4.G94b] Publish signed cross-platform stable DSR release (macOS+Linux glibc-safe+Windows) as GitHub Latest |
-| open | ft-mgy5t2.10 | [RC4.G98.T] Synthetic mass-restore git fixture tests for check-reality-check-due.sh & reality-check-status.sh |
-| open | ft-mgy5t2.11 | [RC4.G100] Read-only fleet-proof-preflight.sh, DSR/RCH 7-host remediation playbook & trj canonical/alias recovery |
 | open | ft-mgy5t2.12 | [RC4.G100.T] Fleet preflight schema & planted-unhealthy-host fail-closed fixture tests |
-| open | ft-mgy5t2.13 | [RC4.G99] November proof-attached bead closeout sweep, scripts/beads-closeout-audit.sh, stale in_progress reclamation & P0<=25 ratchet |
-| open | ft-mgy5t2.14 | [RC4.G99.T] Beads closeout-audit classifier & P0/WIP invariant fixture tests |
 | open | ft-mgy5t2.16 | [RC4.G101.T] Unit & live-socket E2E tests for ft doctor feature dedup, per-domain tiered scrollback & dogfood freshness |
-| open | ft-mgy5t2.17 | [RC4.G102] Converge 19 ParsedButUnconsumed config keys (wire or remove) + README ft.toml wiring gate |
 | open | ft-mgy5t2.18 | [RC4.G102.T] Config-wiring README ft.toml static gate & live safety/ingest consumption tests |
 | open | ft-mgy5t2.19 | [RC4.G103] Mac Metal default graduation, PageGrid observational bisimulation oracle & ONS e-process/e-BH/Wasserstein-1 Ghostty scoreboard |
 | open | ft-mgy5t2.2 | [RC4.G94b.T] Live clean-host macOS + Linux Quick Install canary E2E against published signed stable release |
@@ -300,14 +312,11 @@ _Bead: `ft-at08r` (BR-RC-WEEKLY-DRUMBEAT)._
 | open | ft-mgy5t2.3 | [RC4.G95] Codec-75 workspace greenness (PROVENANCE gate, codec-74/75 typed skew UX & atomic-redeploy runbook) |
 | open | ft-mgy5t2.30 | [RC4.G108.T] Per-release perf artifact validator, non-synthetic load-rig differential check & product-journey evidence gate |
 | open | ft-mgy5t2.31 | [RC4.FINAL] Four-Surface Clean-Host Acceptance Gate: macOS+Linux Quick Install + 10-Min Tour, signed --strict-deferred bundle, codec-75 3-agent loop, iOS QR/mux & Browser attach |
-| open | ft-mgy5t2.33 | [RC4.G94a.T] Offline fixture & planted-negative tests for verify-release.sh --channel, Linux ABI floor & install.sh rollback |
 | open | ft-mgy5t2.4 | [RC4.G95.T] Codec-75 UTF-8/width differential oracle, legacy-46 pre-alloc rejection & skew UX tests |
 | open | ft-mgy5t2.5 | [RC4.G96] Unblock --strict-deferred attestation deadlock, wire codec-75 live-proof receipts into manifest.json & publish first signed release bundle |
 | open | ft-mgy5t2.6 | [RC4.G96.T] Attestation --strict-deferred external trust-root & MGF Lindley independent Decimal oracle adversarial tests |
-| open | ft-mgy5t2.7 | [RC4.G97] Unified 4-surface README.md + AGENTS.md + headline-claims.json convergence & check-readme-consistency.sh gate |
-| open | ft-mgy5t2.8 | [RC4.G97.T] Documentation contradiction-guard unit/fixture tests (planted drift & missing-crate negatives) |
 
-### uncategorized — 6 open / 8 in_progress / 109 closed (123 total)
+### uncategorized — 12 open / 2 in_progress / 109 closed (123 total)
 
 | Status | ID | Title |
 | ------ | -- | ----- |
@@ -420,17 +429,17 @@ _Bead: `ft-at08r` (BR-RC-WEEKLY-DRUMBEAT)._
 | closed | ft-yoeqd | planner scorer accepts NaN scores as assignable |
 | closed | ft-zdpou | Mission loop stores raw unbounded external trigger payloads |
 | closed | ft-zzzi7 | Planner solver silently drops candidates after max_assignments cap |
-| in_progress | ft-0yuxe | [snapshot][retention] Wire configured cleanup into the production scheduler and prove it |
-| in_progress | ft-67e8h | [incident] ft reproduce bundles lack process/GPU/render/BSU-ESU/audit collectors; watcher-only sources read empty process globals |
-| in_progress | ft-7h5da.10.3.2 | [reality-check] Load rig emits SYNTHETIC per-mode metrics; exercises no production capture/storage/detection pipeline |
-| in_progress | ft-9b41l | [notifications] Email notification backend has no sender; --notify-via email silently disables notifications |
-| in_progress | ft-e87u6.2 | [reality-check][attest] Subtask 2: Update manifest.json + schema for deferred-slot semantics |
 | in_progress | ft-eqxne | claude_code.usage.reached misses the 5-hour and model limits and drops weekly reset dates |
-| in_progress | ft-interactive-systems-performance-4tenz.1 | [performance] Freeze campaign truth, proof boundaries, and negative ledger |
 | in_progress | ft-s3zig | claude_code.error rules miss every real Claude Code API error and fire on prose |
+| open | ft-0yuxe | [snapshot][retention] Wire configured cleanup into the production scheduler and prove it |
+| open | ft-67e8h | [incident] ft reproduce bundles lack process/GPU/render/BSU-ESU/audit collectors; watcher-only sources read empty process globals |
+| open | ft-7h5da.10.3.2 | [reality-check] Load rig emits SYNTHETIC per-mode metrics; exercises no production capture/storage/detection pipeline |
 | open | ft-7h5da.10.4.4 | [RC3.G86] Authenticate target-class receipts before production envelope promotion |
+| open | ft-9b41l | [notifications] Email notification backend has no sender; --notify-via email silently disables notifications |
 | open | ft-e87u6 | [reality-check] Close-the-loop attestation manifest — fill stale null-path slots and lift README hedges |
+| open | ft-e87u6.2 | [reality-check][attest] Subtask 2: Update manifest.json + schema for deferred-slot semantics |
 | open | ft-interactive-swarm-product-convergence-7xqz4.1.5 | [product-truth] Map every README and product promise to live producer, Bead, and target claim slot |
+| open | ft-interactive-systems-performance-4tenz.1 | [performance] Freeze campaign truth, proof boundaries, and negative ledger |
 | open | ft-interactive-systems-performance-4tenz.6.8.1 | [gui][test][P1] Make binary-owned renderer and TermWindow behavior executable under normal test gates |
 | open | ft-interactive-systems-performance-4tenz.9.1 | [perf-cert] Enforce atomic GUI, CLI, mux, protocol, config, font, and evidence identity preflight |
 | open | ft-xzyqd | [trauma_guard.wire] Default-on trauma guard never fires: no production producer of command results or send-time decisions |
