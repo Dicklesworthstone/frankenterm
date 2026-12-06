@@ -13,7 +13,8 @@ use crate::VERSION;
 use crate::policy::Redactor;
 use crate::storage::{
     CAPTURE_SEARCH_CURSOR_EXPIRED, CAPTURE_SEARCH_CURSOR_INVALID, CaptureSearchCursor,
-    CaptureSearchResult, EventQuery, PANE_INVENTORY_MAX_ROWS, PaneInventory, PaneRecord, SearchOptions,
+    CaptureSearchResult, EventQuery, PANE_INVENTORY_MAX_ROWS, PaneInventory, PaneRecord,
+    SearchOptions,
 };
 use crate::ui_query;
 use crate::web_framework::{QueryString, Request, Response, StatusCode};

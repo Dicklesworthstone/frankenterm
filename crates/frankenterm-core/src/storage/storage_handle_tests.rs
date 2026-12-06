@@ -1138,7 +1138,12 @@ fn storage_handle_streaming_redactor_redacts_secret_split_across_segments() {
             )
             .await
             .unwrap();
-        assert!(before.results.iter().any(|hit| hit.result.segment.id == first.id));
+        assert!(
+            before
+                .results
+                .iter()
+                .any(|hit| hit.result.segment.id == first.id)
+        );
         assert!(handle.semantic_budget_snapshot().cache_entries > 0);
 
         handle
@@ -1147,7 +1152,11 @@ fn storage_handle_streaming_redactor_redacts_secret_split_across_segments() {
             .unwrap();
         for model in [embedder_id.as_str(), "alternate-model"] {
             assert!(
-                handle.get_embedding(first.id, model).await.unwrap().is_none(),
+                handle
+                    .get_embedding(first.id, model)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "rewriting a split-secret prefix must retire every model's old vector"
             );
         }
@@ -1171,7 +1180,12 @@ fn storage_handle_streaming_redactor_redacts_secret_split_across_segments() {
             .await
             .unwrap();
         assert!(!after.semantic_cache_hit);
-        assert!(after.results.iter().all(|hit| hit.result.segment.id != first.id));
+        assert!(
+            after
+                .results
+                .iter()
+                .all(|hit| hit.result.segment.id != first.id)
+        );
         handle
             .record_gap(1, "flush_streaming_redactor")
             .await
@@ -1708,7 +1722,8 @@ fn writer_loop_does_not_dispatch_commands_queued_after_shutdown() {
         &WriterWakeup::new(),
         false,
         None,
-        Arc::new(Redactor::new()),
+        SegmentRedactionState::default(),
+        None,
     );
     let conn = backend
         .into_connection()

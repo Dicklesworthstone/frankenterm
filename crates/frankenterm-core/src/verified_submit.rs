@@ -1567,6 +1567,7 @@ fn fresh_semantic_input(
 mod tests {
     use super::*;
     use crate::patterns::{SubmitProfileAnchors, SubmitProfileRemediation};
+    use crate::runtime_async::CompatRuntime;
     use crate::wezterm::{MuxSemanticZone, MuxSemanticZoneKind};
 
     fn profile() -> SubmitProfile {
@@ -1968,7 +1969,10 @@ mod tests {
                     fresh.evidence_rule_ids,
                     ["submit_profile:codex.default:pane_identity_changed"]
                 );
-                for level in [SubmitGuaranteeLevel::Submitted, SubmitGuaranteeLevel::Working] {
+                for level in [
+                    SubmitGuaranteeLevel::Submitted,
+                    SubmitGuaranteeLevel::Working,
+                ] {
                     assert!(!level.is_met_by(fresh.state, &fresh.evidence_rule_ids));
                 }
                 assert_eq!(

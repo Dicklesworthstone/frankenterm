@@ -309,9 +309,9 @@ impl RobotConnectorError {
                 "Inspect the 'connector_lifecycle_state_v1' row in the workspace DB's \
                  config table; restore it from backup rather than deleting it.",
             ),
-            Self::StateSaveFailed { .. } => {
-                Some("Inspect connector status before retrying. A redeemed approval remains spent; request a fresh reviewed plan if the intended change is still needed.")
-            }
+            Self::StateSaveFailed { .. } => Some(
+                "Inspect connector status before retrying. A redeemed approval remains spent; request a fresh reviewed plan if the intended change is still needed.",
+            ),
             _ => None,
         }
     }
@@ -445,11 +445,12 @@ fn handle_connector_action_inner(
                 connector_id,
             });
         };
-        let current = engine.lifecycle_manager().get(&connector_id).ok_or_else(|| {
-            RobotConnectorError::NotFound {
+        let current = engine
+            .lifecycle_manager()
+            .get(&connector_id)
+            .ok_or_else(|| RobotConnectorError::NotFound {
                 connector_id: connector_id.clone(),
-            }
-        })?;
+            })?;
         if approved.operation != operation
             || approved.connector_id != connector_id
             || approved.revision_hash != connector_revision_hash(current)?
@@ -606,9 +607,9 @@ fn connector_canonical_json(value: serde_json::Value) -> serde_json::Value {
                     .collect(),
             )
         }
-        serde_json::Value::Array(values) => serde_json::Value::Array(
-            values.into_iter().map(connector_canonical_json).collect(),
-        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(connector_canonical_json).collect())
+        }
         value => value,
     }
 }
@@ -625,9 +626,10 @@ fn connector_digest(value: serde_json::Value) -> Result<String, RobotConnectorEr
 }
 
 fn connector_revision_hash(connector: &ManagedConnector) -> Result<String, RobotConnectorError> {
-    let value = serde_json::to_value(connector).map_err(|_| RobotConnectorError::StateLoadFailed {
-        detail: "connector approval revision could not be encoded".to_string(),
-    })?;
+    let value =
+        serde_json::to_value(connector).map_err(|_| RobotConnectorError::StateLoadFailed {
+            detail: "connector approval revision could not be encoded".to_string(),
+        })?;
     connector_digest(serde_json::json!(["ft.connector.revision.v1", value]))
 }
 
@@ -642,32 +644,40 @@ fn connector_approval_plan(
         });
     }
     let connector_id = action.target_connector_id().unwrap_or_default();
-    let current = engine.lifecycle_manager().get(connector_id).ok_or_else(|| {
-        RobotConnectorError::NotFound {
+    let current = engine
+        .lifecycle_manager()
+        .get(connector_id)
+        .ok_or_else(|| RobotConnectorError::NotFound {
             connector_id: connector_id.to_string(),
-        }
-    })?;
-    let (target_version, target_capabilities) = if matches!(action, ConnectorAction::Rollback { .. }) {
-        let manifest = current.rollback_manifest.as_ref().ok_or_else(|| {
-            RobotConnectorError::LifecycleFailed {
-                detail: "no retained rollback manifest is available".to_string(),
+        })?;
+    let (target_version, target_capabilities) =
+        if matches!(action, ConnectorAction::Rollback { .. }) {
+            let manifest = current.rollback_manifest.as_ref().ok_or_else(|| {
+                RobotConnectorError::LifecycleFailed {
+                    detail: "no retained rollback manifest is available".to_string(),
+                }
+            })?;
+            if manifest.package_id != connector_id
+                || current.previous_version.as_deref() != Some(manifest.version.as_str())
+                || manifest.version == current.version
+            {
+                return Err(RobotConnectorError::StateLoadFailed {
+                    detail: "rollback manifest does not match the retained previous version"
+                        .to_string(),
+                });
             }
-        })?;
-        if manifest.package_id != connector_id
-            || current.previous_version.as_deref() != Some(manifest.version.as_str())
-            || manifest.version == current.version
-        {
-            return Err(RobotConnectorError::StateLoadFailed {
-                detail: "rollback manifest does not match the retained previous version".to_string(),
-            });
-        }
-        manifest.validate().map_err(|error| RobotConnectorError::ManifestInvalid {
-            detail: error.to_string(),
-        })?;
-        (Some(manifest.version.clone()), manifest.required_capabilities.clone())
-    } else {
-        (None, Vec::new())
-    };
+            manifest
+                .validate()
+                .map_err(|error| RobotConnectorError::ManifestInvalid {
+                    detail: error.to_string(),
+                })?;
+            (
+                Some(manifest.version.clone()),
+                manifest.required_capabilities.clone(),
+            )
+        } else {
+            (None, Vec::new())
+        };
     let revision_hash = connector_revision_hash(current)?;
     let plan_hash = connector_digest(serde_json::json!([
         "ft.connector.destructive-approval.v1",
@@ -702,8 +712,12 @@ fn connector_approval_input(plan: &ConnectorApprovalPlan) -> crate::policy::Poli
             plan.operation, plan.connector_id
         ))
         .with_command_text(
-            serde_json::json!(["ft.connector.lifecycle.v1", plan.operation, plan.connector_id])
-                .to_string(),
+            serde_json::json!([
+                "ft.connector.lifecycle.v1",
+                plan.operation,
+                plan.connector_id
+            ])
+            .to_string(),
         )
 }
 
@@ -716,9 +730,10 @@ fn persist_approved_connector_mutation(
 ) -> Result<(), RobotConnectorError> {
     use crate::storage_backend_trait::{BackendError, StorageBackend, ToSqlValue};
 
-    let context = serde_json::to_string(plan).map_err(|_| RobotConnectorError::StateSaveFailed {
-        detail: "connector approval audit could not be encoded".to_string(),
-    })?;
+    let context =
+        serde_json::to_string(plan).map_err(|_| RobotConnectorError::StateSaveFailed {
+            detail: "connector approval audit could not be encoded".to_string(),
+        })?;
     backend
         .with_transaction(|tx| {
             let current = tx.query_row_typed(
@@ -778,9 +793,10 @@ pub async fn execute_destructive_connector_action(
     use crate::storage_backend_helpers::get_config_kv;
     use crate::storage_backend_trait::{OpenConfig, RusqliteBackend};
 
-    cx.checkpoint().map_err(|_| RobotConnectorError::AdmissionUnavailable {
-        detail: "request cancelled".to_string(),
-    })?;
+    cx.checkpoint()
+        .map_err(|_| RobotConnectorError::AdmissionUnavailable {
+            detail: "request cancelled".to_string(),
+        })?;
     let path = std::path::Path::new(storage.db_path());
     let _fence = crate::policy_kill_switch_state::acquire_kill_switch_fence_within_with_cx(
         cx,
@@ -808,7 +824,9 @@ pub async fn execute_destructive_connector_action(
         .unwrap_or_else(|| "[]".to_string());
     let connectors = decode_connector_state(&original)?;
     let mut engine = PolicyEngine::from_safety_config(safety);
-    engine.lifecycle_manager_mut().restore_connectors(connectors);
+    engine
+        .lifecycle_manager_mut()
+        .restore_connectors(connectors);
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| RobotConnectorError::AdmissionUnavailable {
@@ -875,9 +893,10 @@ pub async fn execute_destructive_connector_action(
     if token.is_none() {
         return Err(RobotConnectorError::ApprovalInvalid);
     }
-    cx.checkpoint().map_err(|_| RobotConnectorError::AdmissionUnavailable {
-        detail: "request cancelled after approval redemption".to_string(),
-    })?;
+    cx.checkpoint()
+        .map_err(|_| RobotConnectorError::AdmissionUnavailable {
+            detail: "request cancelled after approval redemption".to_string(),
+        })?;
     let outcome = handle_connector_action_inner(&mut engine, action, now_ms, Some(&plan))?;
     let ConnectorActionOutcome::Mutated(mut mutation) = outcome else {
         return Err(RobotConnectorError::LifecycleFailed {
@@ -885,13 +904,7 @@ pub async fn execute_destructive_connector_action(
         });
     };
     let snapshot = encode_connector_state(&engine.lifecycle_manager().managed_connectors())?;
-    persist_approved_connector_mutation(
-        &backend,
-        &original,
-        &snapshot,
-        &plan,
-        audit_now_ms,
-    )?;
+    persist_approved_connector_mutation(&backend, &original, &snapshot, &plan, audit_now_ms)?;
     mutation.persisted = true;
     Ok(ConnectorApprovalOutcome::Applied { mutation })
 }
@@ -972,7 +985,10 @@ mod tests {
         .expect("installed fixture state")
     }
 
-    fn save_approval_state(storage: &crate::storage::StorageHandle, connectors: &[ManagedConnector]) {
+    fn save_approval_state(
+        storage: &crate::storage::StorageHandle,
+        connectors: &[ManagedConnector],
+    ) {
         crate::storage_backend_helpers::set_config_kv(
             &approval_backend(storage),
             CONNECTOR_LIFECYCLE_STATE_KEY,
@@ -1055,7 +1071,8 @@ mod tests {
             for rollback in [false, true] {
                 let (_directory, storage, safety) = approval_fixture().await;
                 let action = destructive_action(rollback, "slack");
-                let (plan, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                let (plan, approval) =
+                    issue_connector_review(&storage, &safety, action.clone()).await;
                 assert_eq!(plan.current_version, "2.0.0");
                 assert_eq!(plan.target_version.as_deref(), rollback.then_some("1.0.0"));
                 let result = execute_destructive_connector_action(
@@ -1074,7 +1091,9 @@ mod tests {
                         if mutation.success && mutation.persisted
                 ));
                 let saved = decode_connector_state(&approval_state(&storage)).unwrap();
-                let target = saved.iter().find(|connector| connector.connector_id == "slack");
+                let target = saved
+                    .iter()
+                    .find(|connector| connector.connector_id == "slack");
                 if rollback {
                     let target = target.expect("rollback preserves installation");
                     assert_eq!(target.version, "1.0.0");
@@ -1082,7 +1101,11 @@ mod tests {
                 } else {
                     assert!(target.is_none());
                 }
-                assert!(saved.iter().any(|connector| connector.connector_id == "github"));
+                assert!(
+                    saved
+                        .iter()
+                        .any(|connector| connector.connector_id == "github")
+                );
                 let after = approval_state(&storage);
                 assert!(
                     execute_destructive_connector_action(
@@ -1107,7 +1130,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(audits.len(), 1);
                 assert_eq!(audits[0].result, "success");
-                assert_eq!(audits[0].correlation_id.as_deref(), Some(plan.plan_hash.as_str()));
+                assert_eq!(
+                    audits[0].correlation_id.as_deref(),
+                    Some(plan.plan_hash.as_str())
+                );
                 let all_audits = storage.get_audit_actions(Default::default()).await.unwrap();
                 assert!(
                     !serde_json::to_string(&all_audits)
@@ -1170,9 +1196,17 @@ mod tests {
                 let action = destructive_action(rollback, "slack");
                 let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
                 let mut records = decode_connector_state(&approval_state(&storage)).unwrap();
-                let target = records.iter_mut().find(|record| record.connector_id == "slack").unwrap();
+                let target = records
+                    .iter_mut()
+                    .find(|record| record.connector_id == "slack")
+                    .unwrap();
                 if rollback {
-                    target.rollback_manifest.as_mut().unwrap().description.push_str(" changed");
+                    target
+                        .rollback_manifest
+                        .as_mut()
+                        .unwrap()
+                        .description
+                        .push_str(" changed");
                 } else {
                     target.granted_capabilities.clear();
                 }
@@ -1208,7 +1242,8 @@ mod tests {
                 let action = destructive_action(false, "slack");
                 let code = match case {
                     "expired" => {
-                        let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
+                        let (_, approval) =
+                            issue_connector_review(&storage, &safety, action.clone()).await;
                         approval_backend(&storage)
                             .execute("UPDATE approval_tokens SET expires_at = 0")
                             .unwrap();
@@ -1219,7 +1254,8 @@ mod tests {
                         engine.lifecycle_manager_mut().restore_connectors(
                             decode_connector_state(&approval_state(&storage)).unwrap(),
                         );
-                        let plan = connector_approval_plan(&engine, &action, "workspace-a").unwrap();
+                        let plan =
+                            connector_approval_plan(&engine, &action, "workspace-a").unwrap();
                         crate::approval::ApprovalStore::new(
                             &storage,
                             safety.approval.clone(),
@@ -1300,12 +1336,16 @@ mod tests {
                 );
                 assert_eq!(
                     backend
-                        .query_scalar("SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL")
+                        .query_scalar(
+                            "SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL"
+                        )
                         .unwrap()
                         .as_deref(),
                     Some("1")
                 );
-                backend.execute_batch("DROP TRIGGER reject_connector_commit").unwrap();
+                backend
+                    .execute_batch("DROP TRIGGER reject_connector_commit")
+                    .unwrap();
                 assert!(matches!(
                     execute_destructive_connector_action(
                         &crate::cx::for_testing(),
@@ -1440,8 +1480,7 @@ mod tests {
             for corrupt in [false, true] {
                 let (_directory, storage, safety) = approval_fixture().await;
                 let action = destructive_action(false, "slack");
-                let (_, approval) =
-                    issue_connector_review(&storage, &safety, action.clone()).await;
+                let (_, approval) = issue_connector_review(&storage, &safety, action.clone()).await;
                 let switch = if corrupt {
                     "invalid kill switch state".to_string()
                 } else {
@@ -1475,7 +1514,9 @@ mod tests {
                 }
                 assert_eq!(
                     backend
-                        .query_scalar("SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL")
+                        .query_scalar(
+                            "SELECT COUNT(*) FROM approval_tokens WHERE used_at IS NOT NULL"
+                        )
                         .unwrap()
                         .as_deref(),
                     Some("0")
@@ -1846,11 +1887,14 @@ mod tests {
         let mut engine = PolicyEngine::permissive();
         install(&mut engine, "slack");
         let snapshot = engine.lifecycle_manager().managed_connectors();
-        let mut enabled = snapshot[0].clone();
+        let enabled = snapshot[0].clone();
         let mut disabled = enabled.clone();
         disabled.admin_state = crate::connector_lifecycle::AdminState::Disabled;
 
-        for records in [vec![disabled.clone(), enabled.clone()], vec![enabled.clone(), disabled.clone()]] {
+        for records in [
+            vec![disabled.clone(), enabled.clone()],
+            vec![enabled.clone(), disabled.clone()],
+        ] {
             let raw = serde_json::to_string(&records).unwrap();
             let err = decode_connector_state(&raw).expect_err("duplicate IDs must fail closed");
             assert_eq!(err.code(), "robot.connector.state_load_failed");

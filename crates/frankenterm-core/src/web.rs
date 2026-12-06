@@ -1677,10 +1677,21 @@ mod tests {
         let resp = PanesResponse {
             panes: vec![],
             total: 0,
+            returned: 0,
+            omitted: 0,
+            truncated: false,
+            limit: crate::storage::PANE_INVENTORY_MAX_ROWS,
+            max_response_bytes: 8 * 1024 * 1024,
+            order: "last_seen_desc_pane_id_desc",
+            source: "capture_inventory",
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["total"], 0);
         assert!(json["panes"].as_array().unwrap().is_empty());
+        assert_eq!(json["omitted"], 0);
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["limit"], crate::storage::PANE_INVENTORY_MAX_ROWS);
+        assert_eq!(json["source"], "capture_inventory");
     }
 
     #[test]

@@ -15799,19 +15799,19 @@ mod tests {
         WaMissionStateTool, WaOperatingEnvelopeTool, WaRehearsalScoreTool, WaReleaseTool,
         WaReservationsTool, WaReserveTool, WaRulesListTool, WaRulesTestTool, WaSearchTool,
         WaSendTool, WaStateTool, WaSteerPlanTool, WaTxPlanTool, WaTxRollbackTool, WaTxRunTool,
-        WaTxShowTool, WaWaitForTool, WaWorkflowRunTool, WaWorkflowStatusTool,
+        WaTxShowTool, WaWaitForTool, WaWorkflowRunTool, WaWorkflowStatusTool, WeztermError,
         accounts_refresh_policy_input, audit_mcp_policy_denial_async, authorize_mcp_policy_call,
         build_mcp_shared_rate_limiter, build_policy_engine_with_shared_rate_limiter,
         catch_recoverable, intent_hash_hex, mcp_event_mutation_decision_context,
         mcp_get_text_policy_input, mcp_load_mission_tx_contract_from_path, mcp_load_submit_profile,
-        mcp_now_ms_i64, mcp_release_pane_policy_input, mcp_reserve_pane_policy_input,
-        mcp_search_output_policy_input, mcp_send_text_policy_input, mcp_tx_pattern_engine,
-        mcp_workflow_run_policy_input, merge_distributed_remote_mcp_states, now_ms,
-        read_mcp_rehearsal_manifest, redact_mcp_output_secrets, redact_mcp_pane_state_fields,
-        redact_mcp_pane_text_with_escape_contract, redact_mcp_wait_pattern_for_output,
-        resolve_mcp_rehearsal_manifest_path, serialize_mcp_audit_decision_context,
-        tx_run_test_wezterm_override_slot, tx_run_wezterm_handle, validate_cass_timeout_secs,
-        with_mcp_tx_cx,
+        mcp_now_ms_i64, mcp_recover_pending_submit, mcp_release_pane_policy_input,
+        mcp_reserve_pane_policy_input, mcp_search_output_policy_input, mcp_send_text_policy_input,
+        mcp_tx_pattern_engine, mcp_workflow_run_policy_input, merge_distributed_remote_mcp_states,
+        now_ms, read_mcp_rehearsal_manifest, redact_mcp_output_secrets,
+        redact_mcp_pane_state_fields, redact_mcp_pane_text_with_escape_contract,
+        redact_mcp_wait_pattern_for_output, resolve_mcp_rehearsal_manifest_path,
+        serialize_mcp_audit_decision_context, tx_run_test_wezterm_override_slot,
+        tx_run_wezterm_handle, validate_cass_timeout_secs, with_mcp_tx_cx,
     };
     use crate::mcp::mcp_types::{McpPaneState, StateParams};
     #[cfg(unix)]
@@ -23950,13 +23950,10 @@ mod tests {
             // Fail both the original observer and its first replacement.
             // Identity failures cover reads before and after classification;
             // the capture case exhausts polling without usable evidence.
-            for (index, identity_failures) in [
-                Some([5usize, 10usize]),
-                Some([8usize, 16usize]),
-                None,
-            ]
-            .into_iter()
-            .enumerate()
+            for (index, identity_failures) in
+                [Some([5usize, 10usize]), Some([8usize, 16usize]), None]
+                    .into_iter()
+                    .enumerate()
             {
                 let (_dir, db) = temp_db_path();
                 let ft_dir = db.parent().unwrap();
@@ -24079,8 +24076,7 @@ mod tests {
                     recovered["data"]["injection"]["decision"]["rule_id"],
                     "submit_idempotency.observation_recovered"
                 );
-                let replayed =
-                    parse_json_content(tool.call(&test_mcp_context(), request).unwrap());
+                let replayed = parse_json_content(tool.call(&test_mcp_context(), request).unwrap());
                 assert_eq!(replayed["data"]["submit"], recovered["data"]["submit"]);
                 assert_eq!(
                     inner
@@ -24106,8 +24102,14 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(audit.len(), 2);
-                assert_eq!(audit.iter().filter(|row| row.result == "deferred").count(), 1);
-                assert_eq!(audit.iter().filter(|row| row.result == "completed").count(), 1);
+                assert_eq!(
+                    audit.iter().filter(|row| row.result == "deferred").count(),
+                    1
+                );
+                assert_eq!(
+                    audit.iter().filter(|row| row.result == "completed").count(),
+                    1
+                );
                 assert!(audit.iter().all(|row| {
                     row.input_summary
                         .as_deref()
@@ -24139,7 +24141,8 @@ mod tests {
                     timeout_secs: 30,
                 },
             );
-            let mut profile = mcp_load_submit_profile(&Config::default(), AgentType::Codex).unwrap();
+            let mut profile =
+                mcp_load_submit_profile(&Config::default(), AgentType::Codex).unwrap();
             let baseline = crate::verified_submit::prepare_verified_submit_baseline(
                 pane_id,
                 text,

@@ -134,12 +134,15 @@ fn incremental_turn(
 }
 
 fn indexed_posting_count(conn: &Connection) -> u64 {
-    conn.query_row(
-        "SELECT COUNT(*) FROM output_segments_fts_docsize",
-        [],
-        |row| row.get(0),
-    )
-    .unwrap()
+    // rusqlite reads u64 only with its fallible_uint feature, which the workspace does not enable.
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM output_segments_fts_docsize",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    u64::try_from(count).expect("COUNT(*) is never negative")
 }
 
 fn wait_for_background_status(
@@ -152,7 +155,10 @@ fn wait_for_background_status(
         if ready(&status) {
             return status;
         }
-        assert!(Instant::now() < deadline, "background FTS did not progress: {status:?}");
+        assert!(
+            Instant::now() < deadline,
+            "background FTS did not progress: {status:?}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
@@ -187,9 +193,14 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     let mut redactors = SegmentRedactionState::default();
     let mut mirror = None;
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let first_check = owner.last_integrity_check.unwrap();
     assert_eq!(indexed_posting_count(&conn), 1);
     assert!(!owner.status.lock().unwrap().caught_up);
@@ -198,18 +209,34 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     // past the hot pane instead of draining its entire backlog.
     insert_test_pane(&conn, 99);
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(indexed_posting_count(&conn), 2);
-    assert_eq!(get_fts_pane_progress_test(&mut conn, 2).unwrap().unwrap().last_indexed_seq, 0);
+    assert_eq!(
+        get_fts_pane_progress_test(&mut conn, 2)
+            .unwrap()
+            .unwrap()
+            .last_indexed_seq,
+        0
+    );
     assert_eq!(owner.last_integrity_check, Some(first_check));
 
     owner.last_integrity_check = Some(Instant::now() - std::time::Duration::from_secs(301));
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(owner.last_integrity_check.unwrap() > first_check);
     let status = owner.status.lock().unwrap();
     assert_eq!(status.completed_turns, 3);
@@ -225,41 +252,90 @@ fn background_error_restores_inline_and_retries_incrementally() {
     let mut redactors = SegmentRedactionState::default();
     let mut mirror = None;
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     insert_test_pane(&conn, 1);
     insert_test_segment(&conn, 1, 0, "failed background posting");
     conn.execute_batch(
         "CREATE TRIGGER reject_background_progress BEFORE INSERT ON fts_pane_progress
          BEGIN SELECT RAISE(ABORT, 'background progress failed'); END;",
-    ).unwrap();
+    )
+    .unwrap();
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
-    assert_eq!(indexed_posting_count(&conn), 0, "failed posting transaction rolls back");
-    assert_eq!(owner.status.lock().unwrap().state, FtsBackgroundState::Paused);
+    })
+    .unwrap();
+    assert_eq!(
+        indexed_posting_count(&conn),
+        0,
+        "failed posting transaction rolls back"
+    );
+    assert_eq!(
+        owner.status.lock().unwrap().state,
+        FtsBackgroundState::Paused
+    );
     assert!(owner.status.lock().unwrap().last_error.is_some());
     assert!(owner.last_integrity_check.is_none());
     assert!(!owner.triggers_deferred);
-    assert_eq!(get_fts_index_state_test(&mut conn).unwrap().unwrap().index_version, FTS_INDEX_VERSION);
+    assert_eq!(
+        get_fts_index_state_test(&mut conn)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        FTS_INDEX_VERSION
+    );
     assert!(owner.status.lock().unwrap().recovery_pending);
     insert_test_segment(&conn, 1, 1, "inline while paused");
     assert_eq!(indexed_posting_count(&conn), 1);
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
-    assert_eq!(owner.status.lock().unwrap().state, FtsBackgroundState::Paused);
-    assert_eq!(indexed_posting_count(&conn), 1, "no implicit live full rebuild");
-    conn.execute_batch("DROP TRIGGER reject_background_progress").unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        owner.status.lock().unwrap().state,
+        FtsBackgroundState::Paused
+    );
+    assert_eq!(
+        indexed_posting_count(&conn),
+        1,
+        "no implicit live full rebuild"
+    );
+    conn.execute_batch("DROP TRIGGER reject_background_progress")
+        .unwrap();
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
-    assert_eq!(owner.status.lock().unwrap().state, FtsBackgroundState::CaughtUp);
+    })
+    .unwrap();
+    assert_eq!(
+        owner.status.lock().unwrap().state,
+        FtsBackgroundState::CaughtUp
+    );
     assert!(owner.status.lock().unwrap().last_error.is_none());
     assert!(!owner.status.lock().unwrap().recovery_pending);
     assert!(owner.triggers_deferred);
@@ -276,29 +352,58 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     let mut redactors = SegmentRedactionState::default();
     let mut mirror = None;
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(indexed_posting_count(&conn), 1);
-    conn.execute("DELETE FROM output_segments_fts_docsize", []).unwrap();
+    conn.execute("DELETE FROM output_segments_fts_docsize", [])
+        .unwrap();
     owner.last_integrity_check = Some(Instant::now() - std::time::Duration::from_secs(301));
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let status = owner.status.lock().unwrap();
     assert_eq!(status.state, FtsBackgroundState::RebuildRequired);
     assert!(status.rebuild_required && !status.caught_up);
     drop(status);
-    assert_eq!(get_fts_index_state_test(&mut conn).unwrap().unwrap().index_version, FTS_INDEX_REBUILD_PENDING_VERSION);
-    assert_eq!(indexed_posting_count(&conn), 0, "periodic verification must not rebuild inside the live turn");
+    assert_eq!(
+        get_fts_index_state_test(&mut conn)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        FTS_INDEX_REBUILD_PENDING_VERSION
+    );
+    assert_eq!(
+        indexed_posting_count(&conn),
+        0,
+        "periodic verification must not rebuild inside the live turn"
+    );
     assert!(!owner.triggers_deferred);
     full_fts_rebuild_test(&mut conn, &FtsSyncConfig::default()).unwrap();
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.turn(backend, &mut mirror, &mut redactors, &mut io_gate).is_none());
+        assert!(
+            owner
+                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
-    assert_eq!(owner.status.lock().unwrap().state, FtsBackgroundState::CaughtUp);
+    })
+    .unwrap();
+    assert_eq!(
+        owner.status.lock().unwrap().state,
+        FtsBackgroundState::CaughtUp
+    );
 }
 
 #[test]
@@ -308,26 +413,44 @@ fn configured_writer_catches_up_without_a_manual_sync_caller() {
         let path = directory.path().join("fts-background.db");
         let app = crate::config::Config::from_toml(
             "[storage.fts]\ndeferred = true\nsync_interval_ms = 100\nbatch_size = 1\n",
-        ).unwrap();
+        )
+        .unwrap();
         let storage = StorageHandle::with_config(path.to_str().unwrap(), StorageConfig::from(&app))
-            .await.unwrap();
+            .await
+            .unwrap();
         let conn = Connection::open(&path).unwrap();
-        conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         wait_for_background_status(&storage, |status| status.completed_turns > 0);
         insert_test_pane(&conn, 1);
         for seq in 0..4 {
             insert_test_segment(&conn, 1, seq, "autonomoussearchtoken");
         }
-        let status = wait_for_background_status(&storage, |status| status.rows_indexed == 4 && status.caught_up);
+        let status = wait_for_background_status(&storage, |status| {
+            status.rows_indexed == 4 && status.caught_up
+        });
         assert_eq!(status.state, FtsBackgroundState::CaughtUp);
         assert!(status.completed_turns >= 5);
         assert_eq!(storage.clone().fts_background_status().rows_indexed, 4);
         assert_eq!(fts_match_count(&conn, "autonomoussearchtoken"), 4);
         assert!(storage.storage_io_operator_summary().is_some());
-        let last_full_rebuild = storage.get_fts_index_state().await.unwrap().unwrap().last_full_rebuild_at;
+        let last_full_rebuild = storage
+            .get_fts_index_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .last_full_rebuild_at;
         let observer = StorageHandle::new(path.to_str().unwrap()).await.unwrap();
-        assert_eq!(observer.get_fts_index_state().await.unwrap().unwrap().last_full_rebuild_at,
-            last_full_rebuild, "an ordinary CLI open must not rebuild a live owner's healthy index");
+        assert_eq!(
+            observer
+                .get_fts_index_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .last_full_rebuild_at,
+            last_full_rebuild,
+            "an ordinary CLI open must not rebuild a live owner's healthy index"
+        );
         observer.shutdown().await.unwrap();
         let health = storage.get_indexing_health().await.unwrap();
         assert!(health.healthy && health.caught_up && !health.rebuild_required);
@@ -335,7 +458,10 @@ fn configured_writer_catches_up_without_a_manual_sync_caller() {
             "INSERT INTO output_segments_fts(output_segments_fts, rank) VALUES('integrity-check', 1)",
         ).unwrap();
         storage.shutdown().await.unwrap();
-        assert_eq!(storage.fts_background_status().state, FtsBackgroundState::Stopped);
+        assert_eq!(
+            storage.fts_background_status().state,
+            FtsBackgroundState::Stopped
+        );
         assert!(!storage.fts_background_status().rebuild_required);
     });
 }
@@ -348,12 +474,18 @@ fn background_shutdown_wakes_long_idle_wait_and_preserves_restart_recovery() {
         let mut config = StorageConfig::default();
         config.background_fts.deferred = true;
         config.background_fts.sync_interval_ms = 60_000;
-        let storage = StorageHandle::with_config(path.to_str().unwrap(), config).await.unwrap();
+        let storage = StorageHandle::with_config(path.to_str().unwrap(), config)
+            .await
+            .unwrap();
         wait_for_background_status(&storage, |status| status.completed_turns == 1);
         let conn = Connection::open(&path).unwrap();
         insert_test_pane(&conn, 1);
         insert_test_segment(&conn, 1, 0, "shutdownrecoverytoken");
-        conn.execute("UPDATE fts_index_state SET last_full_rebuild_at = 123 WHERE id = 1", []).unwrap();
+        conn.execute(
+            "UPDATE fts_index_state SET last_full_rebuild_at = 123 WHERE id = 1",
+            [],
+        )
+        .unwrap();
         let health = storage.get_indexing_health().await.unwrap();
         assert!(!health.healthy && !health.caught_up && !health.rebuild_required);
         let start = Instant::now();
@@ -362,14 +494,25 @@ fn background_shutdown_wakes_long_idle_wait_and_preserves_restart_recovery() {
         let stopped = storage.fts_background_status();
         assert_eq!(stopped.state, FtsBackgroundState::Stopped);
         assert!(!stopped.caught_up && !stopped.rebuild_required && stopped.recovery_pending);
-        assert_eq!(conn.query_row::<u64, _, _>(
+        assert_eq!(conn.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('output_segments_ai','output_segments_ad','output_segments_au')", [], |row| row.get(0),
         ).unwrap(), 3);
         let reopened = StorageHandle::new(path.to_str().unwrap()).await.unwrap();
-        assert_eq!(reopened.get_fts_index_state().await.unwrap().unwrap().last_full_rebuild_at, Some(123));
+        assert_eq!(
+            reopened
+                .get_fts_index_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .last_full_rebuild_at,
+            Some(123)
+        );
         assert_eq!(fts_match_count(&conn, "shutdownrecoverytoken"), 1);
         assert!(reopened.get_indexing_health().await.unwrap().healthy);
-        assert_eq!(reopened.fts_background_status().state, FtsBackgroundState::Disabled);
+        assert_eq!(
+            reopened.fts_background_status().state,
+            FtsBackgroundState::Disabled
+        );
         reopened.shutdown().await.unwrap();
     });
 }
@@ -377,17 +520,37 @@ fn background_shutdown_wakes_long_idle_wait_and_preserves_restart_recovery() {
 #[test]
 fn stopping_unactivated_owner_preserves_inline_authority() {
     let mut conn = incremental_fixture();
-    conn.execute_batch(schema_ddl::FTS_TRIGGER_RECREATE_SQL).unwrap();
+    conn.execute_batch(schema_ddl::FTS_TRIGGER_RECREATE_SQL)
+        .unwrap();
     insert_test_pane(&conn, 1);
     insert_test_segment(&conn, 1, 0, "inline before activation");
     let mut owner = background_owner(1);
     with_fts_backend(&mut conn, |backend| {
-        assert!(owner.restore_inline(backend, &mut None, &mut SegmentRedactionState::default(),
-            &mut StorageIoWriterGate::default(), true).is_none());
+        assert!(
+            owner
+                .restore_inline(
+                    backend,
+                    &mut None,
+                    &mut SegmentRedactionState::default(),
+                    &mut StorageIoWriterGate::default(),
+                    true
+                )
+                .is_none()
+        );
         Ok(())
-    }).unwrap();
-    assert_eq!(get_fts_index_state_test(&mut conn).unwrap().unwrap().index_version, FTS_INDEX_VERSION);
-    assert_eq!(owner.status.lock().unwrap().state, FtsBackgroundState::Stopped);
+    })
+    .unwrap();
+    assert_eq!(
+        get_fts_index_state_test(&mut conn)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        FTS_INDEX_VERSION
+    );
+    assert_eq!(
+        owner.status.lock().unwrap().state,
+        FtsBackgroundState::Stopped
+    );
     assert_eq!(indexed_posting_count(&conn), 1);
 }
 
@@ -396,10 +559,15 @@ fn reopening_manual_deferral_as_inline_repairs_existing_postings() {
     run_storage_async_test(async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fts-deferred-to-inline.db");
-        let deferred = StorageHandle::with_config(path.to_str().unwrap(), StorageConfig {
-            defer_fts_triggers: true,
-            ..StorageConfig::default()
-        }).await.unwrap();
+        let deferred = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
         let conn = Connection::open(&path).unwrap();
         insert_test_pane(&conn, 1);
         insert_test_segment(&conn, 1, 0, "manualreopentoken");
@@ -409,8 +577,10 @@ fn reopening_manual_deferral_as_inline_repairs_existing_postings() {
         assert_eq!(fts_match_count(&conn, "manualreopentoken"), 1);
         insert_test_segment(&conn, 1, 1, "immediateinlinetoken");
         assert_eq!(fts_match_count(&conn, "immediateinlinetoken"), 1);
-        assert!(inline.get_indexing_health().await.unwrap().healthy,
-            "inline progress hints must not be reported as missing postings");
+        assert!(
+            inline.get_indexing_health().await.unwrap().healthy,
+            "inline progress hints must not be reported as missing postings"
+        );
         inline.shutdown().await.unwrap();
     });
 }
@@ -420,10 +590,15 @@ fn failed_reopen_keeps_recovery_pending_after_inline_triggers_return() {
     run_storage_async_test(async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fts-reopen-interrupted.db");
-        let deferred = StorageHandle::with_config(path.to_str().unwrap(), StorageConfig {
-            defer_fts_triggers: true,
-            ..StorageConfig::default()
-        }).await.unwrap();
+        let deferred = StorageHandle::with_config(
+            path.to_str().unwrap(),
+            StorageConfig {
+                defer_fts_triggers: true,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+        .unwrap();
         let conn = Connection::open(&path).unwrap();
         insert_test_pane(&conn, 1);
         insert_test_segment(&conn, 1, 0, "interruptedrecoverytoken");
@@ -431,19 +606,37 @@ fn failed_reopen_keeps_recovery_pending_after_inline_triggers_return() {
         conn.execute_batch(
             "CREATE TRIGGER interrupt_reopen BEFORE INSERT ON fts_pane_progress
              BEGIN SELECT RAISE(ABORT, 'recovery interrupted after trigger restoration'); END;",
-        ).unwrap();
+        )
+        .unwrap();
         let interrupted = StorageHandle::new(path.to_str().unwrap()).await.unwrap();
         assert!(!interrupted.get_indexing_health().await.unwrap().healthy);
-        assert!(interrupted.search("interruptedrecoverytoken").await.is_err(),
-            "pending recovery must not silently return missing search results");
+        assert!(
+            interrupted
+                .search("interruptedrecoverytoken")
+                .await
+                .is_err(),
+            "pending recovery must not silently return missing search results"
+        );
         interrupted.shutdown().await.unwrap();
-        assert_eq!(conn.query_row::<u32, _, _>(
-            "SELECT index_version FROM fts_index_state WHERE id=1", [], |row| row.get(0),
-        ).unwrap(), FTS_INDEX_VERSION);
-        assert_eq!(conn.query_row::<u64, _, _>(
-            "SELECT COUNT(*) FROM config WHERE key = ?1", [FTS_INCREMENTAL_RECOVERY_KEY], |row| row.get(0),
-        ).unwrap(), 1);
-        assert_eq!(conn.query_row::<u64, _, _>(
+        assert_eq!(
+            conn.query_row::<u32, _, _>(
+                "SELECT index_version FROM fts_index_state WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+            FTS_INDEX_VERSION
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM config WHERE key = ?1",
+                [FTS_INCREMENTAL_RECOVERY_KEY],
+                |row| row.get(0),
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(conn.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='output_segments_ai'", [], |row| row.get(0),
         ).unwrap(), 1, "the next open cannot rely on trigger absence to notice the backlog");
         assert_eq!(indexed_posting_count(&conn), 0);
@@ -822,7 +1015,7 @@ fn incremental_empty_marker_retirement_has_a_durable_cancellation_receipt() {
             other => panic!("empty-marker retirement lost its durable receipt: {other:?}"),
         }
         assert_eq!(
-            conn.query_row::<u64, _, _>("SELECT COUNT(*) FROM fts_dirty_panes", [], |row| row
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM fts_dirty_panes", [], |row| row
                 .get(0))
                 .unwrap(),
             0
@@ -878,7 +1071,7 @@ fn incremental_invocation_budget_continues_fairly_across_handle_clones() {
             }
         ));
         assert_eq!(
-            conn.query_row::<u64, _, _>(
+            conn.query_row::<i64, _, _>(
                 "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 65",
                 [],
                 |row| row.get(0)
@@ -887,7 +1080,7 @@ fn incremental_invocation_budget_continues_fairly_across_handle_clones() {
             0
         );
         assert_eq!(
-            conn.query_row::<u64, _, _>(
+            conn.query_row::<i64, _, _>(
                 "SELECT last_indexed_seq FROM fts_pane_progress WHERE pane_id = 1",
                 [],
                 |row| row.get(0)
@@ -978,7 +1171,7 @@ fn incremental_public_loop_yields_to_queued_interactive_write() {
             .await
             .unwrap();
         assert_eq!(
-            conn.query_row::<u64, _, _>(
+            conn.query_row::<i64, _, _>(
                 "SELECT indexed_rows FROM fts_fifo_observation",
                 [],
                 |row| row.get(0)
