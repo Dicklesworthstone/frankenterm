@@ -5,10 +5,10 @@ use crate::guardian_checkpoint::{
 #[cfg(test)]
 use crate::pane::GuardianLiveOutputDelivery;
 use crate::pane::{
-    CachePolicy, CloseReason, ExpectedPaneGrid, ForEachPaneLogicalLine, GridResizeAdmission, GuardianLiveCheckpointPublisher,
-    GuardianLiveOutputReader, LogicalLine, Pane, PaneActionAdmissionError,
-    PaneActionAdmissionRefusal, PaneId, PaneSurfaceSnapshot, PaneTitleMetadata, Pattern,
-    SearchResult, WithPaneLines,
+    CachePolicy, CloseReason, ExpectedPaneGrid, ForEachPaneLogicalLine, GridResizeAdmission,
+    GuardianLiveCheckpointPublisher, GuardianLiveOutputReader, LogicalLine, Pane,
+    PaneActionAdmissionError, PaneActionAdmissionRefusal, PaneId, PaneSurfaceSnapshot,
+    PaneTitleMetadata, Pattern, SearchResult, WithPaneLines,
 };
 use crate::renderable::*;
 use crate::tmux::{TmuxDomain, TmuxDomainState};
@@ -7930,7 +7930,8 @@ impl LocalPane {
     }
 
     fn enqueue_resize(&self, size: TerminalSize, reconcile_tab: bool) -> Result<(), Error> {
-        self.enqueue_resize_with_grid(size, reconcile_tab, None).map(|_| ())
+        self.enqueue_resize_with_grid(size, reconcile_tab, None)
+            .map(|_| ())
     }
 
     fn enqueue_resize_with_grid(
@@ -8140,34 +8141,52 @@ impl LocalPane {
                     // error is retried by the ordinary resize recovery loop.
                     let applied = catch_recoverable(
                         RecoverablePanicSite::MuxPaneCallback,
-                        AssertUnwindSafe(|| registration.try_with_current(|pane| {
-                            if pane.durable_pane_id() != Some(grid.durable_id)
-                                || !pane.belongs_to_tab(grid.tab_id)
-                            {
-                                return Ok(false);
-                            }
-                            let mut term = terminal.lock_as(TerminalLockHolder::Resize);
-                            #[cfg(feature = "disruptor-pane-io")]
-                            Self::drain_action_ring_into(&action_ring, &mut term);
-                            let applied = Self::commit_grid_resize(
-                                &mut term, &pty, &resize_queue, pending, grid,
-                            )?;
-                            if applied {
-                                Self::publish_resize_source(
-                                    pane_id, &line_layout_observation, &mut term, token,
-                                    pending.seq, "primary",
-                                );
-                                render_facts.publish(&mut term);
-                            }
-                            Ok::<_, Error>(applied)
-                        })),
+                        AssertUnwindSafe(|| {
+                            registration.try_with_current(|pane| {
+                                if pane.durable_pane_id() != Some(grid.durable_id)
+                                    || !pane.belongs_to_tab(grid.tab_id)
+                                {
+                                    return Ok(false);
+                                }
+                                let mut term = terminal.lock_as(TerminalLockHolder::Resize);
+                                #[cfg(feature = "disruptor-pane-io")]
+                                Self::drain_action_ring_into(&action_ring, &mut term);
+                                let applied = Self::commit_grid_resize(
+                                    &mut term,
+                                    &pty,
+                                    &resize_queue,
+                                    pending,
+                                    grid,
+                                )?;
+                                if applied {
+                                    Self::publish_resize_source(
+                                        pane_id,
+                                        &line_layout_observation,
+                                        &mut term,
+                                        token,
+                                        pending.seq,
+                                        "primary",
+                                    );
+                                    render_facts.publish(&mut term);
+                                }
+                                Ok::<_, Error>(applied)
+                            })
+                        }),
                     );
                     if matches!(applied, Ok(Some(Ok(true)))) {
-                        Self::schedule_resize_completion(&resize_queue, token, registration.clone());
+                        Self::schedule_resize_completion(
+                            &resize_queue,
+                            token,
+                            registration.clone(),
+                        );
                         if allow_cold_preparation {
                             Self::prepare_cold_layout_after_resize(
-                                pane_id, &terminal, &line_layout_observation, &resize_queue,
-                                token, registration,
+                                pane_id,
+                                &terminal,
+                                &line_layout_observation,
+                                &resize_queue,
+                                token,
+                                registration,
                             );
                             render_facts.publish(&mut terminal.lock_as(TerminalLockHolder::Resize));
                         }
@@ -8658,7 +8677,9 @@ impl LocalPane {
         if (current.rows, current.cols) != (expected.rows, expected.cols) {
             return Ok(false);
         }
-        let Some(pty) = pty.try_lock() else { return Ok(false) };
+        let Some(pty) = pty.try_lock() else {
+            return Ok(false);
+        };
         let mut queue = resize_queue.lock();
         if queue.next_seq != pending.seq || !pty.owns_local_grid() {
             return Ok(false);
@@ -10562,29 +10583,68 @@ mod tests {
     fn checked_grid_commit_refuses_native_and_terminal_drift_or_supersession() {
         let (pane, _mux, registration, _sink, token) = cold_resize_fixture(false);
         let expected = ExpectedPaneGrid {
-            rows: 2, cols: 3, tab_id: 0, registration: registration.wire_identity(),
+            rows: 2,
+            cols: 3,
+            tab_id: 0,
+            registration: registration.wire_identity(),
             durable_id: pane.durable_pane_id().unwrap(),
         };
-        let pair = portable_pty::native_pty_system().openpty(pty_size(4, 2)).unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(pty_size(4, 2))
+            .unwrap();
         let pty: Mutex<Box<dyn MasterPty>> = Mutex::new(pair.master);
         let mut term = pane.terminal.lock_as(TerminalLockHolder::Resize);
         let intent = PendingResize {
-            seq: token.seq, size: term_size(8, 3), pty_size: pty_size(8, 3),
-            expected_grid: Some(expected), enqueued_at: Instant::now(),
-            recoverable_panic_retries: 0, apply_error_retries: 0,
+            seq: token.seq,
+            size: term_size(8, 3),
+            pty_size: pty_size(8, 3),
+            expected_grid: Some(expected),
+            enqueued_at: Instant::now(),
+            recoverable_panic_retries: 0,
+            apply_error_retries: 0,
         };
-        assert!(!LocalPane::commit_grid_resize(&mut term, &pty, &pane.resize_queue, intent, expected).unwrap());
+        assert!(!LocalPane::commit_grid_resize(
+            &mut term,
+            &pty,
+            &pane.resize_queue,
+            intent,
+            expected
+        )
+        .unwrap());
         assert_eq!(pty.lock().get_size().unwrap(), pty_size(4, 2));
         assert_eq!(term.get_size(), term_size(3, 2));
         pty.lock().resize(pty_size(3, 2)).unwrap();
-        assert!(!LocalPane::commit_grid_resize(&mut term, &pty, &pane.resize_queue,
-            PendingResize { seq: token.seq - 1, ..intent }, expected).unwrap());
+        assert!(!LocalPane::commit_grid_resize(
+            &mut term,
+            &pty,
+            &pane.resize_queue,
+            PendingResize {
+                seq: token.seq - 1,
+                ..intent
+            },
+            expected
+        )
+        .unwrap());
         assert_eq!(pty.lock().get_size().unwrap(), pty_size(3, 2));
         term.resize(term_size(5, 2));
-        assert!(!LocalPane::commit_grid_resize(&mut term, &pty, &pane.resize_queue, intent, expected).unwrap());
+        assert!(!LocalPane::commit_grid_resize(
+            &mut term,
+            &pty,
+            &pane.resize_queue,
+            intent,
+            expected
+        )
+        .unwrap());
         assert_eq!(pty.lock().get_size().unwrap(), pty_size(3, 2));
         term.resize(term_size(3, 2));
-        assert!(LocalPane::commit_grid_resize(&mut term, &pty, &pane.resize_queue, intent, expected).unwrap());
+        assert!(LocalPane::commit_grid_resize(
+            &mut term,
+            &pty,
+            &pane.resize_queue,
+            intent,
+            expected
+        )
+        .unwrap());
         assert_eq!(pty.lock().get_size().unwrap(), pty_size(8, 3));
         assert_eq!(term.get_size(), term_size(8, 3));
     }

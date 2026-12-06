@@ -1,20 +1,20 @@
-use crate::Mux;
 use crate::client::ClientId;
 use crate::connui::ConnectionUI;
-use crate::domain::{Domain, DomainId, DomainState, WriterWrapper, alloc_domain_id};
+use crate::domain::{alloc_domain_id, Domain, DomainId, DomainState, WriterWrapper};
 use crate::localpane::LocalPane;
-use crate::pane::{Pane, PaneId, alloc_pane_id};
-use anyhow::{Context, anyhow, bail};
+use crate::pane::{alloc_pane_id, Pane, PaneId};
+use crate::Mux;
+use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
-use config::{Shell, SshBackend, SshDomain, configuration};
-use filedescriptor::{AsRawSocketDescriptor, FileDescriptor, POLLIN, poll, pollfd, socketpair};
+use config::{configuration, Shell, SshBackend, SshDomain};
+use filedescriptor::{poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLIN};
 use frankenterm_ssh::{
-    ConfigMap, HostVerificationFailed, Session, SessionEvent, SshChildProcess, SshPty,
-    SshPtyCancellation,
     runtime::{
         self as ssh_runtime,
-        channel::{Receiver as AsyncReceiver, TryRecvError as AsyncTryRecvError, bounded},
+        channel::{bounded, Receiver as AsyncReceiver, TryRecvError as AsyncTryRecvError},
     },
+    ConfigMap, HostVerificationFailed, Session, SessionEvent, SshChildProcess, SshPty,
+    SshPtyCancellation,
 };
 use frankenterm_term::TerminalSize;
 use portable_pty::cmdbuilder::CommandBuilder;
@@ -22,10 +22,10 @@ use portable_pty::{ChildKiller, ExitStatus, MasterPty, PtySize};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Read, Write};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use termwiz::cell::{AttributeChange, Intensity, unicode_column_width};
+use termwiz::cell::{unicode_column_width, AttributeChange, Intensity};
 use termwiz::input::{InputEvent, InputParser};
 use termwiz::lineedit::*;
 use termwiz::render::terminfo::TerminfoRenderer;
@@ -603,7 +603,7 @@ fn connect_ssh_session(
 
     impl<'a> termwiz::terminal::Terminal for TerminalShim<'a> {
         fn set_raw_mode(&mut self) -> termwiz::Result<()> {
-            use termwiz::escape::csi::{CSI, DecPrivateMode, DecPrivateModeCode, Mode};
+            use termwiz::escape::csi::{DecPrivateMode, DecPrivateModeCode, Mode, CSI};
 
             macro_rules! decset {
                 ($variant:ident) => {
@@ -1507,11 +1507,9 @@ mod tests {
 
         killer.kill().unwrap();
         let handoff = PendingSshChildHandoff::new(killer.clone());
-        assert!(
-            killer
-                .install_killer(Box::new(CountingChildKiller(kills.clone())))
-                .unwrap()
-        );
+        assert!(killer
+            .install_killer(Box::new(CountingChildKiller(kills.clone())))
+            .unwrap());
         drop(handoff);
         killer.kill().unwrap();
 
@@ -1544,11 +1542,9 @@ mod tests {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         killer.kill().unwrap();
         let handoff = PendingSshChildHandoff::new(killer.clone());
-        assert!(
-            killer
-                .install_killer(Box::new(RetryKiller(attempts.clone())))
-                .is_err()
-        );
+        assert!(killer
+            .install_killer(Box::new(RetryKiller(attempts.clone())))
+            .is_err());
 
         drop(handoff);
         killer.kill().unwrap();
@@ -1562,11 +1558,9 @@ mod tests {
         let cancellation = SshPtyCancellation::default();
         let killer = WrappedSshChildKiller::new(cancellation, events);
         let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        assert!(
-            !killer
-                .install_killer(Box::new(CountingChildKiller(kills.clone())))
-                .unwrap()
-        );
+        assert!(!killer
+            .install_killer(Box::new(CountingChildKiller(kills.clone())))
+            .unwrap());
 
         let mut delivered = PendingSshChildHandoff::new(killer.clone());
         delivered.complete = true;
