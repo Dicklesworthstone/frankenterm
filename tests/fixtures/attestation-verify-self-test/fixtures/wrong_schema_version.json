@@ -98,8 +98,8 @@
         2,
         4
       ],
-      "sha256": "0741cc8fd9fa77c5bcc932dc8b70f8933e46085c76118553ef59a74af5f747ce",
-      "size_bytes": 5810
+      "sha256": "34262c5522bca3c8db8fced1abb9cc3c0e3bce95bbd2e86f6bc3156f30b5220c",
+      "size_bytes": 5840
     },
     {
       "category": "security/redactor-coverage",
@@ -336,8 +336,8 @@
       "proof_categories": [
         10
       ],
-      "sha256": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
-      "size_bytes": 36247
+      "sha256": "5e60c31c683a9c72977cf8949cc8ab18e6c3798fb9d1bd431011419627f1fb07",
+      "size_bytes": 36400
     },
     {
       "category": "doctrine/cx-propagation",
@@ -566,7 +566,7 @@
           "unit": "delivered_artifacts",
           "value": 1
         },
-        "source_artifact_hash": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
+        "source_artifact_hash": "5e60c31c683a9c72977cf8949cc8ab18e6c3798fb9d1bd431011419627f1fb07",
         "source_artifact_path": "frankenterm/PROVENANCE.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -798,7 +798,7 @@
           "unit": "delivered_artifacts",
           "value": 1
         },
-        "source_artifact_hash": "9b3cd67246f41e55dc5a2b86d55cd450db793d89829ac8a12aca512d7cc5d930",
+        "source_artifact_hash": "5e60c31c683a9c72977cf8949cc8ab18e6c3798fb9d1bd431011419627f1fb07",
         "source_artifact_path": "frankenterm/PROVENANCE.json",
         "time_budget_consumed": {
           "budget_seconds": null,
@@ -869,15 +869,15 @@
       ]
     }
   ],
-  "generated_at": "2026-11-22T10:38:17Z",
+  "generated_at": "2026-12-06T18:02:28Z",
   "generator": {
     "name": "scripts/attestation-build.sh",
     "version": "1.6.0"
   },
   "git": {
     "branch": "main",
-    "commit": "6393ab1cc9f5df310c7106706175b42750affc00",
-    "tree": "dbe6d6bd3338c9f54f62974252c63f3cf8050f22"
+    "commit": "cff75ac0c75b8e461366ac0a521b13eb0ba4497c",
+    "tree": "cf71e177ac5db4347ce741f9db15524936efcb1e"
   },
   "release": {
     "channel": "dev",
@@ -902,7 +902,7 @@
   "retractions": [],
   "schema_version": "9.9.9",
   "signature": {
-    "canonical_sha256": "31d93ae5e021bc3a957da0f00fc1b39d2313f0ed436f0a47fdd22b9ec3f1d871",
+    "canonical_sha256": "14f08f98683a42f13b1b9cbf7f5301ca431ed4ff4430831e2884bc2e5e7d84ef",
     "method": "unsigned",
     "reason": "dev channel bundle tracked by ft-e87u6.2 — production releases must use --sign cosign or --sign ed25519"
   },
