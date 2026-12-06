@@ -2463,7 +2463,8 @@ mod native_accept_error_classifier_tests {
         );
         assert!(event_rx.try_recv().is_err());
         assert_eq!(
-            event_tx.capacity(), 1,
+            event_tx.capacity(),
+            1,
             "cancelled publication releases its slot"
         );
     }
@@ -2501,7 +2502,10 @@ mod native_accept_error_classifier_tests {
             ));
             assert_eq!(outcome, EventDispatchOutcome::Backpressure);
             assert_eq!(announced_bytes, previous_loss);
-            assert_eq!(pending.by_pane[&7], 7, "do not count an announced gap twice");
+            assert_eq!(
+                pending.by_pane[&7], 7,
+                "do not count an announced gap twice"
+            );
         }
     }
 

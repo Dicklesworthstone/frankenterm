@@ -2919,12 +2919,10 @@ mod tests {
                                     .unwrap(),
                                 );
                             }
-                            assert!(
-                                registration
-                                    .as_ref()
-                                    .unwrap()
-                                    .update_waker(task_cx.waker().clone())
-                            );
+                            assert!(registration
+                                .as_ref()
+                                .unwrap()
+                                .update_waker(task_cx.waker().clone()));
                             if let Some(sender) = armed_tx.take() {
                                 sender.send(()).unwrap();
                             }

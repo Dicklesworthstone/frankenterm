@@ -56,8 +56,9 @@ pub(super) fn build_app_with_native_observer(
     event_source: &'static str,
     ui_assets: Option<Arc<UiAssetSet>>,
     session_auth: Option<WebSessionAuth>,
-    #[cfg(all(feature = "vendored", unix))]
-    native_observer: Option<Arc<super::native_terminal::NativeTerminalObserver>>,
+    #[cfg(all(feature = "vendored", unix))] native_observer: Option<
+        Arc<super::native_terminal::NativeTerminalObserver>,
+    >,
 ) -> App {
     let streams = WebStreamLifecycle::new();
     let state = AppState {

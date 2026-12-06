@@ -6247,14 +6247,11 @@ impl ObservationRuntime {
                     write_capacity: storage.write_queue_capacity(),
                 };
                 if backpressure.config().enabled
-                    && backpressure.classify(&depths) != crate::backpressure::BackpressureTier::Green
+                    && backpressure.classify(&depths)
+                        != crate::backpressure::BackpressureTier::Green
                 {
-                    match runtime_sleep_until_shutdown(
-                        &loop_cx,
-                        shutdown_flag.as_ref(),
-                        page_delay,
-                    )
-                    .await
+                    match runtime_sleep_until_shutdown(&loop_cx, shutdown_flag.as_ref(), page_delay)
+                        .await
                     {
                         ShutdownAwareSleepOutcome::Elapsed => continue,
                         ShutdownAwareSleepOutcome::ShutdownRequested => break,
@@ -6314,8 +6311,7 @@ impl ObservationRuntime {
                         if consecutive_failures.is_power_of_two() {
                             warn!(
                                 error_code = "search_embedding_repair_failed",
-                                consecutive_failures,
-                                "background hash embedding repair deferred"
+                                consecutive_failures, "background hash embedding repair deferred"
                             );
                         }
                         scan_interval
@@ -11718,8 +11714,7 @@ async fn reserve_native_capture<'a>(
         Ok(Err(mpsc::SendError::Disconnected(()))) => {
             debug!(
                 pane_id,
-                operation,
-                "Native capture receiver closed before reservation"
+                operation, "Native capture receiver closed before reservation"
             );
             None
         }
@@ -22173,12 +22168,24 @@ mod tests {
             let (_dir, db_path) = temp_db_path();
             let storage = StorageHandle::new(&db_path).await.unwrap();
             storage.upsert_pane(test_pane_record(1)).await.unwrap();
-            let first = storage.append_segment(1, "first retained history", None).await.unwrap();
-            let second = storage.append_segment(1, "second retained history", None).await.unwrap();
-            let expected = storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().unwrap();
+            let first = storage
+                .append_segment(1, "first retained history", None)
+                .await
+                .unwrap();
+            let second = storage
+                .append_segment(1, "second retained history", None)
+                .await
+                .unwrap();
+            let expected = storage
+                .get_embedding(first.id, "fnv1a-hash-128")
+                .await
+                .unwrap()
+                .unwrap();
             {
                 let connection = rusqlite::Connection::open(&db_path).unwrap();
-                connection.execute("DELETE FROM segment_embeddings", []).unwrap();
+                connection
+                    .execute("DELETE FROM segment_embeddings", [])
+                    .unwrap();
             }
             let runtime = ObservationRuntime::new(
                 RuntimeConfig {
@@ -22193,19 +22200,37 @@ mod tests {
                 storage.clone(),
                 Arc::new(RwLock::new(PatternEngine::new())),
             );
-            let capture_capacity = runtime.config.channel_buffer.saturating_mul(2).saturating_add(1);
+            let capture_capacity = runtime
+                .config
+                .channel_buffer
+                .saturating_mul(2)
+                .saturating_add(1);
             runtime.metrics.record_capture_queue_depth(capture_capacity);
-            let task = runtime.spawn_search_embedding_repair_task(capture_capacity).unwrap();
+            let task = runtime
+                .spawn_search_embedding_repair_task(capture_capacity)
+                .unwrap();
             sleep(Duration::from_millis(100)).await;
             assert!(
-                storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().is_none(),
+                storage
+                    .get_embedding(first.id, "fnv1a-hash-128")
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "capture backlog must defer repair even with an empty storage writer queue",
             );
             runtime.metrics.record_capture_queue_depth(0);
             crate::runtime_async::timeout(Duration::from_secs(5), async {
                 loop {
-                    if storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().is_some()
-                        && storage.get_embedding(second.id, "fnv1a-hash-128").await.unwrap().is_some()
+                    if storage
+                        .get_embedding(first.id, "fnv1a-hash-128")
+                        .await
+                        .unwrap()
+                        .is_some()
+                        && storage
+                            .get_embedding(second.id, "fnv1a-hash-128")
+                            .await
+                            .unwrap()
+                            .is_some()
                     {
                         break;
                     }
@@ -22215,7 +22240,11 @@ mod tests {
             .await
             .expect("backlog pages must advance without waiting the full scan interval");
             assert_eq!(
-                storage.get_embedding(first.id, "fnv1a-hash-128").await.unwrap().unwrap(),
+                storage
+                    .get_embedding(first.id, "fnv1a-hash-128")
+                    .await
+                    .unwrap()
+                    .unwrap(),
                 expected,
                 "repair must use the same hash model and input as capture",
             );
@@ -26259,7 +26288,8 @@ mod tests {
 
             assert!(futures::poll!(&mut publish).is_pending());
             assert_eq!(
-                cursors.read().await[&pane_id].next_seq, 2,
+                cursors.read().await[&pane_id].next_seq,
+                2,
                 "later output cannot consume a sequence while the gap fills ingress"
             );
             let gap = capture_rx
@@ -26272,7 +26302,9 @@ mod tests {
             ));
 
             assert!(publish.await);
-            let after = capture_rx.try_recv().expect("output after the admitted gap");
+            let after = capture_rx
+                .try_recv()
+                .expect("output after the admitted gap");
             assert_eq!(after.segment.content, "after");
             assert_eq!(after.segment.seq, 2);
             assert_eq!(cursors.read().await[&pane_id].next_seq, 3);

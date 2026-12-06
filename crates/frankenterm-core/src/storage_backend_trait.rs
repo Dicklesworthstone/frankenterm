@@ -2150,9 +2150,7 @@ impl StorageBackend for RusqliteBackend {
 
     fn query_scalar(&self, sql: &str) -> Result<Option<String>, BackendError> {
         let conn = self.conn_guard()?;
-        let mut stmt = conn
-            .prepare_cached(sql)
-            .map_err(rusqlite_query_error)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(rusqlite_query_error)?;
         let mut rows = stmt.query([]).map_err(rusqlite_query_error)?;
         match rows.next().map_err(rusqlite_query_error)? {
             Some(row) => {
@@ -4731,18 +4729,15 @@ mod tests {
         let backend = MockBackend::new();
         backend.enqueue_map_response(vec![vec!["1".into()], vec!["2".into()], vec!["3".into()]]);
         let mut visited = Vec::new();
-        let result = backend.query_visit_cells(
-            "SELECT id WHERE id > ?1",
-            &[0i64.into()],
-            &mut |row| {
+        let result =
+            backend.query_visit_cells("SELECT id WHERE id > ?1", &[0i64.into()], &mut |row| {
                 visited.push(row[0].clone());
                 assert!(matches!(
                     backend.query_scalar("SELECT 1"),
                     Err(BackendError::TransactionBusy)
                 ));
                 Err(BackendError::Other("cancelled by visitor".into()))
-            },
-        );
+            });
         assert!(
             matches!(result, Err(BackendError::Other(message)) if message == "cancelled by visitor")
         );
@@ -4929,7 +4924,11 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(backend.query_row_cells("SELECT secret FROM t", &[]).is_err());
+        assert!(
+            backend
+                .query_row_cells("SELECT secret FROM t", &[])
+                .is_err()
+        );
     }
 
     #[test]
@@ -5019,8 +5018,8 @@ mod tests {
     fn rusqlite_query_visit_cells_rethrows_panic_without_poisoning_connection() {
         let backend = open_memory();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ =
-                backend.query_visit_cells("SELECT 1", &[], &mut |_| panic!("visitor panic payload"));
+            let _ = backend
+                .query_visit_cells("SELECT 1", &[], &mut |_| panic!("visitor panic payload"));
         }));
         let payload = result.expect_err("visitor panic must resume");
         assert_eq!(
@@ -5055,7 +5054,9 @@ mod tests {
                     backend.query_visit_cells("SELECT 2", &[], &mut |_| Ok(())),
                     Err(BackendError::TransactionBusy)
                 ) {
-                    return Err(BackendError::Other("nested visitor was not rejected".into()));
+                    return Err(BackendError::Other(
+                        "nested visitor was not rejected".into(),
+                    ));
                 }
                 if !matches!(
                     backend.with_transaction(|_| Ok(())),

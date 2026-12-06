@@ -833,7 +833,11 @@ pub fn handle_profile_apply_with_executor<E: ProfileApplyMutationExecutor>(
                     };
                     if existing.as_ref() == Some(&apply_receipt) {
                         return profile_apply_receipt_value(
-                            &profile.name, &content_hash, &receipt, panes_spawned, false,
+                            &profile.name,
+                            &content_hash,
+                            &receipt,
+                            panes_spawned,
+                            false,
                         );
                     }
                     let retained_panes = existing
@@ -850,8 +854,9 @@ pub fn handle_profile_apply_with_executor<E: ProfileApplyMutationExecutor>(
                         None if matches!(err, ProfilesAppliedLogSqlError::Backend(_)) => {
                             Err(ProfileHandlerError::ApplyFailed {
                                 error_code: "robot.profile.apply_log".to_string(),
-                                reason: "profile apply spawned panes but durable receipt insert failed"
-                                    .to_string(),
+                                reason:
+                                    "profile apply spawned panes but durable receipt insert failed"
+                                        .to_string(),
                             })
                         }
                         None => Err(ProfileHandlerError::ApplyLog(err)),
@@ -2424,7 +2429,7 @@ mod tests {
                  NEW.count, 'broken', NEW.recorded_at_ms
                );
                SELECT RAISE(FAIL, 'insert acknowledgment lost');
-             END;"
+             END;",
         )
         .unwrap();
         let mut executor = FakeApplyExecutor::new();
@@ -2446,7 +2451,7 @@ mod tests {
         insert_agent_profile(&conn, &synth("ready", "r", vec![])).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER reject_receipt BEFORE INSERT ON profiles_applied_log
-             BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;"
+             BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
         )
         .unwrap();
         let mut executor = FakeApplyExecutor::new();

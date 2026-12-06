@@ -191,12 +191,17 @@ fn desktop_resize_past_native_limits_reaches_recovery_without_row_reads_or_publi
                     bytes,
                 } => {
                     assert_eq!((pane_id, rows, cols), (pane, 129, 256));
-                    assert!(bytes.is_empty(), "native policy sees size before parser work");
+                    assert!(
+                        bytes.is_empty(),
+                        "native policy sees size before parser work"
+                    );
                     recovery += 1;
                 }
                 frankenterm_mobile_mux::Event::Output { .. }
                 | frankenterm_mobile_mux::Event::Palette { .. }
-                | frankenterm_mobile_mux::Event::Failed { .. } => panic!("unexpected event: {event:?}"),
+                | frankenterm_mobile_mux::Event::Failed { .. } => {
+                    panic!("unexpected event: {event:?}")
+                }
                 _ => {}
             }
         }
@@ -565,14 +570,19 @@ fn a_desktop_grid_must_be_read_after_phone_geometry_was_observed() {
     deliver(&mut harness.session, 25, poll, &phone);
     harness.hold = false;
     harness.pump();
-    assert!(!harness.events.iter().any(|event| matches!(event,
-        frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. })));
+    assert!(!harness.events.iter().any(|event| matches!(
+        event,
+        frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. }
+    )));
 
     harness.server.term.resize(support::size(5, 26));
     let unsolicited = observation(&mut harness, std::iter::once(0..5).collect(), true);
     deliver(&mut harness.session, 25, 0, &unsolicited);
     while let Some(event) = harness.session.next_event() {
-        assert!(!matches!(event, frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. }));
+        assert!(!matches!(
+            event,
+            frankenterm_mobile_mux::Event::PhoneSizeSuperseded { .. }
+        ));
     }
     harness.session.refresh_panes();
     harness.pump();

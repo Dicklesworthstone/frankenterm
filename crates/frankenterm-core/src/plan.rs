@@ -2312,7 +2312,9 @@ pub enum MissionAuthoringError {
     InvalidWaitTarget,
     #[error("a pane wait timeout must be between 1 and 300000 milliseconds")]
     InvalidWaitTimeout,
-    #[error("a pane wait requires one configured rule or a positive idle/stable duration within its timeout")]
+    #[error(
+        "a pane wait requires one configured rule or a positive idle/stable duration within its timeout"
+    )]
     InvalidWaitCondition,
     #[error("the authoring timestamp predates recorded mission or assignment state")]
     InvalidTimestamp,
@@ -2740,9 +2742,9 @@ impl Mission {
                 Ok(vec![(State::Executing, Kind::Approve)])
             }
             State::AwaitingApproval => Err(MissionRunAdmissionError::AwaitingApproval),
-            State::Completed | State::Failed | State::Cancelled => {
-                Err(MissionRunAdmissionError::TerminalState(self.lifecycle_state))
-            }
+            State::Completed | State::Failed | State::Cancelled => Err(
+                MissionRunAdmissionError::TerminalState(self.lifecycle_state),
+            ),
         }
     }
 
@@ -9578,7 +9580,11 @@ mod tests {
         let before = serde_json::to_value(&draft).unwrap();
         for (outer, inner, expected) in [
             (None, None, Err(MissionAuthoringError::InvalidWaitTarget)),
-            (Some(7), Some(8), Err(MissionAuthoringError::InvalidWaitTarget)),
+            (
+                Some(7),
+                Some(8),
+                Err(MissionAuthoringError::InvalidWaitTarget),
+            ),
             (Some(7), None, Ok(())),
             (None, Some(7), Ok(())),
             (Some(u64::MAX), Some(u64::MAX), Ok(())),
@@ -9714,7 +9720,9 @@ mod tests {
             MissionLifecycleTransitionKind::DispatchStarted,
             MissionLifecycleTransitionKind::RequestApproval,
         ] {
-            mission.apply_lifecycle_transition(transition, 1_003).unwrap();
+            mission
+                .apply_lifecycle_transition(transition, 1_003)
+                .unwrap();
         }
         for assignment_id in &ids {
             (mission, _) = mission

@@ -49,15 +49,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use thiserror::Error;
-use uuid::Uuid;
-#[cfg(test)]
-use wezterm_term::InertTerminal;
 #[cfg(test)]
 pub(crate) use tests::{
     reliable_pane_write_recovery_fixture, reliable_pane_write_settlement_fixture,
     reliable_pane_write_unsettled_fixture,
 };
+use thiserror::Error;
+use uuid::Uuid;
+#[cfg(test)]
+use wezterm_term::InertTerminal;
 use wezterm_term::terminalstate::checkpoint::{TerminalCheckpointError, TerminalCheckpointLimits};
 use wezterm_term::{InertTerminalError, Terminal, TerminalConfiguration};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -18454,7 +18454,11 @@ mod tests {
     pub(crate) fn reliable_pane_write_settlement_fixture(
         first_prefix: Option<u32>,
         second_pending_input: bool,
-    ) -> (GuardianProxyStaging, GuardianProxyWriter, impl Fn() -> usize) {
+    ) -> (
+        GuardianProxyStaging,
+        GuardianProxyWriter,
+        impl Fn() -> usize,
+    ) {
         let first_result = first_prefix.map_or(InputEffectState::DurableFull, |applied_bytes| {
             InputEffectState::DurablePrefix { applied_bytes }
         });
@@ -18478,7 +18482,11 @@ mod tests {
     pub(crate) fn reliable_pane_write_unsettled_fixture(
         terminal_indeterminate: bool,
         recovered_prefix: Option<u32>,
-    ) -> (GuardianProxyStaging, GuardianProxyWriter, impl Fn() -> usize) {
+    ) -> (
+        GuardianProxyStaging,
+        GuardianProxyWriter,
+        impl Fn() -> usize,
+    ) {
         let directives = if terminal_indeterminate {
             vec![
                 REFUSED_FOR_NOW,
@@ -18522,7 +18530,10 @@ mod tests {
         let (staging, state) = fake_staging([failure, FakeDirective::Query(recovered)], 121);
         let writer = proxy_writer(&staging.shared_actor(), GuardianInputWriter::Pane);
         (staging, writer, move || {
-            sent_inputs(&state.lock()).iter().filter_map(call_ids).collect()
+            sent_inputs(&state.lock())
+                .iter()
+                .filter_map(call_ids)
+                .collect()
         })
     }
 

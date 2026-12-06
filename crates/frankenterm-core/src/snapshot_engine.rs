@@ -16486,7 +16486,10 @@ mod tests {
         .unwrap();
         assert_eq!(busy_count, 1);
         assert!(saw_rows);
-        assert_eq!(projection.detections_by_pane[&0].rule_id, "codex-after-lock");
+        assert_eq!(
+            projection.detections_by_pane[&0].rule_id,
+            "codex-after-lock"
+        );
         assert_eq!(projection.scrollback_refs[&0].output_segments_seq, 1);
         assert_eq!(projection.scrollback_refs[&0].retained_segment_count, 2);
     }

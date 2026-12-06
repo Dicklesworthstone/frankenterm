@@ -39,10 +39,10 @@ use std::time::Instant;
 use crate::beads_types::{BeadIssueDetail, BeadReadinessReport};
 use crate::plan::MissionAgentCapabilityProfile;
 use crate::planner_features::{
-    Assignment, AssignmentSet, ConflictPair, GovernorConfig, GovernorReport, PlannerExtractionConfig,
-    PlannerExtractionContext, PlannerExtractionReport, RejectedCandidate, RejectionReason,
-    SafetyGate, ScorerConfig, ScorerInput, ScorerReport, SolverConfig, ThrashGovernor,
-    extract_planner_features, score_candidates, solve_assignments,
+    Assignment, AssignmentSet, ConflictPair, GovernorConfig, GovernorReport,
+    PlannerExtractionConfig, PlannerExtractionContext, PlannerExtractionReport, RejectedCandidate,
+    RejectionReason, SafetyGate, ScorerConfig, ScorerInput, ScorerReport, SolverConfig,
+    ThrashGovernor, extract_planner_features, score_candidates, solve_assignments,
 };
 
 // ── Loop state ──────────────────────────────────────────────────────────────
@@ -446,7 +446,9 @@ pub enum MissionScheduleError {
     StaleSnapshot,
     #[error("the scheduling snapshot exceeds the node, edge, metadata or graph-work budget")]
     BudgetExceeded,
-    #[error("the supplied graph has invalid, duplicate, missing, partial or cyclic dependency data")]
+    #[error(
+        "the supplied graph has invalid, duplicate, missing, partial or cyclic dependency data"
+    )]
     InvalidGraph,
     #[error("agent/pane bindings or literal bead actions are invalid, duplicate or unknown")]
     InvalidBinding,
@@ -517,9 +519,10 @@ pub fn schedule_mission_pass(
             || issue.priority > 4
             || issue.ingest_warning.is_some()
             || nodes.insert(issue.id.as_str(), index).is_some()
-            || issue.extra.get("dependency_count").is_some_and(|count| {
-                count.as_u64() != u64::try_from(issue.dependencies.len()).ok()
-            })
+            || issue
+                .extra
+                .get("dependency_count")
+                .is_some_and(|count| count.as_u64() != u64::try_from(issue.dependencies.len()).ok())
         {
             return Err(MissionScheduleError::InvalidGraph);
         }
@@ -549,8 +552,8 @@ pub fn schedule_mission_pass(
             let blocking = match dependency.dependency_type.as_deref() {
                 None | Some("blocks") => true,
                 Some(
-                    "parent-child" | "related" | "discovered-from" | "replies-to"
-                    | "relates-to" | "duplicates" | "supersedes" | "caused-by",
+                    "parent-child" | "related" | "discovered-from" | "replies-to" | "relates-to"
+                    | "duplicates" | "supersedes" | "caused-by",
                 ) => false,
                 _ => return Err(MissionScheduleError::InvalidGraph),
             };
@@ -599,7 +602,9 @@ pub fn schedule_mission_pass(
     for binding in &request.agents {
         let profile = &binding.profile;
         if !schedule_identifier(&profile.agent_id)
-            || bindings.insert(profile.agent_id.as_str(), binding).is_some()
+            || bindings
+                .insert(profile.agent_id.as_str(), binding)
+                .is_some()
             || !panes.insert(binding.pane_id)
             || profile.capabilities.len() > 64
             || profile.lane_affinity.len() > 64
@@ -3490,13 +3495,19 @@ mod tests {
         let plan = schedule_mission_pass(&request, 10, 1_100).expect("eligible work remains");
         assert_eq!(plan.assignments.len(), 1);
         assert_eq!(plan.assignments[0].bead_id, "bead-b");
-        assert!(plan.decision.assignment_set.rejected.iter().any(|rejection| {
-            rejection.bead_id == "bead-a"
-                && rejection.reasons.iter().any(|reason| {
-                    matches!(reason, RejectionReason::SafetyGateDenied { gate_name }
+        assert!(
+            plan.decision
+                .assignment_set
+                .rejected
+                .iter()
+                .any(|rejection| {
+                    rejection.bead_id == "bead-a"
+                        && rejection.reasons.iter().any(|reason| {
+                            matches!(reason, RejectionReason::SafetyGateDenied { gate_name }
                         if gate_name == "mission.schedule.no_literal_action")
+                        })
                 })
-        }));
+        );
     }
 
     #[test]
@@ -3593,12 +3604,8 @@ mod tests {
                         sample_detail("bead-a", BeadStatus::Open, 0, &[("missing", "blocks")]);
                 }
                 1 => {
-                    request.issues[0] = sample_detail(
-                        "bead-a",
-                        BeadStatus::Open,
-                        0,
-                        &[("bead-b", "conditional")],
-                    );
+                    request.issues[0] =
+                        sample_detail("bead-a", BeadStatus::Open, 0, &[("bead-b", "conditional")]);
                 }
                 2 => {
                     request.issues[0].ingest_warning =

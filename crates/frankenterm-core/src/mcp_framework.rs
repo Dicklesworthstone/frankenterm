@@ -1884,7 +1884,10 @@ mod unix_stdio_tests {
                 .expect("partial delivery failed"),
             FrameworkResponseDeliveryOutcome::Failed
         );
-        assert!(outcome_rx.try_recv().is_err(), "failed claim completes once");
+        assert!(
+            outcome_rx.try_recv().is_err(),
+            "failed claim completes once"
+        );
         let mut received = Vec::new();
         peer.read_to_end(&mut received)
             .expect("read the committed prefix");

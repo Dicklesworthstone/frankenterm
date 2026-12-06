@@ -164,7 +164,12 @@ impl TerminalState {
             return Ok(Vec::new());
         }
         let (button, _) = self.mouse_report_button_number(&event);
-        let code = button + if event.kind == MouseEventKind::Move { 32 } else { 0 };
+        let code = button
+            + if event.kind == MouseEventKind::Move {
+                32
+            } else {
+                0
+            };
         Ok(self.encode_mouse_report(event, code, event.kind == MouseEventKind::Release))
     }
 

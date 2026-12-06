@@ -319,12 +319,23 @@ fn event_parts(event: Option<Event>) -> Result<(u32, u64, u32, u32, Vec<u8>), Er
             0,
             vec![u8::from(waiting)],
         ),
-        Some(Event::PhoneSizeRefused { pane_id, withdraw_record }) => {
-            (EVENT_PHONE_SIZE_REFUSED, pane_id as u64, 0, 0, vec![u8::from(withdraw_record)])
-        }
-        Some(Event::PhoneSizeSuperseded { pane_id }) => {
-            (EVENT_PHONE_SIZE_SUPERSEDED, pane_id as u64, 0, 0, Vec::new())
-        }
+        Some(Event::PhoneSizeRefused {
+            pane_id,
+            withdraw_record,
+        }) => (
+            EVENT_PHONE_SIZE_REFUSED,
+            pane_id as u64,
+            0,
+            0,
+            vec![u8::from(withdraw_record)],
+        ),
+        Some(Event::PhoneSizeSuperseded { pane_id }) => (
+            EVENT_PHONE_SIZE_SUPERSEDED,
+            pane_id as u64,
+            0,
+            0,
+            Vec::new(),
+        ),
         Some(Event::PhoneSizeRestored { pane_id }) => {
             (EVENT_PHONE_SIZE_RESTORED, pane_id as u64, 0, 0, Vec::new())
         }
@@ -1310,10 +1321,19 @@ mod tests {
                 Error::Invalid as u32
             );
         }
-        assert_eq!(ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0), Error::Closed as u32);
-        assert!(take_outgoing(session).is_empty(), "invalid calls emitted no input");
+        assert_eq!(
+            ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0),
+            Error::Closed as u32
+        );
+        assert!(
+            take_outgoing(session).is_empty(),
+            "invalid calls emitted no input"
+        );
         assert_eq!(ft_mux_v1_release(session), 0);
-        assert_eq!(ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0), Error::Stale as u32);
+        assert_eq!(
+            ft_mux_v1_pointer(session, 1, 1, 2, 0, 0, 0, 0),
+            Error::Stale as u32
+        );
     }
 
     #[test]

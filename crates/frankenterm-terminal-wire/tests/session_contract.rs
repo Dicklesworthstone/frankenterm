@@ -996,8 +996,7 @@ fn mutation_receipt(
         ServerMessage::ResizeReceipt(ResizeReceipt {
             effect,
             disposition,
-            dimensions: (disposition == ReceiptDisposition::Accepted)
-                .then_some(dimensions(120)),
+            dimensions: (disposition == ReceiptDisposition::Accepted).then_some(dimensions(120)),
             reason,
         })
     } else {
@@ -1049,7 +1048,10 @@ fn mutation_receipts_require_the_exact_pending_request_and_settle_every_outcome_
             server
                 .decode_request(&browser.encode_request(command.clone()).unwrap())
                 .unwrap();
-            assert_eq!(browser.encode_request(command), Err(WireError::InvalidState));
+            assert_eq!(
+                browser.encode_request(command),
+                Err(WireError::InvalidState)
+            );
             assert_eq!(
                 browser.encode_request(mutation_request(effect(other.clone(), 7), 0)),
                 Err(WireError::InvalidState),
@@ -1197,10 +1199,7 @@ fn pending_mutation_capacity_is_released_only_by_settlement_or_exact_scope_retir
     }
     assert_eq!(browser.unbind_scope(&scope()), Err(WireError::StaleScope));
     assert_eq!(
-        browser.encode_request(mutation_request(
-            named_effect(other, 7, "still-full"),
-            1,
-        )),
+        browser.encode_request(mutation_request(named_effect(other, 7, "still-full"), 1,)),
         Err(WireError::LimitExceeded),
         "retirement must not refund another pane's pending requests"
     );

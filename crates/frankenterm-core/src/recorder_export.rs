@@ -705,7 +705,13 @@ mod casr_export {
         now_ms: u64,
     ) -> Result<CasrExportResult, CasrExportError> {
         export_casr_with_redactor(
-            cx, reader, actor, request, audit_log, now_ms, &Redactor::new(),
+            cx,
+            reader,
+            actor,
+            request,
+            audit_log,
+            now_ms,
+            &Redactor::new(),
         )
     }
 
@@ -1035,7 +1041,10 @@ mod casr_export {
                 }
             }
             parts.sort_unstable_by_key(|&(message, _)| message);
-            let mut stream = TextStream { text: String::new(), chunks: Vec::new() };
+            let mut stream = TextStream {
+                text: String::new(),
+                chunks: Vec::new(),
+            };
             for (idx, text) in parts {
                 stream.append(idx, text);
             }
@@ -1069,9 +1078,7 @@ mod casr_export {
                 let mask_stream = unmapped || contains_normalized_secret(redactor, &stream.text);
                 let mut span_index = 0;
                 for &(idx, start, end) in &stream.chunks {
-                    while span_index < spans.len()
-                        && spans[span_index].2 <= start
-                    {
+                    while span_index < spans.len() && spans[span_index].2 <= start {
                         span_index += 1;
                     }
                     let touched = spans[span_index..]
@@ -1083,8 +1090,13 @@ mod casr_export {
                     // A whole-frame rule (e.g. ^...$) can stop matching
                     // after adjacent messages are joined into the same stream.
                     let chunk = &stream.text[start..end];
-                    if mask_stream || touched || (!self.redacted[idx] && stream.chunks.len() > 1
-                        && (redactor.contains_secrets(chunk) || contains_normalized_secret(redactor, chunk))) {
+                    if mask_stream
+                        || touched
+                        || (!self.redacted[idx]
+                            && stream.chunks.len() > 1
+                            && (redactor.contains_secrets(chunk)
+                                || contains_normalized_secret(redactor, chunk)))
+                    {
                         self.canonical.messages[idx].content = REDACTED_MARKER.into();
                         self.redacted[idx] = true;
                     }
@@ -1608,13 +1620,20 @@ mod casr_export {
                 output(" end", 7),
             ]);
             let policy = Redactor::with_custom_patterns_and_placeholder(
-                &["秘鍵".into(), "^ANCHOR-[0-9]+$".into()], None,
-            ).unwrap();
+                &["秘鍵".into(), "^ANCHOR-[0-9]+$".into()],
+                None,
+            )
+            .unwrap();
             let export = export_casr_with_redactor(
-                &Cx::for_testing(), &source,
-                &ActorIdentity::new(ActorKind::Human, "test"), &request(),
-                &AuditLog::new(AuditLogConfig::default()), 2_000, &policy,
-            ).unwrap();
+                &Cx::for_testing(),
+                &source,
+                &ActorIdentity::new(ActorKind::Human, "test"),
+                &request(),
+                &AuditLog::new(AuditLogConfig::default()),
+                2_000,
+                &policy,
+            )
+            .unwrap();
             let json = bundle(&export);
             let messages = json["sessions"][0]["messages"].as_array().unwrap();
             assert_eq!(export.redacted_events, 3);
@@ -1630,10 +1649,15 @@ mod casr_export {
             let run = |events, policy: &Redactor| {
                 let source = Snapshot::new(events);
                 let export = export_casr_with_redactor(
-                    &Cx::for_testing(), &source,
-                    &ActorIdentity::new(ActorKind::Human, "export-test"), &request(),
-                    &AuditLog::new(AuditLogConfig::default()), 2_000, policy,
-                ).unwrap();
+                    &Cx::for_testing(),
+                    &source,
+                    &ActorIdentity::new(ActorKind::Human, "export-test"),
+                    &request(),
+                    &AuditLog::new(AuditLogConfig::default()),
+                    2_000,
+                    policy,
+                )
+                .unwrap();
                 assert_eq!(export.redacted_events, 2);
                 let json = bundle(&export);
                 for message in json["sessions"][0]["messages"].as_array().unwrap() {
@@ -1641,17 +1665,27 @@ mod casr_export {
                 }
             };
             let local = Redactor::with_custom_patterns_and_placeholder(
-                &["FTLOCAL-[a-z]+".into()], Some("FTLOCAL-fuchsia"),
-            ).unwrap();
-            run(vec![output("FTLO\x1b[31m", 7), output("CAL-fuchsia", 7)], &local);
+                &["FTLOCAL-[a-z]+".into()],
+                Some("FTLOCAL-fuchsia"),
+            )
+            .unwrap();
+            run(
+                vec![output("FTLO\x1b[31m", 7), output("CAL-fuchsia", 7)],
+                &local,
+            );
 
             for hidden in ["\u{200e}", "\u{200b}"] {
-                run(vec![output(&format!("FTLO{hidden}"), 7), output("CAL-fuchsia", 7)], &local);
+                run(
+                    vec![
+                        output(&format!("FTLO{hidden}"), 7),
+                        output("CAL-fuchsia", 7),
+                    ],
+                    &local,
+                );
             }
 
-            let dense = Redactor::with_custom_patterns_and_placeholder(
-                &[".".into()], Some("*"),
-            ).unwrap();
+            let dense =
+                Redactor::with_custom_patterns_and_placeholder(&[".".into()], Some("*")).unwrap();
             run(vec![output(&"x".repeat(65_536), 7), output("y", 7)], &dense);
         }
 

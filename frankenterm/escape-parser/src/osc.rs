@@ -815,7 +815,9 @@ pub enum FinalTermSemanticPrompt {
     },
 
     /// A command boundary without a usable exit status (for example, an aborted input).
-    CommandFinishedWithoutStatus { aid: Option<String> },
+    CommandFinishedWithoutStatus {
+        aid: Option<String>,
+    },
 
     /// Indicates the result of the command
     CommandStatus {

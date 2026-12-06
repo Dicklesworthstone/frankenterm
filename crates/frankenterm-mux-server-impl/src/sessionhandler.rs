@@ -7832,19 +7832,18 @@ fn dispatch_conditional_resize(
             conditional_resize_response(&request, outcome)
         }
     };
-    let pane_authority = match recover_line_read_callback(|| {
-        admit_conditional_resize(authority, &request)
-    }) {
-        Ok(Ok(pane)) => pane,
-        Ok(Err(outcome)) => {
-            send_response(Ok(reply(outcome)));
-            return;
-        }
-        Err(error) => {
-            send_response(Err(error));
-            return;
-        }
-    };
+    let pane_authority =
+        match recover_line_read_callback(|| admit_conditional_resize(authority, &request)) {
+            Ok(Ok(pane)) => pane,
+            Ok(Err(outcome)) => {
+                send_response(Ok(reply(outcome)));
+                return;
+            }
+            Err(error) => {
+                send_response(Err(error));
+                return;
+            }
+        };
     schedule_main_thread_rpc(
         MainThreadServiceClass::Topology,
         MAIN_THREAD_RPC_BASE_ESTIMATED_BYTES,
@@ -7860,7 +7859,11 @@ fn dispatch_conditional_resize(
                 }
                 if let Some((rows, cols)) = expected_grid {
                     let outcome = match pane.resize_if_grid_in_tab(
-                        request.containing_tab_id, request.size, rows, cols, durable,
+                        request.containing_tab_id,
+                        request.size,
+                        rows,
+                        cols,
+                        durable,
                     ) {
                         Ok(Admission::Enqueued) => GridOutcome::Enqueued,
                         Ok(Admission::GridMismatch) => GridOutcome::GridMismatch,
@@ -15562,7 +15565,10 @@ mod tests {
                     }),
                 });
                 tick_until_response(&executor, captured, 1);
-                captured.lock().unwrap().retain(|response| response.serial != 0);
+                captured
+                    .lock()
+                    .unwrap()
+                    .retain(|response| response.serial != 0);
                 let Pdu::ReliablePaneWriteV1Response(response) = take_response(captured).pdu else {
                     panic!("expected reliable pane-write response");
                 };
@@ -15663,7 +15669,10 @@ mod tests {
             .flush()
             .expect("a different operation settles the original input");
         tick_until_response(&executor, &captured, 1);
-        captured.lock().unwrap().retain(|response| response.serial != 0);
+        captured
+            .lock()
+            .unwrap()
+            .retain(|response| response.serial != 0);
         assert!(matches!(
             take_response(&captured).pdu,
             Pdu::ReliablePaneWriteV1Response(ReliablePaneWriteV1Response {
@@ -15734,7 +15743,10 @@ mod tests {
                     }),
                 });
                 tick_until_response(&executor, captured, 1);
-                captured.lock().unwrap().retain(|response| response.serial != 0);
+                captured
+                    .lock()
+                    .unwrap()
+                    .retain(|response| response.serial != 0);
                 let response = take_response(captured);
                 assert_eq!(response.serial, serial);
                 let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
@@ -15806,8 +15818,7 @@ mod tests {
                 let pane = Arc::new(FakePane::new_with_id(7_130, None));
                 let (_staging, guardian, input_identities) =
                     crate::guardian_proxy::reliable_pane_write_recovery_fixture(
-                        setup_loss,
-                        recovered,
+                        setup_loss, recovered,
                     );
                 pane.writer_sink.lock().guardian = Some(guardian);
                 let pane_for_mux: Arc<dyn Pane> = pane.clone();
@@ -15837,7 +15848,10 @@ mod tests {
                         pdu: Pdu::ReliablePaneWriteV1(request.clone()),
                     });
                     tick_until_response(&executor, &captured, 1);
-                    captured.lock().unwrap().retain(|response| response.serial != 0);
+                    captured
+                        .lock()
+                        .unwrap()
+                        .retain(|response| response.serial != 0);
                     let response = take_response(&captured);
                     assert_eq!(response.serial, serial);
                     let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
@@ -15880,7 +15894,11 @@ mod tests {
                     ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes }
                 );
                 assert_eq!(pane.writer_calls(), 2);
-                assert_eq!(input_identities(), calls, "durable input is never resubmitted");
+                assert_eq!(
+                    input_identities(),
+                    calls,
+                    "durable input is never resubmitted"
+                );
                 drain_simple_executor(&executor);
             }
         }
@@ -15926,14 +15944,20 @@ mod tests {
         };
         for (serial, expected) in [
             (2, ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 2 }),
-            (3, ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes: 2 }),
+            (
+                3,
+                ReliablePaneWriteOutcomeV1::DuplicateAppliedPrefix { bytes: 2 },
+            ),
         ] {
             handler.process_one(DecodedPdu {
                 serial,
                 pdu: Pdu::ReliablePaneWriteV1(request.clone()),
             });
             tick_until_response(&executor, &captured, 1);
-            captured.lock().unwrap().retain(|response| response.serial != 0);
+            captured
+                .lock()
+                .unwrap()
+                .retain(|response| response.serial != 0);
             let response = take_response(&captured);
             assert_eq!(response.serial, serial);
             let Pdu::ReliablePaneWriteV1Response(response) = response.pdu else {
@@ -19605,7 +19629,10 @@ mod tests {
         stale.identity.durable_pane_id = [0x42; 16];
         for (input, expected) in [
             (request, codec::ResizePaneConditionalOutcomeV2::Unavailable),
-            (stale, codec::ResizePaneConditionalOutcomeV2::IdentityMismatch),
+            (
+                stale,
+                codec::ResizePaneConditionalOutcomeV2::IdentityMismatch,
+            ),
         ] {
             handler.process_one(DecodedPdu {
                 serial: 605,

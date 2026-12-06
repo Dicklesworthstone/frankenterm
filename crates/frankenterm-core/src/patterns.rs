@@ -5867,7 +5867,10 @@ impl PatternEngine {
             if let Some(value) = captures.name(name) {
                 extracted.insert(
                     name.clone(),
-                    serde_json::Value::String(project(value.as_str(), (value.start(), value.end()))),
+                    serde_json::Value::String(project(
+                        value.as_str(),
+                        (value.start(), value.end()),
+                    )),
                 );
             }
         }

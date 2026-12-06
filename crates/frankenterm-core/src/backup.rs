@@ -1090,7 +1090,12 @@ fn remove_rotation_archive(path: &Path) -> Result<bool> {
     } else {
         "database.db"
     };
-    for name in [database, "database.sql", "checksums.sha256", "manifest.json"] {
+    for name in [
+        database,
+        "database.sql",
+        "checksums.sha256",
+        "manifest.json",
+    ] {
         match fs::remove_file(path.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1133,11 +1138,17 @@ pub fn prune_backups(
     };
     let mut removed = 0;
     for (index, entry) in entries.iter().enumerate() {
-        if index < excess || cutoff.zip(entry.created_ts).is_some_and(|(cut, ts)| ts < cut) {
+        if index < excess
+            || cutoff
+                .zip(entry.created_ts)
+                .is_some_and(|(cut, ts)| ts < cut)
+        {
             match remove_rotation_archive(&entry.path) {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
-                Err(error) => tracing::warn!(path = %entry.path.display(), %error, "Failed to prune backup"),
+                Err(error) => {
+                    tracing::warn!(path = %entry.path.display(), %error, "Failed to prune backup")
+                }
             }
         }
     }
@@ -1175,8 +1186,10 @@ fn stage_verified_database(
     } else {
         "database.db"
     };
-    let mut input =
-        backup_image_reader(fs::File::open(backup_dir.join(member))?, manifest.compressed)?;
+    let mut input = backup_image_reader(
+        fs::File::open(backup_dir.join(member))?,
+        manifest.compressed,
+    )?;
     // Bound disk usage by the declared size, including for compressed streams.
     let written = std::io::copy(
         &mut input.by_ref().take(manifest.db_size_bytes),
@@ -2908,9 +2921,11 @@ mod tests {
                 Some("original".into())
             )
         );
-        assert!(!fs::read_to_string(dir.join("database.sql"))
-            .unwrap()
-            .contains(&split));
+        assert!(
+            !fs::read_to_string(dir.join("database.sql"))
+                .unwrap()
+                .contains(&split)
+        );
     }
 
     #[test]
@@ -4812,7 +4827,11 @@ mod tests {
         let checksums = fs::read_to_string(output_dir.join("checksums.sha256")).unwrap();
         for name in ["database.db.zst", "manifest.json"] {
             let digest = sha256_file(&output_dir.join(name)).unwrap();
-            assert!(checksums.lines().any(|line| line == format!("{digest}  {name}")));
+            assert!(
+                checksums
+                    .lines()
+                    .any(|line| line == format!("{digest}  {name}"))
+            );
         }
         for delta in [-1_i64, 1] {
             let mut wrong_size = compressed.manifest.clone();

@@ -745,11 +745,15 @@ impl Server {
                     Outcome::IdentityMismatch
                 } else if self.refuse_grid_resize {
                     Outcome::Unavailable
-                } else if (request.expected_rows, request.expected_cols) != (current.rows, current.cols) {
+                } else if (request.expected_rows, request.expected_cols)
+                    != (current.rows, current.cols)
+                {
                     Outcome::GridMismatch
                 } else {
                     self.resizes.push(request.size);
-                    if !self.defer_conditional_resize { self.term.resize(request.size); }
+                    if !self.defer_conditional_resize {
+                        self.term.resize(request.size);
+                    }
                     Outcome::Enqueued
                 };
                 self.reply(
@@ -761,7 +765,10 @@ impl Server {
                         outcome,
                     },
                 );
-                if outcome == Outcome::Enqueued && !self.defer_conditional_resize && !self.quiet_resize {
+                if outcome == Outcome::Enqueued
+                    && !self.defer_conditional_resize
+                    && !self.quiet_resize
+                {
                     self.push();
                 }
             }

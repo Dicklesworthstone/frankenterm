@@ -849,9 +849,9 @@ impl<'a> RecordingExportRedactor<'a> {
     }
 
     fn redact_patterns(&self, text: &str) -> String {
-        self.redactor.redact_bounded_with_extra(
-            text, MAX_RECORDING_BYTES as usize, &self.extra_patterns,
-        ).unwrap_or_else(|| crate::redactor::REDACTED_MARKER.to_owned())
+        self.redactor
+            .redact_bounded_with_extra(text, MAX_RECORDING_BYTES as usize, &self.extra_patterns)
+            .unwrap_or_else(|| crate::redactor::REDACTED_MARKER.to_owned())
     }
 
     fn contains_secret(&self, text: &str) -> bool {
@@ -900,7 +900,10 @@ fn mark_joined_matches(
     cross_only: bool,
 ) -> bool {
     let Some(spans) = policy.redactor.bounded_spans_with_extra(
-        text, MAX_RECORDING_BYTES as usize, 65_536, &policy.extra_patterns,
+        text,
+        MAX_RECORDING_BYTES as usize,
+        65_536,
+        &policy.extra_patterns,
     ) else {
         return false;
     };
@@ -931,7 +934,8 @@ fn inspect_joined_output(
         if frame.header.frame_type == FrameType::Output && !frame.payload.is_empty() {
             let piece = String::from_utf8_lossy(&frame.payload);
             checked_recording_len(
-                "replay.redact_recording", "joined output",
+                "replay.redact_recording",
+                "joined output",
                 (text.len() as u64).saturating_add(piece.len() as u64),
             )?;
             text.push_str(&piece);
@@ -1002,7 +1006,11 @@ fn redact_recording(
             _ => frame.clone(),
         };
         retained_bytes = retained_bytes.saturating_add(redacted_frame.payload.len() as u64);
-        checked_recording_len("replay.redact_recording", "redacted transcript", retained_bytes)?;
+        checked_recording_len(
+            "replay.redact_recording",
+            "redacted transcript",
+            retained_bytes,
+        )?;
         new_frames.push(redacted_frame);
     }
     let mut masked = vec![false; new_frames.len()];
@@ -1012,11 +1020,17 @@ fn redact_recording(
     inspect_joined_output(&new_frames, &mut masked, false, redactor)?;
     for (frame, mask) in new_frames.iter_mut().zip(masked) {
         if mask {
-            retained_bytes = retained_bytes.saturating_sub(frame.payload.len() as u64)
+            retained_bytes = retained_bytes
+                .saturating_sub(frame.payload.len() as u64)
                 .saturating_add(crate::redactor::REDACTED_MARKER.len() as u64);
-            checked_recording_len("replay.redact_recording", "redacted transcript", retained_bytes)?;
+            checked_recording_len(
+                "replay.redact_recording",
+                "redacted transcript",
+                retained_bytes,
+            )?;
             frame.payload = crate::redactor::REDACTED_MARKER.as_bytes().to_vec();
-            frame.header.payload_len = checked_frame_payload_len("redacted replay export", frame.payload.len())?;
+            frame.header.payload_len =
+                checked_frame_payload_len("redacted replay export", frame.payload.len())?;
         }
     }
 
@@ -2244,7 +2258,11 @@ mod tests {
             (0, FrameType::Output, b"public start ".to_vec()),
             (1, FrameType::Output, "prefix 密".as_bytes().to_vec()),
             (2, FrameType::Marker, b"public annotation".to_vec()),
-            (3, FrameType::Output, "\x1b[31m鍵 suffix ".as_bytes().to_vec()),
+            (
+                3,
+                FrameType::Output,
+                "\x1b[31m鍵 suffix ".as_bytes().to_vec(),
+            ),
             (4, FrameType::Output, b"partial WORKKEY-12".to_vec()),
             (5, FrameType::Output, b"345 hidden continuation ".to_vec()),
             (6, FrameType::Output, b"public end".to_vec()),

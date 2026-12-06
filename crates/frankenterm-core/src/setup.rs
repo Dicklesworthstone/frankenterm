@@ -116,7 +116,9 @@ impl ShellType {
         self.rc_file_path_in(
             dirs::home_dir().as_deref(),
             std::env::var_os("ZDOTDIR").as_deref().map(Path::new),
-            std::env::var_os("XDG_CONFIG_HOME").as_deref().map(Path::new),
+            std::env::var_os("XDG_CONFIG_HOME")
+                .as_deref()
+                .map(Path::new),
         )
     }
 
@@ -131,9 +133,7 @@ impl ShellType {
             Self::Zsh => {
                 // An explicitly empty ZDOTDIR points zsh at /.zshrc. Require
                 // an explicit --rc-path to manage that machine-wide location.
-                let dir = zdotdir
-                    .or(home)
-                    .filter(|dir| !dir.as_os_str().is_empty())?;
+                let dir = zdotdir.or(home).filter(|dir| !dir.as_os_str().is_empty())?;
                 Some(dir.join(".zshrc"))
             }
             Self::Fish => {

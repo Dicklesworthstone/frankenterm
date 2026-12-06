@@ -431,7 +431,8 @@ pub(super) struct RawTerminalReadPermit {
 #[cfg(any(test, all(feature = "vendored", unix)))]
 impl std::fmt::Debug for RawTerminalReadPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RawTerminalReadPermit").finish_non_exhaustive()
+        f.debug_struct("RawTerminalReadPermit")
+            .finish_non_exhaustive()
     }
 }
 
@@ -466,10 +467,7 @@ impl RawTerminalReadPermit {
         self.grant.is_valid()
     }
 
-    pub(super) fn shutdown(
-        &self,
-        cx: &crate::cx::Cx,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    pub(super) fn shutdown(&self, cx: &crate::cx::Cx) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let server = self.lifecycle.as_ref().map_or_else(
             || Box::pin(std::future::pending()) as Pin<Box<dyn Future<Output = ()> + Send>>,
             |lifecycle| lifecycle.shutdown_waiter(cx),
@@ -825,8 +823,7 @@ fn check_session_epoch(req: &Request, grant: &SessionGrant) -> Result<(), Respon
     let expected = grant.0.session_epoch.as_bytes();
     let presented = req.headers().get("x-ft-session-epoch");
     if presented.is_some_and(|epoch| epoch != expected)
-        || (matches!(req.path(), "/terminal/panes" | "/terminal/snapshot")
-            && presented.is_none())
+        || (matches!(req.path(), "/terminal/panes" | "/terminal/snapshot") && presented.is_none())
     {
         return Err(unauthorized());
     }
@@ -1653,11 +1650,7 @@ mod tests {
         assert_eq!(foreign.0.streams.active.load(Ordering::Acquire), 0);
     }
 
-    fn raw_request(
-        guard: &SessionAuthMiddleware,
-        token: &str,
-        grant: &SessionGrant,
-    ) -> Request {
+    fn raw_request(guard: &SessionAuthMiddleware, token: &str, grant: &SessionGrant) -> Request {
         let mut req = request(Method::Post, "/terminal/snapshot");
         set_cookie(&mut req, token);
         req.headers_mut().insert(
@@ -1682,7 +1675,9 @@ mod tests {
             // The ordinary pre-body decision also requires the epoch, before
             // any terminal request body can be admitted or buffered.
             assert_eq!(
-                PreBodyValidator::validate(&guard, &req).unwrap_err().status(),
+                PreBodyValidator::validate(&guard, &req)
+                    .unwrap_err()
+                    .status(),
                 StatusCode::UNAUTHORIZED
             );
             req.headers_mut()
@@ -1756,7 +1751,8 @@ mod tests {
         req.insert_extension(replacement.clone());
         let fresh = RawTerminalReadPermit::admit(&req).unwrap();
         let mut shutdown = fresh.shutdown(&crate::cx::for_request());
-        auth.revoke(Some(session_digest(&replacement_token))).unwrap();
+        auth.revoke(Some(session_digest(&replacement_token)))
+            .unwrap();
         assert!(!fresh.is_valid());
         assert!(
             shutdown
@@ -1810,7 +1806,10 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         grant.revoke();
-        assert_eq!(Pin::new(&mut stream).poll_next(&mut task), Poll::Ready(None));
+        assert_eq!(
+            Pin::new(&mut stream).poll_next(&mut task),
+            Poll::Ready(None)
+        );
         assert!(stream.bytes.is_empty());
         assert_eq!(dropped.load(Ordering::Acquire), 1);
         assert_eq!(

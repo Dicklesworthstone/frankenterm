@@ -3335,7 +3335,10 @@ mod tests {
             let original_cursor = session.cursor;
             let original_poll = session.next_poll[0];
             let cx = crate::cx::for_testing();
-            cx.cancel_with(crate::outcome::CancelKind::User, Some("connector tick test"));
+            cx.cancel_with(
+                crate::outcome::CancelKind::User,
+                Some("connector tick test"),
+            );
             assert!(matches!(
                 session.tick(&cx).await,
                 Err(FcpDeliveryError::Transport(FcpTransportError::Cancelled))

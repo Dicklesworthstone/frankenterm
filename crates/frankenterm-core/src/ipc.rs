@@ -3442,7 +3442,10 @@ async fn handle_request_with_context(
         IpcRequest::WorkflowAbort { abort } => {
             if abort.execution_id.is_empty()
                 || abort.execution_id.len() > 256
-                || abort.reason.as_ref().is_some_and(|reason| reason.len() > 4096)
+                || abort
+                    .reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.len() > 4096)
             {
                 return IpcResponse::error_with_code(
                     "ipc.workflow_abort.invalid_request",
@@ -7992,12 +7995,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(envelope.request.required_scope(), IpcScope::Write);
-        assert!(build_auth("read", vec![IpcScope::Read], None)
-            .authorize(Some("read"), envelope.request.required_scope())
-            .is_err());
-        assert!(build_auth("write", vec![IpcScope::Write], None)
-            .authorize(Some("write"), envelope.request.required_scope())
-            .is_ok());
+        assert!(
+            build_auth("read", vec![IpcScope::Read], None)
+                .authorize(Some("read"), envelope.request.required_scope())
+                .is_err()
+        );
+        assert!(
+            build_auth("write", vec![IpcScope::Write], None)
+                .authorize(Some("write"), envelope.request.required_scope())
+                .is_ok()
+        );
         let encoded = serde_json::to_value(&envelope).unwrap();
         assert_eq!(encoded["abort"]["force"], false);
         for invalid in [
@@ -8005,11 +8012,13 @@ mod tests {
             serde_json::json!({ "execution_id": "exec-live", "pid": 123 }),
             serde_json::json!({ "reason": "missing execution" }),
         ] {
-            assert!(serde_json::from_value::<IpcEnvelope>(serde_json::json!({
-                "type": "workflow_abort",
-                "abort": invalid,
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<IpcEnvelope>(serde_json::json!({
+                    "type": "workflow_abort",
+                    "abort": invalid,
+                }))
+                .is_err()
+            );
         }
     }
 
@@ -8018,7 +8027,11 @@ mod tests {
         run_async_test(async {
             let ctx = IpcHandlerContext::new(Arc::new(EventBus::new(10)));
             for (execution_id, reason, expected_code) in [
-                ("exec-live".to_string(), None, "ipc.workflow_abort.unavailable"),
+                (
+                    "exec-live".to_string(),
+                    None,
+                    "ipc.workflow_abort.unavailable",
+                ),
                 (String::new(), None, "ipc.workflow_abort.invalid_request"),
                 ("x".repeat(257), None, "ipc.workflow_abort.invalid_request"),
                 (

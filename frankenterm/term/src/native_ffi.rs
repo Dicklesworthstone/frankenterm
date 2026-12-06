@@ -950,15 +950,28 @@ mod tests {
         unsafe {
             assert_eq!(ft_terminal_v1_create(&config(), &mut session), 0);
             let modes = b"\x1b[?1002h\x1b[?1006h";
-            assert_eq!(ft_terminal_v1_feed(session, modes.as_ptr(), modes.len() as u32), 0);
+            assert_eq!(
+                ft_terminal_v1_feed(session, modes.as_ptr(), modes.len() as u32),
+                0
+            );
             for (phase, expected) in [
                 (2, &b"\x1b[<2;2;2M"[..]),
                 (3, &b"\x1b[<34;2;2M"[..]),
                 (4, &b"\x1b[<2;2;2m"[..]),
             ] {
                 assert_eq!(
-                    ft_terminal_v1_encode_mouse(session, phase, 2, 1, 1, 0, 1,
-                        bytes.as_mut_ptr(), 64, &mut written),
+                    ft_terminal_v1_encode_mouse(
+                        session,
+                        phase,
+                        2,
+                        1,
+                        1,
+                        0,
+                        1,
+                        bytes.as_mut_ptr(),
+                        64,
+                        &mut written
+                    ),
                     0
                 );
                 assert_eq!(&bytes[..written as usize], expected);
@@ -966,8 +979,18 @@ mod tests {
             for (phase, button) in [(2, -1), (3, 3), (4, 64), (5, 0)] {
                 bytes.fill(0xa5);
                 assert_eq!(
-                    ft_terminal_v1_encode_mouse(session, phase, button, 1, 1, 0, 1,
-                        bytes.as_mut_ptr(), 64, &mut written),
+                    ft_terminal_v1_encode_mouse(
+                        session,
+                        phase,
+                        button,
+                        1,
+                        1,
+                        0,
+                        1,
+                        bytes.as_mut_ptr(),
+                        64,
+                        &mut written
+                    ),
                     Error::Invalid as u32
                 );
                 assert_eq!(written, 0);

@@ -128,10 +128,15 @@ pub enum Event {
     },
     /// After observing the phone's grid, a newer read observed a different
     /// grid without an intervening phone resize. Drop the old restore target.
-    PhoneSizeSuperseded { pane_id: usize },
+    PhoneSizeSuperseded {
+        pane_id: usize,
+    },
     /// A compare-and-resize was definitively refused. A first takeover has
     /// no preceding phone claim, so withdraw its provisional recovery record.
-    PhoneSizeRefused { pane_id: usize, withdraw_record: bool },
+    PhoneSizeRefused {
+        pane_id: usize,
+        withdraw_record: bool,
+    },
     /// The pane's program asked for the mouse, or stopped: while it has it,
     /// a tap is a click ([`Session::click`]).
     MouseGrab {
@@ -1368,8 +1373,14 @@ impl Session {
         if !self.is_ready() {
             return;
         }
-        if self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id) {
-            self.reject_input(pane_id, "A mouse drag owns this pane; release its button before clicking.");
+        if self
+            .held_pointer
+            .is_some_and(|owner| owner.pane_id == pane_id)
+        {
+            self.reject_input(
+                pane_id,
+                "A mouse drag owns this pane; release its button before clicking.",
+            );
             return;
         }
         if !self.admit_pointer(pane_id, column, row) {
@@ -1446,8 +1457,7 @@ impl Session {
             else {
                 return Err(PointerInputError::Stale);
             };
-            let Some(incarnation) = self.incarnation.filter(|identity| *identity != [0; 16])
-            else {
+            let Some(incarnation) = self.incarnation.filter(|identity| *identity != [0; 16]) else {
                 return Err(PointerInputError::Unsupported);
             };
             HeldPointer {
@@ -1538,13 +1548,22 @@ impl Session {
         {
             return Err(PointerInputError::Capacity);
         }
-        if self.next_input_serial.checked_add(1 + reserved as u64).is_none()
+        if self
+            .next_input_serial
+            .checked_add(1 + reserved as u64)
+            .is_none()
             || !self.input_rpc_serials_available(1, reserved as u64)
-            || self.monotonic_ns.is_some_and(|now| now.checked_add(INPUT_DEADLINE_NS).is_none())
+            || self
+                .monotonic_ns
+                .is_some_and(|now| now.checked_add(INPUT_DEADLINE_NS).is_none())
         {
             return Err(PointerInputError::SequenceExhausted);
         }
-        self.held_pointer = if phase == PointerPhase::Up { None } else { Some(owner) };
+        self.held_pointer = if phase == PointerPhase::Up {
+            None
+        } else {
+            Some(owner)
+        };
         if !self.enqueue_input(pane_id, OrderedEffect::Mouse(event)) {
             // Any unexpected authority/deadline failure is terminal and must
             // retain the held effect, including an Up whose admission failed.
@@ -1839,12 +1858,7 @@ impl Session {
                 mirror.require_observation();
             }
         }
-        self.send_resize(
-            tab_id,
-            pane_id,
-            desktop,
-            Request::RestoreSize { pane_id },
-        );
+        self.send_resize(tab_id, pane_id, desktop, Request::RestoreSize { pane_id });
     }
 
     /// Whether a size [`Session::restore_size`] gave back is still
@@ -1866,7 +1880,8 @@ impl Session {
     /// failed, true means input did not settle with a validated receipt. A
     /// malformed or unrelated reply never turns uncertainty into confirmation.
     pub fn unanswered_input(&self, pane_id: usize) -> bool {
-        self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id)
+        self.held_pointer
+            .is_some_and(|owner| owner.pane_id == pane_id)
             || self.interrupted_input.contains(&pane_id)
             || self
                 .ordered_input
@@ -1912,9 +1927,7 @@ impl Session {
             .ok()
             .filter(|count| *count != 0)
             .and_then(|count| self.next_input_serial.checked_add(count))
-            .filter(|last| {
-                self.held_pointer.is_none() || last.checked_add(1).is_some()
-            })
+            .filter(|last| self.held_pointer.is_none() || last.checked_add(1).is_some())
         else {
             self.fail("mux input serial space exhausted".to_owned());
             return None;
@@ -1978,9 +1991,10 @@ impl Session {
         let charge = effect.charge();
         let reserved = usize::from(self.held_pointer.is_some());
         if self.ordered_input.len() >= MAX_QUEUED_INPUT_OPERATIONS - reserved
-            || charge > MAX_QUEUED_INPUT_BYTES
-                .saturating_sub(self.ordered_input_bytes)
-                .saturating_sub(reserved * 128)
+            || charge
+                > MAX_QUEUED_INPUT_BYTES
+                    .saturating_sub(self.ordered_input_bytes)
+                    .saturating_sub(reserved * 128)
         {
             self.interrupted_input.insert(pane_id);
             self.fail("mux input queue capacity exceeded".to_owned());
@@ -1993,7 +2007,9 @@ impl Session {
             })
         {
             self.interrupted_input.insert(pane_id);
-            self.fail("mux request serial space cannot preserve pending pointer cleanup".to_owned());
+            self.fail(
+                "mux request serial space cannot preserve pending pointer cleanup".to_owned(),
+            );
             return false;
         }
         // A successful transport keepalive does not settle input. Paste and
@@ -2408,7 +2424,9 @@ impl Session {
         }
         let pane_id = intent.request.pane_id;
         if self.codec_version >= wire::RESIZE_AT_GRID_MIN_VERSION {
-            let Some(sizing) = self.sizing.get(&pane_id) else { return false };
+            let Some(sizing) = self.sizing.get(&pane_id) else {
+                return false;
+            };
             intent.preceding_phone = sizing.phone_grid;
             let expected = match sizing.phone_grid {
                 _ if !intent.restore && sizing.restore_observation.is_some() => sizing.desktop,
@@ -2425,7 +2443,10 @@ impl Session {
                 },
                 Request::ConditionalResize { intent },
             );
-            if !intent.restore && !self.failed && let Some(sizing) = self.sizing.get_mut(&pane_id) {
+            if !intent.restore
+                && !self.failed
+                && let Some(sizing) = self.sizing.get_mut(&pane_id)
+            {
                 // A lost reply may follow a real resize. Retain this target
                 // until fresh evidence or an exact refusal settles it.
                 sizing.phone_until = Some(u64::MAX);
@@ -2491,7 +2512,9 @@ impl Session {
             // use only headroom beyond queued input and the future release.
             // Exhaustion keeps the existing terminal failure contract; it
             // never claims cleanup can survive a failed connection.
-            self.fail("mux request serial space cannot preserve pending pointer cleanup".to_owned());
+            self.fail(
+                "mux request serial space cannot preserve pending pointer cleanup".to_owned(),
+            );
             return;
         }
         if request.required_reply().is_some() {
@@ -3047,16 +3070,21 @@ impl Session {
                         sizing.restore_observation = None;
                         sizing.desktop_list_after = self.next_serial;
                         if !intent.restore
-                            && let Some(PhoneGrid::Observed(prior) | PhoneGrid::Awaiting(prior)) = intent.preceding_phone
+                            && let Some(PhoneGrid::Observed(prior) | PhoneGrid::Awaiting(prior)) =
+                                intent.preceding_phone
                         {
                             // The rejected rotation never replaced the last
                             // real phone geometry. Revert its provisional record.
                             self.events.push_back(Event::PhoneSize {
-                                pane_id, desktop: Some(sizing.desktop), rows: prior.rows, cols: prior.cols,
+                                pane_id,
+                                desktop: Some(sizing.desktop),
+                                rows: prior.rows,
+                                cols: prior.cols,
                             });
                         }
                         self.events.push_back(Event::PhoneSizeRefused {
-                            pane_id, withdraw_record: intent.preceding_phone.is_none(),
+                            pane_id,
+                            withdraw_record: intent.preceding_phone.is_none(),
                         });
                     }
                     if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
@@ -3396,9 +3424,7 @@ impl Session {
                     {
                         self.render_read_answered(pane_id);
                     }
-                    if correlated
-                        && let Some(sizing) = self.sizing.get_mut(&pane_id)
-                    {
+                    if correlated && let Some(sizing) = self.sizing.get_mut(&pane_id) {
                         let dims = head.dimensions;
                         let size = TerminalSize {
                             rows: dims.viewport_rows,
@@ -3408,7 +3434,8 @@ impl Session {
                             dpi: dims.dpi,
                         };
                         if sizing.observe_phone_grid(size, frame.serial, self.next_serial) {
-                            self.events.push_back(Event::PhoneSizeSuperseded { pane_id });
+                            self.events
+                                .push_back(Event::PhoneSizeSuperseded { pane_id });
                         }
                     }
                     self.update_title(pane_id, &head.title);
@@ -3908,8 +3935,13 @@ impl Session {
     }
 
     fn pane_gone(&mut self, pane_id: usize) {
-        if self.held_pointer.is_some_and(|owner| owner.pane_id == pane_id) {
-            self.fail("a pane closed with a held mouse button; cleanup was not redirected".to_owned());
+        if self
+            .held_pointer
+            .is_some_and(|owner| owner.pane_id == pane_id)
+        {
+            self.fail(
+                "a pane closed with a held mouse button; cleanup was not redirected".to_owned(),
+            );
         }
         self.authorities.remove(&pane_id);
         self.identities.remove(&pane_id);
@@ -4296,9 +4328,7 @@ mod shell_creation_tests {
 #[cfg(test)]
 mod owned_pointer_tests {
     use super::*;
-    use frankenterm_term::input::{
-        MouseButton as NativeButton, MouseEventKind as NativePhase,
-    };
+    use frankenterm_term::input::{MouseButton as NativeButton, MouseEventKind as NativePhase};
 
     fn ready() -> Session {
         Session {
@@ -4307,8 +4337,12 @@ mod owned_pointer_tests {
             codec_version: *wire::CURRENT_VERSIONS.end(),
             incarnation: Some([0x1c; 16]),
             monotonic_ns: Some(0),
-            authorities: [(10, PaneAuthority::Available([7; 16])),
-                          (20, PaneAuthority::Available([8; 16]))].into_iter().collect(),
+            authorities: [
+                (10, PaneAuthority::Available([7; 16])),
+                (20, PaneAuthority::Available([8; 16])),
+            ]
+            .into_iter()
+            .collect(),
             ..Session::default()
         }
     }
@@ -4350,13 +4384,31 @@ mod owned_pointer_tests {
     #[test]
     fn pointer_wire_keeps_capture_coalesces_only_unsent_motion_and_fences_old_cleanup() {
         let mut session = ready();
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 3).unwrap();
-        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
-        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 5, 2, 0).unwrap();
-        assert_eq!(session.ordered_input.len(), 2, "adjacent unsent moves coalesce");
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0).unwrap();
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0).unwrap();
-        assert_eq!(session.ordered_input.len(), 3, "repeated cleanup emits no duplicate");
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 3)
+            .unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0)
+            .unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Move, PointerButton::Left, 5, 2, 0)
+            .unwrap();
+        assert_eq!(
+            session.ordered_input.len(),
+            2,
+            "adjacent unsent moves coalesce"
+        );
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0)
+            .unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0)
+            .unwrap();
+        assert_eq!(
+            session.ordered_input.len(),
+            3,
+            "repeated cleanup emits no duplicate"
+        );
         assert_eq!(
             session.pointer(20, 1, PointerPhase::Up, PointerButton::Left, 5, 2, 0),
             Err(PointerInputError::Stale)
@@ -4365,11 +4417,23 @@ mod owned_pointer_tests {
         let down = accept_mouse(&mut session);
         let movement = accept_mouse(&mut session);
         let up = accept_mouse(&mut session);
-        assert_eq!([down.input_serial, movement.input_serial, up.input_serial], [1, 2, 3]);
-        assert_eq!([event(&down).kind, event(&movement).kind, event(&up).kind],
-                   [NativePhase::Press, NativePhase::Move, NativePhase::Release]);
-        assert_eq!([event(&down).x, event(&movement).x, event(&up).x], [1, 5, 5]);
-        assert!(event(&down).modifiers.contains(Modifiers::SHIFT | Modifiers::CTRL));
+        assert_eq!(
+            [down.input_serial, movement.input_serial, up.input_serial],
+            [1, 2, 3]
+        );
+        assert_eq!(
+            [event(&down).kind, event(&movement).kind, event(&up).kind],
+            [NativePhase::Press, NativePhase::Move, NativePhase::Release]
+        );
+        assert_eq!(
+            [event(&down).x, event(&movement).x, event(&up).x],
+            [1, 5, 5]
+        );
+        assert!(
+            event(&down)
+                .modifiers
+                .contains(Modifiers::SHIFT | Modifiers::CTRL)
+        );
         for body in [&down, &movement, &up] {
             assert_eq!(body.pane_id, 10);
             assert_eq!(body.pane_registration, [7; 16]);
@@ -4377,7 +4441,9 @@ mod owned_pointer_tests {
             assert_eq!(event(body).button, NativeButton::Left);
         }
         assert!(!session.unanswered_input(10));
-        session.pointer(10, 2, PointerPhase::Down, PointerButton::Right, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 2, PointerPhase::Down, PointerButton::Right, 1, 1, 0)
+            .unwrap();
         for (pane, token, button) in [
             (10, 1, PointerButton::Left),
             (10, 2, PointerButton::Left),
@@ -4390,8 +4456,13 @@ mod owned_pointer_tests {
         }
         let next = accept_mouse(&mut session);
         assert_eq!(event(&next).button, NativeButton::Right);
-        assert!(session.unanswered_input(10), "an acknowledged Down still owns cleanup");
-        session.pointer(10, 2, PointerPhase::Up, PointerButton::Right, 1, 1, 0).unwrap();
+        assert!(
+            session.unanswered_input(10),
+            "an acknowledged Down still owns cleanup"
+        );
+        session
+            .pointer(10, 2, PointerPhase::Up, PointerButton::Right, 1, 1, 0)
+            .unwrap();
         accept_mouse(&mut session);
         assert!(!session.unanswered_input(10));
     }
@@ -4399,7 +4470,9 @@ mod owned_pointer_tests {
     #[test]
     fn full_ordinary_operation_budget_still_admits_the_reserved_pointer_release() {
         let mut session = ready();
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         accept_mouse(&mut session);
         // Accepted real public wheel calls fill every ordinary slot. Wheel
         // reports do not acquire or release the held primary button.
@@ -4415,7 +4488,9 @@ mod owned_pointer_tests {
         );
         assert!(session.is_ready());
         assert_eq!(session.next_input_serial, next_serial);
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         assert_eq!(session.ordered_input.len(), MAX_QUEUED_INPUT_OPERATIONS);
         let mut previous = 1;
         for _ in 0..MAX_QUEUED_INPUT_OPERATIONS - 1 {
@@ -4437,20 +4512,28 @@ mod owned_pointer_tests {
     fn pointer_serial_reservation_is_headroom_not_an_out_of_order_release_number() {
         let mut session = ready();
         session.next_input_serial = u64::MAX - 3;
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         let down = accept_mouse(&mut session);
-        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         assert_eq!(
             session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 3, 1, 0),
             Err(PointerInputError::SequenceExhausted),
             "an in-flight move cannot consume the last release serial"
         );
         assert!(session.is_ready());
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         let movement = accept_mouse(&mut session);
         let up = accept_mouse(&mut session);
-        assert_eq!([down.input_serial, movement.input_serial, up.input_serial],
-                   [u64::MAX - 2, u64::MAX - 1, u64::MAX]);
+        assert_eq!(
+            [down.input_serial, movement.input_serial, up.input_serial],
+            [u64::MAX - 2, u64::MAX - 1, u64::MAX]
+        );
         assert!(!session.unanswered_input(10));
     }
 
@@ -4469,7 +4552,9 @@ mod owned_pointer_tests {
 
         let mut session = ready();
         session.next_serial = u64::MAX - 2;
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         assert_eq!(session.next_serial, u64::MAX - 1);
         assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Press);
         let input_serial = session.next_input_serial;
@@ -4480,9 +4565,14 @@ mod owned_pointer_tests {
         assert!(session.is_ready());
         assert_eq!(session.next_input_serial, input_serial);
         assert!(session.take_outgoing().is_empty());
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         assert_eq!(session.next_serial, u64::MAX);
-        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Release);
+        assert_eq!(
+            event(&accept_mouse(&mut session)).kind,
+            NativePhase::Release
+        );
         assert!(!session.unanswered_input(10));
         assert!(session.pointer_cleanup_serial.is_none());
     }
@@ -4508,8 +4598,12 @@ mod owned_pointer_tests {
         let mut session = ready();
         session.next_serial = u64::MAX - 5;
         session.write(20, b"abc");
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         assert!(session.held_pointer.is_none());
         assert!(session.pointer_cleanup_serial.is_some());
         for expected_suffix in [&b"abc"[..], &b"bc"[..], &b"c"[..]] {
@@ -4530,11 +4624,17 @@ mod owned_pointer_tests {
                     outcome: codec::ReliablePaneWriteOutcomeV1::AppliedPrefix { bytes: 1 },
                 }),
             ));
-            assert!(session.is_ready(), "a required predecessor keeps its reserved RPC slot");
+            assert!(
+                session.is_ready(),
+                "a required predecessor keeps its reserved RPC slot"
+            );
         }
         assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Press);
         assert_eq!(session.next_serial, u64::MAX);
-        assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Release);
+        assert_eq!(
+            event(&accept_mouse(&mut session)).kind,
+            NativePhase::Release
+        );
         assert!(!session.unanswered_input(10));
         assert!(session.pointer_cleanup_serial.is_none());
     }
@@ -4543,10 +4643,15 @@ mod owned_pointer_tests {
     fn ordinary_rpc_exhaustion_preserves_held_cleanup_uncertainty_without_spending_its_serial() {
         let mut session = ready();
         session.next_serial = u64::MAX - 2;
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         accept_mouse(&mut session);
         session.refresh_panes();
-        assert!(!session.is_ready(), "ordinary RPC exhaustion remains terminal");
+        assert!(
+            !session.is_ready(),
+            "ordinary RPC exhaustion remains terminal"
+        );
         assert_eq!(session.next_serial, u64::MAX - 1);
         assert!(session.take_outgoing().is_empty());
         assert!(session.unanswered_input(10));
@@ -4562,7 +4667,9 @@ mod owned_pointer_tests {
     fn held_pointer_failure_never_becomes_settled_or_retargets_a_replacement() {
         for failure in 0..4 {
             let mut session = ready();
-            session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+            session
+                .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+                .unwrap();
             accept_mouse(&mut session);
             assert!(session.ordered_input.is_empty());
             assert!(session.unanswered_input(10));
@@ -4570,7 +4677,9 @@ mod owned_pointer_tests {
                 0 => session.closed(),
                 1 => session.pane_gone(10),
                 2 => {
-                    session.authorities.insert(10, PaneAuthority::Available([9; 16]));
+                    session
+                        .authorities
+                        .insert(10, PaneAuthority::Available([9; 16]));
                     assert_eq!(
                         session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 1, 1, 0),
                         Err(PointerInputError::Stale)
@@ -4594,15 +4703,24 @@ mod owned_pointer_tests {
     #[test]
     fn finite_click_cannot_release_an_owned_drag_and_legacy_never_gets_a_numeric_fallback() {
         let mut session = ready();
-        session.pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Down, PointerButton::Left, 1, 1, 0)
+            .unwrap();
         accept_mouse(&mut session);
         session.click(10, 1, 1);
         assert!(session.take_outgoing().is_empty());
         assert!(session.unanswered_input(10));
-        assert!(matches!(session.next_event(), Some(Event::InputRejected { pane_id: 10, .. })));
-        session.pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0).unwrap();
+        assert!(matches!(
+            session.next_event(),
+            Some(Event::InputRejected { pane_id: 10, .. })
+        ));
+        session
+            .pointer(10, 1, PointerPhase::Move, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         assert_eq!(event(&accept_mouse(&mut session)).kind, NativePhase::Move);
-        session.pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0).unwrap();
+        session
+            .pointer(10, 1, PointerPhase::Up, PointerButton::Left, 2, 1, 0)
+            .unwrap();
         accept_mouse(&mut session);
         for (dialect, version) in [(Dialect::Legacy, 47), (Dialect::Current, 73)] {
             let mut session = ready();

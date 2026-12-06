@@ -315,7 +315,9 @@ pub struct SyncFilePlan {
 /// Sync plan/build errors.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
-    #[error("sync --apply supports exported snapshots only; use --include snapshots and a local target (transport = \"local\", endpoint = \"localhost\", absolute root)")]
+    #[error(
+        "sync --apply supports exported snapshots only; use --include snapshots and a local target (transport = \"local\", endpoint = \"localhost\", absolute root)"
+    )]
     UnsupportedApply,
     #[error("sync is disabled; set [sync].enabled = true in ft.toml")]
     Disabled,

@@ -4046,12 +4046,8 @@ mod tests {
                 Ok(ObservationClaimOutcome::InDoubt)
             );
             assert_eq!(
-                reconcile_with_clock(
-                    dir.path(),
-                    &binding,
-                    SubmitReconciliation::Abandon,
-                    || now.max(1_000),
-                ),
+                reconcile_with_clock(dir.path(), &binding, SubmitReconciliation::Abandon, || now
+                    .max(1_000),),
                 Err(SubmitIdempotencyError::InvalidTransition),
                 "known-applied input cannot be abandoned for a resend"
             );

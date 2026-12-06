@@ -662,7 +662,10 @@ fn read_only_viewer_watches_switches_and_leaves_both_desktop_ptys_alone() {
             .any(|list| list["attached"] == first.id)
             .then_some(())
     });
-    assert_eq!(size_of(&mut probe, first.id), Some((first.cols, first.rows)));
+    assert_eq!(
+        size_of(&mut probe, first.id),
+        Some((first.cols, first.rows))
+    );
     probe.write(first.id, b"echo WATCH-$((6*7))\r");
     wait_until("live rendered shell output", || {
         find(&output.snapshot(), b"WATCH-42")

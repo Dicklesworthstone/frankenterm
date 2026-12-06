@@ -1198,9 +1198,12 @@ impl SearchDaemonConfig {
             ));
         }
         if !(1..=86_400).contains(&self.worker_scan_interval_secs) {
-            return Err("search.daemon.worker_scan_interval_secs must be between 1 and 86400".into());
+            return Err(
+                "search.daemon.worker_scan_interval_secs must be between 1 and 86400".into(),
+            );
         }
-        if !(1..=crate::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX).contains(&self.worker_batch_size) {
+        if !(1..=crate::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX).contains(&self.worker_batch_size)
+        {
             return Err(format!(
                 "search.daemon.worker_batch_size must be between 1 and {}",
                 crate::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX,
@@ -1883,7 +1886,9 @@ impl StorageFtsConfig {
             return Err("storage.fts.sync_interval_ms must be between 100 and 60000".to_string());
         }
         if !(1..=86_400).contains(&self.integrity_interval_secs) {
-            return Err("storage.fts.integrity_interval_secs must be between 1 and 86400".to_string());
+            return Err(
+                "storage.fts.integrity_interval_secs must be between 1 and 86400".to_string(),
+            );
         }
         crate::storage::validate_fts_sync_config(&self.sync_config())
             .map_err(|error| format!("storage.fts: {error}"))
@@ -7744,10 +7749,7 @@ models_dir = "/tmp/ft-jl09u-operator-models"
             .expect("inventory must include search.daemon.enabled");
         assert_eq!(enabled.status, ConfigKeyWiringStatus::Consumed);
 
-        for key in [
-            "search.daemon.socket_path",
-            "search.daemon.auto_spawn",
-        ] {
+        for key in ["search.daemon.socket_path", "search.daemon.auto_spawn"] {
             let record = inventory
                 .iter()
                 .find(|record| record.key == key)
@@ -7781,7 +7783,10 @@ models_dir = "/tmp/ft-jl09u-operator-models"
         }
         for (input, key) in [
             ("worker_scan_interval_secs = 0", "worker_scan_interval_secs"),
-            ("worker_scan_interval_secs = 86401", "worker_scan_interval_secs"),
+            (
+                "worker_scan_interval_secs = 86401",
+                "worker_scan_interval_secs",
+            ),
             ("worker_batch_size = 0", "worker_batch_size"),
             ("worker_batch_size = 257", "worker_batch_size"),
         ] {
@@ -10492,32 +10497,50 @@ recorder_backend = "rusqlite"
     fn storage_fts_config_roundtrips_and_reaches_the_writer_owner() {
         let default = Config::default();
         assert!(!default.storage.fts.deferred);
-        assert!(!crate::storage::StorageConfig::from(&default).background_fts.deferred);
+        assert!(
+            !crate::storage::StorageConfig::from(&default)
+                .background_fts
+                .deferred
+        );
         let configured = Config::from_toml(
             "[storage.fts]\ndeferred = true\nsync_interval_ms = 250\nbatch_size = 8\nmax_batch_bytes = 4096\nintegrity_interval_secs = 60\n",
         ).unwrap();
         let writer = crate::storage::StorageConfig::from(&configured);
         assert!(writer.background_fts.deferred);
-        assert!(!writer.defer_fts_triggers, "only the live owner may activate deferral");
+        assert!(
+            !writer.defer_fts_triggers,
+            "only the live owner may activate deferral"
+        );
         assert_eq!(writer.background_fts, configured.storage.fts);
         assert_eq!(writer.background_fts.sync_config().batch_size, 8);
         let roundtrip = Config::from_toml(&configured.to_toml().unwrap()).unwrap();
         assert_eq!(roundtrip.storage.fts, configured.storage.fts);
         let diff = default.diff_for_hot_reload(&configured);
         assert!(!diff.allowed);
-        assert!(diff.forbidden.iter().any(|change| change.name == "storage.fts"));
+        assert!(
+            diff.forbidden
+                .iter()
+                .any(|change| change.name == "storage.fts")
+        );
     }
 
     #[test]
     fn storage_fts_config_rejects_unbounded_or_misspelled_controls() {
         for value in [
-            "sync_interval_ms = 0", "sync_interval_ms = 60001",
-            "batch_size = 0", "batch_size = 4097",
-            "max_batch_bytes = 0", "max_batch_bytes = 16777217",
-            "integrity_interval_secs = 0", "integrity_interval_secs = 86401",
+            "sync_interval_ms = 0",
+            "sync_interval_ms = 60001",
+            "batch_size = 0",
+            "batch_size = 4097",
+            "max_batch_bytes = 0",
+            "max_batch_bytes = 16777217",
+            "integrity_interval_secs = 0",
+            "integrity_interval_secs = 86401",
             "defered = true",
         ] {
-            assert!(Config::from_toml(&format!("[storage.fts]\n{value}\n")).is_err(), "{value}");
+            assert!(
+                Config::from_toml(&format!("[storage.fts]\n{value}\n")).is_err(),
+                "{value}"
+            );
         }
         let config = Config::from_toml(
             "[storage.fts]\nsync_interval_ms = 100\nbatch_size = 4096\nmax_batch_bytes = 16777216\nintegrity_interval_secs = 86400\n",
@@ -10548,7 +10571,10 @@ recorder_backend = "rusqlite"
             ))
             .unwrap();
             let (append_log, rusqlite) = config.storage.recorder_retention_policies().unwrap();
-            assert_eq!(append_log.max_total_bytes, u64::from(total_mb) * 1024 * 1024);
+            assert_eq!(
+                append_log.max_total_bytes,
+                u64::from(total_mb) * 1024 * 1024
+            );
             assert_eq!(append_log.roll_at_bytes, u64::from(roll_mb) * 1024 * 1024);
             assert_eq!(rusqlite.max_total_bytes, append_log.max_total_bytes);
             let roundtrip = Config::from_toml(&config.to_toml().unwrap()).unwrap();
@@ -10566,7 +10592,10 @@ recorder_backend = "rusqlite"
                 "recorder_max_total_mb = 1\nrecorder_roll_mb = 2",
                 "recorder_roll_mb",
             ),
-            ("recorder_max_total_mb = 4294967296", "recorder_max_total_mb"),
+            (
+                "recorder_max_total_mb = 4294967296",
+                "recorder_max_total_mb",
+            ),
             ("recorder_roll_mb = -1", "recorder_roll_mb"),
         ] {
             let error = Config::from_toml(&format!("[storage]\n{values}\n"))

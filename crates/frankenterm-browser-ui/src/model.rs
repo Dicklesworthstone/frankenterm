@@ -332,10 +332,15 @@ impl FleetModel {
         let uuid = row.pane_uuid.as_deref()?;
         let hex_identity = |value: &str| {
             value.len() == 32
-                && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        (hex_identity(epoch) && hex_identity(uuid) && decimal == id.to_string())
-            .then_some((cursor, row.pane_id, uuid))
+        (hex_identity(epoch) && hex_identity(uuid) && decimal == id.to_string()).then_some((
+            cursor,
+            row.pane_id,
+            uuid,
+        ))
     }
 
     fn selection_anchor(&self) -> Option<SelectionAnchor> {
@@ -683,11 +688,8 @@ impl FleetModel {
                 return;
             }
         }
-        let visible = usize::from(rows.saturating_sub(if self.panes_truncated > 0 {
-            2
-        } else {
-            1
-        }));
+        let visible =
+            usize::from(rows.saturating_sub(if self.panes_truncated > 0 { 2 } else { 1 }));
         let first = self
             .selected()
             .unwrap_or(0)
@@ -917,7 +919,10 @@ mod tests {
         model.ingest_panes(body).expect("bounded inventory");
         let screen = render(&model, 100, 8);
         assert!(screen[3].contains("recent worker"), "{screen:?}");
-        assert!(screen[6].contains("Last inventory omitted 4999 panes"), "{screen:?}");
+        assert!(
+            screen[6].contains("Last inventory omitted 4999 panes"),
+            "{screen:?}"
+        );
         assert!(!screen[7].contains("inventory omitted"));
         for (w, h) in [(1, 1), (19, 3), (20, 4), (100, 5)] {
             let _ = render(&model, w, h);
@@ -1211,7 +1216,11 @@ mod tests {
         history["data"]["events"][0]["event_cursor"] =
             format!("event-v1:{}:all:9007199254740995", "c".repeat(32)).into();
         model.ingest_events(&history.to_string()).unwrap();
-        assert_eq!(model.selected(), None, "new database reused the numeric event ID");
+        assert_eq!(
+            model.selected(),
+            None,
+            "new database reused the numeric event ID"
+        );
         let mismatch = format!("event-v1:{}:all:1", "a".repeat(32));
         for invalid in ["", "event-v1:bad:all:9007199254740995", mismatch.as_str()] {
             history["data"]["events"][0]["event_cursor"] = invalid.into();

@@ -1798,9 +1798,7 @@ fn mutation_receipts_remain_correlated_across_snapshot_failure_and_settle_once()
     let incomplete = fixture.publish(2, 11);
     fixture.client.ingest_server(&incomplete[0], 1).unwrap();
     assert_eq!(
-        fixture
-            .client
-            .ingest_server(incomplete.last().unwrap(), 2),
+        fixture.client.ingest_server(incomplete.last().unwrap(), 2),
         Err(WireError::SnapshotIncomplete)
     );
     assert_eq!(fixture.text(), original_text);

@@ -552,7 +552,10 @@ impl NativeTerminal {
                 )
             }
             NativeMouseAction::Button { button, phase }
-                if matches!(button, MouseButton::Left | MouseButton::Middle | MouseButton::Right) =>
+                if matches!(
+                    button,
+                    MouseButton::Left | MouseButton::Middle | MouseButton::Right
+                ) =>
             {
                 (phase, button, 1)
             }
@@ -936,15 +939,60 @@ mod tests {
         let sequence = terminal.terminal.current_seqno();
         let mut bytes = [0xa5; 128];
         for (button, phase, modifiers, expected) in [
-            (MouseButton::Left, MouseEventKind::Press, 3, &b"\x1b[<20;3;2M"[..]),
-            (MouseButton::Left, MouseEventKind::Move, 3, &b"\x1b[<52;3;2M"[..]),
-            (MouseButton::Left, MouseEventKind::Release, 3, &b"\x1b[<20;3;2m"[..]),
-            (MouseButton::Middle, MouseEventKind::Press, 0, &b"\x1b[<1;3;2M"[..]),
-            (MouseButton::Middle, MouseEventKind::Move, 0, &b"\x1b[<33;3;2M"[..]),
-            (MouseButton::Middle, MouseEventKind::Release, 0, &b"\x1b[<1;3;2m"[..]),
-            (MouseButton::Right, MouseEventKind::Press, 4, &b"\x1b[<10;3;2M"[..]),
-            (MouseButton::Right, MouseEventKind::Move, 4, &b"\x1b[<42;3;2M"[..]),
-            (MouseButton::Right, MouseEventKind::Release, 4, &b"\x1b[<10;3;2m"[..]),
+            (
+                MouseButton::Left,
+                MouseEventKind::Press,
+                3,
+                &b"\x1b[<20;3;2M"[..],
+            ),
+            (
+                MouseButton::Left,
+                MouseEventKind::Move,
+                3,
+                &b"\x1b[<52;3;2M"[..],
+            ),
+            (
+                MouseButton::Left,
+                MouseEventKind::Release,
+                3,
+                &b"\x1b[<20;3;2m"[..],
+            ),
+            (
+                MouseButton::Middle,
+                MouseEventKind::Press,
+                0,
+                &b"\x1b[<1;3;2M"[..],
+            ),
+            (
+                MouseButton::Middle,
+                MouseEventKind::Move,
+                0,
+                &b"\x1b[<33;3;2M"[..],
+            ),
+            (
+                MouseButton::Middle,
+                MouseEventKind::Release,
+                0,
+                &b"\x1b[<1;3;2m"[..],
+            ),
+            (
+                MouseButton::Right,
+                MouseEventKind::Press,
+                4,
+                &b"\x1b[<10;3;2M"[..],
+            ),
+            (
+                MouseButton::Right,
+                MouseEventKind::Move,
+                4,
+                &b"\x1b[<42;3;2M"[..],
+            ),
+            (
+                MouseButton::Right,
+                MouseEventKind::Release,
+                4,
+                &b"\x1b[<10;3;2m"[..],
+            ),
         ] {
             let action = NativeMouseAction::Button { button, phase };
             bytes.fill(0xa5);
@@ -954,7 +1002,9 @@ mod tests {
             );
             assert_eq!(bytes, [0xa5; 128], "refused phases copy no prefix");
             for _ in 0..2 {
-                let count = terminal.encode_mouse(action, 2, 1, modifiers, 1, &mut bytes).unwrap();
+                let count = terminal
+                    .encode_mouse(action, 2, 1, modifiers, 1, &mut bytes)
+                    .unwrap();
                 assert_eq!(&bytes[..count], expected);
             }
         }
@@ -962,9 +1012,16 @@ mod tests {
         assert_eq!(terminal.terminal.bounded_output_status().unwrap(), before);
         let reply = terminal.copy_reply(&mut bytes).unwrap().unwrap();
         assert_eq!(&bytes[..reply.bytes], b"\x1b[1;1R");
-        terminal.settle_reply(reply.sequence, BoundedReplyDisposition::Accepted).unwrap();
+        terminal
+            .settle_reply(reply.sequence, BoundedReplyDisposition::Accepted)
+            .unwrap();
         // Pure phases never acquire the model's desktop button owner.
-        assert!(terminal.encode_mouse(NativeMouseAction::Click, 2, 1, 0, 1, &mut bytes).unwrap() > 0);
+        assert!(
+            terminal
+                .encode_mouse(NativeMouseAction::Click, 2, 1, 0, 1, &mut bytes)
+                .unwrap()
+                > 0
+        );
     }
 
     #[test]
@@ -972,21 +1029,41 @@ mod tests {
         let mut terminal = terminal();
         terminal.feed(b"\x1b[?1000h").unwrap();
         let mut bytes = [0; 128];
-        let phase = |phase| NativeMouseAction::Button { button: MouseButton::Left, phase };
+        let phase = |phase| NativeMouseAction::Button {
+            button: MouseButton::Left,
+            phase,
+        };
         assert_eq!(
-            terminal.encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes).unwrap(),
+            terminal
+                .encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes)
+                .unwrap(),
             0
         );
-        let count = terminal.encode_mouse(phase(MouseEventKind::Press), 2, 1, 3, 1, &mut bytes).unwrap();
+        let count = terminal
+            .encode_mouse(phase(MouseEventKind::Press), 2, 1, 3, 1, &mut bytes)
+            .unwrap();
         assert_eq!(&bytes[..count], b"\x1b[M4#\"");
-        let count = terminal.encode_mouse(phase(MouseEventKind::Release), 2, 1, 3, 1, &mut bytes).unwrap();
+        let count = terminal
+            .encode_mouse(phase(MouseEventKind::Release), 2, 1, 3, 1, &mut bytes)
+            .unwrap();
         assert_eq!(&bytes[..count], b"\x1b[M##\"");
         terminal.feed(b"\x1b[?1000l\x1b[?1002h").unwrap();
-        let count = terminal.encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes).unwrap();
+        let count = terminal
+            .encode_mouse(phase(MouseEventKind::Move), 2, 1, 0, 1, &mut bytes)
+            .unwrap();
         assert_eq!(&bytes[..count], b"\x1b[M@#\"");
         terminal.feed(b"\x1b[?1002l").unwrap();
-        for kind in [MouseEventKind::Press, MouseEventKind::Move, MouseEventKind::Release] {
-            assert_eq!(terminal.encode_mouse(phase(kind), 2, 1, 0, 1, &mut bytes).unwrap(), 0);
+        for kind in [
+            MouseEventKind::Press,
+            MouseEventKind::Move,
+            MouseEventKind::Release,
+        ] {
+            assert_eq!(
+                terminal
+                    .encode_mouse(phase(kind), 2, 1, 0, 1, &mut bytes)
+                    .unwrap(),
+                0
+            );
         }
     }
 
@@ -999,17 +1076,32 @@ mod tests {
         size.pixel_height = 60;
         terminal.resize(size).unwrap();
         let mut bytes = [0xa5; 128];
-        let action = NativeMouseAction::Button { button: MouseButton::Right, phase: MouseEventKind::Move };
-        assert_eq!(terminal.encode_mouse(action, 2, 1, 0, 1, &mut bytes), Err(NativeTerminalError::Stale));
+        let action = NativeMouseAction::Button {
+            button: MouseButton::Right,
+            phase: MouseEventKind::Move,
+        };
+        assert_eq!(
+            terminal.encode_mouse(action, 2, 1, 0, 1, &mut bytes),
+            Err(NativeTerminalError::Stale)
+        );
         assert_eq!(bytes, [0xa5; 128]);
-        let count = terminal.encode_mouse(action, 2, 1, 0, 2, &mut bytes).unwrap();
+        let count = terminal
+            .encode_mouse(action, 2, 1, 0, 2, &mut bytes)
+            .unwrap();
         assert_eq!(&bytes[..count], b"\x1b[<34;26;31M");
         for button in [MouseButton::None, MouseButton::WheelUp(1)] {
             bytes.fill(0xa5);
             assert_eq!(
                 terminal.encode_mouse(
-                    NativeMouseAction::Button { button, phase: MouseEventKind::Press },
-                    2, 1, 0, 2, &mut bytes
+                    NativeMouseAction::Button {
+                        button,
+                        phase: MouseEventKind::Press
+                    },
+                    2,
+                    1,
+                    0,
+                    2,
+                    &mut bytes
                 ),
                 Err(NativeTerminalError::Invalid)
             );

@@ -1028,7 +1028,12 @@ impl Redactor {
 
     /// Include replay-export expressions after the configured workspace policy.
     #[allow(dead_code, reason = "shared file also compiled without replay exports")]
-    pub(crate) fn redact_bounded_with_extra(&self, text: &str, max_bytes: usize, extra: &[Regex]) -> Option<String> {
+    pub(crate) fn redact_bounded_with_extra(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        extra: &[Regex],
+    ) -> Option<String> {
         self.redact_bounded_observed(text, max_bytes, extra, |_, _, _, _, _| Some(()))
     }
 
@@ -1047,15 +1052,24 @@ impl Redactor {
 
     #[allow(dead_code, reason = "shared file also compiled without replay exports")]
     pub(crate) fn bounded_spans_with_extra(
-        &self, text: &str, max_bytes: usize, max_matches: usize, extra: &[Regex],
+        &self,
+        text: &str,
+        max_bytes: usize,
+        max_matches: usize,
+        extra: &[Regex],
     ) -> Option<Vec<(&'static str, usize, usize)>> {
         let mut provenance = RedactionProvenance::new(text.len());
         let mut remaining = max_matches;
-        self.redact_bounded_observed(text, max_bytes, extra, |name, regex, input, marker_len, matches| {
-            remaining = remaining.checked_sub(matches)?;
-            provenance.record_pass(name, regex, input, marker_len);
-            Some(())
-        })?;
+        self.redact_bounded_observed(
+            text,
+            max_bytes,
+            extra,
+            |name, regex, input, marker_len, matches| {
+                remaining = remaining.checked_sub(matches)?;
+                provenance.record_pass(name, regex, input, marker_len);
+                Some(())
+            },
+        )?;
         Some(provenance.replacements)
     }
 
@@ -1096,7 +1110,13 @@ impl Redactor {
                     replacement.as_ref(),
                     max_bytes,
                     |input, matches| {
-                        observe(pattern.name, pattern.regex, input, replacement.len(), matches)
+                        observe(
+                            pattern.name,
+                            pattern.regex,
+                            input,
+                            replacement.len(),
+                            matches,
+                        )
                     },
                 )?;
             }
@@ -1111,14 +1131,24 @@ impl Redactor {
                 default_marker
             };
             result = replace_all_bounded_literal(
-                custom, result, replacement, max_bytes,
-                |input, matches| observe("custom_pattern", custom, input, replacement.len(), matches),
+                custom,
+                result,
+                replacement,
+                max_bytes,
+                |input, matches| {
+                    observe("custom_pattern", custom, input, replacement.len(), matches)
+                },
             )?;
         }
         for regex in extra {
             result = replace_all_bounded_literal(
-                regex, result, default_marker, max_bytes,
-                |input, matches| observe("extra_pattern", regex, input, default_marker.len(), matches),
+                regex,
+                result,
+                default_marker,
+                max_bytes,
+                |input, matches| {
+                    observe("extra_pattern", regex, input, default_marker.len(), matches)
+                },
             )?;
         }
         Some(result)
@@ -2751,22 +2781,41 @@ mod tests {
         let policy = Redactor::with_custom_patterns_and_placeholder(
             &["LEFT".into(), "Xright".into()],
             Some("X"),
-        ).unwrap();
+        )
+        .unwrap();
         let text = "a LEFTright z";
         let expected = policy.redact_with_replacement_spans(text);
-        assert_eq!(policy.bounded_replacement_spans(text, 128, 2), Some(expected.replacements));
+        assert_eq!(
+            policy.bounded_replacement_spans(text, 128, 2),
+            Some(expected.replacements)
+        );
         assert!(policy.bounded_replacement_spans(text, 128, 1).is_none());
         // Additional export patterns see the result of the workspace policy.
         // The literal marker contributes no source bytes to the new span.
         let extra = [Regex::new("X z").unwrap()];
-        assert_eq!(policy.redact_bounded_with_extra(text, 128, &extra).as_deref(), Some("a X"));
-        let spans = policy.bounded_spans_with_extra(text, 128, 3, &extra).unwrap();
+        assert_eq!(
+            policy
+                .redact_bounded_with_extra(text, 128, &extra)
+                .as_deref(),
+            Some("a X")
+        );
+        let spans = policy
+            .bounded_spans_with_extra(text, 128, 3, &extra)
+            .unwrap();
         assert!(spans.contains(&("extra_pattern", 11, 13)));
-        assert!(policy.bounded_spans_with_extra(text, 128, 2, &extra).is_none());
-        let expanding = Redactor::with_custom_patterns_and_placeholder(
-            &[".".into()], Some("oversized"),
-        ).unwrap();
-        assert!(expanding.bounded_replacement_spans("abcd", 16, 10).is_none());
+        assert!(
+            policy
+                .bounded_spans_with_extra(text, 128, 2, &extra)
+                .is_none()
+        );
+        let expanding =
+            Redactor::with_custom_patterns_and_placeholder(&[".".into()], Some("oversized"))
+                .unwrap();
+        assert!(
+            expanding
+                .bounded_replacement_spans("abcd", 16, 10)
+                .is_none()
+        );
     }
 
     #[test]

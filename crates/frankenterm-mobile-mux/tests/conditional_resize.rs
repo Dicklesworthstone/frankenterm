@@ -217,8 +217,12 @@ fn a_later_desktop_grid_retires_only_an_observed_phone_size() {
     harness.server.term.resize(size(10, 40));
     harness.session.refresh_panes();
     harness.pump();
-    assert!(!harness.events.iter().any(|event| matches!(event,
-        Event::PhoneSizeSuperseded { .. })));
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PhoneSizeSuperseded { .. }))
+    );
 
     harness.server.term.resize(size(9, 37));
     harness.session.refresh_panes();
@@ -234,8 +238,15 @@ fn a_later_desktop_grid_retires_only_an_observed_phone_size() {
     assert_eq!(harness.server.term.get_size(), size(12, 48));
     assert!(!harness.session.restoring());
     assert_eq!(restored(&harness), 0, "yielding sends no restore");
-    assert_eq!(harness.events.iter().filter(|event| matches!(event,
-        Event::PhoneSizeSuperseded { pane_id } if *pane_id == pane)).count(), 1);
+    assert_eq!(
+        harness
+            .events
+            .iter()
+            .filter(|event| matches!(event,
+        Event::PhoneSizeSuperseded { pane_id } if *pane_id == pane))
+            .count(),
+        1
+    );
 
     // The next deliberate phone resize must now give back the newer grid.
     harness.server.defer_conditional_resize = false;
@@ -243,7 +254,10 @@ fn a_later_desktop_grid_retires_only_an_observed_phone_size() {
     harness.pump();
     harness.session.restore_size(pane);
     harness.pump();
-    assert_eq!(harness.server.resizes, [size(9, 37), size(8, 32), size(12, 48)]);
+    assert_eq!(
+        harness.server.resizes,
+        [size(9, 37), size(8, 32), size(12, 48)]
+    );
     assert_eq!(restored(&harness), 1);
 }
 
@@ -671,7 +685,13 @@ fn refused_rotation_retains_the_previous_phone_grid_for_a_guarded_restore() {
         _ => None,
     });
     assert_eq!(latest_record, Some((9, 37)));
-    assert!(harness.events.iter().any(|e| matches!(e, Event::PhoneSizeRefused { withdraw_record: false, .. })));
+    assert!(harness.events.iter().any(|e| matches!(
+        e,
+        Event::PhoneSizeRefused {
+            withdraw_record: false,
+            ..
+        }
+    )));
     harness.server.refuse_grid_resize = false;
     harness.session.restore_size(pane);
     harness.pump();
@@ -693,6 +713,9 @@ fn reacquiring_after_an_enqueued_restore_compares_the_returned_desktop_grid() {
     harness.pump();
     harness.session.restore_size(pane);
     harness.pump();
-    assert_eq!(harness.server.resizes, [size(9, 37), size(6, 20), size(10, 39), size(6, 20)]);
+    assert_eq!(
+        harness.server.resizes,
+        [size(9, 37), size(6, 20), size(10, 39), size(6, 20)]
+    );
     assert_eq!(restored(&harness), 1);
 }

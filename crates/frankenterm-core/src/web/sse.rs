@@ -1957,11 +1957,14 @@ mod tests {
                 .into_iter()
                 .filter(|frame| frame.event_type.as_deref() == Some("event"))
                 .map(|frame| {
-                    let payload = serde_json::from_str::<serde_json::Value>(
-                        frame.data.as_deref().unwrap(),
-                    ).unwrap();
+                    let payload =
+                        serde_json::from_str::<serde_json::Value>(frame.data.as_deref().unwrap())
+                            .unwrap();
                     assert!(frame.id.is_some());
-                    assert_eq!(payload["data"]["event_cursor"].as_str(), frame.id.as_deref());
+                    assert_eq!(
+                        payload["data"]["event_cursor"].as_str(),
+                        frame.id.as_deref()
+                    );
                     payload
                 })
                 .collect::<Vec<_>>();

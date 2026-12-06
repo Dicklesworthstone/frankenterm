@@ -199,18 +199,18 @@ pub async fn start_web_server_with_cx(
     validate_bind_config(&config)?;
     // Both `ft web` and `ft watch --web` enter here. Resolve explicit raw-view
     // grants once, before any listener or background task can expose data.
-    let native_config = read_native_observer_setting(
-        &config,
-        std::env::var("FT_WEB_NATIVE_OBSERVER_CONFIG"),
-    )?;
+    let native_config =
+        read_native_observer_setting(&config, std::env::var("FT_WEB_NATIVE_OBSERVER_CONFIG"))?;
     #[cfg(all(feature = "vendored", unix))]
     let native_observer = match native_config {
         Some(bytes) => {
             let asset = config.ui_assets.as_ref().ok_or_else(|| {
                 native_observer_config_error("a verified browser UI package is required")
             })?;
-            let asset = frankenterm_terminal_wire::Sha256::new(asset.manifest_sha256())
-                .map_err(|_| native_observer_config_error("the browser asset identity is invalid"))?;
+            let asset =
+                frankenterm_terminal_wire::Sha256::new(asset.manifest_sha256()).map_err(|_| {
+                    native_observer_config_error("the browser asset identity is invalid")
+                })?;
             Some(Arc::new(
                 super::native_terminal::NativeTerminalObserver::from_config_with_cx(
                     cx, &bytes, asset,
@@ -366,7 +366,9 @@ fn read_native_observer_setting(
         let mut bytes = Vec::new();
         file.take(MAX_NATIVE_OBSERVER_CONFIG_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| native_observer_config_error("the configuration file could not be read"))?;
+            .map_err(|_| {
+                native_observer_config_error("the configuration file could not be read")
+            })?;
         if bytes.is_empty() || bytes.len() as u64 > MAX_NATIVE_OBSERVER_CONFIG_BYTES {
             return Err(native_observer_config_error(
                 "the configuration must be a nonempty file of at most 64 KiB",
@@ -825,12 +827,9 @@ mod tests {
         assert!(absent.is_none());
 
         let setting = || Ok("/not-a-real-file/private-sentinel.json".to_string());
-        let unauthenticated = read_native_observer_setting(
-            &WebServerConfig::default(),
-            setting(),
-        )
-        .unwrap_err()
-        .to_string();
+        let unauthenticated = read_native_observer_setting(&WebServerConfig::default(), setting())
+            .unwrap_err()
+            .to_string();
         assert!(unauthenticated.contains("--auth-token-env"));
         assert!(!unauthenticated.contains("private-sentinel"));
 

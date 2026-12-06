@@ -324,7 +324,8 @@ impl SearchIndexRebuild<'_> {
         now_ms: i64,
         cass_hashes: Option<&dyn CassContentHashProvider>,
     ) -> Result<IndexingIngestReport> {
-        self.staged.ingest_documents(docs, now_ms, false, cass_hashes)
+        self.staged
+            .ingest_documents(docs, now_ms, false, cass_hashes)
     }
 
     /// Atomically replace the published index with the completed rebuild.
@@ -334,7 +335,9 @@ impl SearchIndexRebuild<'_> {
     /// IndeterminateAfterRename error means publication may have occurred:
     /// retain the rebuilt in-memory state instead of pretending to roll back.
     pub fn commit(mut self, now_ms: i64) -> Result<IndexingTickResult> {
-        let flush = self.staged.flush_pending(now_ms, IndexFlushReason::Reindex)?;
+        let flush = self
+            .staged
+            .flush_pending(now_ms, IndexFlushReason::Reindex)?;
         let publication = self.staged.persist_state();
         if publication.is_ok()
             || matches!(
@@ -2198,7 +2201,10 @@ mod tests {
                 .expect("stage batch");
             assert_eq!(report.accepted_docs, 401);
             assert_eq!(report.deferred_rate_limited_docs, 0);
-            assert_eq!(fs::read(rebuild.destination.state_path()).unwrap(), previous);
+            assert_eq!(
+                fs::read(rebuild.destination.state_path()).unwrap(),
+                previous
+            );
             let reader = SearchIndex::open(cfg.clone()).expect("concurrent reader");
             assert_eq!(reader.documents().len(), 1);
             assert_eq!(reader.documents()[0].text, "previous complete index");
@@ -2242,7 +2248,11 @@ mod tests {
         let mut index = SearchIndex::open(cfg).expect("open");
         index
             .reindex_documents(
-                &[make_doc("published", 1000, SearchDocumentSource::Scrollback)],
+                &[make_doc(
+                    "published",
+                    1000,
+                    SearchDocumentSource::Scrollback,
+                )],
                 1000,
                 None,
             )

@@ -511,16 +511,20 @@ async fn build_server_inner(
                 "wa.send",
                 Arc::clone(db_path),
             )))
-            .tool(output.tool(output.audited_tool(
-                WaWorkflowRunTool::new_with_shared_rate_limiter(
-                    Arc::clone(&config),
-                    Arc::clone(db_path),
-                    Arc::clone(&shared_rate_limiter),
-                )
-                .with_patterns_root(patterns_root.map(std::path::Path::to_path_buf)),
-                "wa.workflow_run",
-                Arc::clone(db_path),
-            )))
+            .tool(
+                output.tool(
+                    output.audited_tool(
+                        WaWorkflowRunTool::new_with_shared_rate_limiter(
+                            Arc::clone(&config),
+                            Arc::clone(db_path),
+                            Arc::clone(&shared_rate_limiter),
+                        )
+                        .with_patterns_root(patterns_root.map(std::path::Path::to_path_buf)),
+                        "wa.workflow_run",
+                        Arc::clone(db_path),
+                    ),
+                ),
+            )
             .tool(output.tool(output.audited_tool(
                 WaWorkflowStatusTool::new(Arc::clone(db_path)),
                 "wa.workflow_status",

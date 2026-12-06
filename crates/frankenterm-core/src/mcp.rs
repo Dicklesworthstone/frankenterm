@@ -397,7 +397,9 @@ impl McpWorkflowAssembly {
     pub(crate) fn runner(&self) -> Result<WorkflowRunner> {
         let patterns = PatternEngine::from_config_with_root(
             &self.config.patterns,
-            self.patterns_root.as_deref().map(std::path::PathBuf::as_path),
+            self.patterns_root
+                .as_deref()
+                .map(std::path::PathBuf::as_path),
         )?;
         let injector_engine = build_policy_engine_with_shared_rate_limiter(
             &self.config,

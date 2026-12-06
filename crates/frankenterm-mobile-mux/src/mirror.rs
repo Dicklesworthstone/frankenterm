@@ -1071,9 +1071,15 @@ mod tests {
             mirror
                 .apply_changes(sized_head(rows, cols), Some(entries([0, 1])))
                 .unwrap();
-            assert!(mirror.lines.is_empty(), "oversized bonus rows are not retained");
+            assert!(
+                mirror.lines.is_empty(),
+                "oversized bonus rows are not retained"
+            );
             assert!(mirror.dirty.is_empty());
-            assert!(mirror.wanted().is_empty(), "do not fetch an unusable screen");
+            assert!(
+                mirror.wanted().is_empty(),
+                "do not fetch an unusable screen"
+            );
             assert!(mirror.metadata_check().is_none());
             let output = mirror
                 .take_oversized_output()

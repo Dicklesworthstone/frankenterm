@@ -173,9 +173,9 @@ fn validate_query(query: &CaptureContextQuery) -> Result<()> {
     usize_to_i64(query.content_len, "capture context length")?;
     if query.anchor_id <= 0
         || query.boundary_id <= 0
-        || query.horizon_id.is_some_and(|horizon| {
-            horizon < query.anchor_id || horizon < query.boundary_id
-        })
+        || query
+            .horizon_id
+            .is_some_and(|horizon| horizon < query.anchor_id || horizon < query.boundary_id)
         || query.captured_at < 0
         || !(1..=CAPTURE_CONTEXT_MAX_ROWS).contains(&query.limit)
     {
@@ -609,15 +609,29 @@ mod tests {
                 horizon_id: None,
                 ..pinned.clone()
             };
-            assert!(capture_context_backend(&backend, &foreign_boundary).unwrap().is_none());
+            assert!(
+                capture_context_backend(&backend, &foreign_boundary)
+                    .unwrap()
+                    .is_none()
+            );
             let foreign_horizon = CaptureContextQuery {
                 horizon_id: Some(foreign_id),
                 ..pinned.clone()
             };
-            assert!(capture_context_backend(&backend, &foreign_horizon).unwrap().is_none());
+            assert!(
+                capture_context_backend(&backend, &foreign_horizon)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        backend.execute("DELETE FROM output_segments WHERE id = 6").unwrap();
-        assert!(capture_context_backend(&backend, &pinned).unwrap().is_none());
+        backend
+            .execute("DELETE FROM output_segments WHERE id = 6")
+            .unwrap();
+        assert!(
+            capture_context_backend(&backend, &pinned)
+                .unwrap()
+                .is_none()
+        );
         let refreshed = page(
             &backend,
             &CaptureContextQuery {
@@ -630,7 +644,11 @@ mod tests {
         // The high-water ledger is monotone, but its retained ceiling can
         // disappear. Never fill its hole with a newly appended capture row.
         append(&backend, 7, 7, 5, Some(CAPTURE_A), "replacement horizon", 0);
-        assert!(capture_context_backend(&backend, &pinned).unwrap().is_none());
+        assert!(
+            capture_context_backend(&backend, &pinned)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -656,7 +674,11 @@ mod tests {
                 boundary_id,
                 ..request.clone()
             };
-            assert!(capture_context_backend(&backend, &invalid).unwrap().is_none());
+            assert!(
+                capture_context_backend(&backend, &invalid)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -689,7 +711,11 @@ mod tests {
                 ..request.clone()
             },
         ] {
-            assert!(capture_context_backend(&backend, &invalid).unwrap().is_none());
+            assert!(
+                capture_context_backend(&backend, &invalid)
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         // Colliding IDs, timestamps, lengths and capture UUIDs do not bind a
@@ -705,7 +731,9 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            page(&replacement, &replacement_query).rows[0].segment.content,
+            page(&replacement, &replacement_query).rows[0]
+                .segment
+                .content,
             "change"
         );
     }
@@ -744,7 +772,11 @@ mod tests {
         backend
             .execute("DELETE FROM output_segments WHERE id = 3")
             .unwrap();
-        assert!(capture_context_backend(&backend, &request).unwrap().is_none());
+        assert!(
+            capture_context_backend(&backend, &request)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1087,7 +1119,15 @@ mod tests {
         let malformed_forward = fixture();
         append(&malformed_forward, 1, 7, 0, Some(CAPTURE_A), "anchor", 1000);
         append(&malformed_forward, 2, 7, 2, Some(CAPTURE_A), "after", 1000);
-        append(&malformed_forward, 3, 7, 1, Some(CAPTURE_A), "horizon", 1000);
+        append(
+            &malformed_forward,
+            3,
+            7,
+            1,
+            Some(CAPTURE_A),
+            "horizon",
+            1000,
+        );
         let forward_query = CaptureContextQuery {
             direction: CaptureContextDirection::Later,
             ..query(&malformed_forward, 1, 2)

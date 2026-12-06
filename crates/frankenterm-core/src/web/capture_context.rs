@@ -6,8 +6,8 @@ use super::error::{json_err, json_ok};
 use super::extractors::{decode_search_parameter, request_runtime_limits, require_storage};
 use crate::policy::Redactor;
 use crate::storage::{
-    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextDirection, CaptureContextPage,
-    CaptureContextQuery,
+    CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextDirection,
+    CaptureContextPage, CaptureContextQuery,
 };
 use crate::web_framework::{QueryString, Request, Response, StatusCode};
 use serde::Serialize;
@@ -233,7 +233,9 @@ fn context_response(
             content_len: query.content_len.to_string(),
             capture_cursor: format!(
                 "delta-v2:{}:pane:{}:{}",
-                query.cursor_epoch, query.pane_id, query.anchor_id - 1
+                query.cursor_epoch,
+                query.pane_id,
+                query.anchor_id - 1
             ),
         },
         direction: if earlier { "earlier" } else { "later" },
@@ -456,7 +458,13 @@ mod tests {
                 "missing {key}"
             );
         }
-        for key in ["pane_id", "anchor_id", "captured_at", "content_len", "before_id"] {
+        for key in [
+            "pane_id",
+            "anchor_id",
+            "captured_at",
+            "content_len",
+            "before_id",
+        ] {
             for value in [
                 "",
                 "-1",
@@ -657,7 +665,10 @@ mod tests {
 
         let mut next_query = query();
         next_query.boundary_id = 40;
-        let mut next_page = page(vec![row(30, 3, "o".repeat(40_000)), row(20, 2, "tiny")], false);
+        let mut next_page = page(
+            vec![row(30, 3, "o".repeat(40_000)), row(20, 2, "tiny")],
+            false,
+        );
         next_page.boundary_seq = 4;
         let next = context_response(&next_query, next_page, &Redactor::new());
         assert_eq!(ids(&next), ["20", "30"]);
@@ -672,7 +683,10 @@ mod tests {
         let response = context_response(
             &query(),
             page(
-                vec![row(40, 4, "n".repeat(32_768)), row(30, 3, "o".repeat(32_768))],
+                vec![
+                    row(40, 4, "n".repeat(32_768)),
+                    row(30, 3, "o".repeat(32_768)),
+                ],
                 true,
             ),
             &Redactor::new(),
@@ -719,7 +733,10 @@ mod tests {
         assert_eq!(first.next_after_id.as_deref(), Some("30"));
         assert!(!first.has_gaps);
 
-        let mut next_page = page(vec![row(40, 4, "b".repeat(40_000)), row(50, 5, "anchor")], false);
+        let mut next_page = page(
+            vec![row(40, 4, "b".repeat(40_000)), row(50, 5, "anchor")],
+            false,
+        );
         next_page.boundary_seq = 3;
         let next = context_response(
             &CaptureContextQuery {
@@ -886,7 +903,10 @@ mod tests {
             json["segments"][0]["segment_id"].as_str(),
             Some("9007199254740994")
         );
-        assert_eq!(json["segments"][0]["seq"].as_str(), Some("9007199254740992"));
+        assert_eq!(
+            json["segments"][0]["seq"].as_str(),
+            Some("9007199254740992")
+        );
         assert_eq!(
             json["segments"][0]["captured_at"].as_str(),
             Some("9223372036854775806")

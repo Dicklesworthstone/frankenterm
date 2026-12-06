@@ -99,7 +99,9 @@ pub fn decode_panes(body: &str) -> Result<PaneInventory, WireError> {
     }
     let mut ids = std::collections::BTreeSet::new();
     if data.panes.iter().any(|pane| !ids.insert(pane.pane_id)) {
-        return Err(WireError("duplicate pane identity in inventory".to_string()));
+        return Err(WireError(
+            "duplicate pane identity in inventory".to_string(),
+        ));
     }
     Ok(PaneInventory {
         panes: data.panes,

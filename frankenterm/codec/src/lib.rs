@@ -15042,7 +15042,9 @@ impl ResizePaneConditionalV2 {
             || self.expected_cols == 0
             || self.expected_rows > u16::MAX as usize
             || self.expected_cols > u16::MAX as usize
-            || self.expected_rows.checked_mul(self.expected_cols)
+            || self
+                .expected_rows
+                .checked_mul(self.expected_cols)
                 .is_none_or(|cells| cells > MAX_CONDITIONAL_RESIZE_CELLS)
         {
             return Err(ConditionalResizeError::InvalidGeometry);
@@ -18131,18 +18133,7 @@ mod test {
         // A complete zstd frame with unknown content size and one final raw
         // block. Window descriptors 0x70/0x71/0x78/0x88 request respectively
         // 16/18/32/128 MiB of history while the output is just the byte 'x'.
-        [
-            0x28,
-            0xb5,
-            0x2f,
-            0xfd,
-            0,
-            window_descriptor,
-            9,
-            0,
-            0,
-            b'x',
-        ]
+        [0x28, 0xb5, 0x2f, 0xfd, 0, window_descriptor, 9, 0, 0, b'x']
     }
 
     #[test]
@@ -18196,7 +18187,9 @@ mod test {
             (b'x', 1)
         );
         assert_eq!(
-            materialize_uncompressed_payload(&packed, true).unwrap().as_ref(),
+            materialize_uncompressed_payload(&packed, true)
+                .unwrap()
+                .as_ref(),
             b"x"
         );
         assert_eq!(
@@ -27085,11 +27078,13 @@ mod test {
             ResizePaneConditionalOutcomeV2::GridMismatch,
             ResizePaneConditionalOutcomeV2::Unavailable,
         ] {
-            pdus.push(Pdu::ResizePaneConditionalV2Response(ResizePaneConditionalV2Response {
-                pane_id: request.pane_id,
-                identity: request.identity,
-                outcome,
-            }));
+            pdus.push(Pdu::ResizePaneConditionalV2Response(
+                ResizePaneConditionalV2Response {
+                    pane_id: request.pane_id,
+                    identity: request.identity,
+                    outcome,
+                },
+            ));
         }
         for pdu in pdus {
             assert_eq!(pdu.minimum_codec_version(), Some(76));
@@ -27114,11 +27109,17 @@ mod test {
             }
         }
         for (expected_rows, expected_cols) in [(0, 80), (24, 0), (65536, 1), (4096, 4096)] {
-            let invalid = ResizePaneConditionalV2 { expected_rows, expected_cols, ..request };
+            let invalid = ResizePaneConditionalV2 {
+                expected_rows,
+                expected_cols,
+                ..request
+            };
             assert!(invalid.validate().is_err());
             assert!(deserialize_resize_pane_conditional_v2(
-                &varbincode::serialize(&invalid).unwrap(), false,
-            ).is_err());
+                &varbincode::serialize(&invalid).unwrap(),
+                false,
+            )
+            .is_err());
         }
     }
 
@@ -27155,7 +27156,8 @@ mod test {
                     pane_id: request.pane_id,
                     identity: request.identity,
                     outcome: ResizePaneConditionalOutcomeV2::GridMismatch,
-                }).unwrap(),
+                })
+                .unwrap(),
                 MAX_CONDITIONAL_RESIZE_RESPONSE_DECOMPRESSED_BYTES,
                 MAX_CONDITIONAL_RESIZE_RESPONSE_ZSTD_ENCODED_BYTES,
             ),

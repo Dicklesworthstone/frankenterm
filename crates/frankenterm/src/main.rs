@@ -15353,7 +15353,9 @@ impl RobotSearchIndexReindexData {
         self.skipped_duplicate_docs = self
             .skipped_duplicate_docs
             .saturating_add(report.skipped_duplicate_docs);
-        self.skipped_cass_docs = self.skipped_cass_docs.saturating_add(report.skipped_cass_docs);
+        self.skipped_cass_docs = self
+            .skipped_cass_docs
+            .saturating_add(report.skipped_cass_docs);
         self.skipped_resize_pause_docs = self
             .skipped_resize_pause_docs
             .saturating_add(report.skipped_resize_pause_docs);
@@ -16042,7 +16044,10 @@ async fn request_live_workflow_abort_with_cx(
             frankenterm_core::ipc::IpcClient::new(socket_path)
         }
         WatcherControlAuthSelection::Configured(index) => {
-            frankenterm_core::ipc::IpcClient::with_token(socket_path, ipc.tokens[index].token.clone())
+            frankenterm_core::ipc::IpcClient::with_token(
+                socket_path,
+                ipc.tokens[index].token.clone(),
+            )
         }
         WatcherControlAuthSelection::Unauthenticated => {
             let mut client = frankenterm_core::ipc::IpcClient::new(socket_path);
@@ -16077,7 +16082,9 @@ async fn request_live_workflow_abort_with_cx(
                     || matches!(
                         result.error_reason.as_deref(),
                         Some(
-                            "already_completed" | "already_aborted" | "already_failed"
+                            "already_completed"
+                                | "already_aborted"
+                                | "already_failed"
                                 | LIVE_WORKFLOW_ABORT_PENDING
                                 | LIVE_WORKFLOW_ABORT_UNAVAILABLE
                                 | LIVE_WORKFLOW_ABORT_INDETERMINATE
@@ -16094,9 +16101,7 @@ async fn request_live_workflow_abort_with_cx(
                     observed.error_reason = Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE.to_string());
                 }
                 Some("ipc.workflow_abort.invalid_request") => {
-                    observed.error_reason = Some(
-                        LIVE_WORKFLOW_ABORT_INVALID_REQUEST.to_string(),
-                    );
+                    observed.error_reason = Some(LIVE_WORKFLOW_ABORT_INVALID_REQUEST.to_string());
                 }
                 _ => {}
             }
@@ -21821,7 +21826,8 @@ fn robot_fleet_scale_failure(
             ));
         }
         Some("failed" | "compensated" | "compensation_failed") => {
-            let step_error = data.pointer("/receipt/steps")
+            let step_error = data
+                .pointer("/receipt/steps")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|steps| steps.iter().find_map(|step| step["error"].as_object()));
             let code = step_error
@@ -23092,15 +23098,20 @@ impl RobotFleetMuxExecutor {
         if let Err(err) = runtime.block_on(self.mux.send_text_no_paste(pane_id, &launch)) {
             let failure = frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
                 "robot.fleet.launch_failed",
-                format!("failed to send launch to pane {pane_id} for profile `{profile_name}`: {err}"),
+                format!(
+                    "failed to send launch to pane {pane_id} for profile `{profile_name}`: {err}"
+                ),
             );
             return Err(robot_spawn_error_after_cleanup(
                 pane_id,
                 failure,
                 runtime.block_on(self.mux.kill_pane(pane_id)),
-                |reason| frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
-                    "robot.fleet.compensation_failed", reason,
-                ),
+                |reason| {
+                    frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                        "robot.fleet.compensation_failed",
+                        reason,
+                    )
+                },
             ));
         }
 
@@ -23113,9 +23124,12 @@ impl RobotFleetMuxExecutor {
                 pane_id,
                 failure,
                 runtime.block_on(self.mux.kill_pane(pane_id)),
-                |reason| frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
-                    "robot.fleet.compensation_failed", reason,
-                ),
+                |reason| {
+                    frankenterm_core::fleet_mutation::FleetMutationExecutionError::new(
+                        "robot.fleet.compensation_failed",
+                        reason,
+                    )
+                },
             ));
         }
 
@@ -23950,9 +23964,12 @@ impl frankenterm_core::robot_profile_handler::ProfileApplyMutationExecutor
                 pane_id,
                 err,
                 runtime.block_on(self.mux.kill_pane(pane_id)),
-                |reason| frankenterm_core::robot_profile_handler::ProfileApplyExecutionError::new(
-                    "robot.profile.compensation_failed", reason,
-                ),
+                |reason| {
+                    frankenterm_core::robot_profile_handler::ProfileApplyExecutionError::new(
+                        "robot.profile.compensation_failed",
+                        reason,
+                    )
+                },
             ));
         }
 
@@ -33901,9 +33918,7 @@ fn load_workflow_wait_pattern_engine(
         &config.patterns,
         config_path.and_then(Path::parent),
     )
-    .map(|engine| {
-        std::sync::Arc::new(frankenterm_core::runtime_async::RwLock::new(engine))
-    })
+    .map(|engine| std::sync::Arc::new(frankenterm_core::runtime_async::RwLock::new(engine)))
 }
 
 /// Map a plan `StepAction` to the dry-run `ActionType`.
@@ -45310,7 +45325,9 @@ async fn bootstrap_recorder_backend_with_probe(
     let requested_backend = storage_config.recorder_backend;
     let (append_log_retention, rusqlite_retention) = storage_config
         .recorder_retention_policies()
-        .map_err(|error| anyhow::anyhow!("non-retryable: invalid recorder retention: {error}"))?;
+        .map_err(|error| {
+        anyhow::anyhow!("non-retryable: invalid recorder retention: {error}")
+    })?;
     let recorder_config = RecorderStorageConfig {
         backend: requested_backend,
         append_log,
@@ -51068,7 +51085,13 @@ async fn run_saved_search_scheduler(
             let last_alert_at = last_alert_at_by_id.get(search_id).copied().unwrap_or(0);
             if match_count == 0 || now.saturating_sub(last_alert_at) < ALERT_MIN_INTERVAL_MS {
                 if let Err(err) = storage
-                    .update_saved_search_run_with_cx(&storage_cx, search_id, now, Some(match_count), None)
+                    .update_saved_search_run_with_cx(
+                        &storage_cx,
+                        search_id,
+                        now,
+                        Some(match_count),
+                        None,
+                    )
                     .await
                 {
                     tracing::warn!(search = %search_id, error = %err, "Failed to checkpoint saved search");
@@ -51155,7 +51178,10 @@ async fn run_saved_search_scheduler(
                 .unwrap_or_else(frankenterm_core::cx::for_request);
             let outcome = match storage
                 .commit_saved_search_alert_with_cx(
-                    &storage_cx, search_id, match_count, stored_event,
+                    &storage_cx,
+                    search_id,
+                    match_count,
+                    stored_event,
                 )
                 .await
             {
@@ -57971,23 +57997,24 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         }
                                     }
 
-                                    let wait_pattern_engine = match load_workflow_wait_pattern_engine(
-                                        &config,
-                                        resolved_config_path.as_deref(),
-                                    ) {
-                                        Ok(engine) => engine,
-                                        Err(error) => {
-                                            let response =
+                                    let wait_pattern_engine =
+                                        match load_workflow_wait_pattern_engine(
+                                            &config,
+                                            resolved_config_path.as_deref(),
+                                        ) {
+                                            Ok(engine) => engine,
+                                            Err(error) => {
+                                                let response =
                                                 RobotResponse::<RobotWorkflowData>::error_with_code(
                                                     "robot.workflow_patterns_unavailable",
                                                     format!("Failed to load workflow wait patterns: {error}"),
                                                     Some("Check configured pattern packs before retrying the workflow.".to_string()),
                                                     elapsed_ms(start),
                                                 );
-                                            print_robot_response(&response, format, stats)?;
-                                            return Ok(());
-                                        }
-                                    };
+                                                print_robot_response(&response, format, stats)?;
+                                                return Ok(());
+                                            }
+                                        };
 
                                     // Set up workflow infrastructure
                                     let db_path = &ctx.effective.paths.db_path;
@@ -58885,8 +58912,12 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                             trace: if trace {
                                                 let rules = engine.rules();
                                                 let regex_matched = rules
-                                                    .binary_search_by(|rule| rule.id.cmp(&d.rule_id))
-                                                    .is_ok_and(|index| rules[index].regex.is_some());
+                                                    .binary_search_by(|rule| {
+                                                        rule.id.cmp(&d.rule_id)
+                                                    })
+                                                    .is_ok_and(|index| {
+                                                        rules[index].regex.is_some()
+                                                    });
                                                 Some(RobotRuleTraceInfo {
                                                     anchors_checked: true,
                                                     regex_matched,
@@ -61870,9 +61901,10 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             // non-dry-run mutation.
                             use frankenterm_core::robot_connector_handler::{
                                 CONNECTOR_LIFECYCLE_STATE_KEY, ConnectorAction,
-                                ConnectorActionOutcome, ConnectorApprovalOutcome, RobotConnectorError,
-                                decode_connector_state, encode_connector_state,
-                                execute_destructive_connector_action, handle_connector_action,
+                                ConnectorActionOutcome, ConnectorApprovalOutcome,
+                                RobotConnectorError, decode_connector_state,
+                                encode_connector_state, execute_destructive_connector_action,
+                                handle_connector_action,
                             };
                             use frankenterm_core::storage_backend_helpers::{
                                 get_config_kv, set_config_kv,
@@ -62043,24 +62075,28 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     }
                                     _ => None,
                                 };
-                                let storage = match frankenterm_core::storage::StorageHandle::new_with_cx(
-                                    &connector_io_cx,
-                                    &layout.db_path.to_string_lossy(),
-                                )
-                                .await
-                                {
-                                    Ok(storage) => storage,
-                                    Err(error) => {
-                                        let response = RobotResponse::<serde_json::Value>::error_with_code(
-                                            ROBOT_ERR_STORAGE,
-                                            format!("Failed to open connector approval storage: {error}"),
-                                            None,
-                                            elapsed_ms(start),
-                                        );
-                                        print_robot_response(&response, format, stats)?;
-                                        return Ok(());
-                                    }
-                                };
+                                let storage =
+                                    match frankenterm_core::storage::StorageHandle::new_with_cx(
+                                        &connector_io_cx,
+                                        &layout.db_path.to_string_lossy(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(storage) => storage,
+                                        Err(error) => {
+                                            let response =
+                                                RobotResponse::<serde_json::Value>::error_with_code(
+                                                    ROBOT_ERR_STORAGE,
+                                                    format!(
+                                                        "Failed to open connector approval storage: {error}"
+                                                    ),
+                                                    None,
+                                                    elapsed_ms(start),
+                                                );
+                                            print_robot_response(&response, format, stats)?;
+                                            return Ok(());
+                                        }
+                                    };
                                 let workspace_id = layout.root.to_string_lossy().to_string();
                                 let outcome = execute_destructive_connector_action(
                                     &connector_io_cx,
@@ -62072,13 +62108,17 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 )
                                 .await;
                                 let response = match outcome {
-                                    Ok(ConnectorApprovalOutcome::ApprovalRequired { plan, approval }) => {
-                                        let mut response = RobotResponse::<serde_json::Value>::error_with_code(
-                                            "robot.connector.require_approval",
-                                            "Review the exact connector revision and requested change before redeeming its allow-once approval.",
-                                            Some(approval.command.clone()),
-                                            elapsed_ms(start),
-                                        );
+                                    Ok(ConnectorApprovalOutcome::ApprovalRequired {
+                                        plan,
+                                        approval,
+                                    }) => {
+                                        let mut response =
+                                            RobotResponse::<serde_json::Value>::error_with_code(
+                                                "robot.connector.require_approval",
+                                                "Review the exact connector revision and requested change before redeeming its allow-once approval.",
+                                                Some(approval.command.clone()),
+                                                elapsed_ms(start),
+                                            );
                                         response.data = Some(serde_json::json!({
                                             "plan": plan,
                                             "approval": approval,
@@ -62092,12 +62132,14 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                             elapsed_ms(start),
                                         )
                                     }
-                                    Err(error) => RobotResponse::<serde_json::Value>::error_with_code(
-                                        error.code(),
-                                        error.message(),
-                                        error.hint().map(str::to_string),
-                                        elapsed_ms(start),
-                                    ),
+                                    Err(error) => {
+                                        RobotResponse::<serde_json::Value>::error_with_code(
+                                            error.code(),
+                                            error.message(),
+                                            error.hint().map(str::to_string),
+                                            elapsed_ms(start),
+                                        )
+                                    }
                                 };
                                 print_robot_response(&response, format, stats)?;
                                 return Ok(());
@@ -68583,13 +68625,11 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
 
                     // Resolve wait capabilities before consuming the prepared
                     // plan or its one-use approval.
-                    let wait_pattern_engine = load_workflow_wait_pattern_engine(
-                        &config,
-                        resolved_config_path.as_deref(),
-                    )
-                    .map_err(|error| {
-                        anyhow::anyhow!("Failed to load workflow wait patterns: {error}")
-                    })?;
+                    let wait_pattern_engine =
+                        load_workflow_wait_pattern_engine(&config, resolved_config_path.as_deref())
+                            .map_err(|error| {
+                                anyhow::anyhow!("Failed to load workflow wait patterns: {error}")
+                            })?;
 
                     let execution_id = format!("commit-{workflow_name}-{now}");
                     let plan = generate_workflow_plan(
@@ -72229,7 +72269,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 Ok(())
             };
 
-            let run_plan = |plan: frankenterm_core::sync::SyncPlan, format: &str| -> SyncResult<()> {
+            let run_plan = |plan: frankenterm_core::sync::SyncPlan,
+                            format: &str|
+             -> SyncResult<()> {
                 let transfer = if plan.apply {
                     Some(frankenterm_core::sync::apply_snapshot_sync(&config, &plan)?)
                 } else {
@@ -72264,8 +72306,10 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         frankenterm_core::config::SyncDirection::Pull => "pull",
                     };
                     if let Some(receipt) = transfer {
-                        println!("ft sync {direction}: {} copied, {} already present, {} excluded\n",
-                            receipt.copied, receipt.already_present, receipt.excluded);
+                        println!(
+                            "ft sync {direction}: {} copied, {} already present, {} excluded\n",
+                            receipt.copied, receipt.already_present, receipt.excluded
+                        );
                     } else {
                         println!("ft sync {direction} - plan\n");
                     }
@@ -72305,10 +72349,15 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 SnapshotDecision::Copy => "would copy".to_string(),
                                 SnapshotDecision::AlreadyPresent => "already present".to_string(),
                                 SnapshotDecision::Excluded => "excluded by filters".to_string(),
-                                SnapshotDecision::Rejected { reason } => format!("rejected: {reason}"),
+                                SnapshotDecision::Rejected { reason } => {
+                                    format!("rejected: {reason}")
+                                }
                             };
                             if let Some(first) = entry.blocked_by {
-                                println!("  - {:?}: {action} (apply stops at {first:?})", entry.name);
+                                println!(
+                                    "  - {:?}: {action} (apply stops at {first:?})",
+                                    entry.name
+                                );
                             } else {
                                 println!("  - {:?}: {action}", entry.name);
                             }
@@ -77662,10 +77711,14 @@ async fn handle_rules_command(
                 _ => detect_format(),
             };
 
-            let redactor = config.safety.redaction.build_redactor().unwrap_or_else(|err| {
-                eprintln!("Failed to load rule-test redaction policy: {err}");
-                std::process::exit(1);
-            });
+            let redactor = config
+                .safety
+                .redaction
+                .build_redactor()
+                .unwrap_or_else(|err| {
+                    eprintln!("Failed to load rule-test redaction policy: {err}");
+                    std::process::exit(1);
+                });
             let detections = engine.detect_for_output(&text, &redactor);
             let matches: Vec<RuleTestMatch> = detections
                 .iter()
@@ -81855,8 +81908,7 @@ async fn execute_robot_mission_mutation(
             elapsed_ms(start),
         );
     }
-    let cx = frankenterm_core::cx::Cx::current()
-        .unwrap_or_else(frankenterm_core::cx::for_request);
+    let cx = frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
     let storage = match frankenterm_core::storage::StorageHandle::new_with_cx(
         &cx,
         &layout.db_path.to_string_lossy(),
@@ -81879,13 +81931,9 @@ async fn execute_robot_mission_mutation(
         "ft robot mission {action} mission_file={}",
         mission_path.display()
     );
-    let authorized = authorize_robot_event_mutation(
-        config,
-        &storage,
-        &format!("mission.{action}"),
-        &summary,
-    )
-    .await;
+    let authorized =
+        authorize_robot_event_mutation(config, &storage, &format!("mission.{action}"), &summary)
+            .await;
     let shutdown = storage.shutdown().await;
     if let Err((code, message, hint)) = authorized {
         return RobotResponse::error_with_code(&code, message, hint, elapsed_ms(start));
@@ -81933,13 +81981,7 @@ async fn execute_robot_mission_mutation(
         } => {
             let mut request = mission_assignment_draft_request(pane_id, &text, &assignee);
             request.actor = "robot-operator".to_string();
-            run_mission_add_assignment(
-                layout,
-                &mission_path,
-                &expected_token,
-                &request,
-                dry_run,
-            )
+            run_mission_add_assignment(layout, &mission_path, &expected_token, &request, dry_run)
         }
         RobotMissionCommands::AddWait {
             expected_token,
@@ -81962,13 +82004,7 @@ async fn execute_robot_mission_mutation(
         .map_err(mission_authoring_error)
         .and_then(|mut request| {
             request.actor = "robot-operator".to_string();
-            run_mission_add_assignment(
-                layout,
-                &mission_path,
-                &expected_token,
-                &request,
-                dry_run,
-            )
+            run_mission_add_assignment(layout, &mission_path, &expected_token, &request, dry_run)
         }),
         RobotMissionCommands::Run { expected_token, .. } => run_mission_run_request(
             layout,
@@ -82036,7 +82072,8 @@ async fn execute_robot_mission_mutation(
                 Err(MissionCommandError {
                     exit_code: MISSION_EXIT_VALIDATION,
                     error_code: "mission.dispatch.feature_unavailable",
-                    message: "Mission assignment dispatch is unavailable in this build.".to_string(),
+                    message: "Mission assignment dispatch is unavailable in this build."
+                        .to_string(),
                     hint: Some("Use a build with the subprocess-bridge feature.".to_string()),
                 })
             }
@@ -82094,11 +82131,9 @@ async fn execute_robot_mission_mutation(
     };
     match result {
         Ok((data, _)) => RobotResponse::success(data, elapsed_ms(start)),
-        Err(error) => robot_mission_command_error_response(
-            error,
-            serde_json::json!({}),
-            elapsed_ms(start),
-        ),
+        Err(error) => {
+            robot_mission_command_error_response(error, serde_json::json!({}), elapsed_ms(start))
+        }
     }
 }
 
@@ -85261,9 +85296,7 @@ fn mission_action_draft_request(
     action: frankenterm_core::plan::StepAction,
     assignee: &str,
 ) -> frankenterm_core::plan::MissionAssignmentDraftRequest {
-    use frankenterm_core::plan::{
-        AssignmentId, CandidateActionId, MissionAssignmentDraftRequest,
-    };
+    use frankenterm_core::plan::{AssignmentId, CandidateActionId, MissionAssignmentDraftRequest};
     let id = uuid::Uuid::new_v4().simple().to_string();
     MissionAssignmentDraftRequest {
         assignment_id: AssignmentId(format!("assignment:{id}")),
@@ -85936,7 +85969,9 @@ async fn handle_mission_command(
                 timeout_ms,
                 &assignee,
             )
-            .unwrap_or_else(|error| emit_mission_error(output_format, mission_authoring_error(error)));
+            .unwrap_or_else(|error| {
+                emit_mission_error(output_format, mission_authoring_error(error))
+            });
             let (data, plain_lines) = run_mission_add_assignment(
                 layout,
                 &mission_path,
@@ -103200,17 +103235,18 @@ fn recorder_storage_diagnostic_check(
     recorder_dir: &Path,
     storage_config: &frankenterm_core::config::StorageConfig,
 ) -> DiagnosticCheck {
-    let (append_log_retention, rusqlite_retention) =
-        match storage_config.recorder_retention_policies() {
-            Ok(policies) => policies,
-            Err(error) => {
-                return DiagnosticCheck::warning(
-                    "recorder storage",
-                    error,
-                    "Correct the recorder retention limits in [storage] before starting the watcher",
-                );
-            }
-        };
+    let (append_log_retention, rusqlite_retention) = match storage_config
+        .recorder_retention_policies()
+    {
+        Ok(policies) => policies,
+        Err(error) => {
+            return DiagnosticCheck::warning(
+                "recorder storage",
+                error,
+                "Correct the recorder retention limits in [storage] before starting the watcher",
+            );
+        }
+    };
     let warn_bytes = append_log_retention.max_total_bytes
         + append_log_retention
             .roll_at_bytes
@@ -110599,7 +110635,10 @@ mod tests {
         let row = recorder_storage_diagnostic_check(dir.path(), &storage_config);
         assert!(matches!(row.status, DiagnosticStatus::Ok));
         let detail = row.detail.unwrap();
-        assert!(detail.contains("rolls events.log every 2.0 MiB"), "{detail}");
+        assert!(
+            detail.contains("rolls events.log every 2.0 MiB"),
+            "{detail}"
+        );
         assert!(detail.contains("8.0 MiB append-log budget"), "{detail}");
 
         // The configured budget plus its 50% margin, not a fixed 3 GiB gate.
@@ -110931,10 +110970,22 @@ mod tests {
         }
         for args in [
             vec![
-                "ft", "mission", "add-wait", "--pane-id", "7", "--idle-for-ms", "100",
+                "ft",
+                "mission",
+                "add-wait",
+                "--pane-id",
+                "7",
+                "--idle-for-ms",
+                "100",
             ],
             vec![
-                "ft", "mission", "add-wait", "--expected-token", "{}", "--idle-for-ms", "100",
+                "ft",
+                "mission",
+                "add-wait",
+                "--expected-token",
+                "{}",
+                "--idle-for-ms",
+                "100",
             ],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
@@ -111176,9 +111227,8 @@ mod tests {
         assert!(!absent_parent.exists());
         input["observed_at_ms"] = serde_json::json!(0);
         std::fs::write(&request_path, serde_json::to_vec(&input).unwrap()).unwrap();
-        let stale =
-            run_mission_schedule(&layout, &path, &request_path, None, "Stale", 10, false)
-                .expect_err("stale snapshot cannot publish");
+        let stale = run_mission_schedule(&layout, &path, &request_path, None, "Stale", 10, false)
+            .expect_err("stale snapshot cannot publish");
         assert_eq!(stale.error_code, "mission.schedule.stale_snapshot");
         input = mission_schedule_fixture();
         input["agents"][1]["pane_id"] = serde_json::json!(7);
@@ -111195,16 +111245,9 @@ mod tests {
         .expect_err("duplicate pane cannot publish");
         assert_eq!(duplicate.error_code, "mission.schedule.invalid_binding");
         std::fs::write(&request_path, b"{not valid JSON}").unwrap();
-        let malformed = run_mission_schedule(
-            &layout,
-            &path,
-            &request_path,
-            None,
-            "Malformed",
-            10,
-            false,
-        )
-        .expect_err("malformed request cannot publish");
+        let malformed =
+            run_mission_schedule(&layout, &path, &request_path, None, "Malformed", 10, false)
+                .expect_err("malformed request cannot publish");
         assert_eq!(malformed.error_code, "mission.schedule.request_invalid");
         std::fs::File::create(&request_path)
             .unwrap()
@@ -111249,13 +111292,8 @@ mod tests {
             let guard = acquire_mission_mutation(&layout, &path, Some(&token)).unwrap();
             let mut mission = guard.mission().clone();
             let transitions = mission_run_transition_plan(&mission).unwrap();
-            apply_mission_transition_plan(
-                &mut mission,
-                &transitions,
-                mission_now_ms(),
-                "cli_run",
-            )
-            .unwrap();
+            apply_mission_transition_plan(&mut mission, &transitions, mission_now_ms(), "cli_run")
+                .unwrap();
             let receipt = guard.commit(&mut mission).unwrap();
             let mut token = serde_json::to_string(&receipt.current).unwrap();
             for assignment in &mission.assignments {
@@ -111459,15 +111497,9 @@ mod tests {
         let (created, _) = run_mission_create(&layout, &path, &request, false).expect("create");
         let token = created["revision_token"].to_string();
         let rule_id = "private-rule-identifier";
-        let wait = mission_wait_draft_request(
-            u64::MAX,
-            Some(rule_id),
-            None,
-            None,
-            30_000,
-            "worker",
-        )
-        .expect("explicit pane rule");
+        let wait =
+            mission_wait_draft_request(u64::MAX, Some(rule_id), None, None, 30_000, "worker")
+                .expect("explicit pane rule");
         let before = std::fs::read(&path).expect("initial bytes");
         let (preview, lines) = run_mission_add_assignment(&layout, &path, &token, &wait, true)
             .expect("preview wait without observing the pane");
@@ -111476,8 +111508,14 @@ mod tests {
         assert_eq!(preview["action_executed"], false);
         assert_eq!(preview["runtime_policy_grant_created"], false);
         assert_eq!(preview["revision_token"], created["revision_token"]);
-        assert_eq!(preview["assignment"]["action"]["pane_id"], u64::MAX.to_string());
-        assert_eq!(preview["assignment"]["action"]["condition"]["kind"], "pattern");
+        assert_eq!(
+            preview["assignment"]["action"]["pane_id"],
+            u64::MAX.to_string()
+        );
+        assert_eq!(
+            preview["assignment"]["action"]["condition"]["kind"],
+            "pattern"
+        );
         assert_eq!(
             preview["assignment"]["action"]["condition"]["rule_id_bytes"],
             rule_id.len()
@@ -111712,25 +111750,62 @@ mod tests {
         }
         for args in [
             vec![
-                "create", "--mission-file", "mission.json", "--title", "Task",
-                "--pane-id", "7", "--text", "literal input",
+                "create",
+                "--mission-file",
+                "mission.json",
+                "--title",
+                "Task",
+                "--pane-id",
+                "7",
+                "--text",
+                "literal input",
             ],
             vec![
-                "add-assignment", "--expected-token", "{}", "--pane-id", "7", "--text", "next",
+                "add-assignment",
+                "--expected-token",
+                "{}",
+                "--pane-id",
+                "7",
+                "--text",
+                "next",
             ],
             vec![
-                "add-wait", "--expected-token", "{}", "--pane-id", "7",
-                "--stable-for-ms", "100", "--timeout-ms", "1000",
+                "add-wait",
+                "--expected-token",
+                "{}",
+                "--pane-id",
+                "7",
+                "--stable-for-ms",
+                "100",
+                "--timeout-ms",
+                "1000",
             ],
             vec!["run", "--expected-token", "{}"],
             vec![
-                "resolve-approval", "assignment:a", "--decision", "approve",
-                "--reason-code", "reviewed", "--expected-token", "{}",
+                "resolve-approval",
+                "assignment:a",
+                "--decision",
+                "approve",
+                "--reason-code",
+                "reviewed",
+                "--expected-token",
+                "{}",
             ],
-            vec!["dispatch", "assignment:a", "--expected-token", "{}", "--dry-run"],
             vec![
-                "drive", "--expected-token", "{}", "--max-assignments", "2",
-                "--admission-budget-ms", "1000",
+                "dispatch",
+                "assignment:a",
+                "--expected-token",
+                "{}",
+                "--dry-run",
+            ],
+            vec![
+                "drive",
+                "--expected-token",
+                "{}",
+                "--max-assignments",
+                "2",
+                "--admission-budget-ms",
+                "1000",
             ],
         ] {
             let argv = [vec!["ft", "robot", "mission"], args].concat();
@@ -111739,15 +111814,41 @@ mod tests {
         for args in [
             vec!["dispatch", "assignment:a", "--dry-run"],
             vec!["drive", "--dry-run"],
-            vec!["drive", "--expected-token", "{}", "--max-assignments", "101"],
-            vec!["drive", "--expected-token", "{}", "--admission-budget-ms", "0"],
             vec![
-                "add-wait", "--expected-token", "{}", "--pane-id", "7",
-                "--idle-for-ms", "1", "--stable-for-ms", "1",
+                "drive",
+                "--expected-token",
+                "{}",
+                "--max-assignments",
+                "101",
             ],
             vec![
-                "add-wait", "--expected-token", "{}", "--pane-id", "7",
-                "--rule-id", "ready", "--timeout-ms", "300001",
+                "drive",
+                "--expected-token",
+                "{}",
+                "--admission-budget-ms",
+                "0",
+            ],
+            vec![
+                "add-wait",
+                "--expected-token",
+                "{}",
+                "--pane-id",
+                "7",
+                "--idle-for-ms",
+                "1",
+                "--stable-for-ms",
+                "1",
+            ],
+            vec![
+                "add-wait",
+                "--expected-token",
+                "{}",
+                "--pane-id",
+                "7",
+                "--rule-id",
+                "ready",
+                "--timeout-ms",
+                "300001",
             ],
         ] {
             let argv = [vec!["ft", "robot", "mission"], args].concat();
@@ -111775,7 +111876,9 @@ mod tests {
         }
         impl TxPreparePolicyAuthorizer for RecordingPolicy {
             fn authorize_prepare(&self, input: &PolicyInput) -> PolicyDecision {
-                self.observed.borrow_mut().push((input.actor, input.surface));
+                self.observed
+                    .borrow_mut()
+                    .push((input.actor, input.surface));
                 self.engine.borrow_mut().authorize(input)
             }
         }
@@ -112017,7 +112120,10 @@ mod tests {
             assert_eq!(driven["committed_actions"][0]["assignment_id"], ids[1]);
             assert_eq!(driven["committed_actions"][1]["assignment_id"], ids[2]);
             let final_mission = load_mission_from_path(&path).expect("checkpointed mission");
-            assert_eq!(final_mission.lifecycle_state, MissionLifecycleState::Executing);
+            assert_eq!(
+                final_mission.lifecycle_state,
+                MissionLifecycleState::Executing
+            );
             assert!(
                 final_mission
                     .assignments
@@ -112035,7 +112141,10 @@ mod tests {
 
             for (decision, expected_code) in [
                 (PolicyRuleDecision::Deny, "robot.policy_denied"),
-                (PolicyRuleDecision::RequireApproval, "robot.require_approval"),
+                (
+                    PolicyRuleDecision::RequireApproval,
+                    "robot.require_approval",
+                ),
             ] {
                 let (_dir, layout, path) = mission_authoring_fixture();
                 let mut config = frankenterm_core::config::Config::default();
@@ -118983,7 +119092,8 @@ recorder_backend = "rusqlite"
                     selected_backend: backend,
                 };
                 for sequence in 0..40 {
-                    let mut event = recorder_backend_lifecycle_event(&selection, sequence, sequence);
+                    let mut event =
+                        recorder_backend_lifecycle_event(&selection, sequence, sequence);
                     if let frankenterm_core::recording::RecorderEventPayload::LifecycleMarker {
                         details,
                         ..
@@ -119015,7 +119125,10 @@ recorder_backend = "rusqlite"
                                 .unwrap()
                                 .filter_map(|entry| entry.ok())
                                 .any(|entry| {
-                                    entry.file_name().to_string_lossy().starts_with("events.log.")
+                                    entry
+                                        .file_name()
+                                        .to_string_lossy()
+                                        .starts_with("events.log.")
                                 })
                         );
                         Box::new(
@@ -142514,9 +142627,8 @@ printf x > "$MINISIGN_MARKER"
     #[test]
     fn robot_workflow_abort_pending_and_indeterminate_never_claim_settlement() {
         use frankenterm_core::workflows::{
-            AbortResult, LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED,
-            LIVE_WORKFLOW_ABORT_INDETERMINATE, LIVE_WORKFLOW_ABORT_INVALID_REQUEST,
-            LIVE_WORKFLOW_ABORT_PENDING,
+            AbortResult, LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED, LIVE_WORKFLOW_ABORT_INDETERMINATE,
+            LIVE_WORKFLOW_ABORT_INVALID_REQUEST, LIVE_WORKFLOW_ABORT_PENDING,
         };
         for reason in [
             LIVE_WORKFLOW_ABORT_PENDING,
@@ -142535,15 +142647,27 @@ printf x > "$MINISIGN_MARKER"
                 aborted_at: None,
                 error_reason: Some(reason.to_string()),
             };
-            let json = serde_json::to_value(robot_workflow_abort_response(result, true, 7)).unwrap();
+            let json =
+                serde_json::to_value(robot_workflow_abort_response(result, true, 7)).unwrap();
             assert_eq!(json["ok"], false);
             assert_eq!(json["data"]["aborted"], false);
             assert_eq!(json["data"]["forced"], false);
-            assert_eq!(json["data"]["pending"], reason == LIVE_WORKFLOW_ABORT_PENDING);
+            assert_eq!(
+                json["data"]["pending"],
+                reason == LIVE_WORKFLOW_ABORT_PENDING
+            );
             assert_eq!(json["data"]["error_reason"], reason);
             assert!(json["data"].get("aborted_at").is_none());
-            if matches!(reason, LIVE_WORKFLOW_ABORT_PENDING | LIVE_WORKFLOW_ABORT_INDETERMINATE) {
-                assert!(!json["error"].as_str().unwrap().contains("no stop was dispatched"));
+            if matches!(
+                reason,
+                LIVE_WORKFLOW_ABORT_PENDING | LIVE_WORKFLOW_ABORT_INDETERMINATE
+            ) {
+                assert!(
+                    !json["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("no stop was dispatched")
+                );
             }
         }
     }
@@ -144651,7 +144775,9 @@ printf x > "$MINISIGN_MARKER"
                 42,
                 ProfileApplyExecutionError::new("robot.profile.bootstrap_failed", "setup failed"),
                 cleanup,
-                |reason| ProfileApplyExecutionError::new("robot.profile.compensation_failed", reason),
+                |reason| {
+                    ProfileApplyExecutionError::new("robot.profile.compensation_failed", reason)
+                },
             );
             if unresolved {
                 assert_eq!(err.error_code, "robot.profile.compensation_failed");
@@ -144684,9 +144810,8 @@ printf x > "$MINISIGN_MARKER"
         let tmp = tempfile::tempdir().unwrap();
         // A directory cannot be opened as the fleet's SQLite database.
         let mux: MuxHandle = std::sync::Arc::new(MockWezterm::new());
-        let executor = RobotFleetMuxExecutor::new(
-            mux.clone(), tmp.path().to_str().unwrap(), tmp.path(),
-        );
+        let executor =
+            RobotFleetMuxExecutor::new(mux.clone(), tmp.path().to_str().unwrap(), tmp.path());
         let err = executor
             .spawn_agent("ready", "codex", None, None, &BTreeMap::new())
             .unwrap_err();
@@ -147441,11 +147566,12 @@ printf x > "$MINISIGN_MARKER"
             };
             let historical = storage.scan_segments(query.clone()).await.unwrap();
             assert!(historical[0].content.contains("tenant-marker-4321"));
-            let redactor = frankenterm_core::policy::Redactor::with_custom_patterns_and_placeholder(
-                &["tenant-marker-[0-9]+".to_string()],
-                Some("[HIDDEN]"),
-            )
-            .expect("current redaction policy");
+            let redactor =
+                frankenterm_core::policy::Redactor::with_custom_patterns_and_placeholder(
+                    &["tenant-marker-[0-9]+".to_string()],
+                    Some("[HIDDEN]"),
+                )
+                .expect("current redaction policy");
             let data = rebuild_search_index_with_cx(
                 &frankenterm_core::cx::for_testing(),
                 &storage,
@@ -147466,7 +147592,12 @@ printf x > "$MINISIGN_MARKER"
             let reopened = frankenterm_core::search::SearchIndex::open(index.config().clone())
                 .expect("reopen complete publication");
             assert_eq!(reopened.documents().len(), 126);
-            assert!(reopened.documents().iter().all(|doc| doc.pane_id == Some(7)));
+            assert!(
+                reopened
+                    .documents()
+                    .iter()
+                    .all(|doc| doc.pane_id == Some(7))
+            );
             for ordinal in 0..125 {
                 let expected = format!("history-doc-{ordinal:03} [HIDDEN]");
                 assert!(reopened.documents().iter().any(|doc| doc.text == expected));
@@ -151328,7 +151459,10 @@ A  docs/new-proof.md\n";
             (8, "foreign-pane-private-content".to_string()),
             (7, "CAL-fuchsia suffix".to_string()),
             (7, " ordinary output".to_string()),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let event = RecorderEvent {
                 schema_version: RECORDER_EVENT_SCHEMA_VERSION_V1.to_string(),
                 event_id: format!("cli-export-{ordinal}"),
@@ -151441,10 +151575,7 @@ A  docs/new-proof.md\n";
             let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
             frame.extend_from_slice(&payload);
             source_bytes += u64::try_from(frame.len()).unwrap();
-            let name = format!(
-                "events.log.{ordinal:020}.{ordinal:020}-{:020}",
-                ordinal + 1,
-            );
+            let name = format!("events.log.{ordinal:020}.{ordinal:020}-{:020}", ordinal + 1,);
             std::fs::write(directory.path().join(name), frame).unwrap();
         }
         std::fs::write(directory.path().join("events.log"), b"").unwrap();
@@ -153795,21 +153926,30 @@ A  docs/new-proof.md\n";
                     .unwrap()
                     .last_run_at
                     .unwrap();
-                storage.append_segment(1, "error again", None).await.unwrap();
-                frankenterm_core::runtime_async::timeout(std::time::Duration::from_secs(8), async {
-                    loop {
-                        let updated = storage
-                            .get_saved_search_by_name("errors")
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        if updated.last_run_at.is_some_and(|v| v > first_cursor) {
-                            assert!(updated.last_result_count.is_some_and(|n| n >= 1));
-                            break;
+                storage
+                    .append_segment(1, "error again", None)
+                    .await
+                    .unwrap();
+                frankenterm_core::runtime_async::timeout(
+                    std::time::Duration::from_secs(8),
+                    async {
+                        loop {
+                            let updated = storage
+                                .get_saved_search_by_name("errors")
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            if updated.last_run_at.is_some_and(|v| v > first_cursor) {
+                                assert!(updated.last_result_count.is_some_and(|n| n >= 1));
+                                break;
+                            }
+                            frankenterm_core::runtime_async::sleep(
+                                std::time::Duration::from_millis(50),
+                            )
+                            .await;
                         }
-                        frankenterm_core::runtime_async::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                })
+                    },
+                )
                 .await
                 .expect("expected the next successful search during alert cooldown");
 
