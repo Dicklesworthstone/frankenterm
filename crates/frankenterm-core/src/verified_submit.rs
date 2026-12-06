@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::patterns::{AgentType, SubmitProfile};
 use crate::policy::InjectionResult;
 use crate::robot_types::{SubmitGuaranteeLevel, SubmitReceipt, SubmitReceiptState};
-use crate::wezterm::{MuxSemanticSnapshot, MuxSemanticZoneKind};
+use crate::wezterm::{MuxPaneIdentity, MuxSemanticSnapshot, MuxSemanticZoneKind};
 
 const CAPTURE_CURSOR_PREFIX: &str = "pane";
 const MAX_CLASSIFIER_CAPTURE_BYTES: usize = 32 * 1024;
@@ -159,9 +159,11 @@ pub struct VerifiedSubmitInput<'a> {
 
 /// Bounded evidence from one side of a send. Keep the pre-send observation
 /// unchanged throughout polling; a later poll cannot become the baseline for
-/// deciding whether an old input or status marker belongs to this send.
+/// deciding whether an old input or status marker belongs to this send. Live
+/// classification requires the same exact native pane identity on both sides.
 #[derive(Debug, Default)]
 pub struct VerifiedSubmitObservation {
+    pub pane_identity: Option<MuxPaneIdentity>,
     pub text: Option<String>,
     pub semantic_snapshot: Option<MuxSemanticSnapshot>,
 }
@@ -457,6 +459,18 @@ pub async fn capture_verified_submit_observation(
     if cx.checkpoint().is_err() {
         return VerifiedSubmitObservation::default();
     }
+    // The independent text and semantic RPCs address a numeric pane ID. Fence
+    // both reads with its complete native identity so pane reuse or a mux
+    // restart cannot join evidence from different live registrations.
+    let Some(pane_identity) = client
+        .pane_native_identity_with_cx(cx, pane_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(MuxPaneIdentity::is_valid)
+    else {
+        return VerifiedSubmitObservation::default();
+    };
     let text = match client
         .get_text_tail_with_cx(cx, pane_id, false, Some(MAX_CLASSIFIER_CAPTURE_LINES))
         .await
@@ -484,10 +498,16 @@ pub async fn capture_verified_submit_observation(
             None
         }
     };
-    if cx.checkpoint().is_err() {
+    let identity_after = client
+        .pane_native_identity_with_cx(cx, pane_id)
+        .await
+        .ok()
+        .flatten();
+    if identity_after != Some(pane_identity) || cx.checkpoint().is_err() {
         return VerifiedSubmitObservation::default();
     }
     VerifiedSubmitObservation {
+        pane_identity: Some(pane_identity),
         text,
         semantic_snapshot,
     }
@@ -692,8 +712,7 @@ pub async fn classify_verified_submit_polled(
     command_text: &str,
     agent_type: AgentType,
     profile: Option<&SubmitProfile>,
-    before_text: Option<&str>,
-    before_semantic_snapshot: Option<&MuxSemanticSnapshot>,
+    before: &VerifiedSubmitObservation,
     attempts: u32,
     polls: usize,
 ) -> VerifiedSubmitReport {
@@ -702,8 +721,8 @@ pub async fn classify_verified_submit_polled(
         command_text,
         agent_type,
         profile,
-        before_text,
-        before_semantic_snapshot,
+        before.text.as_deref(),
+        before.semantic_snapshot.as_ref(),
     );
     classify_verified_submit_polled_with_baseline(
         cx,
@@ -713,6 +732,7 @@ pub async fn classify_verified_submit_polled(
         agent_type,
         profile,
         &baseline,
+        before.pane_identity,
         attempts,
         polls,
     )
@@ -720,7 +740,8 @@ pub async fn classify_verified_submit_polled(
 }
 
 /// Resume observation after a durable send without reissuing any input.
-/// The frozen pre-send evidence remains the baseline for every resumed poll.
+/// The frozen pre-send evidence and original native pane identity remain the
+/// authority for every resumed poll; neither may be recaptured from a retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn classify_verified_submit_polled_from_baseline(
     cx: &crate::cx::Cx,
@@ -730,6 +751,7 @@ pub async fn classify_verified_submit_polled_from_baseline(
     agent_type: AgentType,
     profile: Option<&SubmitProfile>,
     baseline: &VerifiedSubmitBaseline,
+    pane_identity: MuxPaneIdentity,
     attempts: u32,
     polls: usize,
 ) -> VerifiedSubmitReport {
@@ -756,6 +778,7 @@ pub async fn classify_verified_submit_polled_from_baseline(
         agent_type,
         profile,
         baseline,
+        Some(pane_identity),
         attempts,
         polls,
     )
@@ -771,9 +794,24 @@ async fn classify_verified_submit_polled_with_baseline(
     agent_type: AgentType,
     profile: Option<&SubmitProfile>,
     baseline: &VerifiedSubmitBaseline,
+    pane_identity: Option<MuxPaneIdentity>,
     attempts: u32,
     polls: usize,
 ) -> VerifiedSubmitReport {
+    let pane_identity = pane_identity.filter(MuxPaneIdentity::is_valid);
+    if let Some(profile) = profile
+        && pane_identity.is_none()
+    {
+        return unavailable_with_profile(
+            profile,
+            receipt_agent_type(agent_type),
+            attempts.max(1),
+            polls,
+            baseline.0.cursor_before.clone(),
+            None,
+            "pane_identity_unavailable",
+        );
+    }
     if command_text.len() > MAX_CLASSIFIER_CAPTURE_BYTES {
         return classify_verified_submit_with_baseline(
             baseline,
@@ -811,6 +849,25 @@ async fn classify_verified_submit_polled_with_baseline(
         } else {
             VerifiedSubmitObservation::default()
         };
+        if let Some(profile) = profile
+            && after.pane_identity != pane_identity
+        {
+            // Never adopt a later registration as the baseline, even if its
+            // output looks like a convincing acknowledgment of this command.
+            return unavailable_with_profile(
+                profile,
+                receipt_agent_type(agent_type),
+                attempts.max(1),
+                polls.saturating_add(captures - 1),
+                baseline.0.cursor_before.clone(),
+                None,
+                if after.pane_identity.is_some() {
+                    "pane_identity_changed"
+                } else {
+                    "pane_identity_unavailable"
+                },
+            );
+        }
         let report = classify_verified_submit_with_baseline(
             baseline,
             VerifiedSubmitInput {
@@ -1730,6 +1787,250 @@ mod tests {
                 .collect(),
             last_exit_code: None,
         }
+    }
+
+    fn native_identity() -> MuxPaneIdentity {
+        MuxPaneIdentity {
+            session_incarnation: [0x11; 16],
+            durable_pane_id: [0x22; 16],
+            pane_registration: [0x33; 16],
+        }
+    }
+
+    #[test]
+    fn live_observation_accepts_fresh_text_and_semantic_evidence_on_the_original_pane() {
+        let runtime = crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = crate::cx::for_testing();
+            let profile = profile();
+            for semantic in [false, true] {
+                let mock = Arc::new(crate::wezterm::MockWezterm::new());
+                mock.add_default_pane(7).await;
+                mock.set_pane_native_identity_with_cx(&cx, 7, Some(native_identity()))
+                    .await
+                    .unwrap();
+                mock.set_semantic_observation_for_test(7, Some((semantic_snapshot(&[]), None)));
+                let client: crate::wezterm::WeztermHandle = mock.clone();
+                let before = capture_verified_submit_observation(&cx, &client, 7).await;
+                assert_eq!(before.pane_identity, Some(native_identity()));
+                let baseline = prepare_verified_submit_baseline(
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    before.text.as_deref(),
+                    before.semantic_snapshot.as_ref(),
+                )
+                .unwrap();
+                let baseline = serde_json::from_str::<VerifiedSubmitBaseline>(
+                    &serde_json::to_string(&baseline).unwrap(),
+                )
+                .unwrap();
+                if semantic {
+                    mock.set_semantic_observation_for_test(
+                        7,
+                        Some((
+                            semantic_snapshot(&[
+                                (MuxSemanticZoneKind::Input, "run tests"),
+                                (MuxSemanticZoneKind::Output, "tests passed"),
+                            ]),
+                            None,
+                        )),
+                    );
+                } else {
+                    mock.inject_output(7, "run tests\nRunning\n").await.unwrap();
+                }
+                let fresh = classify_verified_submit_polled(
+                    &cx,
+                    &client,
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    &before,
+                    1,
+                    1,
+                )
+                .await;
+                let resumed = classify_verified_submit_polled_from_baseline(
+                    &cx,
+                    &client,
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    &baseline,
+                    native_identity(),
+                    1,
+                    1,
+                )
+                .await;
+                assert_eq!(fresh, resumed);
+                assert_eq!(fresh.state, SubmitReceiptState::Submitted);
+                assert!(
+                    SubmitGuaranteeLevel::Submitted
+                        .is_met_by(fresh.state, &fresh.evidence_rule_ids)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn live_and_resumed_observation_reject_every_native_identity_component_change() {
+        let runtime = crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = crate::cx::for_testing();
+            let profile = profile();
+            let original = native_identity();
+            for replacement in [
+                MuxPaneIdentity {
+                    session_incarnation: [0x44; 16],
+                    ..original
+                },
+                MuxPaneIdentity {
+                    durable_pane_id: [0x44; 16],
+                    ..original
+                },
+                MuxPaneIdentity {
+                    pane_registration: [0x44; 16],
+                    ..original
+                },
+            ] {
+                let mock = Arc::new(crate::wezterm::MockWezterm::new());
+                mock.add_default_pane(7).await;
+                mock.set_pane_native_identity_with_cx(&cx, 7, Some(original))
+                    .await
+                    .unwrap();
+                mock.set_semantic_observation_for_test(7, Some((semantic_snapshot(&[]), None)));
+                let client: crate::wezterm::WeztermHandle = mock.clone();
+                let before = capture_verified_submit_observation(&cx, &client, 7).await;
+                let baseline = prepare_verified_submit_baseline(
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    before.text.as_deref(),
+                    before.semantic_snapshot.as_ref(),
+                )
+                .unwrap();
+                mock.set_pane_native_identity_with_cx(&cx, 7, Some(replacement))
+                    .await
+                    .unwrap();
+                mock.inject_output(7, "run tests\nRunning\n").await.unwrap();
+                mock.set_semantic_observation_for_test(
+                    7,
+                    Some((
+                        semantic_snapshot(&[
+                            (MuxSemanticZoneKind::Input, "run tests"),
+                            (MuxSemanticZoneKind::Output, "tests passed"),
+                        ]),
+                        None,
+                    )),
+                );
+                let fresh = classify_verified_submit_polled(
+                    &cx,
+                    &client,
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    &before,
+                    1,
+                    1,
+                )
+                .await;
+                let resumed = classify_verified_submit_polled_from_baseline(
+                    &cx,
+                    &client,
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    &baseline,
+                    original,
+                    1,
+                    1,
+                )
+                .await;
+                assert_eq!(fresh, resumed);
+                assert_eq!(fresh.state, SubmitReceiptState::VerificationUnavailable);
+                assert_eq!(fresh.cursor_before, baseline.0.cursor_before);
+                assert_eq!(fresh.cursor_after, None);
+                assert_eq!(
+                    fresh.polls, 1,
+                    "identity changes are terminal for this observation"
+                );
+                assert_eq!(
+                    fresh.evidence_rule_ids,
+                    ["submit_profile:codex.default:pane_identity_changed"]
+                );
+                for level in [SubmitGuaranteeLevel::Submitted, SubmitGuaranteeLevel::Working] {
+                    assert!(!level.is_met_by(fresh.state, &fresh.evidence_rule_ids));
+                }
+                assert_eq!(
+                    mock.pane_state(7).await.unwrap().content,
+                    "run tests\nRunning\n"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn live_observation_cannot_reconstruct_missing_before_or_after_identity() {
+        let runtime = crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = crate::cx::for_testing();
+            let profile = profile();
+            for missing_before in [true, false] {
+                let mock = Arc::new(crate::wezterm::MockWezterm::new());
+                mock.add_default_pane(7).await;
+                mock.set_pane_native_identity_with_cx(
+                    &cx,
+                    7,
+                    (!missing_before).then_some(native_identity()),
+                )
+                .await
+                .unwrap();
+                let client: crate::wezterm::WeztermHandle = mock.clone();
+                let before = capture_verified_submit_observation(&cx, &client, 7).await;
+                mock.set_pane_native_identity_with_cx(
+                    &cx,
+                    7,
+                    missing_before.then_some(native_identity()),
+                )
+                .await
+                .unwrap();
+                mock.inject_output(7, "run tests\nRunning\n").await.unwrap();
+                let report = classify_verified_submit_polled(
+                    &cx,
+                    &client,
+                    7,
+                    "run tests",
+                    AgentType::Codex,
+                    Some(&profile),
+                    &before,
+                    1,
+                    1,
+                )
+                .await;
+                assert_eq!(report.state, SubmitReceiptState::VerificationUnavailable);
+                assert_eq!(report.cursor_after, None);
+                assert_eq!(
+                    report.evidence_rule_ids,
+                    ["submit_profile:codex.default:pane_identity_unavailable"]
+                );
+                assert!(
+                    !SubmitGuaranteeLevel::Submitted
+                        .is_met_by(report.state, &report.evidence_rule_ids)
+                );
+            }
+        });
     }
 
     #[test]

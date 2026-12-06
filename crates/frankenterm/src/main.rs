@@ -15071,8 +15071,7 @@ async fn classify_send_submit_after_send(
     text: &str,
     agent_type: frankenterm_core::patterns::AgentType,
     submit_profile: Option<&frankenterm_core::patterns::SubmitProfile>,
-    before_text: Option<&str>,
-    before_semantic_snapshot: Option<&frankenterm_core::wezterm::MuxSemanticSnapshot>,
+    before: &frankenterm_core::verified_submit::VerifiedSubmitObservation,
     attempts: u32,
     polls: usize,
 ) -> frankenterm_core::verified_submit::VerifiedSubmitReport {
@@ -15083,8 +15082,7 @@ async fn classify_send_submit_after_send(
         text,
         agent_type,
         submit_profile,
-        before_text,
-        before_semantic_snapshot,
+        before,
         attempts,
         polls,
     )
@@ -54006,8 +54004,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                             outbound_submit_text,
                                             submit_agent_type,
                                             submit_profile.as_ref(),
-                                            submit_before.text.as_deref(),
-                                            submit_before.semantic_snapshot.as_ref(),
+                                            &submit_before,
                                             1,
                                             polls,
                                         )
@@ -64539,8 +64536,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             outbound_submit_text,
                             submit_agent_type,
                             submit_profile.as_ref(),
-                            submit_before.text.as_deref(),
-                            submit_before.semantic_snapshot.as_ref(),
+                            &submit_before,
                             1,
                             polls,
                         )

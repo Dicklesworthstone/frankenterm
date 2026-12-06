@@ -9791,6 +9791,7 @@ async fn mcp_observe_bound_submit(
         agent_type,
         profile,
         &continuation.baseline,
+        continuation.pane_identity,
         1,
         1,
     )
@@ -10283,8 +10284,7 @@ async fn mcp_classify_submit_after_send(
     text: &str,
     agent_type: AgentType,
     submit_profile: Option<&crate::patterns::SubmitProfile>,
-    before_text: Option<&str>,
-    before_semantic_snapshot: Option<&crate::wezterm::MuxSemanticSnapshot>,
+    before: &crate::verified_submit::VerifiedSubmitObservation,
     attempts: u32,
     polls: usize,
 ) -> crate::verified_submit::VerifiedSubmitReport {
@@ -10295,8 +10295,7 @@ async fn mcp_classify_submit_after_send(
         text,
         agent_type,
         submit_profile,
-        before_text,
-        before_semantic_snapshot,
+        before,
         attempts,
         polls,
     )
@@ -10729,7 +10728,9 @@ impl ToolHandler for WaSendTool {
                     .await
                     .ok()
                     .flatten();
-                if after_baseline != Some(pane_identity) {
+                if after_baseline != Some(pane_identity)
+                    || submit_before.pane_identity != Some(pane_identity)
+                {
                     return Ok(mcp_blocked_submit_replay(
                         params.pane_id,
                         "The live pane changed while preparing verified-submit evidence",
@@ -11028,8 +11029,7 @@ impl ToolHandler for WaSendTool {
                                             outbound_submit_text,
                                             submit_agent_type,
                                             submit_profile.as_ref(),
-                                            submit_before.text.as_deref(),
-                                            submit_before.semantic_snapshot.as_ref(),
+                                            &submit_before,
                                             1,
                                             polls,
                                         )
@@ -16033,6 +16033,14 @@ mod tests {
                 timeout_secs: 30,
             },
         )
+    }
+
+    fn test_submit_pane_identity() -> crate::wezterm::MuxPaneIdentity {
+        crate::wezterm::MuxPaneIdentity {
+            session_incarnation: [0x11; 16],
+            durable_pane_id: [0x22; 16],
+            pane_registration: [0x33; 16],
+        }
     }
 
     fn test_write_submit_receipt(
@@ -23731,6 +23739,207 @@ mod tests {
     }
 
     #[test]
+    fn wa_send_refuses_unbound_pre_capture_before_claim_and_retries_without_duplicate_input() {
+        use crate::submit_idempotency_store as store;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let ft_dir = db.parent().unwrap();
+            let pane_id = 4_620;
+            let text = "inspect the exact pane fixture";
+            let caller_key = "inner-identity-unavailable-before-dispatch";
+            let mut cfg = Config::default();
+            cfg.safety.require_prompt_active = false;
+            cfg.safety.rate_limit_per_pane = 100;
+            cfg.safety.rate_limit_global = 100;
+            let cfg = Arc::new(cfg);
+            let profile = mcp_load_submit_profile(&cfg, AgentType::Codex).unwrap();
+            let working_anchor = profile.anchors.working_state.first().unwrap().clone();
+            let binding = crate::verified_submit::idempotency_binding(
+                crate::verified_submit::SubmitIdempotencyRequest {
+                    pane_id,
+                    text,
+                    caller_key,
+                    guarantee_level: SubmitGuaranteeLevel::Submitted,
+                    wait_for: None,
+                    wait_for_regex: false,
+                    timeout_secs: 30,
+                },
+            );
+            let inner = Arc::new(crate::wezterm::MockWezterm::new());
+            inner.add_default_pane(pane_id).await;
+            inner
+                .set_pane_native_identity_with_cx(
+                    &crate::cx::for_testing(),
+                    pane_id,
+                    Some(test_submit_pane_identity()),
+                )
+                .await
+                .unwrap();
+            inner
+                .inject(
+                    pane_id,
+                    crate::wezterm::MockEvent::SetTitle("Codex".to_string()),
+                )
+                .await
+                .unwrap();
+            let identity_reads = AtomicUsize::new(0);
+            let backend = Arc::new(CancelDuringSubmitWezterm {
+                inner: Arc::clone(&inner),
+                cx_cancellation_observed: Arc::new(AtomicBool::new(false)),
+                fail_dispatch_after_cancel: false,
+                identity_hook: Some(Box::new(move |_cx, result| {
+                    // Both outer preflight reads succeed. Only the inner
+                    // capture lacks identity; outer authority cannot fill it in.
+                    if identity_reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                        *result = Err(crate::Error::Wezterm(WeztermError::Timeout(1)));
+                    }
+                })),
+                read_hook: Some(Box::new(move |_cx, result| {
+                    if result.as_ref().is_ok_and(|output| output.contains(text)) {
+                        *result = Ok(format!("{text}\n{working_anchor}"));
+                    }
+                })),
+            });
+            let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+            let tool = WaSendTool::with_wezterm_handle(
+                cfg,
+                Arc::clone(&db),
+                backend as crate::wezterm::WeztermHandle,
+            );
+            let request = serde_json::json!({
+                "pane_id": pane_id, "text": text, "verify_submit": true,
+                "idempotency_key": caller_key,
+            });
+            let refused =
+                parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
+            assert_eq!(refused["ok"], true, "{refused:?}");
+            assert_eq!(
+                refused["data"]["injection"]["decision"]["rule_id"],
+                "submit_idempotency.pane_identity_changed"
+            );
+            assert_eq!(refused["data"]["submit"], serde_json::Value::Null);
+            assert!(inner.pane_state(pane_id).await.unwrap().content.is_empty());
+            assert_eq!(store::lookup(ft_dir, &binding).unwrap(), None);
+
+            let retried =
+                parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
+            assert_eq!(retried["ok"], true, "{retried:?}");
+            assert_eq!(retried["data"]["submit"]["state"], "submitted");
+            assert_eq!(retried["data"]["submit"]["guarantee_met"], true);
+            let replayed = parse_json_content(tool.call(&test_mcp_context(), request).unwrap());
+            assert_eq!(replayed["data"]["submit"], retried["data"]["submit"]);
+            assert_eq!(
+                inner
+                    .pane_state(pane_id)
+                    .await
+                    .unwrap()
+                    .content
+                    .matches(text)
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn wa_send_without_a_key_rejects_mixed_or_unbound_native_observation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            for native_supported in [false, true] {
+                let (_dir, db) = temp_db_path();
+                let pane_id = 4_621;
+                let text = "inspect the replacement pane fixture";
+                let mut cfg = Config::default();
+                cfg.safety.require_prompt_active = false;
+                cfg.safety.rate_limit_per_pane = 100;
+                cfg.safety.rate_limit_global = 100;
+                let cfg = Arc::new(cfg);
+                let profile = mcp_load_submit_profile(&cfg, AgentType::Codex).unwrap();
+                let working_anchor = profile.anchors.working_state.first().unwrap().clone();
+                let inner = Arc::new(crate::wezterm::MockWezterm::new());
+                inner.add_default_pane(pane_id).await;
+                inner
+                    .set_pane_native_identity_with_cx(
+                        &crate::cx::for_testing(),
+                        pane_id,
+                        native_supported.then_some(test_submit_pane_identity()),
+                    )
+                    .await
+                    .unwrap();
+                inner
+                    .inject(
+                        pane_id,
+                        crate::wezterm::MockEvent::SetTitle("Codex".to_string()),
+                    )
+                    .await
+                    .unwrap();
+                let replaced = Arc::new(AtomicBool::new(false));
+                let replaced_in_read = Arc::clone(&replaced);
+                let replaced_in_identity = Arc::clone(&replaced);
+                let backend = Arc::new(CancelDuringSubmitWezterm {
+                    inner: Arc::clone(&inner),
+                    cx_cancellation_observed: Arc::new(AtomicBool::new(false)),
+                    fail_dispatch_after_cancel: false,
+                    identity_hook: Some(Box::new(move |_cx, result| {
+                        if replaced_in_identity.load(Ordering::SeqCst) {
+                            *result = Ok(Some(crate::wezterm::MuxPaneIdentity {
+                                pane_registration: [0x44; 16],
+                                ..test_submit_pane_identity()
+                            }));
+                        }
+                    })),
+                    read_hook: Some(Box::new(move |_cx, result| {
+                        if result.as_ref().is_ok_and(|output| output.contains(text)) {
+                            // Replace the registration between independent
+                            // text and semantic reads, with plausible success.
+                            replaced_in_read.store(true, Ordering::SeqCst);
+                            *result = Ok(format!("{text}\n{working_anchor}"));
+                        }
+                    })),
+                });
+                let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+                let tool = WaSendTool::with_wezterm_handle(
+                    cfg,
+                    Arc::clone(&db),
+                    backend as crate::wezterm::WeztermHandle,
+                );
+                let envelope = parse_json_content(
+                    tool.call(
+                        &test_mcp_context(),
+                        serde_json::json!({
+                            "pane_id": pane_id, "text": text, "verify_submit": true,
+                        }),
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(envelope["ok"], true, "{envelope:?}");
+                assert_eq!(
+                    envelope["data"]["submit"]["state"],
+                    "verification_unavailable"
+                );
+                assert_eq!(envelope["data"]["submit"]["guarantee_met"], false);
+                assert!(envelope["data"]["submit"]["cursor_after"].is_null());
+                assert_eq!(replaced.load(Ordering::SeqCst), native_supported);
+                assert_eq!(
+                    inner
+                        .pane_state(pane_id)
+                        .await
+                        .unwrap()
+                        .content
+                        .matches(text)
+                        .count(),
+                    1
+                );
+            }
+        });
+    }
+
+    #[test]
     fn wa_send_resumes_temporary_observation_failures_without_resending() {
         use crate::submit_idempotency_store::{self as store, StoredSubmitState};
         use crate::wezterm::MuxPaneIdentity;
@@ -23742,8 +23951,8 @@ mod tests {
             // Identity failures cover reads before and after classification;
             // the capture case exhausts polling without usable evidence.
             for (index, identity_failures) in [
-                Some([3usize, 6usize]),
-                Some([4usize, 8usize]),
+                Some([5usize, 10usize]),
+                Some([8usize, 16usize]),
                 None,
             ]
             .into_iter()
@@ -24663,6 +24872,14 @@ mod tests {
             let inner = Arc::new(crate::wezterm::MockWezterm::new());
             inner.add_default_pane(pane_id).await;
             inner
+                .set_pane_native_identity_with_cx(
+                    &crate::cx::for_testing(),
+                    pane_id,
+                    Some(test_submit_pane_identity()),
+                )
+                .await
+                .unwrap();
+            inner
                 .inject(
                     pane_id,
                     crate::wezterm::MockEvent::SetTitle("Claude Code".to_string()),
@@ -24761,6 +24978,14 @@ mod tests {
             let cfg = Arc::new(cfg);
             let inner = Arc::new(crate::wezterm::MockWezterm::new());
             inner.add_default_pane(pane_id).await;
+            inner
+                .set_pane_native_identity_with_cx(
+                    &crate::cx::for_testing(),
+                    pane_id,
+                    Some(test_submit_pane_identity()),
+                )
+                .await
+                .unwrap();
             inner
                 .inject(
                     pane_id,

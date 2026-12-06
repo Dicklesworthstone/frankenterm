@@ -315,8 +315,7 @@ impl WorkflowContext {
                         &outbound_text,
                         agent_type,
                         submit_profile.as_ref(),
-                        before.text.as_deref(),
-                        before.semantic_snapshot.as_ref(),
+                        &before,
                         1,
                         1,
                     )
