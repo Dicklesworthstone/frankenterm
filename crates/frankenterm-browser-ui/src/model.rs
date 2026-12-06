@@ -81,7 +81,7 @@ impl From<Event> for FleetMsg {
 pub struct FleetModel {
     view: View,
     panes: Vec<Pane>,
-    panes_truncated: usize,
+    panes_truncated: u64,
     panes_loaded_at_ms: Option<i64>,
     events: VecDeque<Detection>,
     events_loaded_at_ms: Option<i64>,
@@ -130,14 +130,17 @@ impl FleetModel {
     /// Replace the pane inventory with a `/panes` body.
     pub fn ingest_panes(&mut self, body: &str) -> Result<usize, wire::WireError> {
         match wire::decode_panes(body) {
-            Ok(mut panes) => {
+            Ok(inventory) => {
+                let mut panes = inventory.panes;
                 let selected = if self.view == View::Panes {
                     self.selection_anchor()
                 } else {
                     None
                 };
                 panes.sort_by_key(|p| p.pane_id);
-                self.panes_truncated = panes.len().saturating_sub(MAX_PANES);
+                self.panes_truncated = inventory
+                    .omitted
+                    .saturating_add(panes.len().saturating_sub(MAX_PANES) as u64);
                 panes.truncate(MAX_PANES);
                 let count = panes.len();
                 self.panes = panes;
@@ -220,7 +223,9 @@ impl FleetModel {
                     });
                     self.panes.sort_by_key(|p| p.pane_id);
                 } else {
-                    self.panes_truncated += 1;
+                    // Repeated discovery of an omitted pane is not a new
+                    // stored row. Refresh the authoritative bounded counts.
+                    self.refresh_requested = true;
                 }
             }
             StreamUpdate::PaneDisappeared { pane_id } => {
@@ -659,7 +664,9 @@ impl FleetModel {
             Style::fg(DIM).bold(),
         );
         if self.panes.is_empty() {
-            let message = if self.panes_loaded_at_ms.is_some() {
+            let message = if self.panes_truncated > 0 {
+                "Recorded panes exceed the inventory limits. Search captured history."
+            } else if self.panes_loaded_at_ms.is_some() {
                 "No panes recorded. Start `ft watch` so captured panes appear here."
             } else {
                 "Loading panes..."
@@ -672,9 +679,15 @@ impl FleetModel {
                 width.saturating_sub(2),
                 Style::fg(DIM),
             );
-            return;
+            if self.panes_truncated == 0 {
+                return;
+            }
         }
-        let visible = usize::from(rows.saturating_sub(1));
+        let visible = usize::from(rows.saturating_sub(if self.panes_truncated > 0 {
+            2
+        } else {
+            1
+        }));
         let first = self
             .selected()
             .unwrap_or(0)
@@ -704,11 +717,11 @@ impl FleetModel {
             put(frame, 0, row, &line, width, style);
         }
         if self.panes_truncated > 0 {
-            let note = format!("+{} more panes not shown", self.panes_truncated);
+            let note = format!("Last inventory omitted {} panes", self.panes_truncated);
             put(
                 frame,
                 1,
-                top + rows,
+                top + rows.saturating_sub(1),
                 &note,
                 width.saturating_sub(2),
                 Style::fg(YELLOW),
@@ -894,6 +907,80 @@ mod tests {
         assert!(pane2 < pane7, "panes sort by id: {screen:?}");
         assert!(screen[pane7].contains("1s ago") && screen[pane7].contains("/repo"));
         assert!(screen[pane2].contains("SSH:gpu"));
+    }
+
+    #[test]
+    fn partial_inventory_stays_visible_above_the_footer() {
+        let mut model = FleetModel::new();
+        let body = r#"{"ok":true,"data":{"total":5000,"returned":1,"omitted":4999,"truncated":true,
+            "panes":[{"pane_id":7,"domain":"local","title":"recent worker","last_seen_at":9}]}}"#;
+        model.ingest_panes(body).expect("bounded inventory");
+        let screen = render(&model, 100, 8);
+        assert!(screen[3].contains("recent worker"), "{screen:?}");
+        assert!(screen[6].contains("Last inventory omitted 4999 panes"), "{screen:?}");
+        assert!(!screen[7].contains("inventory omitted"));
+        for (w, h) in [(1, 1), (19, 3), (20, 4), (100, 5)] {
+            let _ = render(&model, w, h);
+        }
+    }
+
+    #[test]
+    fn omitted_records_are_never_presented_as_an_empty_fleet() {
+        let mut model = FleetModel::new();
+        model
+            .ingest_panes(
+                r#"{"ok":true,"data":{"total":8,"returned":0,"omitted":8,"truncated":true,"panes":[]}}"#,
+            )
+            .unwrap();
+        let screen = render(&model, 100, 8);
+        assert!(screen[4].contains("Recorded panes exceed the inventory limits"));
+        assert!(screen[6].contains("Last inventory omitted 8 panes"));
+        assert!(!screen.iter().any(|row| row.contains("No panes recorded")));
+        assert_eq!(model.selected_pane_id(), None);
+    }
+
+    #[test]
+    fn invalid_inventory_preserves_data_and_partial_refresh_clears_missing_selection() {
+        let mut model = FleetModel::new();
+        model.ingest_panes(&panes_body(&[7, 8])).unwrap();
+        model.update(key(KeyCode::End));
+        assert!(
+            model
+                .ingest_panes(r#"{"ok":true,"data":{"total":2,"returned":0,"omitted":0,"truncated":false,"panes":[]}}"#)
+                .is_err()
+        );
+        assert_eq!(model.panes().len(), 2);
+        assert_eq!(model.selected_pane_id(), Some(8));
+        model
+            .ingest_panes(
+                r#"{"ok":true,"data":{"total":2,"returned":1,"omitted":1,"truncated":true,
+                    "panes":[{"pane_id":7,"domain":"local","last_seen_at":1}]}}"#,
+            )
+            .unwrap();
+        assert_eq!(model.selected_pane_id(), None);
+        assert_eq!(model.panes_truncated, 1);
+    }
+
+    #[test]
+    fn local_limits_add_to_server_omissions_without_counting_replayed_discoveries() {
+        let mut model = FleetModel::new();
+        let ids: Vec<u64> = (0..MAX_PANES as u64 + 3).collect();
+        let mut inventory: serde_json::Value = serde_json::from_str(&panes_body(&ids)).unwrap();
+        inventory["data"]["total"] = serde_json::json!(ids.len() + 7);
+        inventory["data"]["omitted"] = serde_json::json!(7);
+        inventory["data"]["truncated"] = serde_json::json!(true);
+        assert_eq!(model.ingest_panes(&inventory.to_string()), Ok(MAX_PANES));
+        assert_eq!(model.panes_truncated, 10);
+        let discovery = serde_json::json!({"schema": "ft.stream.v1", "kind": "event",
+            "data": {"event": {"type": "pane_discovered", "pane_id": MAX_PANES + 1,
+                "domain": "local", "title": "omitted worker"}}})
+        .to_string();
+        for _ in 0..2 {
+            model.ingest_stream_frame(&discovery).unwrap();
+            assert!(model.take_refresh_request());
+            assert!(!model.take_refresh_request());
+            assert_eq!(model.panes_truncated, 10);
+        }
     }
 
     #[test]

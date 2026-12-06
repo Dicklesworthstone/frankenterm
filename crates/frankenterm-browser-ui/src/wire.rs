@@ -66,11 +66,45 @@ pub struct Pane {
 #[derive(Debug, Deserialize)]
 struct PanesData {
     panes: Vec<Pane>,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    returned: Option<usize>,
+    #[serde(default)]
+    omitted: Option<u64>,
+    #[serde(default)]
+    truncated: Option<bool>,
+}
+
+/// A bounded snapshot of recorded panes, including rows omitted by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneInventory {
+    pub panes: Vec<Pane>,
+    pub omitted: u64,
 }
 
 /// Decode a `/panes` response body.
-pub fn decode_panes(body: &str) -> Result<Vec<Pane>, WireError> {
-    decode_envelope::<PanesData>(body).map(|data| data.panes)
+pub fn decode_panes(body: &str) -> Result<PaneInventory, WireError> {
+    let data = decode_envelope::<PanesData>(body)?;
+    let returned = data.panes.len();
+    let total = data.total.unwrap_or(returned as u64);
+    let omitted = total
+        .checked_sub(returned as u64)
+        .ok_or_else(|| WireError("invalid pane inventory counts".to_string()))?;
+    if data.returned.is_some_and(|count| count != returned)
+        || data.omitted.is_some_and(|count| count != omitted)
+        || data.truncated.is_some_and(|value| value != (omitted > 0))
+    {
+        return Err(WireError("invalid pane inventory counts".to_string()));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if data.panes.iter().any(|pane| !ids.insert(pane.pane_id)) {
+        return Err(WireError("duplicate pane identity in inventory".to_string()));
+    }
+    Ok(PaneInventory {
+        panes: data.panes,
+        omitted,
+    })
 }
 
 /// One detection, from `/events` or a live stream frame.
@@ -264,11 +298,53 @@ mod tests {
         let body = r#"{"ok":true,"version":"0.15.21","data":{"total":2,"panes":[
             {"pane_id":3,"pane_uuid":"u","domain":"local","title":"codex","cwd":"/w","window_id":1,"tab_id":2,"first_seen_at":1,"last_seen_at":9},
             {"pane_id":4,"domain":"SSH:box","first_seen_at":1,"last_seen_at":5,"future":true}]}}"#;
-        let panes = decode_panes(body).expect("panes");
+        let inventory = decode_panes(body).expect("panes");
+        assert_eq!(inventory.omitted, 0);
+        let panes = inventory.panes;
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].title.as_deref(), Some("codex"));
         assert_eq!(panes[1].title, None);
         assert_eq!(panes[1].domain, "SSH:box");
+    }
+
+    #[test]
+    fn bounded_inventory_preserves_exact_counts_and_pane_identity() {
+        let body = r#"{"ok":true,"data":{"total":5000,"returned":1,"omitted":4999,"truncated":true,"panes":[
+            {"pane_id":18446744073709551615,"pane_uuid":"capture-a","domain":"local","last_seen_at":9}]}}"#;
+        let inventory = decode_panes(body).expect("bounded inventory");
+        assert_eq!(inventory.omitted, 4999);
+        assert_eq!(inventory.panes[0].pane_id, u64::MAX);
+        assert_eq!(inventory.panes[0].pane_uuid.as_deref(), Some("capture-a"));
+        let empty = decode_panes(
+            r#"{"ok":true,"data":{"total":8,"returned":0,"omitted":8,"truncated":true,"panes":[]}}"#,
+        )
+        .expect("all records omitted");
+        assert!(empty.panes.is_empty());
+        assert_eq!(empty.omitted, 8);
+    }
+
+    #[test]
+    fn inconsistent_counts_and_duplicate_panes_are_rejected() {
+        let valid = serde_json::json!({"ok": true, "data": {
+            "total": 3, "returned": 1, "omitted": 2, "truncated": true,
+            "panes": [{"pane_id": 7, "domain": "local", "last_seen_at": 9}]
+        }});
+        for (field, value) in [
+            ("total", serde_json::json!(0)),
+            ("returned", serde_json::json!(2)),
+            ("omitted", serde_json::json!(1)),
+            ("truncated", serde_json::json!(false)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["data"][field] = value;
+            assert!(decode_panes(&invalid.to_string()).is_err(), "{field}");
+        }
+        assert!(
+            decode_panes(
+                r#"{"ok":true,"data":{"panes":[{"pane_id":7,"domain":"a","last_seen_at":1},{"pane_id":7,"domain":"b","last_seen_at":2}]}}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

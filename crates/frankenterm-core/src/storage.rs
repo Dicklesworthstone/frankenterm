@@ -110,6 +110,21 @@ std::thread_local! {
 /// database parameter limit.  Callers that need more must page deliberately.
 pub const STORAGE_BULK_ID_INPUT_MAX: usize = 4_096;
 
+/// Candidate-row limit for one captured pane inventory snapshot.
+pub const PANE_INVENTORY_MAX_ROWS: usize = 4_096;
+/// Maximum raw UTF-8 metadata admitted from a single pane record.
+pub const PANE_INVENTORY_MAX_ROW_BYTES: usize = 64 * 1024;
+/// Maximum raw UTF-8 metadata materialized by one pane inventory read.
+pub const PANE_INVENTORY_MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+
+/// A bounded view of recorded panes, with the complete count from the same
+/// database snapshot. These are capture records, not a live mux inventory.
+#[derive(Debug)]
+pub struct PaneInventory {
+    pub panes: Vec<PaneRecord>,
+    pub total: usize,
+}
+
 /// Maximum number of output rows examined by one hash embedding repair turn.
 pub const HASH_EMBEDDING_REPAIR_BATCH_MAX: usize = 256;
 /// Bound both persisted input and every intermediate redaction replacement.
@@ -10424,6 +10439,19 @@ impl StorageHandle {
             // br-ft-l1jgo: trait-typed pooled_backend pane-list
             // read path (was direct PooledReadConn::acquire + query_panes).
             pooled_backend(db_path.as_str(), query_panes_backend)
+        })
+        .await
+    }
+
+    /// Read a bounded captured inventory without loading all historical pane
+    /// metadata. Whole records are omitted at the row or byte limits; identity
+    /// and redaction inputs are never sliced to make a record fit.
+    pub async fn get_pane_inventory_with_cx(&self, cx: &crate::cx::Cx) -> Result<PaneInventory> {
+        Self::checkpoint_storage_operation(cx, "get_pane_inventory")?;
+        let db_path = Arc::clone(&self.db_path);
+
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            pooled_backend(db_path.as_str(), query_pane_inventory_backend)
         })
         .await
     }
@@ -38017,6 +38045,82 @@ fn query_panes_backend(backend: &dyn StorageBackend) -> Result<Vec<PaneRecord>> 
         .collect()
 }
 
+// Limit IDs and byte lengths before the window function or metadata projection.
+// The backwards last-seen index scan also orders tied pane IDs descending, so a
+// large timestamp tie cannot force an unbounded sort before the candidate cap.
+// Filtering oversized rows before SUM means one giant title does not exclude
+// every subsequent useful candidate. BLOB length counts UTF-8 and embedded NULs
+// correctly. The left join retains the true total when no row can be returned.
+// COUNT reads the full inventory without materializing all pane metadata.
+const PANE_INVENTORY_SQL: &str = "WITH totals AS (
+         SELECT COUNT(*) AS total FROM panes
+     ), limited AS MATERIALIZED (
+         SELECT pane_id, last_seen_at,
+                COALESCE(length(CAST(pane_uuid AS BLOB)), 0)
+                + length(CAST(domain AS BLOB))
+                + COALESCE(length(CAST(title AS BLOB)), 0)
+                + COALESCE(length(CAST(cwd AS BLOB)), 0)
+                + COALESCE(length(CAST(tty_name AS BLOB)), 0)
+                + COALESCE(length(CAST(ignore_reason AS BLOB)), 0) AS metadata_bytes
+         FROM panes
+         ORDER BY last_seen_at DESC, pane_id DESC
+         LIMIT ?1
+     ), sized AS MATERIALIZED (
+         SELECT pane_id, last_seen_at,
+                SUM(metadata_bytes) OVER (
+                    ORDER BY last_seen_at DESC, pane_id DESC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS running_bytes
+         FROM limited
+         WHERE metadata_bytes <= ?2
+     ), admitted AS MATERIALIZED (
+         SELECT pane_id, last_seen_at FROM sized WHERE running_bytes <= ?3
+     )
+     SELECT totals.total, p.pane_id, p.pane_uuid, p.domain, p.window_id, p.tab_id,
+            p.title, p.cwd, p.tty_name, p.first_seen_at, p.last_seen_at,
+            p.observed, p.ignore_reason, p.last_decision_at
+     FROM totals
+     LEFT JOIN admitted AS a ON 1 = 1
+     LEFT JOIN panes AS p ON p.pane_id = a.pane_id
+     ORDER BY a.last_seen_at DESC, a.pane_id DESC";
+
+fn query_pane_inventory_backend(backend: &dyn StorageBackend) -> Result<PaneInventory> {
+    let rows = backend
+        .query_map_cells(
+            PANE_INVENTORY_SQL,
+            &[
+                ToSqlValue::Integer(PANE_INVENTORY_MAX_ROWS as i64),
+                ToSqlValue::Integer(PANE_INVENTORY_MAX_ROW_BYTES as i64),
+                ToSqlValue::Integer(PANE_INVENTORY_MAX_METADATA_BYTES as i64),
+            ],
+        )
+        .map_err(|err| storage_backend_error("Query pane inventory", err))?;
+
+    let mut inventory = PaneInventory {
+        panes: Vec::with_capacity(rows.len()),
+        total: 0,
+    };
+    for row in &rows {
+        let reader = CellRowReader::new(row);
+        let total = reader
+            .i64(0)
+            .map_err(|err| storage_backend_error("Pane inventory total", err))?;
+        inventory.total = usize::try_from(total).map_err(|_| {
+            StorageError::Database("Pane inventory total is out of range".to_string())
+        })?;
+        if reader
+            .optional_i64(1)
+            .map_err(|err| storage_backend_error("Pane inventory identity", err))?
+            .is_some()
+        {
+            inventory
+                .panes
+                .push(pane_record_from_backend_cells(&row[1..])?);
+        }
+    }
+    Ok(inventory)
+}
+
 /// Maximum number of pane IDs admitted to one SQLite `IN` query.
 #[cfg(test)]
 const PANE_IDS_PER_QUERY: usize = 256;
@@ -38852,6 +38956,119 @@ fn seed_pane_backend(backend: &dyn StorageBackend, pane_id: i64, now_ms: i64) {
         ],
     )
     .unwrap();
+}
+
+#[test]
+fn pane_inventory_bounds_candidates_and_keeps_capture_ineligible_rows() {
+    let backend = memory_backend();
+    let total = PANE_INVENTORY_MAX_ROWS + 7;
+    execute_typed(
+        &backend,
+        "WITH RECURSIVE ids(id) AS (
+             VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < ?1
+         )
+         INSERT INTO panes (pane_id, domain, first_seen_at, last_seen_at, observed)
+         SELECT id, 'local', 1, id / 3, 0 FROM ids",
+        &[ToSqlValue::Integer(total as i64)],
+    )
+    .unwrap();
+
+    let inventory = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(inventory.total, total);
+    assert_eq!(inventory.panes.len(), PANE_INVENTORY_MAX_ROWS);
+    assert!(inventory.panes.iter().all(|pane| !pane.observed));
+    assert!(inventory.panes.windows(2).all(|pair| {
+        pair[0].last_seen_at > pair[1].last_seen_at
+            || (pair[0].last_seen_at == pair[1].last_seen_at
+                && pair[0].pane_id > pair[1].pane_id)
+    }));
+    assert_eq!(inventory.panes[0].pane_id, total as u64);
+}
+
+#[test]
+fn pane_inventory_preserves_total_when_empty_or_all_rows_exceed_budget() {
+    let backend = memory_backend();
+    let empty = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(empty.total, 0);
+    assert!(empty.panes.is_empty());
+
+    seed_pane_backend(&backend, 1, 2);
+    let oversized = "x".repeat(PANE_INVENTORY_MAX_ROW_BYTES + 1);
+    execute_typed(
+        &backend,
+        "UPDATE panes SET title = ?1 WHERE pane_id = 1",
+        &[ToSqlValue::Text(&oversized)],
+    )
+    .unwrap();
+    let excluded = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(excluded.total, 1);
+    assert!(excluded.panes.is_empty());
+
+    seed_pane_backend(&backend, 2, 1);
+    execute_typed(
+        &backend,
+        "UPDATE panes SET pane_uuid = '0123456789abcdef0123456789abcdef', observed = 0
+         WHERE pane_id = 2",
+        &[],
+    )
+    .unwrap();
+    let inventory = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(inventory.total, 2);
+    assert_eq!(inventory.panes.len(), 1);
+    assert_eq!(inventory.panes[0].pane_id, 2);
+    assert_eq!(
+        inventory.panes[0].pane_uuid.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert!(!inventory.panes[0].observed);
+}
+
+#[test]
+fn pane_inventory_counts_utf8_and_embedded_nuls_as_bytes() {
+    let backend = memory_backend();
+    seed_pane_backend(&backend, 1, 2);
+    seed_pane_backend(&backend, 2, 1);
+    // The five-byte domain plus this complete title exactly fills one row.
+    let at_limit = format!("{}🦀", "\0".repeat(PANE_INVENTORY_MAX_ROW_BYTES - 5 - 4));
+    let over_limit = format!("{at_limit}x");
+    for (pane_id, title) in [(1, &at_limit), (2, &over_limit)] {
+        execute_typed(
+            &backend,
+            "UPDATE panes SET title = ?1 WHERE pane_id = ?2",
+            &[ToSqlValue::Text(title), ToSqlValue::Integer(pane_id)],
+        )
+        .unwrap();
+    }
+    let inventory = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(inventory.total, 2);
+    assert_eq!(inventory.panes.len(), 1);
+    assert_eq!(inventory.panes[0].pane_id, 1);
+    assert_eq!(inventory.panes[0].title.as_deref(), Some(at_limit.as_str()));
+}
+
+#[test]
+fn pane_inventory_caps_total_materialized_metadata() {
+    let backend = memory_backend();
+    let admitted = PANE_INVENTORY_MAX_METADATA_BYTES / PANE_INVENTORY_MAX_ROW_BYTES;
+    let title = "x".repeat(PANE_INVENTORY_MAX_ROW_BYTES - 5);
+    for pane_id in 1..=(admitted + 1) {
+        seed_pane_backend(&backend, pane_id as i64, 1);
+        execute_typed(
+            &backend,
+            "UPDATE panes SET title = ?1 WHERE pane_id = ?2",
+            &[ToSqlValue::Text(&title), ToSqlValue::Integer(pane_id as i64)],
+        )
+        .unwrap();
+    }
+    let inventory = query_pane_inventory_backend(&backend).unwrap();
+    assert_eq!(inventory.total, admitted + 1);
+    assert_eq!(inventory.panes.len(), admitted);
+    assert_eq!(inventory.panes[0].pane_id, (admitted + 1) as u64);
+    assert_eq!(inventory.panes.last().unwrap().pane_id, 2);
+    let bytes: usize = inventory.panes.iter().map(|pane| {
+        pane.domain.len() + pane.title.as_ref().unwrap().len()
+    }).sum();
+    assert_eq!(bytes, PANE_INVENTORY_MAX_METADATA_BYTES);
 }
 
 fn seed_retention_event_backend(

@@ -1254,3 +1254,16 @@ test("notification inspection requires exact retained pane identity, not a round
   ]) assert.equal(notificationPaneExists(target, invalid), false);
   assert.equal(notificationPaneExists({ ...target, paneUuid: null }, body), false);
 });
+
+test("partial inventories verify present notification targets only when counts are consistent", () => {
+  const target = detection("1");
+  const body = '{"ok":true,"data":{"total":5000,"returned":1,"omitted":4999,"truncated":true,"panes":[{"pane_id":18446744073709551615,"pane_uuid":"pane-original"}]}}';
+  assert.equal(notificationPaneExists(target, body), true);
+  for (const invalid of [
+    body.replace('"total":5000', '"total":0'),
+    body.replace('"returned":1', '"returned":2'),
+    body.replace('"omitted":4999', '"omitted":4998'),
+    body.replace('"truncated":true', '"truncated":false'),
+    body.replace('"total":5000', '"total":5000.0'),
+  ]) assert.equal(notificationPaneExists(target, invalid), false);
+});

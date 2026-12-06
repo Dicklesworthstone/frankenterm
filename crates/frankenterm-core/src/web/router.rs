@@ -119,7 +119,7 @@ pub(super) fn build_app_with_native_observer(
         .route(
             "/panes",
             Method::Get,
-            |_ctx: &RequestContext, req: &mut Request| handle_panes(req),
+            |ctx: &RequestContext, req: &mut Request| handle_panes(ctx.cx(), req),
         )
         .route(
             "/events",

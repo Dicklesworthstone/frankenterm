@@ -3,7 +3,7 @@
 //! These handlers are extracted from `web.rs` in a strangler-fig migration to
 //! keep behavior stable while reducing monolith size.
 
-use super::error::{json_err, json_ok};
+use super::error::{ApiResponse, json_err, json_ok};
 use super::extractors::{
     SearchOrder, SearchRequestQuery, parse_bool, parse_i64, parse_limit, parse_pane_filter,
     parse_search_request, query_text, redact_json_value, request_runtime_limits, require_storage,
@@ -13,7 +13,7 @@ use crate::VERSION;
 use crate::policy::Redactor;
 use crate::storage::{
     CAPTURE_SEARCH_CURSOR_EXPIRED, CAPTURE_SEARCH_CURSOR_INVALID, CaptureSearchCursor,
-    CaptureSearchResult, EventQuery, PaneRecord, SearchOptions,
+    CaptureSearchResult, EventQuery, PANE_INVENTORY_MAX_ROWS, PaneInventory, PaneRecord, SearchOptions,
 };
 use crate::ui_query;
 use crate::web_framework::{QueryString, Request, Response, StatusCode};
@@ -51,10 +51,19 @@ pub(super) fn health_response(event_source: &'static str) -> Response {
 // /panes
 // =============================================================================
 
+const PANE_INVENTORY_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Serialize)]
 pub(super) struct PanesResponse {
     pub(super) panes: Vec<PaneView>,
     pub(super) total: usize,
+    pub(super) returned: usize,
+    pub(super) omitted: usize,
+    pub(super) truncated: bool,
+    pub(super) limit: usize,
+    pub(super) max_response_bytes: usize,
+    pub(super) order: &'static str,
+    pub(super) source: &'static str,
 }
 
 #[derive(Serialize)]
@@ -91,27 +100,100 @@ impl PaneView {
     }
 }
 
+/// A serialization sink that counts escaped JSON without allocating a second
+/// copy of every candidate row or repeatedly serializing the growing response.
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pane_inventory_cancelled() -> Response {
+    json_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "request_cancelled",
+        "Pane inventory request was cancelled",
+    )
+}
+
+fn pane_inventory_response(
+    cx: &crate::cx::Cx,
+    inventory: PaneInventory,
+    redactor: &Redactor,
+) -> Response {
+    let mut response = PanesResponse {
+        panes: Vec::new(),
+        total: inventory.total,
+        // Reserve enough digits for every possible admitted row/count, and
+        // the longer boolean spelling. These temporary counts are never sent.
+        returned: PANE_INVENTORY_MAX_ROWS,
+        omitted: inventory.total,
+        truncated: false,
+        limit: PANE_INVENTORY_MAX_ROWS,
+        max_response_bytes: PANE_INVENTORY_MAX_RESPONSE_BYTES,
+        order: "last_seen_desc_pane_id_desc",
+        source: "capture_inventory",
+    };
+    let mut envelope_bytes = JsonByteCounter::default();
+    if serde_json::to_writer(&mut envelope_bytes, &ApiResponse::success(&response)).is_err() {
+        return Response::internal_error();
+    }
+
+    for record in inventory.panes {
+        if cx.checkpoint().is_err() {
+            return pane_inventory_cancelled();
+        }
+        // Redact complete fields before measuring. Truncating before
+        // redaction could turn a recognizable secret into a leaking prefix.
+        let view = PaneView::from_record(record, redactor);
+        let mut row_bytes = JsonByteCounter::default();
+        if serde_json::to_writer(&mut row_bytes, &view).is_err() {
+            return Response::internal_error();
+        }
+        let next_bytes = envelope_bytes
+            .0
+            .saturating_add(row_bytes.0)
+            .saturating_add(usize::from(!response.panes.is_empty()));
+        if next_bytes <= PANE_INVENTORY_MAX_RESPONSE_BYTES {
+            envelope_bytes.0 = next_bytes;
+            response.panes.push(view);
+        }
+    }
+    response.returned = response.panes.len();
+    response.omitted = response.total.saturating_sub(response.returned);
+    response.truncated = response.omitted > 0;
+    if cx.checkpoint().is_err() {
+        return pane_inventory_cancelled();
+    }
+    let response = json_ok(response);
+    if cx.checkpoint().is_err() {
+        return pane_inventory_cancelled();
+    }
+    response
+}
+
 pub(super) fn handle_panes(
+    cx: &crate::cx::Cx,
     req: &Request,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
     let result = require_storage(req);
+    let cx = cx.clone();
     Box::pin(async move {
         let (storage, redactor) = match result {
             Ok(s) => s,
             Err(resp) => return resp,
         };
-        match storage.get_panes().await {
-            Ok(panes) => {
-                let total = panes.len();
-                let views: Vec<PaneView> = panes
-                    .into_iter()
-                    .map(|p| PaneView::from_record(p, &redactor))
-                    .collect();
-                json_ok(PanesResponse {
-                    panes: views,
-                    total,
-                })
-            }
+        match storage.get_pane_inventory_with_cx(&cx).await {
+            Ok(inventory) => pane_inventory_response(&cx, inventory, &redactor),
+            Err(_) if cx.checkpoint().is_err() => pane_inventory_cancelled(),
             Err(e) => json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage_error",
@@ -1218,7 +1300,8 @@ mod tests {
     fn handle_panes_without_state_returns_internal_error() {
         run_async_test(async {
             let req = Request::new(Method::Get, "/panes");
-            let response = handle_panes(&req).await;
+            let cx = crate::cx::for_testing();
+            let response = handle_panes(&cx, &req).await;
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let json = response_json(response);
             assert_eq!(json["ok"], false);
@@ -1248,15 +1331,123 @@ mod tests {
                 .expect("upsert pane");
 
             let req = make_request("/panes", None, Some(storage.clone()));
-            let response = handle_panes(&req).await;
+            let cx = crate::cx::for_testing();
+            let response = handle_panes(&cx, &req).await;
             assert_eq!(response.status(), StatusCode::OK);
 
             let json = response_json(response);
             assert_eq!(json["ok"], true);
             assert_eq!(json["data"]["total"], 1);
+            assert_eq!(json["data"]["returned"], 1);
+            assert_eq!(json["data"]["omitted"], 0);
+            assert_eq!(json["data"]["truncated"], false);
+            assert_eq!(json["data"]["limit"], PANE_INVENTORY_MAX_ROWS);
+            assert_eq!(
+                json["data"]["max_response_bytes"],
+                PANE_INVENTORY_MAX_RESPONSE_BYTES
+            );
+            assert_eq!(json["data"]["order"], "last_seen_desc_pane_id_desc");
+            assert_eq!(json["data"]["source"], "capture_inventory");
             assert_eq!(json["data"]["panes"][0]["pane_id"], 21);
             assert_eq!(json["data"]["panes"][0]["cwd"], "/tmp/pane-21");
 
+            storage.shutdown().await.expect("shutdown storage");
+        });
+    }
+
+    #[test]
+    fn handle_panes_reports_omitted_records_instead_of_an_empty_inventory() {
+        run_async_test(async {
+            let (_dir, storage) = temp_storage().await;
+            let mut pane = sample_pane(1);
+            pane.title = Some("x".repeat(crate::storage::PANE_INVENTORY_MAX_ROW_BYTES + 1));
+            storage
+                .upsert_pane(pane)
+                .await
+                .expect("upsert oversized pane");
+            let req = make_request("/panes", None, Some(storage.clone()));
+            let cx = crate::cx::for_testing();
+            let response = handle_panes(&cx, &req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = response_json(response);
+            assert_eq!(json["data"]["total"], 1);
+            assert_eq!(json["data"]["returned"], 0);
+            assert_eq!(json["data"]["omitted"], 1);
+            assert_eq!(json["data"]["truncated"], true);
+            assert_eq!(json["data"]["panes"], serde_json::json!([]));
+            storage.shutdown().await.expect("shutdown storage");
+        });
+    }
+
+    #[test]
+    fn pane_inventory_bounds_escaped_json_including_the_success_envelope() {
+        let count = crate::storage::PANE_INVENTORY_MAX_METADATA_BYTES
+            / crate::storage::PANE_INVENTORY_MAX_ROW_BYTES;
+        let title = "\u{0001}".repeat(crate::storage::PANE_INVENTORY_MAX_ROW_BYTES - 5);
+        let panes = (0..count)
+            .map(|id| PaneRecord {
+                pane_id: id as u64,
+                pane_uuid: None,
+                domain: "local".to_string(),
+                window_id: None,
+                tab_id: None,
+                title: Some(title.clone()),
+                cwd: None,
+                tty_name: None,
+                first_seen_at: 1,
+                last_seen_at: 1,
+                observed: false,
+                ignore_reason: None,
+                last_decision_at: None,
+            })
+            .collect();
+        let response = pane_inventory_response(
+            &crate::cx::for_testing(),
+            PaneInventory {
+                panes,
+                total: count,
+            },
+            &Redactor::new(),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, _, ResponseBody::Bytes(body)) = response.into_parts() else {
+            panic!("expected bounded JSON bytes");
+        };
+        assert!(body.len() <= PANE_INVENTORY_MAX_RESPONSE_BYTES);
+        let json: Value = serde_json::from_slice(&body).expect("valid response JSON");
+        let rows = json["data"]["panes"].as_array().expect("pane array");
+        assert!(!rows.is_empty());
+        assert!(
+            rows.len() < count,
+            "JSON escaping must consume the byte budget"
+        );
+        assert_eq!(json["data"]["total"], count);
+        assert_eq!(json["data"]["returned"], rows.len());
+        assert_eq!(json["data"]["omitted"], count - rows.len());
+        assert_eq!(json["data"]["truncated"], true);
+        assert!(
+            rows.iter()
+                .all(|row| row["title"].as_str() == Some(title.as_str()))
+        );
+    }
+
+    #[test]
+    fn handle_panes_propagates_request_cancellation() {
+        run_async_test(async {
+            let (_dir, storage) = temp_storage().await;
+            storage
+                .upsert_pane(sample_pane(1))
+                .await
+                .expect("upsert pane");
+            let req = make_request("/panes", None, Some(storage.clone()));
+            let cx = crate::cx::for_testing();
+            cx.cancel_with(crate::outcome::CancelKind::User, Some("inventory test"));
+            let response = handle_panes(&cx, &req).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let json = response_json(response);
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["error_code"], "request_cancelled");
+            assert!(json.get("data").is_none());
             storage.shutdown().await.expect("shutdown storage");
         });
     }

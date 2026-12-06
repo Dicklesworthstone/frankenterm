@@ -344,17 +344,45 @@ export function createDetectionNotifications({
   };
 }
 
+function decodePaneInventory(payload) {
+  const { frame, exact } = decodeFrame(payload);
+  if (frame?.ok !== true || !Array.isArray(frame.data?.panes)) throw new Error("invalid pane inventory");
+  const count = (field, fallback) => {
+    if (frame.data[field] == null) return fallback;
+    const token = exact.data[field];
+    if (typeof frame.data[field] !== "number" || !exactPaneId(token)) throw new Error("invalid pane inventory counts");
+    return BigInt(token);
+  };
+  const returned = BigInt(frame.data.panes.length);
+  const total = count("total", returned);
+  const omitted = total - returned;
+  if (omitted < 0n || count("returned", returned) !== returned || count("omitted", omitted) !== omitted
+      || (frame.data.truncated != null && frame.data.truncated !== (omitted > 0n))) {
+    throw new Error("invalid pane inventory counts");
+  }
+  const ids = new Set();
+  for (const [index, pane] of frame.data.panes.entries()) {
+    const paneId = exact.data.panes[index]?.pane_id;
+    if (typeof pane?.pane_id !== "number" || !exactPaneId(paneId) || ids.has(paneId)) throw new Error("invalid pane identity");
+    ids.add(paneId);
+  }
+  return { frame, exact, omitted };
+}
+
 // The inventory contains retained panes, not a liveness promise. Never resolve
 // a notification through today's selected row, a rounded ID, or a reused ID.
+// Absence from a partial snapshot cannot establish that a pane disappeared.
+function notificationPaneState(target, payload) {
+  if (typeof target?.paneUuid !== "string" || !target.paneUuid.length) return "unavailable";
+  const { frame, exact, omitted } = decodePaneInventory(payload);
+  const index = exact.data.panes.findIndex(pane => pane.pane_id === target.paneId);
+  if (index >= 0) return frame.data.panes[index].pane_uuid === target.paneUuid ? "matched" : "unavailable";
+  return omitted > 0n ? "omitted" : "unavailable";
+}
+
 export function notificationPaneExists(target, payload) {
-  if (typeof target?.paneUuid !== "string" || !target.paneUuid.length) return false;
-  try {
-    const { frame, exact } = decodeFrame(payload);
-    if (frame?.ok !== true || !Array.isArray(frame.data?.panes)) return false;
-    const matches = frame.data.panes.filter((pane, index) =>
-      typeof pane?.pane_id === "number" && exact.data.panes[index]?.pane_id === target.paneId);
-    return matches.length === 1 && matches[0].pane_uuid === target.paneUuid;
-  } catch (_) { return false; }
+  try { return notificationPaneState(target, payload) === "matched"; }
+  catch (_) { return false; }
 }
 
 function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTimer }) {
@@ -367,6 +395,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
   const previous = el("-previous"), next = el("-next");
   const pageSize = 25;
   let rows = null;
+  let omitted = 0n;
   let page = 0;
   let request = null;
   let revision = 0;
@@ -377,6 +406,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
     request = null;
     revision++;
     rows = null;
+    omitted = 0n;
     page = 0;
     results.replaceChildren();
     status.textContent = "";
@@ -412,9 +442,11 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
     }));
     previous.disabled = page === 0;
     next.disabled = first + shown.length === matches.length;
-    status.textContent = !rows.length ? "No panes have been recorded."
-      : !matches.length ? "No panes match this search."
+    const summary = !rows.length ? (omitted > 0n ? "No recorded panes fit this inventory's limits." : "No panes have been recorded.")
+      : !matches.length ? "No panes match in the loaded inventory."
       : "Showing " + (first + 1) + "–" + (first + shown.length) + " of " + matches.length + " matching panes.";
+    status.textContent = summary + (omitted > 0n
+      ? " " + omitted + " recorded panes omitted by inventory limits. Search captured history for more output." : "");
   }
 
   async function refresh() {
@@ -427,13 +459,11 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
     try {
       const body = await readPanes(controller.signal);
       if (request !== controller || !dialog.open || !active()) return;
-      const { frame, exact } = decodeFrame(body);
-      if (frame?.ok !== true || !Array.isArray(frame.data?.panes)) throw new Error("invalid pane inventory");
-      const ids = new Set();
+      const inventory = decodePaneInventory(body);
+      const { frame, exact } = inventory;
+      omitted = inventory.omitted;
       rows = frame.data.panes.map((pane, index) => {
         const paneId = exact.data.panes[index]?.pane_id;
-        if (typeof pane?.pane_id !== "number" || !exactPaneId(paneId) || ids.has(paneId)) throw new Error("invalid pane identity");
-        ids.add(paneId);
         const paneUuid = typeof pane.pane_uuid === "string" && pane.pane_uuid.length === 32
           && /^[0-9a-f]{32}$/.test(pane.pane_uuid) ? pane.pane_uuid : null;
         const fields = [pane.domain, pane.title, pane.cwd].filter(value => typeof value === "string" && value);
@@ -1407,10 +1437,13 @@ export function mountFleetApp({
       advance();
       const body = await readSnapshot("panes", apiRoot, fetchImpl, controller.signal, 8 * 1024 * 1024);
       if (!current()) return;
-      if (/^[0-9a-f]{32}$/.test(target.paneUuid) && notificationPaneExists(target, body)) {
+      const paneState = /^[0-9a-f]{32}$/.test(target.paneUuid) ? notificationPaneState(target, body) : "unavailable";
+      if (paneState === "matched") {
         inspector.fillPaneForm(target.paneId, target.paneUuid);
         report("The detected pane's stored identity was verified. Choose Open output to inspect retained capture; the pane may no longer be live.");
         element("pane-output-id").focus();
+      } else if (paneState === "omitted") {
+        report("This bounded inventory does not include the detected pane. Its identity could not be verified. Search captured history.");
       } else {
         report("The detected pane is unavailable or its identity changed. Review Detections or search captured history.");
       }

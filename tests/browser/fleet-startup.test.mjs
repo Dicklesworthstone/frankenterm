@@ -363,6 +363,56 @@ test("directory retirement fences late responses and never attaches an ambiguous
 });
 
 
+test("the pane directory preserves omissions through searching and opens only returned identities", async (t) => {
+  const uuid = "a".repeat(32);
+  const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+    paneSnapshot: JSON.stringify({ ok: true, data: {
+      total: 5000, returned: 1, omitted: 4999, truncated: true,
+      panes: [{ pane_id: 7, pane_uuid: uuid, title: "recent worker", domain: "local" }],
+    } }),
+  }); await f.app.ready;
+  f.get("pane-directory-open").emit("click"); await flush();
+  const status = f.get("pane-directory-status"), query = f.get("pane-directory-query");
+  assert.match(status.textContent, /Showing 1–1 of 1/);
+  assert.match(status.textContent, /4999 recorded panes omitted/);
+  query.value = "older worker"; query.emit("input");
+  assert.match(status.textContent, /No panes match in the loaded inventory/);
+  assert.match(status.textContent, /4999 recorded panes omitted.*Search captured history/);
+  assert.equal(f.get("pane-directory-results").children.length, 0);
+  query.value = "7"; query.emit("input");
+  f.get("pane-directory-results").children[0].children[0].emit("click");
+  assert.equal(f.sources.at(-1).url.searchParams.get("pane_id"), "7");
+  assert.equal(f.sources.at(-1).url.searchParams.get("pane_uuid"), uuid);
+});
+
+test("all omitted inventory retains exact counts and never claims that no panes were recorded", async (t) => {
+  const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+    paneSnapshot: '{"ok":true,"data":{"total":9007199254740995,"returned":0,"omitted":9007199254740995,"truncated":true,"panes":[]}}',
+  }); await f.app.ready;
+  f.get("pane-directory-open").emit("click"); await flush();
+  const status = f.get("pane-directory-status").textContent;
+  assert.match(status, /No recorded panes fit this inventory's limits/);
+  assert.match(status, /9007199254740995 recorded panes omitted/);
+  assert.doesNotMatch(status, /No panes have been recorded/);
+  assert.equal(f.get("pane-directory-results").children.length, 0);
+  assert.equal(f.get("pane-directory-previous").disabled, true);
+  assert.equal(f.get("pane-directory-next").disabled, true);
+});
+
+test("the directory rejects inconsistent inventory metadata before exposing any row", async (t) => {
+  const valid = { total: 3, returned: 1, omitted: 2, truncated: true,
+    panes: [{ pane_id: 7, pane_uuid: "a".repeat(32), title: "must not appear" }] };
+  for (const [field, value] of [["total", 0], ["returned", 2], ["omitted", 1], ["truncated", false], ["total", "3"], ["total", -1]]) {
+    const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+      paneSnapshot: JSON.stringify({ ok: true, data: { ...valid, [field]: value } }),
+    }); await f.app.ready;
+    f.get("pane-directory-open").emit("click"); await flush();
+    assert.equal(f.get("pane-directory-results").children.length, 0, field);
+    assert.match(f.get("pane-directory-status").textContent, /could not be loaded/);
+    assert.equal(f.sources.length, 0);
+  }
+});
+
 test("selected capture search stays bound across later fleet selection and lifetime changes", async (t) => {
   const uuid = "a".repeat(32);
   const f = fixture(t, { searchPaneUuid: uuid }); await f.app.ready; await flush();
@@ -1009,6 +1059,22 @@ test("notification clicks cannot resolve a reused pane or outlive session retire
   emitNotificationDetection(secondFeed); reused.notifications[0].onclick(); await flush();
   assert.equal(reused.get("pane-output-id").value, "");
   assert.match(reused.get("fleet-notifications-status").textContent, /identity changed/);
+});
+
+test("a notification absent from a partial inventory remains unknown rather than replaced", async (t) => {
+  const f = fixture(t, { notifications: true,
+    paneSnapshot: '{"ok":true,"data":{"total":5000,"returned":0,"omitted":5000,"truncated":true,"panes":[]}}',
+  }); await f.app.ready; await flush();
+  const feed = f.fleetSources()[0]; notificationReady(feed); await flush();
+  f.get("fleet-notifications-toggle").emit("click"); await flush();
+  emitNotificationDetection(feed);
+  const sources = f.sources.length;
+  f.notifications[0].onclick(); await flush();
+  assert.equal(f.get("pane-output-id").value, "");
+  assert.equal(f.sources.length, sources);
+  const status = f.get("fleet-notifications-status").textContent;
+  assert.match(status, /bounded inventory does not include.*identity could not be verified/);
+  assert.doesNotMatch(status, /identity changed|pane is unavailable/);
 });
 
 test("a notification click leaves pinned focus so its result can be seen", async (t) => {
