@@ -13456,6 +13456,9 @@ pub(super) struct WaAccountsRefreshTool {
     config: Arc<Config>,
     db_path: Arc<PathBuf>,
     policy_rate_limiter: SharedRateLimiter,
+    kill_switch_gate: McpKillSwitchGate,
+    #[cfg(test)]
+    caut_override: Option<CautClient>,
 }
 
 impl WaAccountsRefreshTool {
@@ -13474,7 +13477,18 @@ impl WaAccountsRefreshTool {
             config,
             db_path,
             policy_rate_limiter,
+            kill_switch_gate: McpKillSwitchGate::default(),
+            #[cfg(test)]
+            caut_override: None,
         }
+    }
+
+    fn caut_client(&self) -> CautClient {
+        #[cfg(test)]
+        if let Some(client) = &self.caut_override {
+            return client.clone();
+        }
+        CautClient::new()
     }
 }
 
@@ -13509,7 +13523,7 @@ impl ToolHandler for WaAccountsRefreshTool {
         }
     }
 
-    fn call(&self, _ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+    fn call(&self, ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
         let start = Instant::now();
 
         let params: AccountsRefreshParams = if arguments.is_null() {
@@ -13557,15 +13571,23 @@ impl ToolHandler for WaAccountsRefreshTool {
                     )
                 })?;
 
-                let storage = StorageHandle::new(&db_path.to_string_lossy())
-                    .await
-                    .map_err(McpToolError::from_error)?;
-
+                let refresh_cx = ctx.cx().clone();
                 let mut engine = build_policy_engine_with_shared_rate_limiter(
                     &config,
                     false,
                     Arc::clone(&policy_rate_limiter),
                 );
+                // A fresh per-request engine must not bypass an operator stop
+                // observed by this long-lived handler. Load existing authority
+                // before opening storage can create a missing database.
+                let admission_fence = self
+                    .kill_switch_gate
+                    .refresh(&refresh_cx, &db_path, &mut engine)
+                    .await?;
+                let storage =
+                    StorageHandle::new_with_cx(&refresh_cx, &db_path.to_string_lossy())
+                        .await
+                        .map_err(McpToolError::from_error)?;
                 let summary = format!("caut refresh {service}");
                 let input = accounts_refresh_policy_input(&summary);
                 let decision = engine.authorize(&input);
@@ -13620,9 +13642,6 @@ impl ToolHandler for WaAccountsRefreshTool {
                     return Err(McpToolError::new(MCP_ERR_POLICY, reason, hint));
                 }
 
-                // ft-xbnl0.2.3 tick 258: cx-first account lookup.
-                let refresh_cx = crate::cx::Cx::current()
-                    .unwrap_or_else(crate::cx::for_request);
                 if let Ok(accounts) = storage
                     .get_accounts_by_service_with_cx(&refresh_cx, &service)
                     .await
@@ -13649,9 +13668,13 @@ impl ToolHandler for WaAccountsRefreshTool {
                     }
                 }
 
-                let caut = CautClient::new();
+                // Admission is complete. Do not hold the operator's fence
+                // during a network refresh; a later stop must remain able to
+                // commit while this already-admitted command settles.
+                drop(admission_fence);
+                let caut = self.caut_client();
                 let refresh_result = caut
-                    .refresh(caut_service)
+                    .refresh_cx(&refresh_cx, caut_service)
                     .await
                     .map_err(McpToolError::from_caut_error)?;
 
@@ -13664,7 +13687,10 @@ impl ToolHandler for WaAccountsRefreshTool {
                 let mut account_infos = Vec::new();
                 for usage in &refresh_result.accounts {
                     let record = AccountRecord::from_caut(usage, caut_service, now_ms);
-                    if let Err(e) = storage.upsert_account(record.clone()).await {
+                    if let Err(e) = storage
+                        .upsert_account_with_cx(&refresh_cx, record.clone())
+                        .await
+                    {
                         tracing::warn!("Failed to upsert account {}: {e}", record.account_id);
                     }
                     account_infos.push(McpAccountInfo {
@@ -13680,6 +13706,9 @@ impl ToolHandler for WaAccountsRefreshTool {
                         last_used_at: record.last_used_at,
                     });
                 }
+
+                mcp_request_checkpoint(&refresh_cx, "wa.accounts_refresh")
+                    .map_err(McpToolError::from_error)?;
 
                 Ok(McpAccountsRefreshData {
                     service,
@@ -30631,6 +30660,105 @@ exit 17",
                 .unwrap();
             assert_eq!(stored_ttl, expected_ttl);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_refresh_observes_stop_tiers_reset_and_request_cancellation() {
+        use crate::policy_quarantine::KillSwitchLevel;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, path) = kill_switch_test_db_path();
+        let script = directory.path().join("caut-refresh-fixture");
+        let marker = directory.path().join("caut-refresh-fixture.invoked");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'invoked\\n' >> \"$0.invoked\"\nexit 17\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut tool = WaAccountsRefreshTool::new(config_with_db_path(&path), Arc::clone(&path));
+        tool.caut_override = Some(
+            crate::caut::CautClient::new()
+                .with_binary(script.to_string_lossy().into_owned())
+                .with_timeout_secs(2),
+        );
+        let args = serde_json::json!({"service": "openai"});
+        let context = test_mcp_context();
+
+        // The same handler predates both operator transitions. Neither tier
+        // may launch the real subprocess boundary or populate account data.
+        for level in [KillSwitchLevel::HardStop, KillSwitchLevel::EmergencyHalt] {
+            transition_mcp_test_kill_switch(&path, Some(level));
+            let denied = parse_json_content(tool.call(&context, args.clone()).unwrap());
+            assert_eq!(denied["error_code"], MCP_ERR_POLICY, "{denied}");
+            assert!(
+                denied["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("System kill switch"),
+                "{denied}"
+            );
+            assert!(!denied.to_string().contains("private operator reason"));
+            assert!(!marker.exists(), "a stopped refresh must not launch caut");
+        }
+        let count: i64 = rusqlite::Connection::open(path.as_path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        transition_mcp_test_kill_switch(&path, None);
+        assert!(!marker.exists(), "reset must not replay a refused refresh");
+        let cancelled_cx = crate::cx::Cx::for_testing();
+        cancelled_cx.set_cancel_requested(true);
+        let cancelled = parse_json_content(
+            tool.call(&McpContext::new(cancelled_cx, 2), args.clone())
+                .unwrap(),
+        );
+        assert_eq!(cancelled["error_code"], MCP_ERR_POLICY, "{cancelled}");
+        assert!(
+            cancelled["error"]
+                .as_str()
+                .unwrap()
+                .contains("kill-switch authority unavailable"),
+            "request cancellation must reach admission: {cancelled}"
+        );
+        assert!(!marker.exists());
+
+        // A fresh request after reset reaches only our isolated fixture. Its
+        // deliberate failure proves admission without contacting a provider.
+        let admitted = parse_json_content(tool.call(&context, args).unwrap());
+        assert_eq!(admitted["error_code"], super::MCP_ERR_CAUT, "{admitted}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "invoked\n");
+    }
+
+    #[test]
+    fn account_refresh_does_not_create_missing_stop_authority() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Arc::new(directory.path().join("missing-refresh-authority.db"));
+        let mut tool = WaAccountsRefreshTool::new(config_with_db_path(&path), Arc::clone(&path));
+        tool.caut_override = Some(
+            crate::caut::CautClient::new().with_binary(
+                directory
+                    .path()
+                    .join("missing-caut")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+        let response = parse_json_content(
+            tool.call(
+                &test_mcp_context(),
+                serde_json::json!({"service": "openai"}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(response["error_code"], MCP_ERR_POLICY, "{response}");
+        assert!(
+            !path.exists(),
+            "admission must not manufacture disarmed storage"
+        );
     }
 
     #[test]
