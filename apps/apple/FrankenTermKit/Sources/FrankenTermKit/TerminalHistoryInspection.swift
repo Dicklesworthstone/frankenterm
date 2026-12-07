@@ -86,8 +86,7 @@ public final class TerminalHistoryInspection: Identifiable {
                 // Publication can fail or be cancelled after the canonical
                 // viewport changes, so Done must restore even in that case.
                 didReveal = true
-                try await runtime.revealSearchMatch(match, source: source)
-                let document = try await runtime.captureOutputDocument(source: source, liveViewport: false)
+                let document = try await runtime.previewSearchMatch(match, source: source)
                 try Task.checkCancellation()
                 guard generation == token, !isUnavailable else { return }
                 preview = document; previewID = UUID(); selectedMatchID = match.id

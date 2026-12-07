@@ -355,6 +355,10 @@ public actor TerminalModelRuntime: TerminalKeyboardTransactions, TerminalPointer
             // SSH model. Preserve output/replies until the owner returns live.
             presentation = .unavailable(.unavailable)
         }
+        try await deliverFrame(presentation)
+    }
+
+    private func deliverFrame(_ presentation: TerminalModelPresentation) async throws {
         try await delivery.present(presentation, source: source)
         switch presentation {
         case .frame: if publishedFrames < UInt64.max { publishedFrames += 1 }
@@ -447,22 +451,44 @@ public actor TerminalModelRuntime: TerminalKeyboardTransactions, TerminalPointer
     /// transaction. A stale result cannot move the viewport to unrelated text.
     /// This operation admits no input and never requests a remote resize.
     public func revealSearchMatch(_ match: TerminalHistoryMatch<TerminalSource>, source: TerminalSource) async throws {
+        try await revealSearchMatch(match, source: source) { _ in () }
+    }
+
+    /// The copyable preview and the displayed selection both come from the
+    /// frame whose matched bytes were validated, even if output resumes during delivery.
+    func previewSearchMatch(_ match: TerminalHistoryMatch<TerminalSource>, source: TerminalSource) async throws -> TerminalCopyDocument {
+        try await revealSearchMatch(match, source: source) { try TerminalCopyDocument(frame: $0) }
+    }
+
+    private func revealSearchMatch<Result: Sendable>(_ match: TerminalHistoryMatch<TerminalSource>,
+        source: TerminalSource, capture: (TerminalRenderFrame) throws -> Result) async throws -> Result {
         try requireSource(source)
         guard match.source == source else { throw TerminalHistorySearchError.staleResult }
         try await acquireOperation(.viewport); defer { finishOperation() }
-        let live = try searchPage(top: nil)
-        guard match.row >= live.first,
-              match.row <= live.live + Int64(live.rows.count - 1) else {
+        let live = try historyFrame(top: nil)
+        let livePage = try TerminalSearchPage(frame: live.frame)
+        guard livePage.top == livePage.live else { throw TerminalHistorySearchError.invalidPage }
+        guard match.row >= livePage.first, match.row <= livePage.live + Int64(livePage.rows.count - 1) else {
             throw TerminalHistorySearchError.staleResult
         }
-        let top = min(match.row, live.live)
+        let top = min(match.row, livePage.live)
+        let selected: (bytes: Data, frame: TerminalRenderFrame)
         let page: TerminalSearchPage<TerminalSource>
-        do { page = top == live.top ? live : try searchPage(top: top) }
-        catch TerminalHistorySearchError.unavailable { throw TerminalHistorySearchError.staleResult }
+        do {
+            if top == livePage.top {
+                selected = live; page = livePage
+            } else {
+                selected = try historyFrame(top: top)
+                page = try TerminalSearchPage(frame: selected.frame)
+            }
+        } catch TerminalHistorySearchError.unavailable { throw TerminalHistorySearchError.staleResult }
+        guard page.top == top else { throw TerminalHistorySearchError.invalidPage }
         try TerminalHistorySearch.validate(match, in: page)
+        let result = try capture(selected.frame)
         try Task.checkCancellation()
         viewportTop = top
-        if visible { try await publishFrame() }
+        if visible { try await deliverFrame(.frame(selected.bytes)) }
+        return result
     }
 
     /// Return to the pre-search position only while its canonical anchors still
@@ -498,7 +524,7 @@ public actor TerminalModelRuntime: TerminalKeyboardTransactions, TerminalPointer
         try requireSource(source)
         try await acquireOperation(.history); defer { finishOperation() }
         let top = liveViewport ? nil : viewportTop
-        let frame = try decodedHistoryFrame(top: top)
+        let frame = try historyFrame(top: top).frame
         guard frame.flags & 8 == 0 else { throw TerminalClipboardError.unavailable }
         if let expected = top ?? frame.history?.live, frame.viewportFirst != expected {
             throw TerminalHistorySearchError.invalidPage
@@ -507,18 +533,18 @@ public actor TerminalModelRuntime: TerminalKeyboardTransactions, TerminalPointer
     }
 
     private func searchPage(top: Int64?) throws -> TerminalSearchPage<TerminalSource> {
-        let page = try TerminalSearchPage(frame: decodedHistoryFrame(top: top))
+        let page = try TerminalSearchPage(frame: historyFrame(top: top).frame)
         guard page.top == (top ?? page.live) else { throw TerminalHistorySearchError.invalidPage }
         return page
     }
 
-    private func decodedHistoryFrame(top: Int64?) throws -> TerminalRenderFrame {
+    private func historyFrame(top: Int64?) throws -> (bytes: Data, frame: TerminalRenderFrame) {
         guard !muxPreparingOutput else { throw TerminalHistorySearchError.unavailable }
         do {
             let bytes = try model.captureFrame(viewportTop: top)
             guard !bytes.isEmpty else { throw TerminalHistorySearchError.invalidPage }
             guard bytes.count <= 8 * 1024 * 1024 else { throw TerminalHistorySearchError.capacity }
-            return try TerminalRenderFrame.decode(bytes, expectedSource: source)
+            return (bytes, try TerminalRenderFrame.decode(bytes, expectedSource: source))
         } catch TerminalModelError.viewportUnavailable {
             throw TerminalHistorySearchError.unavailable
         } catch TerminalModelError.unsupported {

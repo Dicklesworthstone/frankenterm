@@ -481,6 +481,37 @@ final class TerminalHistoryRuntimeTests: XCTestCase {
         try await h.runtime.close()
     }
 
+    func testCopyablePreviewUsesTheValidatedPublicationEvenWhenItsRowsAreOverwritten() async throws {
+        for live in [false, true] {
+            let hold = HistoryRuntimeGate(), h = try await harness(hold: hold)
+            let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
+                prepare: {}, onClose: { _, _, _ in })
+            inspection.query = live ? "new error" : "old error"
+            inspection.search()
+            await inspection.waitUntilSettled()
+            let match = try XCTUnwrap(inspection.result?.matches.first)
+            let before = h.model.activity().captures.count
+            inspection.reveal(match)
+            await h.delivery.entered.wait()
+            let frames = await h.delivery.presented()
+            let shown = try XCTUnwrap(frames.first)
+            XCTAssertEqual(shown.viewportFirst, match.row)
+            // The sink has received the validated frame. The same stable rows
+            // in the next snapshot now have unrelated text, even at the same seqno.
+            h.model.replace(live ? 2 : 0, with: Row("replacement"), preserveSequence: true)
+            await hold.release()
+            await inspection.waitUntilSettled()
+            let document = try XCTUnwrap(inspection.preview)
+            XCTAssertEqual(document.text, live ? "new error\nprompt" : "old error\nmiddle")
+            XCTAssertEqual(document.text, try TerminalCopyDocument(frame: shown).text)
+            XCTAssertEqual(inspection.selectedMatchID, match.id)
+            XCTAssertEqual(h.model.activity().captures.count - before, live ? 1 : 2,
+                "selection, presentation and the copyable preview reuse one validated viewport")
+            await inspection.close()
+            try await h.runtime.close()
+        }
+    }
+
     func testInspectionRepeatedRevealReplacesTheImmutablePreviewWhenContextChanges() async throws {
         let h = try await harness()
         let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
