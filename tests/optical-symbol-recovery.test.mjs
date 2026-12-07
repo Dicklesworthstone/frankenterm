@@ -235,3 +235,41 @@ test("repair requests cover every bit of a 129-part page and a single-part tail"
     assert.throws(() => encodeRepairRequest(identity, index, columns));
   }
 });
+
+test("one request set repairs partial and unseen pages while skipping complete pages", t => {
+  const dir = workspace(t);
+  const path = name => join(dir, name);
+  const source = Buffer.alloc(3 * 32768 + 74, 0xa5);
+  source.write("FTAG");
+  source[4] = 1; source[5] = 1; source.writeUInt16BE(0, 6);
+  source.writeUInt32BE(source.length - 58, 24);
+  source.writeUInt16BE(28, 28);
+  writeFileSync(path("original"), source);
+  succeed(["--repair-frames", path("all"), "--source", path("original")]);
+  const lines = readFileSync(path("all"), "ascii").trimEnd().split("\n");
+  // Keep the middle 127 pieces of page 1 and all of page 3. Pages 2 and 4
+  // have never been seen. Page 4 is a single-part UR.
+  const kept = [...lines.slice(1, 128), ...lines.slice(258, 387)].join("\n");
+  succeed(["--save-progress", path("progress"), "--frames", "-"], kept);
+  succeed(["--request-all-text", path("request"), path("progress")]);
+  const requests = readFileSync(path("request"), "ascii").trimEnd().split("\n");
+  assert.equal(requests.length, 3);
+  writeFileSync(path("unordered"), requests.slice().reverse().join("\r\n"));
+  succeed(["--repair-frames", path("answer"), "--source", path("original"), "--request-file", path("unordered")]);
+  const answer = readFileSync(path("answer"), "ascii").trimEnd().split("\n");
+  assert.deepEqual(answer, [lines[0], lines[128], ...lines.slice(129, 258), lines[387]]);
+  succeed(["--output", path("recovered"), path("progress"), "--frames", path("answer")]);
+  assert.deepEqual(readFileSync(path("recovered")), source);
+
+  const refused = path("refused");
+  reject(["--request-all-text", refused, "--page", "2", path("progress")], undefined, /all incomplete pages/);
+  reject(["--request-all-text", refused, "--frames", path("all")], undefined, /already complete/);
+  writeFileSync(path("repeated"), [requests[0], requests[0]].join("\n"));
+  reject(["--repair-frames", refused, "--source", path("original"), "--request-file", path("repeated")],
+    undefined, /repeated page/i);
+  succeed(["--request-text", path("foreign"), "--frames", "-"], symbols[0]);
+  writeFileSync(path("mixed"), requests[0] + "\n" + readFileSync(path("foreign"), "ascii"));
+  reject(["--repair-frames", refused, "--source", path("original"), "--request-file", path("mixed")],
+    undefined, /different transfers/);
+  assert.equal(existsSync(refused), false);
+});

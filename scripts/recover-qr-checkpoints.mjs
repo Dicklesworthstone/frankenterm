@@ -249,12 +249,38 @@ function requestForPage(state, pageNumber) {
     return encodeRepairRequest(state.identity, index, missingColumns(count, page?.basis));
 }
 
+function allPageRequests(state) {
+    requireValue(state.identity, "Select a partial capture before requesting repair");
+    const requests = state.pages.flatMap((page, index) =>
+        page?.bytes ? [] : [requestForPage(state, index + 1)]);
+    requireValue(requests.length > 0, "All transfer pages are already complete");
+    return requests;
+}
+
+// A set is one ordinary FTREPAIR1 symbol per incomplete page. Identity and
+// duplicate-page checks run before the sender opens an output file.
+function parseRequestSet(text) {
+    const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+    requireValue(lines.length <= 128, "Too many pages in repair request");
+    const requests = new Map();
+    const state = {};
+    for (const line of lines) {
+        const request = parseRepairRequest(line);
+        selectTransfer(state, request.id, request.hash, request.length);
+        requireValue(!requests.has(request.index), "Repeated page in repair request");
+        requests.set(request.index, request);
+    }
+    return requests;
+}
+
 // The original encrypted file is the sender's reference. Every supplied
 // equation, including ones for unselected pages, must agree with that file.
-function repairSymbols(state, envelope, pageNumber, limit, request) {
+function repairSymbols(state, envelope, pageNumber, limit, requests) {
     const id = envelope.subarray(8, 24), hash = digest(envelope);
     checkEnvelopeHeader(envelope, id);
-    if (request) selectTransfer(state, request.id, request.hash, request.length);
+    if (requests) {
+        for (const request of requests.values()) selectTransfer(state, request.id, request.hash, request.length);
+    }
     selectTransfer(state, id, hash, envelope.length);
     requireValue(pageNumber === null || pageNumber <= state.pages.length, "Page number exceeds transfer length");
     const fields = ["FTQR1", Buffer.from(id).toString("hex").toUpperCase(), envelope.length];
@@ -268,6 +294,8 @@ function repairSymbols(state, envelope, pageNumber, limit, request) {
         const existing = page.basis, complete = Boolean(page.bytes);
         checkPage(page, bytes);
         if (complete || (pageNumber !== null && pageNumber !== i + 1)) continue;
+        const request = requests?.get(i);
+        if (requests && !request) continue;
         const count = Math.ceil(page.message.length / 256);
         const columns = request ? request.columns : missingColumns(count, existing);
         missing += columns.length;
@@ -276,7 +304,7 @@ function repairSymbols(state, envelope, pageNumber, limit, request) {
         selected.push({ page, columns, prefix });
     }
     requireValue(missing > 0, "No missing QR symbols for the selected transfer or page");
-    requireValue(missing <= limit, missing + " symbols exceed this recording's limit; choose a single --page");
+    requireValue(missing <= limit, missing + " symbols exceed this recording's limit; use --repair-frames or request one page");
     return selected.flatMap(({ page, columns, prefix }) => columns.map(column =>
         encodeSystematicSymbol(prefix, page.message, page.checksum, column)));
 }
@@ -460,8 +488,8 @@ async function readRecording(path, state, budget) {
 
 async function readRequest(path, image) {
     if (!image) {
-        const bytes = await readBoundedFile(path, 1, 182);
-        return parseRepairRequest(Buffer.from(bytes).toString("latin1").replace(/\r?\n$/, ""));
+        const bytes = await readBoundedFile(path, 1, 128 * 182);
+        return parseRequestSet(Buffer.from(bytes).toString("latin1"));
     }
     const { child, wait } = startRecordingWorker("./read-optical-recording.py", ["--request-image", path],
         ["ignore", "pipe", "pipe"]);
@@ -478,7 +506,7 @@ async function readRequest(path, image) {
         await wait().catch(() => {});
         throw error;
     }
-    return parseRepairRequest(text.replace(/\n$/, ""));
+    return parseRequestSet(text);
 }
 
 async function writeRepairRecording(file, symbols, args = []) {
@@ -526,7 +554,8 @@ const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.
    or: node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng --source original.ftairgap [--page N] [INPUT...]
    or: node scripts/recover-qr-checkpoints.mjs --request-qr request.png [--page N] INPUT...
    or: node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng --source original.ftairgap --request-image request.png
-Use --request-text OUT and --request-file IN to exchange the same compact request as text.
+Use --request-text OUT for one page or --request-all-text OUT for every incomplete page.
+Use --request-file IN to answer either text format in one transfer.
 Use --repair-mp4 repair.mp4 for a verified H.264 movie, or --repair-frames repair.txt for scanner text.
 APNG and MP4 repairs hold up to 256 symbols. MP4 output requires av with libx264.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
@@ -547,7 +576,8 @@ async function main(args) {
     const animatedRepair = movieRepair || args[0] === "--repair-apng";
     const repair = animatedRepair || args[0] === "--repair-frames";
     const requestQR = args[0] === "--request-qr";
-    const makeRequest = requestQR || args[0] === "--request-text";
+    const requestAll = args[0] === "--request-all-text";
+    const makeRequest = requestQR || requestAll || args[0] === "--request-text";
     requireValue((args[0] === "--output" || progress || repair || makeRequest) && args[1] && args.length >= 3, usage);
     let source = null, pageNumber = null, requestInput = null;
     const inputs = [];
@@ -564,6 +594,7 @@ async function main(args) {
             continue;
         }
         if ((repair || makeRequest) && args[i] === "--page") {
+            requireValue(!requestAll, "Choose either all incomplete pages or a single page");
             const page = args[++i];
             requireValue(pageNumber === null && /^[1-9][0-9]{0,2}$/.test(page) && Number(page) <= 128,
                 "Choose a page number from 1 to 128");
@@ -597,16 +628,16 @@ async function main(args) {
         }
     }
     if (makeRequest) {
-        const text = requestForPage(state, pageNumber);
+        const text = requestAll ? allPageRequests(state).join("\n") : requestForPage(state, pageNumber);
         await publish(args[1], file => requestQR ? writeRepairRecording(file, [text], ["--request-image"])
             : file.writeFile(text + "\n", "ascii"));
         console.log("Saved repair request in " + args[1]);
         return;
     }
     if (repair) {
-        const request = requestInput ? await readRequest(requestInput.path, requestInput.image) : null;
+        const requests = requestInput ? await readRequest(requestInput.path, requestInput.image) : null;
         const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
-        const symbols = repairSymbols(state, original, request ? request.index + 1 : pageNumber, animatedRepair ? 256 : Infinity, request);
+        const symbols = repairSymbols(state, original, pageNumber, animatedRepair ? 256 : Infinity, requests);
         await publish(args[1], file => animatedRepair
             ? writeRepairRecording(file, symbols, movieRepair ? ["--mp4"] : [])
             : file.writeFile(symbols.join("\n") + "\n", "ascii"));
