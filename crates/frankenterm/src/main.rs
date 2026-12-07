@@ -15089,6 +15089,61 @@ async fn classify_send_submit_after_send(
     .await
 }
 
+/// Observe output and submission together: either signal may disappear while
+/// the other observer is still waiting. Keep both futures in the caller's
+/// task so cancellation/drop cannot leave a detached observer behind.
+async fn observe_send_output_and_submit(
+    cx: &frankenterm_core::cx::Cx,
+    wezterm: &frankenterm_core::wezterm::WeztermHandle,
+    pane_id: u64,
+    wait_matcher: Option<&frankenterm_core::wezterm::WaitMatcher>,
+    timeout_secs: u64,
+    submit_future: impl std::future::Future<
+        Output = Option<frankenterm_core::verified_submit::VerifiedSubmitReport>,
+    >,
+) -> (
+    Option<frankenterm_core::Result<frankenterm_core::wezterm::WaitResult>>,
+    Option<frankenterm_core::verified_submit::VerifiedSubmitReport>,
+) {
+    use frankenterm_core::wezterm::{PaneWaiter, WaitOptions, WaitResult, WeztermHandleSource};
+
+    let wait_future = async {
+        let matcher = wait_matcher?;
+        let source = WeztermHandleSource::new(Arc::clone(wezterm));
+        let waiter = PaneWaiter::new(&source).with_options(WaitOptions {
+            tail_lines: 200,
+            escapes: false,
+            ..WaitOptions::default()
+        });
+        Some(
+            waiter
+                .wait_for_with_cx(
+                    cx,
+                    pane_id,
+                    matcher,
+                    std::time::Duration::from_secs(timeout_secs),
+                )
+                .await,
+        )
+    };
+    let (wait_result, mut submit_report) =
+        frankenterm_core::runtime_async::join!(wait_future, submit_future);
+    if let Some(report) = submit_report.as_mut() {
+        // Preserve the receipt's aggregate poll accounting without making
+        // submission sampling depend on completion of the output wait.
+        let wait_polls = match &wait_result {
+            Some(Ok(
+                WaitResult::Matched { polls, .. }
+                | WaitResult::TimedOut { polls, .. }
+                | WaitResult::Cancelled { polls, .. },
+            )) => *polls,
+            Some(Err(_)) | None => 0,
+        };
+        report.polls = report.polls.saturating_add(wait_polls);
+    }
+    (wait_result, submit_report)
+}
+
 fn attach_send_submit_receipt_to_audit_record(
     audit_record: &mut frankenterm_core::storage::AuditActionRecord,
     receipt: &frankenterm_core::robot_types::SubmitReceipt,
@@ -53689,7 +53744,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     ActionKind, ActorKind, InjectionResult, PolicyDecision,
                                     PolicyEngine,
                                 };
-                                use frankenterm_core::wezterm::{PaneWaiter, WaitOptions};
 
                                 let db_path = &ctx.effective.paths.db_path;
                                 let storage = match frankenterm_core::storage::StorageHandle::new(
@@ -53922,24 +53976,46 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 };
 
                                 drop(effect_fence);
+                                let submit_future = async {
+                                    if injection.is_allowed()
+                                        && submit_guarantee_level
+                                            .is_some_and(|level| level.requires_submit_profile())
+                                    {
+                                        Some(
+                                            classify_send_submit_after_send(
+                                                &wezterm,
+                                                &cx,
+                                                pane_id,
+                                                outbound_submit_text,
+                                                submit_agent_type,
+                                                submit_profile.as_ref(),
+                                                &submit_before,
+                                                1,
+                                                usize::from(use_verified_submit_path),
+                                            )
+                                            .await,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let (wait_observation, submit_verification) =
+                                    observe_send_output_and_submit(
+                                        &cx,
+                                        &wezterm,
+                                        pane_id,
+                                        wait_matcher.as_ref().filter(|_| injection.is_allowed()),
+                                        timeout_secs,
+                                        submit_future,
+                                    )
+                                    .await;
                                 let mut wait_for_data = None;
                                 let mut verification_error = None;
                                 if injection.is_allowed() {
-                                    if let (Some(pattern), Some(matcher)) =
-                                        (wait_for.as_ref(), wait_matcher.as_ref())
+                                    if let (Some(pattern), Some(wait_result)) =
+                                        (wait_for.as_ref(), wait_observation)
                                     {
-                                        let options = WaitOptions {
-                                            tail_lines: 200,
-                                            escapes: false,
-                                            ..WaitOptions::default()
-                                        };
-                                        let source =
-                                            frankenterm_core::wezterm::WeztermHandleSource::new(
-                                                Arc::clone(&wezterm),
-                                            );
-                                        let waiter = PaneWaiter::new(&source).with_options(options);
-                                        let timeout = std::time::Duration::from_secs(timeout_secs);
-                                        match waiter.wait_for(pane_id, matcher, timeout).await {
+                                        match wait_result {
                                             Ok(
                                                 frankenterm_core::wezterm::WaitResult::Matched {
                                                     elapsed_ms,
@@ -53988,9 +54064,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                                     polls,
                                                 },
                                             ) => {
-                                                // wait_for (ambient) should not return Cancelled;
-                                                // this arm exists only for exhaustiveness after the
-                                                // ft-xbnl0.2.3 WaitResult::Cancelled variant was added.
                                                 let pattern_out = redacted_wait_for
                                                     .as_deref()
                                                     .unwrap_or(pattern)
@@ -54013,32 +54086,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                         }
                                     }
                                 }
-
-                                let submit_verification = if injection.is_allowed()
-                                    && submit_guarantee_level
-                                        .is_some_and(|level| level.requires_submit_profile())
-                                {
-                                    let polls = wait_for_data
-                                        .as_ref()
-                                        .map_or(0, |data| data.polls)
-                                        .saturating_add(usize::from(use_verified_submit_path));
-                                    Some(
-                                        classify_send_submit_after_send(
-                                            &wezterm,
-                                            &cx,
-                                            pane_id,
-                                            outbound_submit_text,
-                                            submit_agent_type,
-                                            submit_profile.as_ref(),
-                                            &submit_before,
-                                            1,
-                                            polls,
-                                        )
-                                        .await,
-                                    )
-                                } else {
-                                    None
-                                };
 
                                 let submit = submit_guarantee_level.map(|guarantee_level| {
                                     let allowed_without_verification_state = if no_newline {
@@ -64487,24 +64534,45 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 };
 
                 drop(effect_fence);
+                let submit_future = async {
+                    if injection.is_allowed()
+                        && submit_guarantee_level
+                            .is_some_and(|level| level.requires_submit_profile())
+                    {
+                        Some(
+                            classify_send_submit_after_send(
+                                &wezterm,
+                                &cx,
+                                pane_id,
+                                outbound_submit_text,
+                                submit_agent_type,
+                                submit_profile.as_ref(),
+                                &submit_before,
+                                1,
+                                usize::from(use_verified_submit_path),
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let (wait_observation, submit_verification) = observe_send_output_and_submit(
+                    &cx,
+                    &wezterm,
+                    pane_id,
+                    wait_matcher.as_ref().filter(|_| injection.is_allowed()),
+                    timeout_secs,
+                    submit_future,
+                )
+                .await;
                 let mut wait_for_data = None;
                 let mut verification_error = None;
                 if injection.is_allowed() {
-                    if let (Some(pattern), Some(matcher)) =
-                        (wait_for.as_ref(), wait_matcher.as_ref())
+                    if let (Some(pattern), Some(wait_result)) =
+                        (wait_for.as_ref(), wait_observation)
                     {
-                        let options = frankenterm_core::wezterm::WaitOptions {
-                            tail_lines: 200,
-                            escapes: false,
-                            ..frankenterm_core::wezterm::WaitOptions::default()
-                        };
-                        let source = frankenterm_core::wezterm::WeztermHandleSource::new(
-                            Arc::clone(&wezterm),
-                        );
-                        let waiter = frankenterm_core::wezterm::PaneWaiter::new(&source)
-                            .with_options(options);
-                        let timeout = std::time::Duration::from_secs(timeout_secs);
-                        match waiter.wait_for(pane_id, matcher, timeout).await {
+                        match wait_result {
                             Ok(frankenterm_core::wezterm::WaitResult::Matched {
                                 elapsed_ms,
                                 polls,
@@ -64542,8 +64610,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 reason,
                                 polls,
                             }) => {
-                                // ambient wait_for should not return Cancelled; arm exists
-                                // for exhaustiveness after ft-xbnl0.2.3 added the variant.
                                 let pattern_out =
                                     redacted_wait_for.clone().unwrap_or_else(|| pattern.clone());
                                 wait_for_data = Some(RobotWaitForData {
@@ -64562,31 +64628,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         }
                     }
                 }
-
-                let submit_verification = if injection.is_allowed()
-                    && submit_guarantee_level.is_some_and(|level| level.requires_submit_profile())
-                {
-                    let polls = wait_for_data
-                        .as_ref()
-                        .map_or(0, |data| data.polls)
-                        .saturating_add(usize::from(use_verified_submit_path));
-                    Some(
-                        classify_send_submit_after_send(
-                            &wezterm,
-                            &cx,
-                            pane_id,
-                            outbound_submit_text,
-                            submit_agent_type,
-                            submit_profile.as_ref(),
-                            &submit_before,
-                            1,
-                            polls,
-                        )
-                        .await,
-                    )
-                } else {
-                    None
-                };
 
                 let submit = submit_guarantee_level.map(|guarantee_level| {
                     let allowed_without_verification_state = if no_newline {
@@ -137008,6 +137049,64 @@ printf x > "$MINISIGN_MARKER"
             cursor_before: Some("pane:1:capture:sha256:before".to_string()),
             cursor_after: Some("pane:1:capture:sha256:after".to_string()),
         }
+    }
+
+    #[test]
+    fn send_observers_progress_together_without_masking_submit_failure() {
+        use frankenterm_core::wezterm::{MockWezterm, WaitMatcher, WaitResult, WeztermHandle};
+
+        run_async_test(async {
+            let cx = frankenterm_core::cx::for_testing();
+            let mock = Arc::new(MockWezterm::new());
+            mock.add_default_pane_with_cx(&cx, 7).await.unwrap();
+            let handle: WeztermHandle = mock.clone();
+            let matcher = WaitMatcher::substring("OUTPUT_READY");
+            let expected = make_send_submit_report(
+                frankenterm_core::robot_types::SubmitReceiptState::StuckInComposer,
+            );
+            let (wait, submit) =
+                observe_send_output_and_submit(&cx, &handle, 7, Some(&matcher), 10, async {
+                    // Only the submit observer makes the output wait ready.
+                    // Waiting for output first must time out, independently
+                    // of machine speed or a guessed inter-task sleep.
+                    mock.inject_output_with_cx(&cx, 7, "OUTPUT_READY")
+                        .await
+                        .unwrap();
+                    Some(expected.clone())
+                })
+                .await;
+            let WaitResult::Matched { polls, .. } = wait.unwrap().unwrap() else {
+                panic!("output wait blocked submission observation");
+            };
+            let mut expected = expected;
+            expected.polls = expected.polls.saturating_add(polls);
+            assert_eq!(submit, Some(expected));
+        });
+    }
+
+    #[test]
+    fn send_output_observer_uses_the_explicit_cancelled_context() {
+        use frankenterm_core::wezterm::{MockWezterm, WaitMatcher, WaitResult, WeztermHandle};
+
+        run_async_test(async {
+            let cx = frankenterm_core::cx::for_testing();
+            cx.cancel_with(
+                frankenterm_core::outcome::CancelKind::User,
+                Some("send observer cancelled"),
+            );
+            // No such pane exists: a read using the healthy ambient context
+            // would fail instead of returning the caller's cancellation.
+            let handle: WeztermHandle = Arc::new(MockWezterm::new());
+            let matcher = WaitMatcher::substring("OUTPUT_READY");
+            let (wait, submit) =
+                observe_send_output_and_submit(&cx, &handle, 7, Some(&matcher), 10, async { None })
+                    .await;
+            assert!(matches!(
+                wait,
+                Some(Ok(WaitResult::Cancelled { polls: 0, .. }))
+            ));
+            assert!(submit.is_none());
+        });
     }
 
     #[test]
