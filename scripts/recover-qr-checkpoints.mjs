@@ -527,7 +527,8 @@ const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.
    or: node scripts/recover-qr-checkpoints.mjs --request-qr request.png [--page N] INPUT...
    or: node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng --source original.ftairgap --request-image request.png
 Use --request-text OUT and --request-file IN to exchange the same compact request as text.
-Use --repair-frames repair.txt for a line-delimited symbol file. A scannable APNG holds at most 256 symbols.
+Use --repair-mp4 repair.mp4 for a verified H.264 movie, or --repair-frames repair.txt for scanner text.
+APNG and MP4 repairs hold up to 256 symbols. MP4 output requires av with libx264.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
 Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.
 Recordings: PNG, APNG, JPEG, MP4, MOV and M4V. Install Python packages Pillow and zxing-cpp, plus av for movies.
@@ -542,7 +543,8 @@ async function main(args) {
         return;
     }
     const progress = args[0] === "--save-progress";
-    const animatedRepair = args[0] === "--repair-apng";
+    const movieRepair = args[0] === "--repair-mp4";
+    const animatedRepair = movieRepair || args[0] === "--repair-apng";
     const repair = animatedRepair || args[0] === "--repair-frames";
     const requestQR = args[0] === "--request-qr";
     const makeRequest = requestQR || args[0] === "--request-text";
@@ -606,7 +608,7 @@ async function main(args) {
         const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
         const symbols = repairSymbols(state, original, request ? request.index + 1 : pageNumber, animatedRepair ? 256 : Infinity, request);
         await publish(args[1], file => animatedRepair
-            ? writeRepairRecording(file, symbols)
+            ? writeRepairRecording(file, symbols, movieRepair ? ["--mp4"] : [])
             : file.writeFile(symbols.join("\n") + "\n", "ascii"));
         console.log("Saved " + symbols.length + " QR repair symbols in " + args[1]);
         return;

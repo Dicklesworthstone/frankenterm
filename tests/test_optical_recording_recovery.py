@@ -1,8 +1,10 @@
 """Real local QR raster/movie tests. Run with Python, Pillow, zxing-cpp, av and Node."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -94,6 +96,45 @@ class OpticalRecordingTests(unittest.TestCase):
             self.assertEqual(animation.read_bytes(), expected_animation)
             self.run_cli("--output", root / "repaired.ftairgap", partial, "--recording", animation)
             self.assertEqual((root / "repaired.ftairgap").read_bytes(), original.read_bytes())
+
+    def test_request_photo_to_verified_mp4_recovers_only_the_missing_symbols(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, partial = root / "source.ftairgap", root / "scan.ftqrprogress"
+            photo, movie, expected = root / "request.png", root / "response.mp4", root / "missing.txt"
+            self.run_cli("--output", source, "--frames", FIXTURES / "ftqr1-repair-symbols.txt")
+            (root / "first.txt").write_text("\n".join(self.symbols[:8]))
+            self.run_cli("--save-progress", partial, "--frames", root / "first.txt")
+            self.run_cli("--request-qr", photo, partial)
+            self.run_cli("--repair-frames", expected, "--source", source, "--request-image", photo)
+            self.run_cli("--repair-mp4", movie, "--source", source, "--request-image", photo)
+
+            missing = expected.read_bytes().splitlines()
+            self.assertEqual(len(missing), 9)
+            # Nine missing pieces play over eleven fifth-second slots. Check
+            # the actual encoded track and independently read each QR change.
+            with av.open(str(movie)) as recording:
+                self.assertEqual(len(recording.streams), 1)
+                track, = recording.streams.video
+                self.assertEqual((track.codec_context.name, track.width, track.height), ("h264", 1024, 1024))
+                self.assertEqual(track.average_rate, 30)
+                self.assertEqual(track.frames, 66)
+            decoded = subprocess.run([sys.executable, REPO / "scripts/read-optical-recording.py", movie],
+                                     capture_output=True, check=True, timeout=30)
+            self.assertEqual(decoded.stdout.splitlines(), missing)
+            self.run_cli("--output", root / "recovered.ftairgap", "--recording", movie, partial)
+            self.assertEqual((root / "recovered.ftairgap").read_bytes(), source.read_bytes())
+
+            spec = importlib.util.spec_from_file_location("repair_writer", REPO / "scripts/write-optical-repair.py")
+            writer = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(writer)
+            pieces = [line.decode("ascii") for line in missing]
+            holds = writer.symbol_holds(len(pieces))
+            with movie.open("rb") as candidate:
+                with self.assertRaisesRegex(ValueError, "symbol verification"):
+                    writer.verify_movie(candidate, list(reversed(pieces)), holds)
+                with self.assertRaisesRegex(ValueError, "extra frames"):
+                    writer.verify_movie(candidate, pieces[:-1], holds[:-1])
 
     def test_late_foreign_symbol_and_non_ciphertext_recordings_never_publish(self):
         with tempfile.TemporaryDirectory() as temp:

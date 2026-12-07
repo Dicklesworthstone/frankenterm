@@ -1,4 +1,4 @@
-"""Render the repair planner's FTQR1 ciphertext symbols as a looping PNG on stdout."""
+"""Render FTQR1 ciphertext repair symbols as an APNG or verified H.264 movie."""
 from math import isqrt
 import re
 import struct
@@ -13,6 +13,9 @@ SCALE = CANVAS // (MODULES + 8)
 MARGIN = (CANVAS - MODULES * SCALE) // 2
 MAX_FRAMES = 256
 MAX_LINE = 2048
+SYMBOLS_PER_SECOND = 5
+VIDEO_FPS = 30
+FRAMES_PER_SLOT = VIDEO_FPS // SYMBOLS_PER_SECOND
 
 # The planner owns CBOR, Bytewords checksums and transfer identity. Admit only
 # the ciphertext presentation syntax here, never an arbitrary string or FTCODE1.
@@ -66,16 +69,20 @@ def qr_matrix(symbol):
     return matrix.tobytes()
 
 
-def image_data(matrix):
+def qr_image(matrix):
     from PIL import Image
 
     qr = Image.frombytes("L", (MODULES, MODULES), matrix)
     qr = qr.resize((MODULES * SCALE, MODULES * SCALE), Image.Resampling.NEAREST)
     canvas = Image.new("1", (CANVAS, CANVAS), 1)
     canvas.paste(qr.convert("1", dither=Image.Dither.NONE), (MARGIN, MARGIN))
+    return canvas
+
+
+def image_data(matrix):
     # Grayscale, 1 bit per pixel, PNG filter 0. Each APNG frame has its own
     # zlib stream, so no full-resolution raster survives into the next frame.
-    packed = canvas.tobytes()
+    packed = qr_image(matrix).tobytes()
     stride = CANVAS // 8
     scanlines = b"".join(b"\0" + packed[i:i + stride] for i in range(0, len(packed), stride))
     return zlib.compress(scanlines)
@@ -96,6 +103,72 @@ def cycle_slots(count):
                 if all(period % divisor for divisor in range(2, isqrt(period) + 1)))
 
 
+def symbol_holds(count):
+    slots = cycle_slots(count)
+    return [(i + 1) * slots // count - i * slots // count for i in range(count)]
+
+
+def verify_movie(candidate, symbols, holds):
+    import av
+    import zxingcpp
+
+    candidate.seek(0)
+    with av.open(candidate, mode="r", format="mp4") as movie:
+        if len(movie.streams) != 1 or not movie.streams.video:
+            raise ValueError("Expected a silent, single-track QR repair movie.")
+        stream = movie.streams.video[0]
+        if stream.codec_context.name != "h264" or (stream.width, stream.height) != (CANVAS, CANVAS):
+            raise ValueError("Incorrect QR repair movie profile.")
+        frames = movie.decode(stream)
+        tick = 0
+        for symbol, hold in zip(symbols, holds):
+            expected = symbol.encode("ascii")
+            for _ in range(hold * FRAMES_PER_SLOT):
+                frame = next(frames, None)
+                if (frame is None or frame.pts is None or frame.time_base is None
+                        or frame.pts * frame.time_base * VIDEO_FPS != tick
+                        or frame.duration * frame.time_base * VIDEO_FPS != 1):
+                    raise ValueError("QR repair movie lost a frame or changed its timing.")
+                codes = zxingcpp.read_barcodes(frame.to_image().convert("L"), formats=zxingcpp.BarcodeFormat.QRCode)
+                if len(codes) != 1 or codes[0].bytes != expected:
+                    raise ValueError("QR repair movie failed symbol verification.")
+                tick += 1
+        if next(frames, None) is not None:
+            raise ValueError("QR repair movie contains extra frames.")
+
+
+def write_movie(symbols, output):
+    import av
+    from fractions import Fraction
+    from shutil import copyfileobj
+    from tempfile import TemporaryFile
+
+    # MP4 finalization and verification both require seekable storage. Nothing
+    # reaches the caller until the compressed movie has been decoded in full.
+    holds = symbol_holds(len(symbols))
+    with TemporaryFile() as candidate:
+        with av.open(candidate, mode="w", format="mp4") as movie:
+            stream = movie.add_stream("libx264", rate=VIDEO_FPS)
+            stream.width = stream.height = CANVAS
+            stream.pix_fmt = "yuv420p"
+            stream.options = {"preset": "veryfast", "crf": "16", "tune": "stillimage"}
+            stream.codec_context.thread_count = 2
+            tick = 0
+            for symbol, hold in zip(symbols, holds):
+                source = qr_image(qr_matrix(symbol)).convert("L")
+                for _ in range(hold * FRAMES_PER_SLOT):
+                    frame = av.VideoFrame.from_image(source)
+                    frame.pts, frame.time_base = tick, Fraction(1, VIDEO_FPS)
+                    for packet in stream.encode(frame):
+                        movie.mux(packet)
+                    tick += 1
+            for packet in stream.encode():
+                movie.mux(packet)
+        verify_movie(candidate, symbols, holds)
+        candidate.seek(0)
+        copyfileobj(candidate, output, length=128 * 1024)
+
+
 def write_animation(symbols, output):
     # Finish admission before emitting any PNG, keeping at most 256 * 105²
     # module bytes plus one full-size frame in memory. The first IDAT is a
@@ -105,13 +178,12 @@ def write_animation(symbols, output):
     chunk(output, b"IHDR", struct.pack(">IIBBBBB", CANVAS, CANVAS, 1, 0, 0, 0, 0))
     chunk(output, b"acTL", struct.pack(">II", len(matrices), 0))
     sequence = 0
-    slots = cycle_slots(len(matrices))
+    holds = symbol_holds(len(matrices))
     for index, matrix in enumerate(matrices):
         # Spread the extra fifth-second slots across the original symbols.
         # A camera reading every 2..10 slots visits the entire prime loop.
-        count = len(matrices)
-        dwell = (index + 1) * slots // count - index * slots // count
-        control = struct.pack(">IIIIIHHBB", sequence, CANVAS, CANVAS, 0, 0, dwell, 5, 0, 0)
+        dwell = holds[index]
+        control = struct.pack(">IIIIIHHBB", sequence, CANVAS, CANVAS, 0, 0, dwell, SYMBOLS_PER_SECOND, 0, 0)
         chunk(output, b"fcTL", control)
         sequence += 1
         data = image_data(matrix)
@@ -128,6 +200,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--request-image"]:
             write_request(sys.stdin.buffer, sys.stdout.buffer)
+        elif sys.argv[1:] == ["--mp4"]:
+            write_movie(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
         elif not sys.argv[1:]:
             write_animation(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
         else:
@@ -135,7 +209,7 @@ if __name__ == "__main__":
     except BrokenPipeError:
         sys.exit(1)
     except ImportError:
-        sys.exit("Repair animation output needs Python packages Pillow and zxing-cpp.")
+        sys.exit("Optical output needs Pillow and zxing-cpp, plus av with libx264 for movies.")
     except ValueError as error:
         sys.exit(str(error))
     except Exception:
