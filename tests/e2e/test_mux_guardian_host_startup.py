@@ -148,9 +148,13 @@ class GuardianHostStartup(unittest.TestCase):
                               '#!/bin/sh\n[ "$1" = broker-serve ] && touch "$TEST_STARTED"\n')
         (self.bin / "sitecustomize.py").write_text(
             'import errno, os, socket\n'
-            'class Probe(socket.socket):\n'
+            'class Probe:\n'
+            '    def __init__(self, *args): self.timeout = None\n'
+            '    def __enter__(self): return self\n'
+            '    def __exit__(self, *args): pass\n'
+            '    def settimeout(self, timeout): self.timeout = timeout\n'
             '    def connect(self, path):\n'
-            '        assert self.gettimeout() == 1\n'
+            '        assert self.timeout == 1\n'
             '        outcome = os.environ["TEST_CONNECT"]\n'
             '        if outcome != "live":\n'
             '            n = getattr(errno, outcome)\n'
