@@ -4408,14 +4408,11 @@ impl CurrentClientDispatch {
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 #[error(
-    "Codec version mismatch: local window {}..={} (frankenterm {}), remote window \
-     {remote_min_supported}..={codec_vers} (frankenterm {version}). The peers' advertised \
-     codec compatibility windows do not overlap. Stage the exact same-release ft + \
-     frankenterm-mux-server process family on the remote, drain its live PTYs, then restart \
-     that mux and retry. If those PTYs cannot be drained yet, roll back the desktop client \
-     to the last release whose codec window includes the remote server; no automatic mux \
-     restart was attempted. See docs/codec-atomic-redeploy.md for the server-first deploy \
-     and rollback runbook.",
+    "Codec version mismatch: local window {}..={}, remote window {remote_min_supported}..={codec_vers}. \
+     To keep live PTYs, roll back the desktop client to a compatible release. To upgrade the remote, \
+     stage the matching process family, drain its live PTYs, then restart the mux. \
+     The advertised codec compatibility windows do not overlap; no automatic mux restart was attempted. \
+     Local FrankenTerm build: {}. Remote build: {version}. See docs/codec-atomic-redeploy.md.",
     codec::CODEC_VERSION_MIN_SUPPORTED,
     CODEC_VERSION,
     config::wezterm_version()

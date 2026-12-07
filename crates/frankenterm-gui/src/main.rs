@@ -2013,7 +2013,13 @@ fn bounded_gui_error_detail(error: &anyhow::Error) -> String {
         text: String::with_capacity(4_096),
         remaining: 4_096,
     };
-    let _ = write!(&mut rendered_error, "{error:#}");
+    // Outer transport context and peer-provided build labels can exhaust the
+    // notification budget before the operator sees how to preserve live PTYs.
+    if let Some(mismatch) = error.downcast_ref::<frankenterm_client::client::IncompatibleVersionError>() {
+        let _ = write!(&mut rendered_error, "{mismatch}");
+    } else {
+        let _ = write!(&mut rendered_error, "{error:#}");
+    }
     let redactor = Redactor::new();
     sanitize_redact_truncate_bounded(&rendered_error.text, 320, 1_152, |text| {
         redactor.redact(text)
@@ -4346,6 +4352,31 @@ mod tests {
             auto_connect_retry_delay(std::time::Duration::from_millis(1), 1, 1),
             std::time::Duration::from_millis(1)
         );
+    }
+
+    #[test]
+    fn incompatible_domain_keeps_both_recovery_choices_in_the_bounded_notification() {
+        let error = anyhow::Error::new(frankenterm_client::client::IncompatibleVersionError {
+            version: "long remote build ".repeat(512),
+            remote_min_supported: 46,
+            codec_vers: 47,
+        })
+        .context("connection context ".repeat(512));
+        for recovery in [
+            DomainConnectionRecovery::AutomaticRetry,
+            DomainConnectionRecovery::LocalRecoveryShell,
+            DomainConnectionRecovery::ExistingWindow,
+        ] {
+            let message = domain_connection_failure_message("build", &error, recovery);
+            assert!(message.contains(&format!(
+                "local window {}..={}",
+                codec::CODEC_VERSION_MIN_SUPPORTED, codec::CODEC_VERSION
+            )));
+            assert!(message.contains("remote window 46..=47"));
+            assert!(message.contains("roll back the desktop client to a compatible release"));
+            assert!(message.contains("drain its live PTYs, then restart the mux"));
+            assert!(message.len() <= 1_600);
+        }
     }
 
     #[test]
