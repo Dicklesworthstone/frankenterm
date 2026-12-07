@@ -1058,7 +1058,7 @@ const CONTROL_IDS = [
   "pane-output-earlier", "pane-output-later", "pane-output-context-cancel", "pane-output-anchor",
   "pane-output-attach-link", "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
   "pane-output-hint", "pane-output-search", "pane-output-find-form", "pane-output-previous",
-  "pane-output-find-status", "terminal",
+  "pane-output-find-status", "pane-output-search-capture", "terminal",
 ];
 
 function panelFixture(options = {}) {

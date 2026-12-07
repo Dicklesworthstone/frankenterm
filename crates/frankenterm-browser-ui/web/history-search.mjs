@@ -15,10 +15,11 @@ function decimal(value, maximum = I64_MAX) {
 
 // Capture identity is independent of a reusable numeric pane ID. Only an
 // attributed lifetime can narrow a search; unknown legacy identity cannot.
-export function captureSearchScope(paneId, paneUuid) {
+export function captureSearchScope(paneId, paneUuid, epoch = null) {
+  if (epoch !== null && (typeof epoch !== "string" || epoch.length !== 32 || !/^[0-9a-f]{32}$/.test(epoch))) return null;
   const pane = decimal(paneId);
   return pane !== null && typeof paneUuid === "string" && paneUuid.length === 32
-    && /^[0-9a-f]{32}$/.test(paneUuid) ? Object.freeze({ paneId: pane, paneUuid }) : null;
+    && /^[0-9a-f]{32}$/.test(paneUuid) ? Object.freeze(epoch === null ? { paneId: pane, paneUuid } : { paneId: pane, paneUuid, epoch }) : null;
 }
 
 function captureCursorFor(value, paneId, segmentId) {
@@ -35,7 +36,7 @@ function ftsQuery(query, mode) {
   return mode === "phrase" ? `"${query.replaceAll('"', '""')}"` : query;
 }
 
-function criteriaFor({ query, mode = "phrase", paneId = "", paneUuid = null, sinceMs = "", untilMs = "", limit = 50, order = "relevance" } = {}) {
+function criteriaFor({ query, mode = "phrase", paneId = "", paneUuid = null, epoch = null, sinceMs = "", untilMs = "", limit = 50, order = "relevance" } = {}) {
   if (typeof query !== "string" || !query.trim() || query.length > 2048 || query.includes("\0")) {
     throw new Error("Enter a query of 1–2048 characters.");
   }
@@ -53,7 +54,7 @@ function criteriaFor({ query, mode = "phrase", paneId = "", paneUuid = null, sin
     return parsed;
   };
   const pane = optional(paneId, I64_MAX, "Pane ID must be between 0 and 9223372036854775807 for captured-history search.");
-  if (paneUuid !== null && captureSearchScope(paneId, paneUuid) === null) {
+  if ((paneUuid !== null || epoch !== null) && captureSearchScope(paneId, paneUuid, epoch) === null) {
     throw new Error("Capture search requires a pane ID and its exact 32-character lowercase capture identity.");
   }
   const since = optional(sinceMs, I64_MAX, "Invalid start time.");
@@ -61,7 +62,7 @@ function criteriaFor({ query, mode = "phrase", paneId = "", paneUuid = null, sin
   if (since !== null && until !== null && BigInt(since) > BigInt(until)) {
     throw new Error("Start time must not follow end time.");
   }
-  return Object.freeze({ query: query.trim(), mode, paneId: pane, paneUuid, sinceMs: since, untilMs: until, limit, order });
+  return Object.freeze({ query: query.trim(), mode, paneId: pane, paneUuid, epoch, sinceMs: since, untilMs: until, limit, order });
 }
 
 function searchPath(criteria, cursor = null) {
@@ -135,6 +136,9 @@ function decodeResults(body, criteria, requestedCursor = null) {
         || (criteria.sinceMs !== null && BigInt(capturedAt) < BigInt(criteria.sinceMs))
         || (criteria.untilMs !== null && BigInt(capturedAt) > BigInt(criteria.untilMs))) {
       throw new Error("invalid hit");
+    }
+    if (criteria.epoch !== null && captureCursor.split(":")[1] !== criteria.epoch) {
+      throw new Error("capture database changed");
     }
     seen.add(segmentId);
     if (paging !== null) {
@@ -361,16 +365,18 @@ export function createHistorySearch({ readBody, setTimer = globalThis.setTimeout
       }
       publish({ status: "ready", criteria, hits: decoded.hits, paging, error: null });
       return true;
-    } catch (_) {
+    } catch (error) {
       if (flight !== batch) return false;
+      const changed = error?.message === "capture database changed"
+        ? "The capture database changed. Reopen the pane or segment before searching its history again." : null;
       if (previous !== null) {
-        publish({ ...previous, error: batch.controller.signal.aborted
+        publish({ ...previous, error: changed ?? (batch.controller.signal.aborted
           ? "Page request timed out. The current page is kept; retry or narrow the search."
-          : "The requested page could not be verified. The current page is kept; retry or choose Search again if history or server settings changed." });
+          : "The requested page could not be verified. The current page is kept; retry or choose Search again if history or server settings changed.") });
       } else {
-        publish({ status: "error", criteria, hits: Object.freeze([]), paging: null, error: batch.controller.signal.aborted
+        publish({ status: "error", criteria, hits: Object.freeze([]), paging: null, error: changed ?? (batch.controller.signal.aborted
           ? "Search timed out. Narrow the query or time range and try again."
-          : "Search failed or returned an invalid response. Check the query and server availability." });
+          : "Search failed or returned an invalid response. Check the query and server availability.") });
       }
       return false;
     } finally {

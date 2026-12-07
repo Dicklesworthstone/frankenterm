@@ -1376,6 +1376,7 @@ export function mountFleetApp({
         : Promise.reject(new Error("viewer suspended")),
     }),
     onPin: pinnedOutputs.pin,
+    onSearchCapture: (target, phrase) => historySearch.openCapture(target, phrase),
     onOpen() { cancelInspection(); pinnedOutputs.showAll(); },
     restoreFocus: () => {
       if (active) (viewer ? (textView() ? screenText : canvas) : element("pane-output-id")).focus();

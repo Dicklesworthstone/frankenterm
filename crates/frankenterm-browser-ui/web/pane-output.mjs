@@ -1006,6 +1006,7 @@ export function mountPaneOutput({
   getSelectedPane,
   restoreFocus,
   onPin = () => {},
+  onSearchCapture = null,
   onOpen = () => {},
   output = createPaneOutput({ apiRoot }),
 } = {}) {
@@ -1041,6 +1042,7 @@ export function mountPaneOutput({
   const hint = element("pane-output-hint");
   const search = element("pane-output-search");
   const findForm = element("pane-output-find-form");
+  const searchCapture = element("pane-output-search-capture");
   const previous = element("pane-output-previous");
   const findStatus = element("pane-output-find-status");
   const canvas = element("terminal");
@@ -1063,6 +1065,7 @@ export function mountPaneOutput({
     const opened = state.paneId !== null;
     const historical = state.capture !== null;
     const fragment = paneLinkFragment(state);
+    searchCapture.disabled = !onSearchCapture || state.suspended || fragment === null || BigInt(state.paneId) > I64_MAX;
     if (fragment !== displayedLink) {
       displayedLink = fragment;
       attachLink.hidden = fragment === null;
@@ -1376,6 +1379,12 @@ export function mountPaneOutput({
   }
   listeners.listen(transcript, "scroll", () => {
     if (transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight > 8) follow.checked = false;
+  });
+  listeners.listen(searchCapture, "click", () => {
+    const state = output.snapshot();
+    if (disposed || !onSearchCapture || state.suspended || searchCapture.disabled) return;
+    const target = paneLinkTarget(paneLinkFragment(state));
+    if (target !== null) onSearchCapture(target, search.value);
   });
   listeners.listen(findForm, "submit", (event) => { event.preventDefault(); find(); });
   listeners.listen(previous, "click", () => find(true));

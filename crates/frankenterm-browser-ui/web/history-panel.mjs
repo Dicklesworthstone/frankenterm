@@ -331,12 +331,21 @@ export function mountHistorySearch({
     render();
     query.focus();
   }
-  function openCapture(target) {
+  function openCapture(target, phrase = null) {
     if (disposed) return false;
-    const selected = captureSearchScope(target?.paneId, target?.paneUuid);
+    const epoch = target?.epoch ?? target?.captureCursor?.split(":")[1] ?? null;
+    const selected = captureSearchScope(target?.paneId, target?.paneUuid, epoch);
     if (selected === null) return false;
     search.clear();
     captureScope = selected;
+    if (phrase !== null) {
+      // The inspector searches the whole lifetime, independent of an older
+      // query’s saved time range. Let the operator review the phrase first.
+      query.value = phrase;
+      mode.value = "phrase";
+      since.value = until.value = "";
+      savedSince = null;
+    }
     pane.value = selected.paneId;
     inputError = null;
     criteriaEdited = false;
@@ -369,6 +378,7 @@ export function mountHistorySearch({
         throw new Error("This search is fixed to the selected capture. Choose Search whole history before changing the pane ID.");
       }
       input = { query: query.value, mode: mode.value, paneId: pane.value.trim(), paneUuid: captureScope?.paneUuid ?? null,
+        epoch: captureScope?.epoch ?? null,
         sinceMs: savedSince?.value === since.value ? savedSince.millis : localTime(since.value),
         untilMs: localTime(until.value), limit: Number(limit.value), order: order.value };
     } catch (error) {

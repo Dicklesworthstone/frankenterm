@@ -202,7 +202,7 @@ function fixture(t, options = {}) {
     if (request.url.pathname.endsWith("/search") && options.pendingSearch) return searchGate.promise;
     if (request.url.pathname.endsWith("/search")) return new Response(JSON.stringify({ ok: true, data: {
       results: [{ segment_id: 3, pane_id: 7, pane_uuid: options.searchPaneUuid ?? null, score: -0.5,
-        captured_at: 1000, content_len: 6, snippet: "needle", capture_cursor: deltaCursor("2") }], total: 1,
+        captured_at: 1000, content_len: 6, snippet: "needle", capture_cursor: options.searchCursor ?? deltaCursor("2") }], total: 1,
     } }));
     if (options.pendingSnapshots) return new Promise(() => {});
     if (request.url.pathname.endsWith("/events") && options.eventSnapshot) return new Response(options.eventSnapshot);
@@ -411,6 +411,41 @@ test("the directory rejects inconsistent inventory metadata before exposing any 
     assert.equal(f.get("pane-directory-results").children.length, 0, field);
     assert.match(f.get("pane-directory-status").textContent, /could not be loaded/);
     assert.equal(f.sources.length, 0);
+  }
+});
+
+test("the inspector scopes full-history search to its admitted capture without a fleet model", async t => {
+  const uuid = "b".repeat(32);
+  for (const replaced of [false, true]) {
+    const f = fixture(t, { pendingModel: true, searchPaneUuid: uuid,
+      searchCursor: replaced ? deltaCursor("2").replace(OUTPUT_EPOCH, "d".repeat(32)) : deltaCursor("2") });
+    f.host.location.hash = `#watch/${OUTPUT_EPOCH}/7/${uuid}`;
+    f.host.emit("hashchange");
+    const source = f.sources.at(-1);
+    const action = f.get("pane-output-search-capture");
+    assert.equal(action.disabled, true, "the link alone is insufficient to authorize its search scope");
+    const cursor = deltaCursor("0", "7", uuid);
+    source.message("ready", { schema: "ft.stream.v1", stream: "deltas", kind: "ready",
+      data: { pane_id: 7, pane_uuid: uuid, recent_segments: 32, resume_after_id: 0, cursor } }, cursor);
+    f.frame();
+    assert.equal(action.disabled, false);
+    f.get("pane-output-search").value = "needle";
+    f.get("history-since").value = "2020-01-01T12:00";
+    action.emit("click");
+    assert.equal(f.get("history-search").open, true);
+    assert.equal(f.get("history-query").value, "needle");
+    assert.equal(f.get("history-pane").readOnly, true);
+    assert.equal(f.get("history-since").value, "");
+    f.get("history-search-form").requestSubmit(); await flush();
+    const query = f.requests.at(-1).url.searchParams;
+    assert.equal(query.get("pane_id"), "7");
+    assert.equal(query.get("pane_uuid"), uuid);
+    assert.equal(query.get("q"), '"needle"');
+    assert.equal(f.get("history-results").children.length, replaced ? 0 : 1);
+    if (replaced) assert.match(f.get("history-status").textContent, /capture database changed/);
+    f.get("history-close").emit("click");
+    f.openPane("8"); f.frame();
+    assert.equal(action.disabled, true, "a numeric-only pane selection cannot inherit the former capture identity");
   }
 });
 
