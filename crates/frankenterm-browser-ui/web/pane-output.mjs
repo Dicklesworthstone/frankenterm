@@ -633,6 +633,7 @@ function makePaneOutput(options, initial = null) {
     candidate.addEventListener("error", (message) => {
       if (!current()) return;
       if (typeof message.data === "string") frame(message);
+      else if (candidate.connectionFailure) reconnect(candidate.connectionFailure);
       else if (capture !== null) reconnect("Historical capture connection ended before delivery. Search again to retry.");
       else if (candidate.readyState === EventSourceImpl.CLOSED) reconnect("output disconnected; reconnecting");
       else {
@@ -1376,9 +1377,8 @@ export function mountPaneOutput({
 // memory-only: a numeric capture pane ID is not a durable live-pane identity.
 // Three pins plus the inspector and fleet feed own at most five SSE connections
 // in this tab, leaving an HTTP/1 origin connection for session checks and
-// ordinary reads only while no other tab of the origin holds connections. Every
-// tab shares the browser's six per-origin connections and the session's eight
-// server streams.
+// ordinary reads. The host shares five stream slots across viewer tabs when
+// Web Locks are available. Older/insecure contexts retain the per-tab limit.
 // Each pin retains at most 128 Ki UTF-16 units; no preferences or data persist.
 export function mountPinnedOutputs({
   document: doc = globalThis.document,

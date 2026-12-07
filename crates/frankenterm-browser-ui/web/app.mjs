@@ -548,6 +548,78 @@ function streamErrorMessage(payload) {
   return "stream: invalid server error frame";
 }
 
+// Each active SSE connection holds one origin-wide Web Lock until close. Probe
+// without queueing: a saturated owner can back off at its last admitted cursor,
+// and a retired tab can never open a queued stream under a later session.
+export function limitOriginStreams(Source, locks) {
+  if (!locks?.request) return Source;
+  return class {
+    static CLOSED = Source?.CLOSED ?? 2;
+    #source = null;
+    #closed = false;
+    #release = null;
+    #listeners = [];
+
+    constructor(url, options) {
+      void this.#open(url, options);
+    }
+
+    async #open(url, options) {
+      try {
+        for (let slot = 0; slot < 5 && !this.#closed; slot++) {
+          const held = await locks.request(`frankenterm-sse-${slot}`, { ifAvailable: true }, async lock => {
+            if (!lock || this.#closed) return false;
+            const lifetime = new Promise(resolve => { this.#release = resolve; });
+            this.#source = new Source(url, options);
+            for (const [type, listener] of this.#listeners) this.#source.addEventListener(type, listener);
+            await lifetime;
+            return true;
+          });
+          if (held) return;
+        }
+        this.#fail("All five live stream slots are in use across viewer tabs. Pause or close a live view to free a slot.");
+      } catch (_) {
+        this.#fail("The viewer could not open an origin-coordinated live stream.");
+      }
+    }
+
+    #fail(reason) {
+      if (this.#closed) return;
+      this.connectionFailure = reason;
+      // Deliver after construction even if a browser rejects a lock request
+      // synchronously, so the stream owner has installed its error listener.
+      Promise.resolve().then(() => {
+        if (this.#closed) return;
+        for (const [type, listener] of this.#listeners) {
+          if (type === "error") listener({ type });
+        }
+      });
+    }
+
+    get readyState() {
+      return this.#closed || this.connectionFailure ? this.constructor.CLOSED : this.#source?.readyState ?? 0;
+    }
+
+    addEventListener(type, listener) {
+      if (this.#closed) return;
+      this.#listeners.push([type, listener]);
+      this.#source?.addEventListener(type, listener);
+    }
+
+    close() {
+      if (this.#closed) return;
+      this.#closed = true;
+      try { this.#source?.close(); }
+      finally {
+        this.#source = null;
+        this.#listeners = [];
+        this.#release?.();
+        this.#release = null;
+      }
+    }
+  };
+}
+
 // One owner for the EventSource and its replacement timer. Native transient
 // reconnects retain their own Last-Event-ID; a replacement source carries the
 // last accepted ready/event/page checkpoint in ?cursor. EventSource inherits that
@@ -799,7 +871,7 @@ export function createFleetStream(viewer, {
       if (typeof message.data === "string") {
         reconnect(streamErrorMessage(message.data));
       } else if (candidate.readyState === EventSourceImpl.CLOSED) {
-        reconnect("stream: disconnected; reconnecting");
+        reconnect(candidate.connectionFailure ?? "stream: disconnected; reconnecting");
       } else {
         ready = false;
         viewer.setStreamState(STREAM.CONNECTING);
@@ -1083,7 +1155,7 @@ export function mountFleetApp({
   loadRenderer = () => import("./pkg/FrankenTerm.js"),
   fetchImpl = globalThis.fetch,
   nativeSessionEpoch = null,
-  EventSourceImpl = globalThis.EventSource,
+  EventSourceImpl: Source = globalThis.EventSource,
   NotificationImpl = host.Notification,
   notificationStorage,
   notificationScope = null,
@@ -1099,6 +1171,7 @@ export function mountFleetApp({
   now = Date.now,
   managePageLifecycle = true,
 } = {}) {
+  const EventSourceImpl = limitOriginStreams(Source, host.navigator?.locks);
   const listeners = createListenerScope();
   const element = (id) => doc.getElementById(id);
   const viewport = element("fleet-viewport");

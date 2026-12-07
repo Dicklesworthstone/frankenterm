@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mountFleetApp } from "../../crates/frankenterm-browser-ui/web/app.mjs";
+import { limitOriginStreams, mountFleetApp } from "../../crates/frankenterm-browser-ui/web/app.mjs";
 
 const OUTPUT_EPOCH = "0123456789abcdef0123456789abcdef";
 
@@ -114,6 +114,7 @@ function fixture(t, options = {}) {
   get("pane-output-follow").checked = true;
   if (options.hugeViewport) get("fleet-viewport").clientWidth = get("fleet-viewport").clientHeight = 100_000;
   const host = new Events();
+  host.navigator = { locks: options.locks };
   host.location = { href: "https://example.test/prefix/ui/" }; host.devicePixelRatio = 1;
   const selection = { isCollapsed: true, rangeCount: 0, anchorNode: null, focusNode: null,
     removeAllRanges() { this.isCollapsed = true; this.rangeCount = 0; this.anchorNode = this.focusNode = null; } };
@@ -1469,6 +1470,76 @@ test("a shared pane link opens its capture before WASM loads and waits for a vis
   f.get("pane-output-close").emit("click");
   assert.equal(f.get("pane-output-attach-link").hidden, true);
   assert.equal(f.get("pane-output-attach-link").attrs.href, undefined);
+});
+
+
+function originLocks() {
+  const held = new Set();
+  return {
+    held,
+    async request(name, options, run) {
+      assert.deepEqual(options, { ifAvailable: true });
+      if (held.has(name)) return run(null);
+      held.add(name);
+      try { return await run({ name }); }
+      finally { held.delete(name); }
+    },
+  };
+}
+
+test("two mounted fleet tabs share five SSE slots and retry the same pane after release", async t => {
+  const locks = originLocks();
+  const left = fixture(t, { locks }), right = fixture(t, { locks });
+  const live = () => [...left.sources, ...right.sources].filter(source => !source.closed);
+  async function inspect(tab, pane) {
+    tab.get("pane-output-id").value = pane;
+    tab.get("pane-output-form").requestSubmit();
+    await flush();
+  }
+  await Promise.all([left.app.ready, right.app.ready]); await flush();
+  for (const pane of ["7", "8"]) {
+    await inspect(left, pane);
+    left.get("pane-output-pin").emit("click"); await flush();
+  }
+  assert.equal(live().length, 5, "two fleet feeds, two pins and one inspector");
+  assert.equal(locks.held.size, 5);
+  const before = right.sources.length;
+  await inspect(right, "42"); right.frame();
+  assert.equal(right.sources.length, before, "no native connection was opened past the origin limit");
+  assert.match(right.get("pane-output-warnings").textContent, /stream slots/);
+  left.get("pane-output-close").emit("click"); await flush();
+  assert.equal(locks.held.size, 4);
+  const retry = [...right.timers.values()].find(timer => timer.delay === 1000);
+  assert.ok(retry); retry.fn(); await flush();
+  assert.equal(live().length, 5);
+  assert.equal(right.sources.at(-1).url.searchParams.get("pane_id"), "42");
+  left.app.dispose(); right.app.dispose(); await flush();
+  assert.equal(locks.held.size, 0);
+  assert.equal(live().length, 0);
+});
+
+test("a delayed origin slot cannot open a retired source or leak a slot on constructor failure", async () => {
+  const gate = deferred();
+  let constructed = 0;
+  class Source {
+    static CLOSED = 2;
+    constructor() { constructed++; throw new Error("source unavailable"); }
+  }
+  const locks = originLocks();
+  const Limited = limitOriginStreams(Source, {
+    async request(name, options, run) { await gate.promise; return locks.request(name, options, run); },
+  });
+  const retired = new Limited("retired");
+  retired.close();
+  const current = new Limited("current");
+  let errors = 0;
+  current.addEventListener("error", () => { errors++; });
+  gate.resolve(); await flush();
+  assert.equal(constructed, 1);
+  assert.equal(errors, 1);
+  assert.equal(current.readyState, Source.CLOSED);
+  assert.equal(locks.held.size, 0);
+  current.close();
 });
 
 test("three pins compare exact independent panes while reserving an HTTP connection for session checks", async (t) => {
