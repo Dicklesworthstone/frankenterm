@@ -778,6 +778,7 @@ function makePaneOutput(options, initial = null) {
 
   if (initial !== null) {
     pane = initial.paneId;
+    capture = initial.capture;
     history = initial.history;
     recent = initial.recent;
     captureProvenance = initial.paneUuid;
@@ -799,7 +800,8 @@ function makePaneOutput(options, initial = null) {
     if (terminal) {
       status = initial.status;
       error = initial.error;
-    } else if (paused) status = "paused";
+    } else if (capture !== null) status = "historical";
+    else if (paused) status = "paused";
     for (const chunk of initial.chunks) append(chunk);
     initial = null;
     open();
@@ -809,6 +811,16 @@ function makePaneOutput(options, initial = null) {
     // timers and buffer, and immediately applies its smaller retention limits.
     forkLive(limits = {}) {
       if (pane === null || capture !== null || suspended) throw new Error("no active pane output to pin");
+      return makePaneOutput({ ...options, maxChars: limits.maxChars, maxChunks: limits.maxChunks },
+        { ...snapshot(), chunks });
+    },
+    // This exact segment was already admitted and redacted in this session.
+    // Copy its frozen identity and bounded text; the second view owns no
+    // connection until an explicit context, re-read or follow action.
+    forkCapture(limits = {}) {
+      if (capture === null || status !== "historical" || suspended || context?.pageLoaded) {
+        throw new Error("no admitted historical segment to copy");
+      }
       return makePaneOutput({ ...options, maxChars: limits.maxChars, maxChunks: limits.maxChunks },
         { ...snapshot(), chunks });
     },
@@ -1166,7 +1178,18 @@ export function mountPaneOutput({
     if (disposed) return false;
     const state = source.snapshot();
     if (state.paneId === null || state.suspended) return false;
-    if (state.capture !== null) return openCapture(captureTarget(state));
+    if (state.capture !== null) {
+      // A context page or clipped tile no longer contains the whole admitted
+      // segment. The normal exact read can recover it within inspector limits.
+      if (state.status !== "historical" || state.context?.pageLoaded || state.discardedChars) {
+        return openCapture(captureTarget(state));
+      }
+      const historical = source.forkCapture();
+      output.close();
+      output = historical;
+      presentSelection("Showing the historical segment retained by this pin.", false);
+      return true;
+    }
     // Retire the old inspector before opening the replacement. Three tiles,
     // the inspector and the fleet feed still use at most five subscriptions.
     output.close();
@@ -1329,7 +1352,8 @@ export function mountPaneOutput({
     if (state.paneId === null || state.suspended || (state.capture !== null
         && (state.status !== "historical" || state.context?.pageLoaded))) return;
     onPin({ paneId: state.paneId, paneUuid: state.paneUuid, capture: captureTarget(state),
-      forkLive: state.capture === null ? output.forkLive : null });
+      forkLive: state.capture === null ? output.forkLive : null,
+      forkCapture: state.capture !== null ? output.forkCapture : null });
   });
   listeners.listen(follow, "change", () => {
     if (follow.checked) {
@@ -1522,7 +1546,7 @@ export function mountPinnedOutputs({
     restoreControlFocus();
   });
 
-  function pin({ paneId, paneUuid = null, capture = null, forkLive = null } = {}) {
+  function pin({ paneId, paneUuid = null, capture = null, forkLive = null, forkCapture = null } = {}) {
     if (suspended || disposed) return false;
     const pane = unsigned(paneId, U64_MAX);
     if (pane === null || (capture !== null && capture?.paneId !== pane)) {
@@ -1558,7 +1582,9 @@ export function mountPinnedOutputs({
     }
     let output;
     try {
-      if (capture === null && forkLive) {
+      if (capture !== null && forkCapture) {
+        output = forkCapture({ maxChars: 128 * 1024, maxChunks: 1024 });
+      } else if (capture === null && forkLive) {
         output = forkLive({ maxChars: 128 * 1024, maxChunks: 1024 });
       } else {
         output = createOutput();

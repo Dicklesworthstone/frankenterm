@@ -1747,10 +1747,8 @@ test("historical pins read the exact capture once and cannot turn into live pane
   original.message("delta", frame, deltaCursor("3")); f.frame();
   assert.equal(f.get("pane-output-pin").textContent, "Pin this capture");
   f.get("pane-output-pin").emit("click");
-  const pinned = f.sources.at(-1);
-  assert.equal(pinned.url.searchParams.get("cursor"), deltaCursor("2"));
-  assert.equal(pinned.url.searchParams.has("since_id"), false);
-  readyPinned(pinned, "2"); pinned.message("delta", frame, deltaCursor("3")); f.frame();
+  assert.equal(f.sources.length, beforeLoaded, "pinning an admitted segment does not reread storage");
+  const pinned = original;
   const tile = pinnedTile(f);
   assert.equal(tile.transcript.value, "needle");
   assert.match(tile.state.textContent, /historical.*one historical capture/);
@@ -1763,15 +1761,44 @@ test("historical pins read the exact capture once and cannot turn into live pane
   assert.equal(tile.transcript.value, "needle");
   f.openPane("8"); f.get("pane-output-close").emit("click");
   assert.equal(tile.transcript.value, "needle");
+  const beforeInspect = f.sources.length;
   tile.inspect.emit("click");
-  const reopened = f.sources.at(-1);
-  assert.equal(reopened.url.searchParams.get("pane_id"), "7");
-  assert.equal(reopened.url.searchParams.get("cursor"), deltaCursor("2"));
-  readyPinned(reopened, "2"); reopened.message("delta", frame, deltaCursor("3")); f.frame();
+  assert.equal(f.sources.length, beforeInspect, "the retained pin is readable with no network slot");
   assert.equal(f.get("pane-output-text").value, "needle");
-  assert.equal(reopened.closed, true, "the inspector also stops after the exact segment");
+  assert.equal(f.get("pane-output-history").disabled, true, "a legacy capture with no identity still cannot follow");
   f.visibility("hidden"); f.visibility("visible");
   assert.equal(f.sources.filter((source) => !source.closed && source.url.pathname.endsWith("/stream/deltas")).length, 0);
+});
+
+test("a clipped historical pin keeps its own bound and opens the exact original in the larger inspector", async t => {
+  const f = fixture(t);
+  await f.app.ready; await flush();
+  const body = "x" + "😀".repeat(70_000);
+  const storedBytes = new TextEncoder().encode(body).byteLength;
+  f.host.location.hash = `#capture/${OUTPUT_EPOCH}/7/${OUTPUT_EPOCH}/3/1000/${storedBytes}`;
+  f.host.emit("hashchange");
+  const original = f.sources.at(-1);
+  const capture = { schema: "ft.stream.v1", stream: "deltas", kind: "delta", data: {
+    pane_id: 7, pane_uuid: OUTPUT_EPOCH, segment_id: 3, seq: 2, captured_at: 1000,
+    content_len: storedBytes, content: body,
+  } };
+  readyPinned(original, "2");
+  original.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
+  assert.equal(f.get("pane-output-text").value, body);
+  const count = f.sources.length;
+  f.get("pane-output-pin").emit("click");
+  const tile = pinnedTile(f);
+  assert.equal(f.sources.length, count);
+  assert.equal(tile.transcript.value, "😀".repeat(65536));
+  assert.match(tile.warnings.textContent, /bounded suffix/);
+  tile.inspect.emit("click");
+  assert.equal(f.sources.length, count + 1);
+  const reread = f.sources.at(-1);
+  assert.equal(reread.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
+  assert.equal(reread.url.searchParams.get("cursor"), deltaCursor("2"));
+  readyPinned(reread, "2"); reread.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
+  assert.equal(f.get("pane-output-text").value, body);
+  assert.equal(tile.transcript.value.length, 128 * 1024);
 });
 
 test("pinned historical context uses the existing bounded reader and retires with its tile", async (t) => {
@@ -1788,9 +1815,7 @@ test("pinned historical context uses the existing bounded reader and retires wit
   const original = f.sources.at(-1);
   readyPinned(original, "2"); original.message("delta", capture, deltaCursor("3")); f.frame();
   f.get("pane-output-pin").emit("click");
-  const source = f.sources.at(-1);
-  assert.equal(source.url.searchParams.get("pane_uuid"), OUTPUT_EPOCH);
-  readyPinned(source, "2"); source.message("delta", capture, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
+  assert.equal(f.sources.at(-1), original, "the pin retains the UUID admitted on the original read");
   const tile = pinnedTile(f);
   assert.equal(tile.earlier.disabled, false);
   tile.earlier.emit("click"); await flush();
@@ -1861,9 +1886,13 @@ test("a pinned capture interrupted by a hidden page or a failed read is read aga
   const original = f.sources.at(-1);
   readyPinned(original, "2");
   const frame = { schema: "ft.stream.v1", stream: "deltas", kind: "delta",
-    data: { pane_id: 7, segment_id: 3, seq: 0, captured_at: 1000, content_len: 6, content: "needle" } };
+    data: { pane_id: 7, pane_uuid: OUTPUT_EPOCH, segment_id: 3, seq: 0, captured_at: 1000, content_len: 6, content: "needle" } };
   original.message("delta", frame, deltaCursor("3")); f.frame();
   f.get("pane-output-pin").emit("click");
+  const tile = pinnedTile(f);
+  // An explicit return from a context read revalidates the segment in storage.
+  tile.earlier.emit("click"); await flush(); f.frame();
+  tile.anchor.emit("click");
   const interrupted = f.sources.at(-1);
   f.visibility("hidden");
   assert.equal(interrupted.closed, true);
@@ -1875,14 +1904,13 @@ test("a pinned capture interrupted by a hidden page or a failed read is read aga
   assert.notEqual(resumed, interrupted);
   // The tile has no retry control, so pinning the failed capture again retries it.
   resumed.emit("error", {}); f.frame();
-  const tile = pinnedTile(f);
   assert.match(tile.state.textContent, /^unavailable/);
   f.get("pane-output-pin").emit("click");
   assert.match(f.get("pinned-output-status").textContent, /again/);
   assert.equal(captureReads().length, 1);
   const [retried] = captureReads();
   assert.notEqual(retried, resumed);
-  readyPinned(retried, "2"); retried.message("delta", frame, deltaCursor("3")); f.frame();
+  readyPinned(retried, "2"); retried.message("delta", frame, deltaCursor("3", "7", OUTPUT_EPOCH)); f.frame();
   assert.equal(tile.transcript.value, "needle");
   assert.match(tile.state.textContent, /^historical/);
 });
