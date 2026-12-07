@@ -44,7 +44,7 @@ def dimensions(width, height):
         raise ValueError("QR recording exceeds the permitted image dimensions")
 
 
-def image_frames(source, extension, still_only=False):
+def image_frames(source, extension, still_only=False, max_frames=4096):
     from PIL import Image
 
     formats = ["JPEG"] if extension in (".jpeg", ".jpg") else ["PNG"]
@@ -53,7 +53,7 @@ def image_frames(source, extension, still_only=False):
         count = getattr(image, "n_frames", 1)
         if still_only and count != 1:
             raise ValueError("Select a still image of one repair request")
-        if not 1 <= count <= 4096:
+        if not 1 <= count <= max_frames:
             raise ValueError("QR animation exceeds the frame limit")
         for index in range(count):
             image.seek(index)
@@ -97,10 +97,12 @@ def video_frames(source):
             yield frame.to_image().convert("L")
 
 
-def scan(path, request_image=False):
+def scan(path, request_image=False, request_animation=False):
     import zxingcpp
 
     extension = Path(path).suffix.lower()
+    if request_animation and extension not in (".apng", ".png"):
+        raise ValueError("Select a PNG animation of the repair requests")
     if request_image and extension not in (".png", ".jpg", ".jpeg"):
         raise ValueError("Select a PNG or JPEG still of the repair request")
     if extension not in (".mp4", ".mov", ".m4v", ".apng", ".png", ".jpg", ".jpeg"):
@@ -112,20 +114,22 @@ def scan(path, request_image=False):
             raise ValueError("Choose a regular, nonempty recording of at most 256 MiB")
         view = RecordingView(source, before.st_size)
         frames = (video_frames(view) if extension in (".mp4", ".mov", ".m4v")
-                  else image_frames(view, extension, request_image))
+                  else image_frames(view, extension, request_image, 128 if request_animation else 4096))
         previous = ()
         for frame in frames:
             codes = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
             if len(codes) > 8:
                 raise ValueError("Too many QR codes in a single frame")
-            if request_image:
+            if request_image or request_animation:
                 requests = [code.bytes for code in codes if code.bytes.startswith(b"FTREPAIR1/")]
                 if len(requests) != 1 or len(requests[0]) > 180:
                     raise ValueError("Expected exactly one compact FTREPAIR1 request in the image")
                 symbols = tuple(requests)
             else:
                 symbols = tuple(code.bytes for code in codes if code.bytes.startswith(b"FTQR1/"))
-            if symbols != previous:
+            # Each declared request frame must reach the planner, including
+            # repeats, so a damaged or ambiguous request set cannot pass silently.
+            if request_animation or symbols != previous:
                 for symbol in symbols:
                     if len(symbol) > 2048 or any(byte < 33 or byte > 126 for byte in symbol):
                         raise ValueError("Invalid QR symbol text in recording")
@@ -141,10 +145,12 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--request-image":
             scan(sys.argv[2], request_image=True)
+        elif len(sys.argv) == 3 and sys.argv[1] == "--request-animation":
+            scan(sys.argv[2], request_animation=True)
         elif len(sys.argv) == 2:
             scan(sys.argv[1])
         else:
-            raise ValueError("Choose one local recording or --request-image FILE")
+            raise ValueError("Choose a recording, --request-image FILE, or --request-animation FILE")
     except BrokenPipeError:
         sys.exit(1)
     except ImportError:

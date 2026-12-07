@@ -136,6 +136,46 @@ class OpticalRecordingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "extra frames"):
                     writer.verify_movie(candidate, pieces[:-1], holds[:-1])
 
+    def test_one_animated_request_repairs_multiple_pages_without_a_shared_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "original.ftairgap"
+            # A two-page envelope with a single-part tail. Leave one systematic
+            # symbol missing on each page so this exercises real media cheaply.
+            data = bytearray(b"\xa5" * 32842)
+            data[:8] = b"FTAG\x01\x01\x00\x00"
+            data[24:28] = (len(data) - 58).to_bytes(4, "big")
+            data[28:30] = (28).to_bytes(2, "big")
+            source.write_bytes(data)
+            frames, checkpoint = root / "frames.txt", root / "scan.ftqrprogress"
+            request, response = root / "request.apng", root / "response.apng"
+            self.run_cli("--repair-frames", frames, "--source", source)
+            all_frames = frames.read_text("ascii").splitlines()
+            self.assertEqual(len(all_frames), 130)
+            frames.write_text("\n".join(all_frames[1:-1]), "ascii")
+            self.run_cli("--save-progress", checkpoint, "--frames", frames)
+            self.run_cli("--request-apng", request, checkpoint)
+            with Image.open(request) as animation:
+                self.assertEqual(animation.n_frames, 2)
+                images = []
+                for index in range(2):
+                    animation.seek(index)
+                    images.append(animation.convert("L"))
+                    codes = zxingcpp.read_barcodes(images[-1], formats=zxingcpp.BarcodeFormat.QRCode)
+                    self.assertEqual(len(codes), 1)
+                    self.assertTrue(codes[0].bytes.startswith(b"FTREPAIR1/"))
+            self.run_cli("--repair-apng", response, "--source", source, "--request-animation", request)
+            self.run_cli("--output", root / "result.ftairgap", checkpoint, "--recording", response)
+            self.assertEqual((root / "result.ftairgap").read_bytes(), data)
+
+            # A late unreadable frame invalidates the entire request. Reading
+            # an animation through the single-still option also fails closed.
+            damaged, refused = root / "damaged.apng", root / "refused.apng"
+            save_animation(damaged, [images[0], Image.new("L", images[0].size, 255)])
+            self.run_cli("--repair-apng", refused, "--source", source, "--request-animation", damaged, ok=False)
+            self.run_cli("--repair-apng", refused, "--source", source, "--request-image", request, ok=False)
+            self.assertFalse(refused.exists())
+
     def test_late_foreign_symbol_and_non_ciphertext_recordings_never_publish(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

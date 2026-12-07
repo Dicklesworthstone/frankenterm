@@ -486,18 +486,18 @@ async function readRecording(path, state, budget) {
     return seen;
 }
 
-async function readRequest(path, image) {
-    if (!image) {
+async function readRequest(path, kind) {
+    if (kind === "--request-file") {
         const bytes = await readBoundedFile(path, 1, 128 * 182);
         return parseRequestSet(Buffer.from(bytes).toString("latin1"));
     }
-    const { child, wait } = startRecordingWorker("./read-optical-recording.py", ["--request-image", path],
+    const { child, wait } = startRecordingWorker("./read-optical-recording.py", [kind, path],
         ["ignore", "pipe", "pipe"]);
-    // The selected still image produces at most one short control symbol.
+    const maxBytes = (kind === "--request-image" ? 1 : 128) * 181;
     let text = "";
     try {
         for await (const chunk of child.stdout) {
-            requireValue(text.length + chunk.length <= 181, "Ambiguous repair request image");
+            requireValue(text.length + chunk.length <= maxBytes, "Too many repair requests in image");
             text += chunk.toString("latin1");
         }
         await wait();
@@ -556,6 +556,8 @@ const usage = `Usage: node scripts/recover-qr-checkpoints.mjs --output restored.
    or: node scripts/recover-qr-checkpoints.mjs --repair-apng repair.apng --source original.ftairgap --request-image request.png
 Use --request-text OUT for one page or --request-all-text OUT for every incomplete page.
 Use --request-file IN to answer either text format in one transfer.
+Use --request-apng OUT to display every incomplete page request in one animation.
+Answer that animation with --request-animation IN. Each frame must contain one readable page request.
 Use --repair-mp4 repair.mp4 for a verified H.264 movie, or --repair-frames repair.txt for scanner text.
 APNG and MP4 repairs hold up to 256 symbols. MP4 output requires av with libx264.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
@@ -576,7 +578,8 @@ async function main(args) {
     const animatedRepair = movieRepair || args[0] === "--repair-apng";
     const repair = animatedRepair || args[0] === "--repair-frames";
     const requestQR = args[0] === "--request-qr";
-    const requestAll = args[0] === "--request-all-text";
+    const requestAnimation = args[0] === "--request-apng";
+    const requestAll = requestAnimation || args[0] === "--request-all-text";
     const makeRequest = requestQR || requestAll || args[0] === "--request-text";
     requireValue((args[0] === "--output" || progress || repair || makeRequest) && args[1] && args.length >= 3, usage);
     let source = null, pageNumber = null, requestInput = null;
@@ -588,9 +591,9 @@ async function main(args) {
             source = args[++i];
             continue;
         }
-        if (repair && (args[i] === "--request-file" || args[i] === "--request-image")) {
+        if (repair && ["--request-file", "--request-image", "--request-animation"].includes(args[i])) {
             requireValue(requestInput === null && args[i + 1], usage);
-            requestInput = { image: args[i] === "--request-image", path: args[++i] };
+            requestInput = { kind: args[i], path: args[++i] };
             continue;
         }
         if ((repair || makeRequest) && args[i] === "--page") {
@@ -628,14 +631,18 @@ async function main(args) {
         }
     }
     if (makeRequest) {
-        const text = requestAll ? allPageRequests(state).join("\n") : requestForPage(state, pageNumber);
-        await publish(args[1], file => requestQR ? writeRepairRecording(file, [text], ["--request-image"])
-            : file.writeFile(text + "\n", "ascii"));
+        const texts = requestAll ? allPageRequests(state) : [requestForPage(state, pageNumber)];
+        if (requestAnimation || requestQR) {
+            const mode = requestAnimation ? "--request-animation" : "--request-image";
+            await publish(args[1], file => writeRepairRecording(file, texts, [mode]));
+        } else {
+            await publish(args[1], file => file.writeFile(texts.join("\n") + "\n", "ascii"));
+        }
         console.log("Saved repair request in " + args[1]);
         return;
     }
     if (repair) {
-        const requests = requestInput ? await readRequest(requestInput.path, requestInput.image) : null;
+        const requests = requestInput ? await readRequest(requestInput.path, requestInput.kind) : null;
         const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
         const symbols = repairSymbols(state, original, pageNumber, animatedRepair ? 256 : Infinity, requests);
         await publish(args[1], file => animatedRepair

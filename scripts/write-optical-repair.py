@@ -43,16 +43,27 @@ def read_symbols(source):
     return symbols
 
 
+def read_requests(source, limit):
+    requests = []
+    while line := source.readline(183):
+        wire = line.removesuffix(b"\n").removesuffix(b"\r")
+        if (len(requests) >= limit or len(wire) > 180 or
+                not re.fullmatch(rb"FTREPAIR1/(?:[A-Z]{2}){1,85}", wire)):
+            raise ValueError("Invalid or excessive compact repair requests.")
+        requests.append(wire.decode("ascii"))
+    if not requests:
+        raise ValueError("Expected a compact repair request.")
+    return requests
+
+
 def write_request(source, output):
     import zxingcpp
     from PIL import Image
 
     # Requests are short public metadata. Use larger modules for a phone-sized
     # display and reject extra input before creating a still image.
-    wire = source.read(183)
-    if not re.fullmatch(rb"FTREPAIR1/(?:[A-Z]{2}){1,85}\r?\n?", wire):
-        raise ValueError("Expected a single compact repair request.")
-    code = zxingcpp.create_barcode(wire.rstrip().decode("ascii"), zxingcpp.BarcodeFormat.QRCode, ec_level="Q")
+    wire, = read_requests(source, 1)
+    code = zxingcpp.create_barcode(wire, zxingcpp.BarcodeFormat.QRCode, ec_level="Q")
     raster = zxingcpp.write_barcode_to_image(code, scale=10, add_quiet_zones=True)
     pixels = memoryview(raster)
     height, width = pixels.shape
@@ -200,6 +211,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--request-image"]:
             write_request(sys.stdin.buffer, sys.stdout.buffer)
+        elif sys.argv[1:] == ["--request-animation"]:
+            write_animation(read_requests(sys.stdin.buffer, 128), sys.stdout.buffer)
         elif sys.argv[1:] == ["--mp4"]:
             write_movie(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
         elif not sys.argv[1:]:
