@@ -110,6 +110,16 @@ public final class TerminalHistoryInspection: Identifiable {
     }
 
     public func close(restoreViewport: Bool = true) async {
+        // The preview can stay open while the shell rewrites or evicts its
+        // original rows. Showing the hit is a new navigation action.
+        if !restoreViewport, !closed, !isClosing, !isUnavailable {
+            guard work == nil, let id = selectedMatchID,
+                  let match = result?.matches.first(where: { $0.id == id }) else { return }
+            let token = generation
+            reveal(match)
+            if let work { await work.value }
+            guard generation == token, selectedMatchID == id else { return }
+        }
         if let job = beginClose(restoreViewport: restoreViewport) { await job.value }
     }
 

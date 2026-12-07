@@ -532,6 +532,34 @@ final class TerminalHistoryRuntimeTests: XCTestCase {
         try await h.runtime.close()
     }
 
+    func testShowInTerminalRechecksAnAlreadyPreviewedMatchAndKeepsItsExcerptOnExpiry() async throws {
+        for evicted in [false, true] {
+            let h = try await harness()
+            var closes = 0
+            let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
+                prepare: {}, onClose: { _, _, _ in closes += 1 })
+            inspection.query = "old error"; inspection.search()
+            await inspection.waitUntilSettled()
+            let match = try XCTUnwrap(inspection.result?.matches.first)
+            inspection.reveal(match); await inspection.waitUntilSettled()
+            XCTAssertEqual(inspection.preview?.text, "old error\nmiddle")
+            if evicted { h.model.change(first: 101) }
+            else { h.model.replace(0, with: Row("replacement"), preserveSequence: true) }
+            let before = await h.delivery.presented().count
+            await inspection.close(restoreViewport: false)
+            XCTAssertTrue(inspection.isPresented)
+            XCTAssertEqual(closes, 0)
+            XCTAssertEqual(inspection.failure, TerminalHistorySearchError.staleResult.errorDescription)
+            XCTAssertNil(inspection.selectedMatchID)
+            XCTAssertEqual(inspection.result?.matches.first?.excerpt, match.excerpt)
+            let after = await h.delivery.presented().count
+            XCTAssertEqual(after, before, "the stale live handoff cannot publish a replacement row")
+            await inspection.close()
+            XCTAssertEqual(closes, 1)
+            try await h.runtime.close()
+        }
+    }
+
     func testInspectionLeavesExpiredResultContextVisibleAndDoesNotRetargetIt() async throws {
         let h = try await harness()
         let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
