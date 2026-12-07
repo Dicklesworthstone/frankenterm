@@ -1044,13 +1044,72 @@ newest_publication() {  # mtime (epoch) of the newest committed recovery root, o
   echo "$newest"
 }
 
-wait_fresh_publication() {  # <after epoch> <timeout>
-  local deadline=$(( $(date +%s) + $2 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    [ "$(newest_publication)" -gt "$1" ] && return 0
-    sleep 1
-  done
-  return 1
+wait_fresh_publication() {  # <timeout seconds>
+  # A commit just after this request can belong to a capture already in
+  # progress. PeriodicRecovery starts one capture at a time and the store
+  # atomically replaces the inactive root slot. Once *both* slots turn over,
+  # the later capture started after the request, even if a poll missed one.
+  python3 - "$REC/store/roots" "$1" <<'PY'
+import contextlib
+import os
+import stat
+import sys
+import time
+
+roots, timeout = sys.argv[1:]
+deadline = time.monotonic() + int(timeout)
+slots = ("slot_a.root", "slot_b.root")
+
+def identity(metadata):
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("recovery root slot is not a regular file")
+    return metadata.st_dev, metadata.st_ino
+
+try:
+    with contextlib.ExitStack() as held:
+        waiting_for_directory = False
+        while True:
+            try:
+                directory = os.open(roots, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                break
+            except FileNotFoundError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    sys.exit(1)
+                if not waiting_for_directory:
+                    print("waiting for recovery roots directory", file=sys.stderr, flush=True)
+                    waiting_for_directory = True
+                time.sleep(min(1, remaining))
+        held.callback(os.close, directory)
+        baseline = {}
+        for slot in slots:
+            try:
+                fd = os.open(slot, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+            except FileNotFoundError:
+                baseline[slot] = None
+            else:
+                # Pin the old inode through the wait so an allocator cannot
+                # reuse its number for a later publication in the same slot.
+                held.callback(os.close, fd)
+                baseline[slot] = identity(os.fstat(fd))
+
+        print("waiting for two successive recovery root publications", file=sys.stderr, flush=True)
+        while time.monotonic() < deadline:
+            current = {}
+            for slot in slots:
+                try:
+                    current[slot] = identity(os.stat(slot, dir_fd=directory, follow_symlinks=False))
+                except FileNotFoundError:
+                    current[slot] = None
+            if all(current[s] is not None and current[s] != baseline[s] for s in slots):
+                if not os.path.samestat(os.fstat(directory), os.stat(roots, follow_symlinks=False)):
+                    raise ValueError("recovery roots directory changed during the wait")
+                sys.exit(0)
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+except (OSError, ValueError) as error:
+    print(f"cannot establish recovery publication freshness: {error}", file=sys.stderr)
+sys.exit(1)
+PY
 }
 
 verify_mux() {  # <expected family dir> <expected panes> <expected pane ids> <expected children> <timeout>
@@ -1256,11 +1315,12 @@ swap_mux() {  # <from dir> <to dir> <timeout> <verb>
   # capture, and a restore, take seconds a pane when its panes hold long
   # history (ft-4wrv7), and a capture under way when this starts does not
   # count, so the waits grow with the panes.
-  local mark fresh_within verify_within
-  mark=$(date +%s)
+  local fresh_within verify_within
+  # Six scheduled intervals leave room for retries. Sixty seconds covers
+  # the base capture budgets for both slots, plus fleet-size allowance.
   fresh_within=$(( RECOVERY_INTERVAL * 6 + 60 + 4 * panes ))
   verify_within=$(( timeout + 5 * panes ))
-  wait_fresh_publication "$mark" "$fresh_within" \
+  wait_fresh_publication "$fresh_within" \
     || die "no fresh recovery snapshot within ${fresh_within}s; refusing (see the mux log)"
   log "fresh recovery snapshot published"
 

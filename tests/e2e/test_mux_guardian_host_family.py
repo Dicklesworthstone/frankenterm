@@ -10,9 +10,11 @@ import fcntl
 import json
 import os
 import pathlib
+import selectors
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -457,10 +459,14 @@ class GuardianHostOperations(unittest.TestCase):
     def install_inventory_fixture(self, reply='{"ok":true,"data":[]}'):
         self.mux_socket = pathlib.Path(self.env["FTG_RUN"]) / "mux.sock"
         self.mux_socket.parent.mkdir()
-        self.mux_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(self.mux_listener.close)
-        self.mux_listener.bind(str(self.mux_socket))
-        self.mux_listener.listen(1)
+        # The family CLI below supplies the RPC reply. Only the endpoint's
+        # filesystem type is used, including on Linux test sandboxes that
+        # deny socket() but allow a socket inode in the temporary directory.
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
+                endpoint.bind(str(self.mux_socket))
+        except PermissionError:
+            os.mknod(self.mux_socket, stat.S_IFSOCK | 0o600)
         self.inventory = self.directory / "inventory-response"
         self.inventory.write_text(reply)
         self.env.update(FTG_TEST_INVENTORY=str(self.inventory),
@@ -498,6 +504,55 @@ class GuardianHostOperations(unittest.TestCase):
         return subprocess.run(["bash", "-c", functions + "\n" + function + "\n", str(SCRIPT)],
                               cwd=self.directory, env=env or self.env,
                               capture_output=True, text=True, timeout=5)
+
+    def exercise_publication_barrier(self, existing, publish, timeout, late_directory=False):
+        roots = self.state / "recovery/store/roots"
+        if not late_directory:
+            roots.mkdir(parents=True)
+        for slot in existing:
+            (roots / slot).write_bytes(b"previous capture")
+        script = SCRIPT.read_text().rsplit('case "${1:-}" in', 1)[0]
+        with subprocess.Popen(["bash", "-c", script + "\nwait_fresh_publication " + str(timeout), str(SCRIPT)],
+                              cwd=self.directory, env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as waiter:
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(waiter.stderr, selectors.EVENT_READ)
+                    if late_directory:
+                        self.assertTrue(ready.select(5), "waiter did not look for the roots directory")
+                        self.assertEqual(waiter.stderr.readline().strip(), "waiting for recovery roots directory")
+                        roots.mkdir(parents=True)
+                    self.assertTrue(ready.select(5), "waiter did not take a baseline")
+                self.assertEqual(waiter.stderr.readline().strip(), "waiting for two successive recovery root publications")
+                for slot in publish:
+                    # The protocol stages a fresh inode and renames it. Set
+                    # the same old timestamp on each one to exclude mtime as
+                    # evidence of a fresh capture.
+                    stage = roots / ".stage"
+                    stage.write_bytes(b"new capture")
+                    os.utime(stage, (1234, 1234))
+                    stage.replace(roots / slot)
+                waiter.communicate(timeout=timeout + 3)
+                return waiter.returncode
+            finally:
+                if waiter.poll() is None:
+                    waiter.kill()
+                    waiter.communicate(timeout=3)
+
+    def test_inflight_capture_finishing_after_upgrade_request_cannot_authorize_restart(self):
+        slots = ("slot_a.root", "slot_b.root")
+        self.assertNotEqual(self.exercise_publication_barrier(slots, ["slot_b.root"], 1), 0)
+
+    def test_both_root_slots_turning_over_authorizes_a_post_request_capture(self):
+        slots = ("slot_a.root", "slot_b.root")
+        self.assertEqual(self.exercise_publication_barrier(slots, reversed(slots), 3), 0)
+
+    def test_initially_empty_store_can_establish_post_request_capture(self):
+        self.assertEqual(self.exercise_publication_barrier([], ["slot_a.root", "slot_b.root"], 3), 0)
+
+    def test_publisher_can_create_root_directory_during_freshness_wait(self):
+        self.assertEqual(self.exercise_publication_barrier([], ["slot_a.root", "slot_b.root"], 5,
+                                                         late_directory=True), 0)
 
     def test_inventory_preserves_empty_and_exact_u64_identities(self):
         self.install_inventory_fixture()
