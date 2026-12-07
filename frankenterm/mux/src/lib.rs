@@ -4186,19 +4186,6 @@ impl LiveParserCheckpointControl {
         })
     }
 
-    pub(crate) fn reject_model_checkpoint(&self, error: LiveParserCheckpointError) {
-        let completion = {
-            let mut state = self.state.lock();
-            state
-                .pending_model
-                .take()
-                .and_then(|mut pending| pending.completion.take())
-        };
-        if let Some(completion) = completion {
-            let _ = completion.send(Err(error));
-        }
-    }
-
     pub(crate) fn complete_model_capture(
         &self,
         request_id: u64,
@@ -4623,6 +4610,14 @@ impl Drop for PaneRegistrationOperationLease {
     fn drop(&mut self) {
         self.generation.release_operation();
     }
+}
+
+/// A live reader cannot advance while it is capturing. Whole-mux recovery
+/// runs on a separate worker and may select a later authenticated receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardianCheckpointCut {
+    Current,
+    NextSettled,
 }
 
 mod pane_registration_handle {
@@ -6138,7 +6133,10 @@ mod pane_registration_handle {
                 .try_acquire_guardian_checkpoint_publication()?;
             let started = Instant::now();
             let capture = self.capture_current_guardian_parser_checkpoint_cancelling(
-                limits, timeout, cancelled,
+                GuardianCheckpointCut::NextSettled,
+                limits,
+                timeout,
+                cancelled,
             )?;
             let captured = started.elapsed();
             let payload_bytes = capture.terminal_checkpoint().canonical_payload().len();
@@ -6159,36 +6157,88 @@ mod pane_registration_handle {
             published
         }
 
-        /// Capture the current exact prefix without yet submitting its Stage
-        /// upload. The live reader retains this operation guard until the
-        /// owned publication worker finishes; only publication may move off
-        /// the reader, never admission of the parser's output fence.
+        /// Select a fully parsed authenticated receipt, then ask the parser to
+        /// capture exactly that receipt. Only independent recovery workers may
+        /// wait for a later one. The reader must return to deliver the ESU.
         pub(super) fn capture_current_guardian_parser_checkpoint_cancelling(
             &self,
+            cut: GuardianCheckpointCut,
             limits: TerminalCheckpointLimits,
             timeout: Duration,
-            cancelled: impl FnMut() -> bool,
+            mut cancelled: impl FnMut() -> bool,
         ) -> Result<LiveParserCheckpointAck, LiveParserCheckpointError> {
-            let source = {
-                let state = self.generation.live_parser_checkpoint.state.lock();
-                if state.dead
-                    || state.poison.is_some()
-                    || !state.attached
-                    || state.authorized_delivery.is_some()
-                    || state.delivery_call_in_flight
-                    || state.socket_write_in_flight
-                    || state.delivered_bytes != state.parsed_bytes
-                {
-                    return Err(LiveParserCheckpointError::GuardianDeliveryBusy);
-                }
-                let cursor = state
-                    .guardian_cursor
-                    .ok_or(LiveParserCheckpointError::GuardianDeliveryStartedLate)?;
-                cursor.source
+            use LiveParserCheckpointError as Error;
+
+            if timeout.is_zero() || timeout > LIVE_PARSER_CHECKPOINT_MAX_TIMEOUT {
+                return Err(Error::InvalidTimeout);
+            }
+            let deadline = Instant::now() + timeout;
+            let remaining = || {
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or(Error::Timeout)
             };
-            self.capture_live_parser_checkpoint_source_cancelling(
-                source, limits, timeout, cancelled,
-            )
+            let control = &self.generation.live_parser_checkpoint;
+            let mut rejected_endpoint = None;
+            loop {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let cursor = {
+                    let mut state = control.state.lock();
+                    let budget = remaining()?;
+                    if state.dead {
+                        return Err(Error::ReaderDead);
+                    }
+                    if let Some(reason) = state.poison {
+                        return Err(Error::Poisoned(reason));
+                    }
+                    if !state.attached {
+                        return Err(Error::ReaderUnavailable);
+                    }
+                    if state.authorized_delivery.is_some()
+                        || state.delivery_call_in_flight
+                        || state.socket_write_in_flight
+                        || state.delivered_bytes != state.parsed_bytes
+                        || rejected_endpoint == Some(state.parsed_bytes)
+                    {
+                        if cut == GuardianCheckpointCut::Current {
+                            return Err(Error::GuardianDeliveryBusy);
+                        }
+                        // No exact fence is held. The timed wake covers both
+                        // cancellation and parser-only progress, which do
+                        // not themselves notify the delivery gate.
+                        control
+                            .delivery_gate
+                            .wait_for(&mut state, budget.min(Duration::from_millis(10)));
+                        continue;
+                    }
+                    state
+                        .guardian_cursor
+                        .ok_or(Error::GuardianDeliveryStartedLate)?
+                };
+                match self.capture_live_parser_checkpoint_source_cancelling(
+                    cursor.source,
+                    limits,
+                    remaining()?,
+                    &mut cancelled,
+                ) {
+                    Err(Error::SynchronizedOutputHold | Error::ParserNotRecoveryGround)
+                        if cut == GuardianCheckpointCut::NextSettled =>
+                    {
+                        // This exact receipt ends inside a frame or an escape.
+                        rejected_endpoint = Some(cursor.parser_global_endpoint);
+                    }
+                    Err(Error::DeliveryWriteInFlight | Error::CheckpointReceiptMismatch)
+                        if cut == GuardianCheckpointCut::NextSettled =>
+                    {
+                        // A delivery started between selecting and fencing
+                        // the receipt. Resolve the current cursor again.
+                    }
+                    result => return result,
+                }
+            }
         }
 
         pub fn same_registration(&self, other: &Self) -> bool {
@@ -12848,12 +12898,10 @@ fn attempt_live_parser_checkpoint(
     let control = &generation.live_parser_checkpoint;
 
     if control.has_ready_model_checkpoint() {
-        if !worker.reap() {
+        // Model capture has no fixed journal fence. Keep the request
+        // pending while the parser is waiting for the rest of the frame.
+        if !worker.reap() || hold.is_holding() {
             return LiveParserAttemptOutcome::NoRequest;
-        }
-        if hold.is_holding() {
-            control.reject_model_checkpoint(LiveParserCheckpointError::SynchronizedOutputHold);
-            return LiveParserAttemptOutcome::Completed;
         }
         let Some(ground) = parser.recovery_ground_boundary() else {
             return LiveParserAttemptOutcome::NoRequest;
@@ -13702,8 +13750,8 @@ fn parse_buffered_data(
 /// parsing have reached its fence (where the parser's recovery watermark
 /// must equal the fence). The parser then stands where the two-stage path's
 /// stood, with the same bytes behind it and the same fence ahead. A frame
-/// held raw stays held: its hold refuses either capture, as the two-stage
-/// path's hold did.
+/// held raw stays held: model capture waits, and a fixed receipt at the
+/// unfinished frame is refused.
 #[allow(clippy::too_many_arguments)]
 fn attempt_live_parser_checkpoint_after_raw(
     pane: &Weak<dyn Pane>,
@@ -13901,6 +13949,7 @@ fn prepare_guardian_live_checkpoint(
         // parser's retained authenticated cursor, including a restored prefix;
         // never manufacture a receipt or capture ahead of parsed bytes.
         None => operation.capture_current_guardian_parser_checkpoint_cancelling(
+            GuardianCheckpointCut::Current,
             mux.guardian_checkpoint_limits(),
             GUARDIAN_LIVE_CHECKPOINT_CAPTURE_TIMEOUT,
             || false,
@@ -14041,6 +14090,28 @@ fn record_guardian_live_checkpoint_outcome(
                 pane_id
             );
             true
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<LiveParserCheckpointError>(),
+                Some(
+                    LiveParserCheckpointError::SynchronizedOutputHold
+                        | LiveParserCheckpointError::ParserNotRecoveryGround
+                )
+            ) =>
+        {
+            // The reader refused this prefix before staging any publication.
+            // Resume delivery so a later attempt can use a complete frame.
+            metrics::counter!(
+                "mux.guardian_checkpoint.publication_total",
+                "outcome" => "incomplete_frame"
+            )
+            .increment(1);
+            log::debug!(
+                "guardian live checkpoint deferred on incomplete frame: pane {}",
+                pane_id
+            );
+            false
         }
         Err(error) => {
             metrics::counter!(
@@ -28448,6 +28519,19 @@ mod tests {
             harness.capture(segment, receipts[0], Duration::from_secs(2)),
             Err(LiveParserCheckpointError::SynchronizedOutputHold)
         ));
+        let operation = harness
+            .mux
+            .capture_pane_operation(harness.pane.pane_id())
+            .unwrap();
+        assert!(matches!(
+            operation.capture_current_guardian_parser_checkpoint_cancelling(
+                GuardianCheckpointCut::Current,
+                TerminalCheckpointLimits::default(),
+                Duration::from_secs(2),
+                || false,
+            ),
+            Err(LiveParserCheckpointError::SynchronizedOutputHold)
+        ));
         assert_eq!(
             harness
                 .generation
@@ -28457,6 +28541,98 @@ mod tests {
                 .parsed_bytes,
             target
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_captures_successive_settled_guardian_frames_without_pinning_delivery() {
+        let id = uuid::Uuid::new_v4();
+        let open = b"\x1b[?2026hframe";
+        let close = b"\x1b[?2026l";
+        let (segment, receipts) = live_checkpoint_receipts(id, &[open, close, open, close]);
+        let harness = LiveParserTestHarness::new(612, id, None);
+        let operation = harness
+            .mux
+            .capture_pane_operation(harness.pane.pane_id())
+            .unwrap();
+        let control = &harness.generation.live_parser_checkpoint;
+
+        for pair in receipts.chunks_exact(2) {
+            let start = harness.authorize(segment, pair[0], open);
+            harness.write(open).unwrap();
+            harness.wait_until_parsed(start);
+            let first_request = control.state.lock().next_request_id;
+            let mut end = None;
+            let ack = operation
+                .capture_current_guardian_parser_checkpoint_cancelling(
+                    GuardianCheckpointCut::NextSettled,
+                    TerminalCheckpointLimits::default(),
+                    Duration::from_secs(5),
+                    || {
+                        // Send the ESU only after the first exact request
+                        // saw the hold and released its delivery fence.
+                        let refused = {
+                            let state = control.state.lock();
+                            state.next_request_id > first_request && state.pending.is_none()
+                        };
+                        if end.is_none() && refused {
+                            end = Some(harness.authorize(segment, pair[1], close));
+                            harness.write(close).unwrap();
+                        }
+                        false
+                    },
+                )
+                .expect("capture the settled receipt on the same live registration");
+            assert_eq!(Some(ack.parser_stream_bytes()), end);
+            assert_eq!(ack.output_sequence(), pair[1].sequence());
+            assert_eq!(ack.durable_pane_id(), id);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guardian_frame_that_never_closes_can_time_out_or_be_cancelled() {
+        let id = uuid::Uuid::new_v4();
+        let open = b"\x1b[?2026hframe";
+        let (segment, receipts) = live_checkpoint_receipts(id, &[open]);
+        let harness = LiveParserTestHarness::new(612, id, None);
+        let target = harness.authorize(segment, receipts[0], open);
+        harness.write(open).unwrap();
+        harness.wait_until_parsed(target);
+        let operation = harness
+            .mux
+            .capture_pane_operation(harness.pane.pane_id())
+            .unwrap();
+        let control = &harness.generation.live_parser_checkpoint;
+
+        for cancel in [false, true] {
+            let before = control.state.lock().next_request_id;
+            let timeout = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(200)
+            };
+            let result = operation.capture_current_guardian_parser_checkpoint_cancelling(
+                GuardianCheckpointCut::NextSettled,
+                TerminalCheckpointLimits::default(),
+                timeout,
+                || {
+                    let state = control.state.lock();
+                    cancel && state.next_request_id > before && state.pending.is_none()
+                },
+            );
+            assert!(matches!(
+                (cancel, result),
+                (false, Err(LiveParserCheckpointError::Timeout))
+                    | (true, Err(LiveParserCheckpointError::Cancelled))
+            ));
+            let state = control.state.lock();
+            assert!(state.pending.is_none());
+            assert!(
+                state.next_request_id <= before + 1,
+                "retried an unchanged receipt"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -30228,7 +30404,21 @@ mod tests {
                     raw_frames
                 );
             }
-            pane.deliver(closed);
+            // A model capture requested while the frame is held must
+            // survive the wait and describe the complete frame at its ESU.
+            let mut polls = 0;
+            let ack = pane.registration.capture_model_parser_checkpoint(
+                TerminalCheckpointLimits::default(),
+                Duration::from_secs(5),
+                || {
+                    polls += 1;
+                    if polls == 3 {
+                        pane.deliver(closed);
+                    }
+                    false
+                },
+            )?;
+            assert_eq!(ack.parser_stream_bytes, delivered + closed.len() as u64);
             let deadline = Instant::now() + Duration::from_secs(10);
             while pane.snapshot() != all {
                 assert!(

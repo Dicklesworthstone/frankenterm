@@ -27,6 +27,11 @@
 # and each output journal at most a few segments. Keep N under ~180 so
 # tick 0 stays in the tail.
 #
+# E2E_SYNC_FRAMES=1 with SOAK_SECONDS=N brackets pane 0's ticks in DEC 2026
+# synchronized output. The opening and closing escapes arrive in separate
+# writes, with the pane holding the frame for most of every second. Require
+# fresh whole-mux publications in both halves of the soak (ft-xuy9mv).
+#
 # E2E_PANES=N (default 1) runs N panes; every one must keep its process,
 # id and history across the upgrade and the rollback.
 #
@@ -69,6 +74,11 @@ set -uo pipefail
 # (a umask of 002 on some hosts); keep any stricter umask.
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
 SOAK=${SOAK_SECONDS:-0}
+SYNC_FRAMES=${E2E_SYNC_FRAMES:-0}
+if [ "$SYNC_FRAMES" = 1 ] && [ "$SOAK" -lt 2 ]; then
+  echo "FAIL: E2E_SYNC_FRAMES requires a SOAK_SECONDS interval with two halves"
+  exit 1
+fi
 POST_SOAK=${POST_UPGRADE_SOAK_SECONDS:-0}
 OLD=${1:?old family dir}
 NEW=${2:?new family dir}
@@ -162,7 +172,7 @@ PROTECTED=${E2E_PROTECTED:-0}
 # through: its child dies just before the first mux crash.
 SILENT=/bin/sleep\ 9$$
 prog() {  # <pane index> -> its shell program
-  local tag="" burst="" shown=""
+  local tag="" burst="" shown="" open_frame="" finish_tick="sleep 1"
   if [ "$PANES" -gt 3 ] && [ "$1" = $((PANES - 1)) ]; then
     echo "exec $SILENT"
     return
@@ -172,7 +182,11 @@ prog() {  # <pane index> -> its shell program
   [ "$IMAGES" = 1 ] && [ $(( $1 % 2 )) = 1 ] && shown=$(images | tr -d '\n')
   [ "$PROTECTED" = 1 ] && [ "$1" -ge 2 ] && [ $(( $1 % 2 )) = 0 ] \
     && shown="printf '\\033[1\"qprotected\\033[0\"q\\n'; "
-  echo "${burst}${shown}i=0; while :; do echo \"$MARK ${tag}tick \$i\"; i=\$((i+1)); sleep 1; done"
+  if [ "$SYNC_FRAMES" = 1 ] && [ "$1" = 0 ]; then
+    open_frame="printf '\\033[?2026h'; "
+    finish_tick="sleep 0.8; printf '\\033[?2026l'; sleep 0.2"
+  fi
+  printf '%s\n' "${burst}${shown}i=0; while :; do ${open_frame}echo \"$MARK ${tag}tick \$i\"; i=\$((i+1)); $finish_tick; done"
 }
 if [ "$PANES" -gt 1 ]; then
   # Only a Lua config can open more than one pane at startup (a mux-startup
@@ -191,8 +205,11 @@ if [ "$PANES" -gt 1 ]; then
     echo "return { unix_domains = { { name = 'unix', socket_path = [==[$RUN/mux.sock]==] } } }"
   } > "$FTG_MUX_TOML"
 else
+  # JSON string quoting also produces a TOML basic string. Preserve the
+  # program's literal backslashes through this second layer of parsing.
+  SINGLE_PROG=$(prog 0 | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().rstrip("\n"), ensure_ascii=False))') || exit 1
   cat > "$XDG_CONFIG_HOME/frankenterm/mux-server-e2e.toml" <<TOML
-default_prog = ["/bin/bash", "-c", "${READER}${BURST}i=0; while :; do echo \\"$MARK tick \$i\\"; i=\$((i+1)); sleep 1; done"]
+default_prog = ["/bin/bash", "-c", $SINGLE_PROG]
 ${E2E_MUX_TOML_EXTRA:-}
 
 [[unix_domains]]
@@ -352,6 +369,18 @@ SILENT_PID=$(pgrep -f "^$SILENT\$")
 if [ "$SOAK" -gt 0 ]; then
   step "soak ${SOAK}s"
   LOG=$STATE/logs/mux-server.log
+  BEFORE_SOAK=0
+  if [ "$SYNC_FRAMES" = 1 ]; then
+    # Startup and the initial 3,000-line burst can both publish roots before
+    # the pane starts drawing frames. Start counting after its first ESU.
+    for _ in $(seq 120); do
+      frame_text=$(ft_text "$OLD" 0)
+      [[ "$frame_text" == *"$MARK tick 0"* ]] && break
+      sleep 1
+    done
+    [[ "$frame_text" == *"$MARK tick 0"* ]] || { fail "no complete synchronized frame"; exit 1; }
+    BEFORE_SOAK=$(grep -c "published local generation" "$LOG")
+  fi
   sleep $(( SOAK / 2 ))
   HALFWAY=$(grep -c "published local generation" "$LOG")
   sleep $(( SOAK - SOAK / 2 ))
@@ -368,7 +397,7 @@ if [ "$SOAK" -gt 0 ]; then
   echo "published=$PUBLISHED (halfway $HALFWAY) rejected=$REJECTED disabled=$DISABLED stage_pane_uploads=$UPLOADS stage_genesis=$GENESIS catalog_members=$MEMBERS guardian_segments=$RSEG broker_segments=$BSEG"
   # A busy guardian may refuse a round now and then; what matters is that
   # recovery keeps advancing and never disables itself.
-  [ "$HALFWAY" -ge 1 ] && [ "$PUBLISHED" -gt "$HALFWAY" ] \
+  [ "$HALFWAY" -gt "$BEFORE_SOAK" ] && [ "$PUBLISHED" -gt "$HALFWAY" ] \
     && pass "recovery kept publishing ($HALFWAY generations by halfway, $PUBLISHED by the end)" \
     || fail "recovery stalled ($HALFWAY generations by halfway, $PUBLISHED by the end)"
   [ "$DISABLED" = 0 ] && pass "recovery never disabled itself" \
