@@ -43,8 +43,8 @@ lazy_static::lazy_static! {
 }
 
 const SEARCH_CHUNK_SIZE: StableRowIndex = 1000;
-// Local search joins at most 1,024 cells into a logical segment. One row
-// per cell is the conservative overlap, including one-column terminals.
+// Include trailing context for backends that only search inside their input
+// range. The start row owns a match; native search can read beyond this overlap.
 const SEARCH_CHUNK_CONTEXT: StableRowIndex = 1024;
 
 fn older_search_chunk(
@@ -579,9 +579,9 @@ struct CopyRenderable {
     /// Copy-mode searches scrollback in chunks, so a single global endpoint
     /// cannot prove that every accumulated match is still current.
     result_source_ends: Vec<SequenceNo>,
-    /// Exact searched chunk that authorized each corresponding result. Match
-    /// validity can depend on multiline/regex context outside its own span.
-    result_source_ranges: Vec<Range<StableRowIndex>>,
+    /// Witness for all rows that determined each hit, including text outside
+    /// its selected span. A backend without such a witness uses the pane sequence.
+    result_contexts: Vec<CopySearchContext>,
     expanded_result_rows: usize,
     by_line: HashMap<StableRowIndex, Vec<MatchResult>>,
     last_result_seqno: SequenceNo,
@@ -670,6 +670,55 @@ struct SearchRunIdentity {
     scrollback_rows: usize,
     physical_top: StableRowIndex,
     scrollback_top: StableRowIndex,
+}
+
+#[derive(Clone, Debug)]
+struct CopySearchContext {
+    rows: Range<StableRowIndex>,
+    exact_rows: bool,
+}
+
+impl CopySearchContext {
+    fn for_reply(
+        run: SearchRunIdentity,
+        query: &Range<StableRowIndex>,
+        witness: Option<Range<StableRowIndex>>,
+    ) -> Option<Self> {
+        let history = run.scrollback_top
+            ..checked_stable_row_end(run.scrollback_top, run.scrollback_rows)?;
+        let exact_rows = witness.is_some();
+        let rows = witness.unwrap_or_else(|| history.clone());
+        if rows.start < history.start
+            || rows.end > history.end
+            || rows.start > query.start
+            || rows.end < query.end
+            || query.is_empty()
+        {
+            return None;
+        }
+        Some(Self { rows, exact_rows })
+    }
+
+    fn retained(&self, dims: RenderableDimensions) -> bool {
+        retained_row_range(dims)
+            .is_some_and(|r| r.start <= self.rows.start && self.rows.end <= r.end)
+    }
+
+    fn fence(&self, pane: &dyn Pane, observed: SequenceNo) -> (SequenceNo, bool) {
+        // Remote peers can provide only coordinates. Very large paragraphs
+        // can span the entire history. In both cases avoid an unbounded
+        // dirty-row scan on the window thread and require an unchanged pane.
+        const MAX_FENCE_ROWS: StableRowIndex = 4096;
+        if !self.exact_rows || self.rows.end.saturating_sub(self.rows.start) > MAX_FENCE_ROWS {
+            let end = pane.get_current_seqno();
+            return (end, end != observed || end == SequenceNo::MAX);
+        }
+        let (end, dirty) = pane.get_changed_since_with_source_fence(self.rows.clone(), observed);
+        (
+            end,
+            end < observed || end == SequenceNo::MAX || dirty.iter().next().is_some(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -871,6 +920,13 @@ fn validate_search_geometry(
     {
         return None;
     }
+    // An exclusive end at column zero can name the row immediately after
+    // the witness. Use the equivalent in-range right edge in that case.
+    let (end_y, end_x) = if end_y == searched.end && end_x == 0 && end_y > start_y {
+        (end_y.checked_sub(1)?, cols)
+    } else {
+        (end_y, end_x)
+    };
     let searched_last = searched.end.checked_sub(1)?;
     if end_y > searched_last {
         return None;
@@ -1881,6 +1937,34 @@ mod dirty_tracking_tests {
     }
 
     #[test]
+    fn copy_search_accepts_a_long_wrap_only_under_its_retained_context() {
+        let mut run = search_identity(1, 10, 80);
+        run.scrollback_rows = 6000;
+        let query = older_search_chunk(2000, 0..6000);
+        let witness = CopySearchContext::for_reply(run, &query, Some(400..4500)).unwrap();
+        assert!(witness.exact_rows);
+        assert_eq!(witness.rows, 400..4500);
+        let mut candidates = vec![
+            SearchResult { start_y: 1999, start_x: 79, end_y: 4300, end_x: 2, match_id: 0 },
+            SearchResult { start_y: 2000, start_x: 0, end_y: 2000, end_x: 1, match_id: 1 },
+            SearchResult { start_y: 1900, start_x: 4, end_y: 4501, end_x: 2, match_id: 2 },
+        ];
+        let wanted = candidates[0];
+        retain_search_chunk_ownership(&mut candidates, 2000);
+        let prepared = prepare_copy_search_chunk(
+            candidates, &(query.start..witness.rows.end), 80, 0, 10, 5000, &AtomicBool::new(false),
+        ).unwrap();
+        assert_eq!(prepared.results, vec![wanted]);
+        assert_eq!(prepared.by_line[&4300][0].range, 0..2);
+        let unknown = CopySearchContext::for_reply(run, &query, None).unwrap();
+        assert!(!unknown.exact_rows);
+        assert_eq!(unknown.rows, 0..6000);
+        assert!(CopySearchContext::for_reply(run, &query, Some(0..7000)).is_none());
+        assert!(CopySearchContext::for_reply(run, &query, Some(1010..4000)).is_none());
+        assert!(CopySearchContext::for_reply(run, &query, Some(0..2900)).is_none());
+    }
+
+    #[test]
     fn copy_search_retry_exhaustion_retires_exact_run() {
         let run = search_identity(1, 10, 80);
         let mut searching = Some(pending(run, 0..100));
@@ -2126,6 +2210,9 @@ mod dirty_tracking_tests {
             match_id: 1,
         };
         assert_eq!(inclusive_search_result_end(&result, 80), Some((79, 2)));
+        let at_history_end = validate_search_geometry(7, 2, 0, 3, &(0..3), 80).unwrap();
+        assert_eq!((at_history_end.end_y, at_history_end.end_x), (2, 80));
+        assert_eq!(validate_search_geometry(7, 2, 1, 3, &(0..3), 80), None);
     }
 
     #[test]
@@ -2232,7 +2319,7 @@ impl CopyOverlay {
             viewport: term_window.get_viewport(pane.pane_id()),
             results: vec![],
             result_source_ends: vec![],
-            result_source_ranges: vec![],
+            result_contexts: vec![],
             expanded_result_rows: 0,
             by_line: HashMap::new(),
             dirty_results: RangeSet::default(),
@@ -2654,7 +2741,7 @@ impl CopyRenderable {
         &mut self,
         mut prepared: PreparedCopyChunk,
         source_end: SequenceNo,
-        source_range: Range<StableRowIndex>,
+        context: CopySearchContext,
     ) {
         let result_count = prepared.results.len();
         // Start-row ownership is disjoint; wrapped matches can still share
@@ -2667,8 +2754,8 @@ impl CopyRenderable {
             .min(MAX_TOTAL_EXPANDED_SEARCH_ROWS);
         self.result_source_ends
             .extend(std::iter::repeat(source_end).take(result_count));
-        self.result_source_ranges
-            .extend(std::iter::repeat_with(|| source_range.clone()).take(result_count));
+        self.result_contexts
+            .extend(std::iter::repeat(context).take(result_count));
         self.results.append(&mut prepared.results);
     }
 
@@ -2773,7 +2860,7 @@ impl CopyRenderable {
 
         self.results.clear();
         self.result_source_ends.clear();
-        self.result_source_ranges.clear();
+        self.result_contexts.clear();
         self.expanded_result_rows = 0;
         self.by_line.clear();
         self.result_pos.take();
@@ -2868,16 +2955,17 @@ impl CopyRenderable {
             .spawn_local(async move {
                 let limit = Some(SEARCH_RESULT_REQUEST_LIMIT_PER_CHUNK);
                 log::trace!("Searching for {pattern:?} in {range:?}");
-                let preparation_range = range.clone();
                 let completion = Abortable::new(
                     async {
-                        let results = pane
-                            .search(pattern.clone(), range.clone(), limit)
+                        let (results, witness) = pane
+                            .search_with_context(pattern.clone(), range.clone(), limit)
                             .await
                             .map_err(|err| format!("{err:#}"))?;
-                        prepare_copy_search_chunk_off_thread(
+                        let context = CopySearchContext::for_reply(run, &range, witness)
+                            .ok_or_else(|| "search context no longer retained".to_string())?;
+                        let prepared = prepare_copy_search_chunk_off_thread(
                             results,
-                            preparation_range,
+                            range.start..context.rows.end,
                             owned_end,
                             run.cols,
                             result_base,
@@ -2886,7 +2974,8 @@ impl CopyRenderable {
                             preparation_cancel,
                             preparation_gate,
                         )
-                        .await
+                        .await?;
+                        Ok::<_, String>((prepared, context))
                     },
                     registration,
                 )
@@ -2913,8 +3002,8 @@ impl CopyRenderable {
                                 return;
                             };
                             match outcome {
-                                Ok(prepared) => {
-                                    renderer.processed_search_chunk(run, pattern, prepared, range)
+                                Ok((prepared, context)) => {
+                                    renderer.processed_search_chunk(run, pattern, prepared, range, context)
                                 }
                                 Err(error) => {
                                     renderer.processed_search_error(run, range, error);
@@ -2937,7 +3026,7 @@ impl CopyRenderable {
             }
             self.results.clear();
             self.result_source_ends.clear();
-            self.result_source_ranges.clear();
+            self.result_contexts.clear();
             self.by_line.clear();
             self.expanded_result_rows = 0;
             self.result_pos.take();
@@ -3037,23 +3126,17 @@ impl CopyRenderable {
         pattern: Pattern,
         prepared: PreparedCopyChunk,
         range: Range<StableRowIndex>,
+        context: CopySearchContext,
     ) {
         let dims = self.delegate.get_dimensions();
-        // Validate only the chunk that the backend searched. Re-fencing the
-        // growing union here would make live output in the newest chunk starve
-        // every older chunk and can turn a large search into quadratic work.
-        // Per-result chunk receipts below keep actions fail-closed; an atomic
-        // whole-scrollback snapshot requires a mux search-snapshot API.
-        let (source_end, source_dirty) = self
-            .delegate
-            .get_changed_since_with_source_fence(range.clone(), run.source_seqno);
+        let (source_end, changed) = context.fence(self.delegate.as_ref(), run.source_seqno);
         let current_source = search_run_identity(run.id, source_end, dims);
         match classify_search_completion(
             self.searching.as_ref(),
             run,
             &range,
             current_source,
-            source_end < run.source_seqno || source_dirty.iter().next().is_some(),
+            changed || !context.retained(dims),
         ) {
             SearchCompletionStatus::Accepted => {}
             SearchCompletionStatus::Superseded => return,
@@ -3074,7 +3157,7 @@ impl CopyRenderable {
         }
         self.window.invalidate();
         let had_no_results = self.results.is_empty();
-        self.install_prepared_search_chunk(prepared, source_end, range.clone());
+        self.install_prepared_search_chunk(prepared, source_end, context);
 
         if let Some(desired) = self.desired_result {
             if let Some(position) = self
@@ -3179,24 +3262,18 @@ impl CopyRenderable {
         let Some(source_end) = self.result_source_ends.get(n).copied() else {
             return false;
         };
-        let Some(source_range) = self.result_source_ranges.get(n).cloned() else {
+        let Some(context) = self.result_contexts.get(n) else {
             return false;
         };
         let dims = self.delegate.get_dimensions();
-        let retained = retained_row_range(dims);
-        let chunk_is_retained = retained.as_ref().is_some_and(|retained| {
-            retained.start <= source_range.start && source_range.end <= retained.end
-        });
-        if dims.cols != self.width || dims.viewport_rows != self.height || !chunk_is_retained {
+        if dims.cols != self.width || dims.viewport_rows != self.height || !context.retained(dims) {
             self.desired_result = Some(search_result_anchor(&result));
             self.desired_result_ordinal = Some(n);
             self.restart_search(true, 0);
             return false;
         }
-        let (next_source_end, dirty) = self
-            .delegate
-            .get_changed_since_with_source_fence(source_range, source_end);
-        if next_source_end < source_end || dirty.iter().next().is_some() {
+        let (next_source_end, changed) = context.fence(self.delegate.as_ref(), source_end);
+        if changed {
             self.desired_result = Some(search_result_anchor(&result));
             self.desired_result_ordinal = Some(n);
             self.restart_search(true, 0);

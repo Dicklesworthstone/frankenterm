@@ -1437,6 +1437,19 @@ pub trait Pane: Downcast + Send + Sync {
         Ok(vec![])
     }
 
+    /// Return the searched text and, when known, all rows that determined
+    /// the result, including soft-wrapped prefix/suffix and regex lookaround.
+    /// Older transports cannot report this range. Callers reusing their
+    /// coordinates must then fence the pane's sequence as a whole.
+    async fn search_with_context(
+        &self,
+        pattern: Pattern,
+        range: Range<StableRowIndex>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<(Vec<SearchResult>, Option<Range<StableRowIndex>>)> {
+        Ok((self.search(pattern, range, limit).await?, None))
+    }
+
     /// Retrieve the set of semantic zones
     fn get_semantic_zones(&self) -> anyhow::Result<Vec<SemanticZone>> {
         Ok(vec![])

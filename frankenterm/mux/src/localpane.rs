@@ -3390,6 +3390,15 @@ impl Pane for LocalPane {
         range: Range<StableRowIndex>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<SearchResult>> {
+        Ok(self.search_with_context(pattern, range, limit).await?.0)
+    }
+
+    async fn search_with_context(
+        &self,
+        pattern: Pattern,
+        range: Range<StableRowIndex>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<(Vec<SearchResult>, Option<Range<StableRowIndex>>)> {
         const CHUNK: StableRowIndex = 1000;
         const MAX_RESULTS: usize = 100_000;
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -3421,6 +3430,7 @@ impl Pane for LocalPane {
             let limit = limit.map_or(MAX_RESULTS, |limit| (limit as usize).min(MAX_RESULTS));
             let mut results = Vec::new();
             let mut unique = SearchMatchSet::default();
+            let mut context = range.clone();
             let mut search = StreamingPaneSearch::new(&pattern, range, history.clone())?;
             let mut source_witness = None;
             while results.len() < limit {
@@ -3429,6 +3439,8 @@ impl Pane for LocalPane {
                 };
                 let captured_start = captured.start;
                 let captured_end = captured.end;
+                context.start = context.start.min(captured_start);
+                context.end = context.end.max(captured_end);
                 let permit = crate::pane::LineReadPermit::try_acquire()
                     .ok_or_else(|| anyhow::anyhow!("search read admission busy"))?;
                 let mut completion = promise::Promise::new();
@@ -3533,7 +3545,7 @@ impl Pane for LocalPane {
                     "search retained source changed"
                 );
             }
-            return Ok(results);
+            return Ok((results, Some(context)));
         }
         anyhow::bail!("search layout did not settle")
     }
@@ -10999,7 +11011,7 @@ mod tests {
             assert_eq!((found[0].start_y, found[0].start_x), (3502, 0));
             assert_eq!((found[0].end_y, found[0].end_x), (3502, 2));
         }
-        let subrange = promise::spawn::block_on(pane.search(
+        let (subrange, context) = promise::spawn::block_on(pane.search_with_context(
             Pattern::Regex("^a+(XY)".into()),
             3502..3503,
             Some(1),
@@ -11007,6 +11019,8 @@ mod tests {
         .unwrap();
         assert_eq!(subrange.len(), 1);
         assert_eq!((subrange[0].start_y, subrange[0].start_x), (3502, 0));
+        let context = context.expect("local search reports wrapped context");
+        assert!(context.start <= 2 && context.end > 3502);
         let artificial_anchor = promise::spawn::block_on(pane.search(
             Pattern::Regex("^XY".into()),
             3502..3503,
