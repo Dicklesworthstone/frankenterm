@@ -380,9 +380,10 @@ private struct MuxSearchContextScreen: View {
     let pane: TerminalMuxPane?
     let close: () -> Void
     @State private var copied = false
+    @State private var requestID: UUID?
 
     private var context: TerminalMuxControl.Context? {
-        session.muxState?.context.flatMap { $0.pane == hit.pane && $0.row == hit.match.row ? $0 : nil }
+        session.muxState?.context.flatMap { $0.id == requestID ? $0 : nil }
     }
 
     private var navigationPlan: TerminalMuxInputRouting.NavigationPlan? {
@@ -408,7 +409,7 @@ private struct MuxSearchContextScreen: View {
                         ForEach(lines) { line in
                             row(line).id(line.row)
                         }
-                    } else if !hitIsCurrent || context?.error != nil || context?.lines != nil {
+                    } else if !hitIsCurrent || context == nil || context?.error != nil || context?.lines != nil {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Captured search result").font(.headline)
                             Text(verbatim: hit.match.text).font(.system(.footnote, design: .monospaced))
@@ -438,8 +439,13 @@ private struct MuxSearchContextScreen: View {
                 }.buttonStyle(.borderedProminent).disabled(!hitIsCurrent)
             }
         }
-        .onAppear { session.muxControl?.readContext(pane: hit.pane, row: hit.match.row, searchID: hit.searchID) }
-        .onDisappear { session.muxControl?.clearContext() }
+        .onAppear {
+            requestID = session.muxControl?.readContext(for: hit.match, pane: hit.pane, searchID: hit.searchID)
+        }
+        .onDisappear {
+            if let requestID { session.muxControl?.clearContext(requestID) }
+            requestID = nil
+        }
     }
 
     @ViewBuilder private func row(_ line: TerminalMuxContextLine) -> some View {

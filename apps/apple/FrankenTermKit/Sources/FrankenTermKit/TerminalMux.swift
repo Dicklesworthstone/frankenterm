@@ -63,6 +63,18 @@ public struct TerminalMuxSearchMatch: Decodable, Equatable, Sendable, Identifiab
         return true
     }
 
+    /// Include the complete match before spending the remaining read budget on
+    /// surrounding rows. The wire range must have a representable exclusive end.
+    var contextWindow: (before: Int, after: Int)? {
+        guard row >= 0, endRow >= row, endRow < Int64.max,
+              endRow - row < Int64(TerminalMuxControl.maximumContextLines) else { return nil }
+        let span = Int(endRow - row) + 1
+        let spare = TerminalMuxControl.maximumContextLines - span
+        let before = Int(min(row, Int64(min(12, spare / 2))))
+        let after = Int(min(Int64.max - 1 - endRow, Int64(min(12, spare - before))))
+        return (before, span - 1 + after)
+    }
+
     /// The matched part of `text`, when its offsets are present and fall on
     /// character boundaries.
     public var matchedRange: Range<String.Index>? {
@@ -1032,6 +1044,18 @@ public final class TerminalMuxControl: @unchecked Sendable {
     /// Reads the rows around `row` of `pane` into `current.context`.
     /// A result reader supplies searchID to refuse a replaced/expired hit.
     public func readContext(pane: Int, row: Int64, before: Int = 12, after: Int = 12, searchID: UUID? = nil) {
+        _ = requestContext(pane: pane, row: row, before: before, after: after, searchID: searchID)
+    }
+
+    /// Keep the request identity so a dismissed reader releases only its own rows.
+    public func readContext(for match: TerminalMuxSearchMatch, pane: Int, searchID: UUID) -> UUID? {
+        guard let window = match.contextWindow else { return nil }
+        return requestContext(pane: pane, row: match.row, before: window.before,
+                              after: window.after, searchID: searchID, match: match)
+    }
+
+    private func requestContext(pane: Int, row: Int64, before: Int, after: Int,
+                                searchID: UUID?, match: TerminalMuxSearchMatch? = nil) -> UUID {
         let id = UUID()
         let (notify, snapshot, wake) = lock.withLock { () -> ((@Sendable (State) -> Void)?, State, (@Sendable () -> Void)?) in
             pendingContext = nil
@@ -1041,7 +1065,10 @@ public final class TerminalMuxControl: @unchecked Sendable {
             else if pane < 0 || !state.panes.contains(where: { $0.paneId == pane }) {
                 problem = "This pane is no longer available."
             } else if let searchID, state.search?.id != searchID
-                || state.search?.results[pane]?.matches.contains(where: { $0.row == row }) != true
+                || state.search?.results[pane]?.matches.contains(where: {
+                    if let match { return $0 == match }
+                    return $0.row == row
+                }) != true
                 || currentSearchPlan(state.search, pane: pane) == nil {
                 problem = "This search result changed. Search again before reading its rows."
             } else if row < 0 || !(0..<Self.maximumContextLines).contains(before)
@@ -1060,10 +1087,16 @@ public final class TerminalMuxControl: @unchecked Sendable {
             return (observer, state, waker)
         }
         notify?(snapshot); wake?()
+        return id
     }
 
-    public func clearContext() {
-        let (notify, snapshot, wake) = lock.withLock {
+    public func clearContext() { releaseContext(nil) }
+
+    public func clearContext(_ id: UUID) { releaseContext(id) }
+
+    private func releaseContext(_ id: UUID?) {
+        let (notify, snapshot, wake) = lock.withLock { () -> ((@Sendable (State) -> Void)?, State, (@Sendable () -> Void)?) in
+            guard id == nil || state.context?.id == id else { return (nil, state, nil) }
             pendingContext = nil; state.context = nil; state.revision = UUID()
             return (observer, state, waker)
         }
