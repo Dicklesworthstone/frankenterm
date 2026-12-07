@@ -559,7 +559,7 @@ Use --request-file IN to answer either text format in one transfer.
 Use --request-apng OUT to display every incomplete page request in one animation.
 Answer that animation with --request-animation IN. Each frame must contain one readable page request.
 Use --repair-mp4 repair.mp4 for a verified H.264 movie, or --repair-frames repair.txt for scanner text.
-Use --repair-apng-set pages.zip for any number of missing pieces. Unzip it and play the numbered page animations.
+Use --repair-apng-set pages.zip for any number of missing pieces. Play its numbered animations, or use --recording pages.zip to read the entire reply.
 APNG and MP4 repairs hold up to 256 symbols. MP4 output requires av with libx264.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
 Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.

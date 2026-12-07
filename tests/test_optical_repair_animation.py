@@ -65,6 +65,35 @@ class RepairAnimationTests(unittest.TestCase):
                     recordings.extend(["--recording", page])
             run("--output", recovered, progress, *recordings)
             self.assertEqual(recovered.read_bytes(), data)
+            direct = root / "direct.ftairgap"
+            run("--output", direct, progress, "--recording", bundle)
+            self.assertEqual(direct.read_bytes(), data)
+
+            # This is a genuine QR for page 3 relabeled as page 2. Reject the
+            # mismatch even in save-progress mode, where full rank is optional.
+            mislabeled = root / "wrong-page.zip"
+            with ZipFile(mislabeled, "w") as archive:
+                archive.write(root / "Page-003.apng", "Page-002.apng")
+            rejected = root / "bad.ftqrprogress"
+            self.assertIn(b"does not belong", run("--save-progress", rejected, "--recording",
+                                                  mislabeled, success=False).stderr)
+            self.assertFalse(rejected.exists())
+
+    @unittest.skipUnless(zxingcpp, "recording input needs zxing-cpp")
+    def test_page_set_rejects_unexpected_entries_before_decoding(self):
+        from zipfile import ZIP_DEFLATED
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, compression in [("../Page-001.apng", ZIP_STORED), ("Page-129.apng", ZIP_STORED),
+                                      ("Page-001.apng", ZIP_DEFLATED)]:
+                with self.subTest(name=name, compression=compression):
+                    archive = root / "bad.zip"
+                    with ZipFile(archive, "w", compression=compression) as bundle:
+                        bundle.writestr(name, b"unrelated file")
+                    result = subprocess.run([sys.executable, READER, archive], capture_output=True, timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"Invalid or repeated page", result.stderr)
+                    self.assertEqual(result.stdout, b"")
 
     def test_refuses_non_ciphertext_and_excess_input_before_writing(self):
         invalid = [b"", b"FTCODE1:never-print-this", b"FTQR1/garbage", SYMBOLS[0] + b" ",
