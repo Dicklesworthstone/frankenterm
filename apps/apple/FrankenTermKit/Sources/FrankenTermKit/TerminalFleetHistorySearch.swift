@@ -14,11 +14,13 @@ public final class TerminalFleetHistorySearch {
     public static let queryTimeout: Duration = .seconds(90)
 
     public enum Failure: Error, Equatable, Sendable, LocalizedError {
-        case capacity, invalidQuery, stale
+        case capacity, invalidQuery, stale, contextBusy, contextTooLong
         public var errorDescription: String? {
             switch self {
             case .capacity: "The navigation group exceeds this search's machine or metadata limit."
             case .invalidQuery: "Enter between 1 and 4,096 UTF-8 bytes to search."
+            case .contextBusy: "This machine is still searching or another reader is using its history. Try again when it finishes."
+            case .contextTooLong: "This match spans more rows than the bounded reader can fetch. Its captured text is shown."
             case .stale: "This search source or pane changed. Search again before showing the pane."
             }
         }
@@ -91,6 +93,16 @@ public final class TerminalFleetHistorySearch {
         public let plan: TerminalMuxInputRouting.NavigationPlan
     }
 
+    public enum MatchContext {
+        case loading, available([TerminalMuxContextLine]), unavailable(String)
+    }
+
+    private struct ContextRead {
+        let hitID: UUID, requestID: UUID, control: TerminalMuxControl
+        var finished = false
+        var replaced = false
+    }
+
     private struct CapturedPane {
         let id: Int, title: String
         let plan: TerminalMuxInputRouting.NavigationPlan
@@ -122,6 +134,7 @@ public final class TerminalFleetHistorySearch {
     public var coverage: [Coverage] { entries.map(\.coverage) }
     public var isRunning: Bool { entries.contains { $0.coverage.status == .queued || $0.coverage.status == .searching } }
 
+    private var contextRead: ContextRead?
     private var entries: [Entry]
     private var textBytes = 0
     private let isCurrent: @MainActor () -> Bool
@@ -165,6 +178,19 @@ public final class TerminalFleetHistorySearch {
                   let control = entry.source.control else { continue }
             if (try? control.inputRouting.validateNavigation(hits[index].plan)) == nil {
                 hits[index].canNavigate = false; revision = UUID()
+            }
+        }
+        if var read = contextRead {
+            if hit(read.hitID)?.canNavigate != true {
+                closeContext()
+            } else {
+                let current = read.control.current.context
+                let replaced = current?.id != read.requestID
+                let finished = replaced || current?.lines != nil
+                if finished != read.finished || replaced != read.replaced {
+                    read.finished = finished; read.replaced = replaced
+                    contextRead = read; revision = UUID()
+                }
             }
         }
         guard accepting else { return }
@@ -230,6 +256,7 @@ public final class TerminalFleetHistorySearch {
     public func retire() {
         guard !isRetired else { return }
         accepting = false; isRetired = true
+        closeContext()
         for entry in entries { release(entry) }
         hits.removeAll(); entries.removeAll(); query = nil; textBytes = 0
         issue = nil; revision = UUID()
@@ -240,6 +267,48 @@ public final class TerminalFleetHistorySearch {
               let entry = entries.first(where: { $0.source.machineID == hit.machineID }),
               entry.source.isCurrent() else { return nil }
         return hit
+    }
+
+    /// Open one bounded reader without visiting the pane or replacing a
+    /// machine search. The control can synchronously notify other owners.
+    public func readContext(for id: UUID) throws {
+        let target = try navigationTarget(id)
+        guard let hit = hit(id), let entry = entries.first(where: { $0.source.machineID == target.machineID }),
+              let control = entry.source.control else { throw Failure.stale }
+        guard hit.match.contextWindow != nil else { throw Failure.contextTooLong }
+        guard contextRead == nil else { throw Failure.contextBusy }
+        let request = UUID()
+        contextRead = ContextRead(hitID: id, requestID: request, control: control)
+        guard control.readContextIfIdle(for: hit.match, plan: target.plan, id: request) else {
+            closeContext()
+            throw Failure.contextBusy
+        }
+        guard contextRead?.requestID == request, (try? navigationTarget(id)) != nil else {
+            control.clearContext(request)
+            if contextRead?.requestID == request { closeContext() }
+            throw Failure.stale
+        }
+        revision = UUID()
+    }
+
+    public func context(for id: UUID) -> MatchContext? {
+        guard let read = contextRead, read.hitID == id else { return nil }
+        guard let hit = hit(id), (try? navigationTarget(id)) != nil,
+              let current = read.control.current.context, current.id == read.requestID else {
+            return .unavailable("This pane or row reader changed. The captured match is shown.")
+        }
+        if let error = current.error { return .unavailable(error) }
+        guard let lines = current.lines else { return .loading }
+        guard hit.match.isPresent(in: lines) else {
+            return .unavailable("The surrounding rows no longer contain this exact match.")
+        }
+        return .available(lines)
+    }
+
+    public func closeContext() {
+        guard let read = contextRead else { return }
+        contextRead = nil; revision = UUID()
+        read.control.clearContext(read.requestID)
     }
 
     /// Returns a candidate for the scene's existing input/navigation handoff.

@@ -407,7 +407,8 @@ private struct MuxSearchContextScreen: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let lines = verifiedLines {
                         ForEach(lines) { line in
-                            row(line).id(line.row)
+                            MuxSearchContextRow(line: line, match: hit.match)
+                                .textSelection(.enabled).id(line.row)
                         }
                     } else if !hitIsCurrent || context == nil || context?.error != nil || context?.lines != nil {
                         VStack(alignment: .leading, spacing: 8) {
@@ -448,27 +449,6 @@ private struct MuxSearchContextScreen: View {
         }
     }
 
-    @ViewBuilder private func row(_ line: TerminalMuxContextLine) -> some View {
-        let matched = line.row == hit.match.row
-        Group {
-            if matched, let range = hit.match.matchedRange,
-               hit.match.text.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) == line.text {
-                // The match's text began with this very row: its offsets apply.
-                Text(MuxSearchHighlight.marked(hit.match.text, range: range))
-            } else if matched {
-                Text(MuxSearchHighlight.marked(line.text, from: hit.match.startColumn,
-                                               to: hit.match.endRow == hit.match.row ? hit.match.endColumn : nil))
-            } else {
-                Text(verbatim: line.text.isEmpty ? " " : line.text)
-            }
-        }
-        .font(.system(.footnote, design: .monospaced))
-        .textSelection(.enabled)
-        .padding(.horizontal, 12).padding(.vertical, 1)
-        .frame(minWidth: 0, alignment: .leading)
-        .background(matched ? Color.accentColor.opacity(0.15) : .clear)
-    }
-
     /// The rows as plain text; like other copies, it stays on this device and
     /// expires after two minutes.
     private func copy() {
@@ -476,6 +456,31 @@ private struct MuxSearchContextScreen: View {
         UIPasteboard.general.setItems([["public.utf8-plain-text": text]],
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
         copied = true
+    }
+}
+
+private struct MuxSearchContextRow: View {
+    let line: TerminalMuxContextLine
+    let match: TerminalMuxSearchMatch
+
+    var body: some View {
+        let matched = line.row == match.row
+        Group {
+            if matched, let range = match.matchedRange,
+               match.text.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) == line.text {
+                // The match's text began with this very row: its offsets apply.
+                Text(MuxSearchHighlight.marked(match.text, range: range))
+            } else if matched {
+                Text(MuxSearchHighlight.marked(line.text, from: match.startColumn,
+                                               to: match.endRow == match.row ? match.endColumn : nil))
+            } else {
+                Text(verbatim: line.text.isEmpty ? " " : line.text)
+            }
+        }
+        .font(.system(.footnote, design: .monospaced))
+        .padding(.horizontal, 12).padding(.vertical, 1)
+        .frame(minWidth: 0, alignment: .leading)
+        .background(matched ? Color.accentColor.opacity(0.15) : .clear)
     }
 }
 
@@ -537,6 +542,7 @@ struct TerminalFleetHistorySearchScreen: View {
                             ForEach(matches) { hit in
                                 VStack(alignment: .leading, spacing: 8) {
                                     Button {
+                                        search.closeContext()
                                         opened = opened == hit.id ? nil : hit.id
                                         failure = nil
                                     } label: {
@@ -613,6 +619,33 @@ struct TerminalFleetHistorySearchScreen: View {
                 .font(.caption).foregroundStyle(.secondary)
             Text(verbatim: hit.match.text).font(.system(.footnote, design: .monospaced))
                 .textSelection(.disabled)
+            if let context = owner.context(for: id) {
+                switch context {
+                case .loading:
+                    ProgressView("Reading surrounding rows…")
+                case let .unavailable(reason):
+                    Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
+                case let .available(lines):
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(lines) { line in
+                                MuxSearchContextRow(line: line, match: hit.match)
+                            }
+                        }
+                    }.frame(height: min(240, CGFloat(lines.count) * 24 + 16))
+                    Button("Copy Context", systemImage: "doc.on.doc") {
+                        guard case let .available(current)? = owner.context(for: id) else { return }
+                        UIPasteboard.general.setItems([["public.utf8-plain-text": current.map(\.text).joined(separator: "\n")]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                    }
+                }
+            } else if hit.canNavigate {
+                Button("Read Surrounding Rows", systemImage: "text.alignleft") {
+                    do { try owner.readContext(for: id); failure = nil }
+                    catch { failure = TerminalSessionController.describe(error) }
+                    update = owner.revision
+                }
+            }
             HStack {
                 Button("Copy Match", systemImage: "doc.on.doc") {
                     guard let current = owner.hit(id) else { return }

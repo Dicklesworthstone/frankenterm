@@ -473,6 +473,82 @@ final class TerminalFleetHistorySearchTests: XCTestCase {
         }
     }
 
+    func testContextReadsTheOriginalMachineWithoutSelectingItsPane() async throws {
+        let first = try machine("alpha", panes: [1, 2]), other = try machine("beta", panes: [1, 2])
+        let owner = try TerminalFleetHistorySearch(query: query, sources: [first.source, other.source])
+        for fixture in [first, other] {
+            try answer(fixture, pane: 1, count: 0)
+            try answer(fixture, pane: 2)
+        }
+        owner.advance()
+        let hit = try XCTUnwrap(owner.hits.first { $0.machineID == "beta" })
+        let visit = other.control.inputRouting.current
+        try owner.readContext(for: hit.id)
+        XCTAssertNil(first.control.takeContext())
+        let read = try XCTUnwrap(other.control.takeContext())
+        XCTAssertEqual(read.pane, 2)
+        XCTAssertTrue(other.control.contextCanDispatch(read.id))
+        guard case .loading? = owner.context(for: hit.id) else { return XCTFail("Expected a row read") }
+        let rows = [TerminalMuxContextLine(row: 4, text: "before"),
+                    TerminalMuxContextLine(row: 5, text: "a needle"),
+                    TerminalMuxContextLine(row: 6, text: "after")]
+        other.control.deliver(context: read.id, lines: rows)
+        owner.advance()
+        guard case let .available(verified)? = owner.context(for: hit.id) else { return XCTFail("Expected verified rows") }
+        XCTAssertEqual(verified, rows)
+        XCTAssertEqual(other.control.current.shown, 1)
+        XCTAssertEqual(other.control.inputRouting.current, visit)
+        owner.retire()
+        XCTAssertNil(other.control.current.context)
+        XCTAssertNil(owner.context(for: hit.id))
+    }
+
+    func testContextCannotAcceptChangedRowsOrAReusedPaneRegistration() async throws {
+        let fixture = try machine("one")
+        let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source])
+        try answer(fixture); owner.advance()
+        let hit = try XCTUnwrap(owner.hits.first)
+        try owner.readContext(for: hit.id)
+        let first = try XCTUnwrap(fixture.control.takeContext())
+        fixture.control.deliver(context: first.id, lines: [.init(row: 5, text: "replacement")])
+        guard case .unavailable? = owner.context(for: hit.id) else { return XCTFail("Changed text admitted") }
+
+        owner.closeContext()
+        try owner.readContext(for: hit.id)
+        let second = try XCTUnwrap(fixture.control.takeContext())
+        fixture.control.inputRouting.remove(pane: 1)
+        try fixture.control.inputRouting.replaceInventory([1])
+        XCTAssertFalse(fixture.control.contextCanDispatch(second.id))
+        fixture.control.deliver(context: second.id, lines: [.init(row: 5, text: "a needle")])
+        XCTAssertEqual(fixture.control.current.context?.lines, [])
+        guard case .unavailable? = owner.context(for: hit.id) else { return XCTFail("Reused pane admitted") }
+        owner.advance()
+        XCTAssertNil(fixture.control.current.context)
+        XCTAssertEqual(owner.hit(hit.id)?.match.text, "a needle")
+    }
+
+    func testFleetReaderPreservesOtherOwnersAndCannotClearTheirReplacements() async throws {
+        let fixture = try machine("one", panes: [1, 2])
+        let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source])
+        try answer(fixture, pane: 1); owner.advance()
+        let hit = try XCTUnwrap(owner.hits.first)
+        XCTAssertThrowsError(try owner.readContext(for: hit.id))
+        XCTAssertNil(fixture.control.current.context)
+        try answer(fixture, pane: 2, count: 0); owner.advance()
+        fixture.control.readContext(pane: 2, row: 7)
+        let independent = try XCTUnwrap(fixture.control.current.context)
+        XCTAssertThrowsError(try owner.readContext(for: hit.id))
+        XCTAssertEqual(fixture.control.takeContext()?.id, independent.id)
+        fixture.control.clearContext(independent.id)
+        try owner.readContext(for: hit.id)
+        // A foreground reader supersedes this fleet reader, even on the same row.
+        fixture.control.readContext(pane: 1, row: 5)
+        let replacement = try XCTUnwrap(fixture.control.current.context)
+        guard case .unavailable? = owner.context(for: hit.id) else { return XCTFail("Foreign request admitted") }
+        owner.retire()
+        XCTAssertEqual(fixture.control.takeContext()?.id, replacement.id)
+    }
+
     func testClockReversalStopsOnlyThisQueryAndKeepsCoverageExplicit() async throws {
         let now = ContinuousClock.now, fixture = try machine("one")
         let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source], at: now)

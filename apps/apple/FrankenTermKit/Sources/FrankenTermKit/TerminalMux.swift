@@ -584,6 +584,7 @@ public final class TerminalMuxControl: @unchecked Sendable {
         public var lines: [TerminalMuxContextLine]?
         public var error: String?
         public let firstRow: Int64, rowCount: Int
+        var plan: TerminalMuxInputRouting.NavigationPlan?
     }
     /// Captured for the confirmation sheet. It belongs to one live control
     /// and server run; an identical-looking replacement connection cannot use it.
@@ -1054,10 +1055,26 @@ public final class TerminalMuxControl: @unchecked Sendable {
                               after: window.after, searchID: searchID, match: match)
     }
 
+    /// Fleet searches release each machine's search slot after harvesting its
+    /// replies. Inspect a retained match only if the machine's query slots
+    /// remain free and its original pane registration and visit still exist.
+    func readContextIfIdle(for match: TerminalMuxSearchMatch, plan: TerminalMuxInputRouting.NavigationPlan,
+                           id: UUID) -> Bool {
+        guard let window = match.contextWindow else { return false }
+        return requestContext(pane: plan.paneID, row: match.row, before: window.before,
+            after: window.after, searchID: nil, plan: plan, id: id) != nil
+    }
+
     private func requestContext(pane: Int, row: Int64, before: Int, after: Int,
-                                searchID: UUID?, match: TerminalMuxSearchMatch? = nil) -> UUID {
-        let id = UUID()
+                                searchID: UUID?, match: TerminalMuxSearchMatch? = nil,
+                                plan: TerminalMuxInputRouting.NavigationPlan? = nil, id: UUID = UUID()) -> UUID? {
+        var admitted = false
         let (notify, snapshot, wake) = lock.withLock { () -> ((@Sendable (State) -> Void)?, State, (@Sendable () -> Void)?) in
+            if let plan {
+                guard !queriesEnded, state.context == nil, state.search == nil,
+                      (try? inputRouting.validateNavigation(plan)) != nil else { return (nil, state, nil) }
+            }
+            admitted = true
             pendingContext = nil
             var problem: String?
             var first: Int64 = 0, count = 0
@@ -1081,13 +1098,24 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 if first > Int64.max - Int64(count) { problem = "The requested context range is invalid or too large." }
             }
             state.context = Context(id: id, pane: pane, row: row, lines: problem == nil ? nil : [],
-                                    error: problem, firstRow: first, rowCount: count)
+                                    error: problem, firstRow: first, rowCount: count,
+                                    plan: plan ?? (searchID == nil ? nil : state.search?.navigationPlans[pane]))
             if problem == nil { pendingContext = (id, first, count) }
             state.revision = UUID()
             return (observer, state, waker)
         }
         notify?(snapshot); wake?()
-        return id
+        return admitted ? id : nil
+    }
+
+    /// Recheck when the transport's context slot opens. A queued read can
+    /// outlive its pane registration while an older RPC is finishing.
+    func contextCanDispatch(_ id: UUID) -> Bool {
+        lock.withLock {
+            guard !queriesEnded, let context = state.context, context.id == id, context.lines == nil else { return false }
+            guard let plan = context.plan else { return true }
+            return (try? inputRouting.validateNavigation(plan)) != nil
+        }
     }
 
     public func clearContext() { releaseContext(nil) }
@@ -1305,6 +1333,9 @@ public final class TerminalMuxControl: @unchecked Sendable {
         update { state in
             guard var context = state.context, context.id == id, context.lines == nil else { return false }
             var problem = error.map(Self.boundedError), bytes = 0, previous: Int64?
+            if let plan = context.plan, (try? inputRouting.validateNavigation(plan)) == nil {
+                problem = "This pane changed before its surrounding rows could be read."
+            }
             if problem == nil {
                 if lines.count > context.rowCount || lines.count > Self.maximumContextLines {
                     problem = "The server returned too many context rows."

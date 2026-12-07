@@ -73,11 +73,15 @@ public final class TerminalMuxQueryDriver {
         if let wanted = context, !outstanding.values.contains(where: { $0.kind == .context }) {
             current = control.current
             if current.context?.id == wanted.id, current.context?.lines == nil {
-                do {
-                    let id = try client.context(pane: wanted.pane, firstRow: wanted.first, count: wanted.count)
-                    try retain(id, request: Request(kind: .context, id: wanted.id, pane: wanted.pane, deadline: wanted.deadline))
-                    context = nil
-                } catch { disableQueries() }
+                context = nil
+                if control.contextCanDispatch(wanted.id) {
+                    do {
+                        let id = try client.context(pane: wanted.pane, firstRow: wanted.first, count: wanted.count)
+                        try retain(id, request: Request(kind: .context, id: wanted.id, pane: wanted.pane, deadline: wanted.deadline))
+                    } catch { disableQueries() }
+                } else {
+                    control.deliver(context: wanted.id, lines: [], error: "The selected pane changed before the row read.")
+                }
             }
         }
         guard fault == nil else { return }
