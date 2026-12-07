@@ -55,6 +55,7 @@ fn arb_pane_delta() -> impl Strategy<Value = PaneDelta> {
         .prop_map(|(pane_id, seq, content, captured_at_ms)| {
             let content_len = content.len();
             PaneDelta {
+                capture_uuid: None,
                 pane_id,
                 seq,
                 content,
@@ -72,6 +73,7 @@ fn arb_pane_delta_with_content_len_mismatch() -> impl Strategy<Value = PaneDelta
         1_000_000_000_000i64..2_000_000_000_000i64,
     )
         .prop_map(|(pane_id, seq, content, captured_at_ms)| PaneDelta {
+            capture_uuid: None,
             pane_id,
             seq,
             content_len: content.len().saturating_add(1),
@@ -959,6 +961,7 @@ fn decoded_envelope_matrix_fails_closed_before_sender_state_mutation() {
         1,
         "agent-a",
         WirePayload::PaneDelta(PaneDelta {
+            capture_uuid: None,
             pane_id: 7,
             seq: 2,
             content: "ok".to_string(),

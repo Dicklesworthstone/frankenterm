@@ -464,8 +464,9 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
       omitted = inventory.omitted;
       rows = frame.data.panes.map((pane, index) => {
         const paneId = exact.data.panes[index]?.pane_id;
-        const paneUuid = typeof pane.pane_uuid === "string" && pane.pane_uuid.length === 32
-          && /^[0-9a-f]{32}$/.test(pane.pane_uuid) ? pane.pane_uuid : null;
+        const capture = pane.capture_uuid ?? pane.pane_uuid;
+        const paneUuid = typeof capture === "string" && capture.length === 32
+          && /^[0-9a-f]{32}$/.test(capture) ? capture : null;
         const fields = [pane.domain, pane.title, pane.cwd].filter(value => typeof value === "string" && value);
         // Search full paths and titles while bounding the amount of captured
         // metadata the browser must lay out for any one result.

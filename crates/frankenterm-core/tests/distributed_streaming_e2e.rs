@@ -304,6 +304,7 @@ fn distributed_pane_meta(pane_id: u64, sender: &str) -> PaneMeta {
 
 fn pane_delta(pane_id: u64, seq: u64, content: &str) -> PaneDelta {
     PaneDelta {
+        capture_uuid: None,
         pane_id,
         seq,
         content: content.to_string(),

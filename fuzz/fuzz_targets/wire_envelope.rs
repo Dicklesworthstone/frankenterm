@@ -160,6 +160,7 @@ fn payload_for_command(command: &StructuredEnvelope) -> WirePayload {
                 content.len()
             };
             WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id,
                 seq: payload_seq,
                 content,

@@ -85,6 +85,46 @@ pub fn validate_capture_uuid(capture_uuid: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read-only capture identity derived from the sender, full source pane number,
+/// and exact source capture. This identity never grants native mux authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistributedCaptureIdentity(String);
+
+impl DistributedCaptureIdentity {
+    pub fn new(sender: &str, source_pane_id: u64, source_capture_uuid: &str) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        validate_capture_uuid(source_capture_uuid)?;
+        let sender = sender.trim().to_ascii_lowercase();
+        if sender.is_empty() {
+            return Err(StorageError::Database("empty distributed capture sender".into()).into());
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"frankenterm/distributed-capture/v1\0");
+        digest.update((sender.len() as u64).to_be_bytes());
+        digest.update(sender.as_bytes());
+        digest.update(source_pane_id.to_be_bytes());
+        digest.update(source_capture_uuid.as_bytes());
+        Ok(Self(hex::encode(&digest.finalize()[..16])))
+    }
+
+    /// Decode the aggregator's legacy display key without trusting it as
+    /// provenance. Callers must still find an exact persisted binding.
+    pub(super) fn from_pane_record(pane: &PaneRecord) -> Option<Self> {
+        let qualified = pane.pane_uuid.as_deref()?.strip_prefix("distributed:")?;
+        let (prefix, uuid) = qualified.rsplit_once(':')?;
+        let (sender, pane_number) = prefix.rsplit_once(':')?;
+        let domain = pane.domain.strip_prefix("distributed:")?;
+        domain.strip_prefix(sender)?.strip_prefix(':')?;
+        Self::new(sender, pane_number.parse().ok()?, uuid).ok()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // All scoped reads start at the capture index. A numeric pane can have many
 // newer lifetimes, so filtering after selecting its recent rows loses the
 // requested capture. The binding's pane must also match the retained segment.
@@ -542,6 +582,37 @@ pub fn prepare_pane_capture_backend(
     )
 }
 
+/// Prepare only the incoming segment. Never infer an identity for retained
+/// output from this segment or a mutable pane metadata update.
+pub(super) fn prepare_distributed_segment_backend(
+    backend: &dyn StorageBackend,
+    pane_id: u64,
+    uuid: Option<&str>,
+) -> Result<bool> {
+    let latest = backend
+        .query_row_cells(
+            "SELECT c.capture_uuid FROM output_segments s
+             LEFT JOIN output_segment_captures c ON c.segment_id = s.id
+             WHERE s.pane_id = ?1 ORDER BY s.seq DESC LIMIT 1",
+            &[ToSqlValue::Integer(u64_to_i64(pane_id, "distributed pane_id")?)],
+        )
+        .map_err(|error| storage_backend_error("Read previous distributed capture", error))?;
+    let previous = latest.as_ref()
+        .map(|row| CellRowReader::new(row).optional_string(0))
+        .transpose()
+        .map_err(|error| storage_backend_error("Read previous distributed capture UUID", error))?;
+    if let Some(uuid) = uuid {
+        insert_binding_backend(backend, &PaneCaptureIdentity {
+            capture_uuid: uuid.to_owned(), pane_id, native_identity: None,
+        })?;
+    }
+    let changed = previous.is_some_and(|value| value.as_deref() != uuid);
+    if changed {
+        record_gap_backend(backend, pane_id, "capture_identity_changed", None)?;
+    }
+    Ok(changed)
+}
+
 /// Called inside the segment's owning append transaction, before its reply.
 pub fn record_segment_capture_backend(
     backend: &dyn StorageBackend,
@@ -579,7 +650,7 @@ pub fn record_segment_capture_backend(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        PendingAppendSegmentWrite, RusqliteBackend, SegmentRedactionState, WriterResultResponder,
+        PendingAppendSegmentWrite, RusqliteBackend, SegmentCapture, SegmentRedactionState, WriterResultResponder,
         append_segment_commit_with_capture_backend, append_segment_group_commit_backend,
         initialize_schema, pending_append_segment_from_command,
     };
@@ -635,7 +706,7 @@ mod tests {
             None,
             None,
             &mut SegmentRedactionState::default(),
-            capture_uuid,
+            capture_uuid.map(|uuid| SegmentCapture::Local(uuid.to_owned())).as_ref(),
         )
         .map(|committed| committed.segment)
     }
@@ -647,11 +718,46 @@ mod tests {
             content: "queued output\n".to_string(),
             content_hash: None,
             zone_type: None,
-            capture_uuid: Some(capture_uuid.to_string()),
+            capture_uuid: Some(SegmentCapture::Local(capture_uuid.to_string())),
             recorder_delivery: None,
             capture_hold: None,
             respond: WriterResultResponder::new(send),
         }
+    }
+
+    #[test]
+    fn remote_replay_binds_only_attested_segments_even_after_replacement() {
+        let backend = backend();
+        let id = 7;
+        upsert_pane_backend(&backend, &pane(id, CAPTURE_C)).unwrap();
+        let old = DistributedCaptureIdentity::new("HOST-A", id, CAPTURE_A).unwrap();
+        let new = DistributedCaptureIdentity::new("host-a", id, CAPTURE_B).unwrap();
+        assert_eq!(old, DistributedCaptureIdentity::new("host-a", id, CAPTURE_A).unwrap());
+        assert_ne!(old, DistributedCaptureIdentity::new("host-b", id, CAPTURE_A).unwrap());
+        assert_ne!(old, DistributedCaptureIdentity::new("host-a", id + (1 << 32), CAPTURE_A).unwrap());
+        assert!(DistributedCaptureIdentity::new("host-a", id, "unknown").is_err());
+
+        let mut writes: Vec<_> = [None, Some(old.clone()), Some(new.clone()), Some(old.clone()), None]
+            .into_iter().map(|source| {
+                let mut write = pending(id, CAPTURE_C);
+                write.capture_uuid = Some(SegmentCapture::Distributed(source));
+                write
+            }).collect();
+        let mut state = SegmentRedactionState::default();
+        let last = writes.pop().unwrap();
+        let mut segments = append_segment_group_commit_backend(&backend, &writes, &mut state).unwrap();
+        segments.push(append_segment_commit_with_capture_backend(
+            &backend, id, "legacy", None, None, None, &mut state, last.capture_uuid.as_ref()
+        ).unwrap());
+        for (entry, expected) in segments.iter().zip([None, Some(&old), Some(&new), Some(&old), None]) {
+            let actual = query_segment_capture_identity_backend(&backend, entry.segment.id).unwrap();
+            assert_eq!(actual.as_ref().map(|row| row.capture_uuid.as_str()), expected.map(DistributedCaptureIdentity::as_str));
+        }
+        assert_eq!(query_pane_backend(&backend, id).unwrap().unwrap().pane_uuid.as_deref(), Some(CAPTURE_C));
+        let gaps = backend.query_map_cells(
+            "SELECT reason FROM output_gaps WHERE pane_id = 7 AND reason = 'capture_identity_changed'", &[],
+        ).unwrap();
+        assert_eq!(gaps.len(), 4);
     }
 
     fn segment_count(backend: &dyn StorageBackend) -> i64 {

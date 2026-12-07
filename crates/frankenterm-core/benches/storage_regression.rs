@@ -703,6 +703,7 @@ fn bench_aggregator_merge_single_agent(c: &mut Criterion) {
                             seq,
                             "agent-single",
                             WirePayload::PaneDelta(PaneDelta {
+                                capture_uuid: None,
                                 pane_id: 1,
                                 seq,
                                 content: payload.clone(),
@@ -750,6 +751,7 @@ fn bench_aggregator_merge_multi_agent(c: &mut Criterion) {
                                 seq,
                                 &sender,
                                 WirePayload::PaneDelta(PaneDelta {
+                                    capture_uuid: None,
                                     pane_id,
                                     seq,
                                     content: payload.clone(),
@@ -799,6 +801,7 @@ fn bench_aggregator_persist_latency(c: &mut Criterion) {
                     seq,
                     "agent-latency",
                     WirePayload::PaneDelta(PaneDelta {
+                        capture_uuid: None,
                         pane_id: 1,
                         seq,
                         content: payload.clone(),
@@ -873,6 +876,7 @@ fn bench_aggregator_query_under_load(c: &mut Criterion) {
                         round,
                         &sender,
                         WirePayload::PaneDelta(PaneDelta {
+                            capture_uuid: None,
                             pane_id,
                             seq: round,
                             content: payload.clone(),

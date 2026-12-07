@@ -158,6 +158,7 @@ fn golden_envelope_pane_delta() {
     let env = canonical_envelope(
         2,
         WirePayload::PaneDelta(PaneDelta {
+            capture_uuid: None,
             pane_id: 42,
             seq: 55,
             content: "Hello, world!\nbuilding demo...".to_string(),

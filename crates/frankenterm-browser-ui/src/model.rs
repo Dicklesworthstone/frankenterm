@@ -215,6 +215,7 @@ impl FleetModel {
                     self.panes.push(Pane {
                         pane_id,
                         pane_uuid: None,
+                        capture_uuid: None,
                         first_seen_at: None,
                         domain,
                         title: Some(title),
@@ -301,12 +302,11 @@ impl FleetModel {
     pub fn selected_pane_uuid(&self) -> Option<&str> {
         let index = self.selected()?;
         match self.view {
-            View::Panes => self
-                .panes
-                .get(index)?
-                .pane_uuid
-                .as_deref()
-                .filter(|uuid| !uuid.is_empty()),
+            View::Panes => {
+                let pane = self.panes.get(index)?;
+                pane.capture_uuid.as_deref().or(pane.pane_uuid.as_deref())
+                    .filter(|uuid| !uuid.is_empty())
+            }
             View::Events => {
                 let event = self.events.get(index)?;
                 let uuid = event.pane_uuid.as_deref().filter(|uuid| !uuid.is_empty())?;
@@ -314,7 +314,7 @@ impl FleetModel {
                     .panes
                     .iter()
                     .find(|pane| pane.pane_id == event.pane_id)?;
-                (pane.pane_uuid.as_deref() == Some(uuid)).then_some(uuid)
+                (pane.pane_uuid.as_deref() == Some(uuid)).then_some(pane.capture_uuid.as_deref().unwrap_or(uuid))
             }
         }
     }

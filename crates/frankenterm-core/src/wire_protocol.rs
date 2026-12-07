@@ -78,6 +78,9 @@ pub struct PaneMeta {
 /// A captured output delta from a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneDelta {
+    /// Immutable capture binding of this exact source segment, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_uuid: Option<String>,
     pub pane_id: u64,
     pub seq: u64,
     pub content: String,
@@ -396,6 +399,7 @@ impl AgentStreamer {
                 seq,
                 content_len: _,
             } => Some(WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id: *pane_id,
                 seq: *seq,
                 // Content is not carried on the bus event; callers that want to
@@ -929,6 +933,11 @@ fn validate_envelope_protocol_with_limits(
         validate_pane_meta(pane, "PaneMeta")?;
     }
     if let WirePayload::PaneDelta(delta) = &envelope.payload {
+        if let Some(uuid) = &delta.capture_uuid {
+            crate::storage::validate_capture_uuid(uuid).map_err(|_| {
+                WireProtocolError::InvalidJson(serde_json::Error::custom("invalid PaneDelta capture UUID"))
+            })?;
+        }
         if delta.content_len != delta.content.len() {
             return Err(WireProtocolError::InvalidJson(serde_json::Error::custom(
                 format!(
@@ -1025,11 +1034,29 @@ mod tests {
 
     fn sample_pane_delta() -> PaneDelta {
         PaneDelta {
+            capture_uuid: None,
             pane_id: 42,
             seq: 7,
             content: "Token usage: total=1000".into(),
             content_len: 23,
             captured_at_ms: 1_700_000_001_000,
+        }
+    }
+
+    #[test]
+    fn optional_segment_capture_roundtrips_without_changing_legacy_wire() {
+        let mut delta = sample_pane_delta();
+        for uuid in [None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Some("unknown")] {
+            delta.capture_uuid = uuid.map(str::to_owned);
+            let envelope = WireEnvelope::new(1, "source", WirePayload::PaneDelta(delta.clone()));
+            let bytes = envelope.to_json().unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["payload"].get("capture_uuid").is_some(), uuid.is_some());
+            if uuid == Some("unknown") {
+                assert!(WireEnvelope::from_json(&bytes).is_err());
+            } else {
+                assert_eq!(WireEnvelope::from_json(&bytes).unwrap(), envelope);
+            }
         }
     }
 
@@ -1307,6 +1334,7 @@ mod tests {
             1,
             "agent",
             WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id: 1,
                 seq: 1,
                 content: "abc".to_string(),
@@ -1325,6 +1353,7 @@ mod tests {
             1,
             "agent",
             WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id: 1,
                 seq: 1,
                 content: String::new(),
@@ -2109,6 +2138,7 @@ mod tests {
             1,
             "agent-valid",
             WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id: 7,
                 seq: 3,
                 content: String::new(),
@@ -3436,6 +3466,7 @@ mod tests {
                     seq,
                     &sender,
                     WirePayload::PaneDelta(PaneDelta {
+                        capture_uuid: None,
                         pane_id: a as u64,
                         seq,
                         content: format!("data-{a}-{seq}"),

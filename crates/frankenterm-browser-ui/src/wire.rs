@@ -54,6 +54,8 @@ pub struct Pane {
     #[serde(default)]
     pub pane_uuid: Option<String>,
     #[serde(default)]
+    pub capture_uuid: Option<String>,
+    #[serde(default)]
     pub first_seen_at: Option<i64>,
     pub domain: String,
     #[serde(default)]

@@ -180,6 +180,7 @@ pub fn session_log_to_wire_batch(
             sender: log.sender.clone(),
             sent_at_ms: chunk.captured_at_ms,
             payload: WirePayload::PaneDelta(PaneDelta {
+                capture_uuid: None,
                 pane_id,
                 seq: chunk.seq,
                 content: chunk.content.clone(),

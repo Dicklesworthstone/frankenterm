@@ -46274,6 +46274,11 @@ async fn distributed_persist_payload(
             distributed_persist_pane_meta(&canonical_sender, meta, storage, event_bus).await?;
         }
         WirePayload::PaneDelta(delta) => {
+            let capture = delta.capture_uuid.as_deref()
+                .map(|uuid| frankenterm_core::storage::DistributedCaptureIdentity::new(
+                    &canonical_sender, delta.pane_id, uuid,
+                ))
+                .transpose()?;
             let remote_pane_id = distributed_remote_pane_id(&canonical_sender, delta.pane_id);
             let seq_key = (sequence_scope.clone(), delta.pane_id);
             let mut drop_due_to_reorder = false;
@@ -46358,13 +46363,15 @@ async fn distributed_persist_payload(
                 // so newly configured patterns protect retained content.
                 let redacted_content = redact_for_output(&delta.content);
                 let segment = storage_handle
-                    .append_segment(
+                    .append_distributed_segment_with_cx(
+                        &persist_cx,
                         remote_pane_id,
                         &redacted_content,
                         Some(format!(
                             "remote_sender={canonical_sender};remote_seq={}",
                             delta.seq
                         )),
+                        capture,
                     )
                     .await?;
                 drop(storage_handle);
@@ -47672,6 +47679,18 @@ async fn distributed_agent_send_pane_snapshot(
 }
 
 #[cfg(feature = "distributed")]
+async fn distributed_segment_captures(
+    storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
+    segments: &[frankenterm_core::storage::Segment],
+) -> anyhow::Result<std::collections::HashMap<i64, frankenterm_core::storage::PaneCaptureIdentity>> {
+    let cx = frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
+    let storage_handle = storage.lock().await.clone(); // ubs:ignore
+    Ok(storage_handle
+        .get_segment_capture_identities_with_cx(&cx, segments.iter().map(|row| row.id).collect())
+        .await?)
+}
+
+#[cfg(feature = "distributed")]
 async fn distributed_agent_flush_pane_deltas(
     pane_id: u64,
     streamer: &mut frankenterm_core::wire_protocol::AgentStreamer,
@@ -47708,6 +47727,7 @@ async fn distributed_agent_flush_pane_deltas(
         if segments.is_empty() {
             break;
         }
+        let mut captures = distributed_segment_captures(storage, &segments).await?;
         let batch_len = segments.len();
 
         for segment in segments {
@@ -47720,6 +47740,7 @@ async fn distributed_agent_flush_pane_deltas(
             };
 
             if let WirePayload::PaneDelta(delta) = &mut envelope.payload {
+                delta.capture_uuid = captures.remove(&segment.id).map(|identity| identity.capture_uuid);
                 delta.seq = segment.seq;
                 delta.content = segment.content;
                 delta.content_len = segment.content_len;
@@ -47840,6 +47861,7 @@ async fn distributed_agent_flush_pane_history(
             break;
         }
 
+        let mut captures = distributed_segment_captures(storage, &segments).await?;
         let segments_full = segments.len() == BATCH_LIMIT;
         let gaps_full = pending_gaps.len() == BATCH_LIMIT;
 
@@ -47860,6 +47882,7 @@ async fn distributed_agent_flush_pane_history(
                     };
 
                     if let WirePayload::PaneDelta(delta) = &mut envelope.payload {
+                        delta.capture_uuid = captures.remove(&segment.id).map(|identity| identity.capture_uuid);
                         delta.seq = segment.seq;
                         delta.content = segment.content;
                         delta.content_len = segment.content_len;
@@ -122619,6 +122642,7 @@ recorder_backend = "rusqlite"
             let source_pane_id = 17;
             let remote_pane_id = distributed_remote_pane_id(sender, source_pane_id);
             let marker = "DIST_PERSIST_PAYLOAD_MAP_MARKER";
+            let source_capture = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
             distributed_persist_payload(
                 sender,
@@ -122626,7 +122650,7 @@ recorder_backend = "rusqlite"
                 frankenterm_core::wire_protocol::WirePayload::PaneMeta(
                     frankenterm_core::wire_protocol::PaneMeta {
                         pane_id: source_pane_id,
-                        pane_uuid: Some("pane-uuid-17".to_string()),
+                        pane_uuid: Some(source_capture.to_string()),
                         domain: "prod".to_string(),
                         title: Some("remote-pane".to_string()),
                         cwd: Some("/remote/project".to_string()),
@@ -122648,6 +122672,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: Some(source_capture.to_owned()),
                         pane_id: source_pane_id,
                         seq: 0,
                         content: marker.to_string(),
@@ -122677,6 +122702,15 @@ recorder_backend = "rusqlite"
                 let remote = remote.unwrap();
                 assert_eq!(remote.domain, "distributed:agent-mapped:prod");
 
+                let cx = frankenterm_core::cx::for_testing();
+                let expected_capture = frankenterm_core::storage::DistributedCaptureIdentity::new(
+                    sender, source_pane_id, source_capture,
+                ).unwrap();
+                let inventory = storage_handle.get_pane_inventory_with_cx(&cx).await.unwrap();
+                assert_eq!(
+                    inventory.distributed_capture_uuids.get(&remote_pane_id).map(String::as_str),
+                    Some(expected_capture.as_str()),
+                );
                 let search_hits = storage_handle.search(marker).await.unwrap();
                 assert!(search_hits.iter().any(|seg| seg.pane_id == remote_pane_id));
             }
@@ -122816,6 +122850,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: content.clone(),
@@ -122971,6 +123006,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: content.clone(),
@@ -123062,6 +123098,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: marker.to_string(),
@@ -123135,6 +123172,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: marker.to_string(),
@@ -123199,6 +123237,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 4,
                         content: marker.to_string(),
@@ -123281,6 +123320,7 @@ recorder_backend = "rusqlite"
                 Some(&sequence_scope),
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: "before-reconnect".to_string(),
@@ -123302,6 +123342,7 @@ recorder_backend = "rusqlite"
                 Some(&sequence_scope),
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 1,
                         content: "after-reconnect".to_string(),
@@ -123378,6 +123419,7 @@ recorder_backend = "rusqlite"
                     None,
                     frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                         frankenterm_core::wire_protocol::PaneDelta {
+                            capture_uuid: None,
                             pane_id: source_pane_id,
                             seq,
                             content: content.to_string(),
@@ -123450,6 +123492,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: "before-gap".to_string(),
@@ -123539,6 +123582,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: "pre-gap".to_string(),
@@ -123618,6 +123662,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: "before-gap".to_string(),
@@ -123656,6 +123701,7 @@ recorder_backend = "rusqlite"
                 None,
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 1,
                         content: "after-gap".to_string(),
@@ -123773,6 +123819,7 @@ recorder_backend = "rusqlite"
                         &sequence_scope,
                         frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                             frankenterm_core::wire_protocol::PaneDelta {
+                                capture_uuid: None,
                                 pane_id: source_pane_id,
                                 seq: 0,
                                 content: payload_marker.to_string(),
@@ -123794,6 +123841,7 @@ recorder_backend = "rusqlite"
                 Some(&sequence_scope),
                 frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                     frankenterm_core::wire_protocol::PaneDelta {
+                        capture_uuid: None,
                         pane_id: source_pane_id,
                         seq: 0,
                         content: payload_marker.to_string(),
@@ -123855,6 +123903,7 @@ recorder_backend = "rusqlite"
                         &sequence_scope,
                         frankenterm_core::wire_protocol::WirePayload::PaneDelta(
                             frankenterm_core::wire_protocol::PaneDelta {
+                                capture_uuid: None,
                                 pane_id: source_pane_id,
                                 seq: 0,
                                 content: payload_marker.to_string(),
@@ -124826,6 +124875,7 @@ recorder_backend = "rusqlite"
             timestamp_ms: now,
         };
         let pane_delta = PaneDelta {
+            capture_uuid: None,
             pane_id: source_pane_id,
             seq: 0,
             content: marker.to_string(),
@@ -125371,6 +125421,7 @@ recorder_backend = "rusqlite"
                                 2,
                                 sender,
                                 WirePayload::PaneDelta(PaneDelta {
+                                    capture_uuid: None,
                                     pane_id: source_pane_id,
                                     seq: 5,
                                     content: first_marker.to_string(),
@@ -125402,6 +125453,7 @@ recorder_backend = "rusqlite"
                                 2,
                                 sender,
                                 WirePayload::PaneDelta(PaneDelta {
+                                    capture_uuid: None,
                                     pane_id: source_pane_id,
                                     seq: 0,
                                     content: second_marker.to_string(),

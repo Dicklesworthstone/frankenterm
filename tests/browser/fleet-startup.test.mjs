@@ -333,6 +333,23 @@ test("the pane directory searches the authenticated inventory and opens exact ca
   assert.equal(source.url.searchParams.get("recent"), "32");
 });
 
+test("remote directory opens the bound capture and leaves metadata-only panes disabled", async (t) => {
+  const uuid = "a".repeat(32), raw = "b".repeat(32), id = "4611686018427387911";
+  const records = ['{"pane_id":' + id + ',"pane_uuid":"distributed:build:7:' + raw + '","capture_uuid":"' + uuid + '"}',
+    '{"pane_id":4611686018427387912,"pane_uuid":"distributed:build:8:' + raw + '"}'];
+  const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+    paneSnapshot: '{"ok":true,"data":{"panes":[' + records.join(",") + ']}}' });
+  await f.app.ready;
+  f.get("pane-directory-open").emit("click"); await flush();
+  const rows = f.get("pane-directory-results").children;
+  assert.equal(rows[1].children[0].disabled, true);
+  rows[0].children[0].emit("click");
+  const url = f.sources.at(-1).url;
+  assert.equal(url.searchParams.get("pane_id"), id);
+  assert.equal(url.searchParams.get("pane_uuid"), uuid);
+  assert.equal(url.searchParams.get("recent"), "32");
+});
+
 test("directory retirement fences late responses and never attaches an ambiguous registration", async (t) => {
   const pending = deferred();
   let response = pending.promise;

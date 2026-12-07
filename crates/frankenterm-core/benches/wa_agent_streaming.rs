@@ -93,6 +93,7 @@ fn envelope_for_payload_size(payload_size: usize) -> WireEnvelope {
         1,
         "wa-agent-bench",
         WirePayload::PaneDelta(PaneDelta {
+            capture_uuid: None,
             pane_id: 7,
             seq: 42,
             content_len: content.len(),

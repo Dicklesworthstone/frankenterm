@@ -56,6 +56,7 @@ const BUDGETS: &[bench_common::BenchBudget] = &[
 fn make_pane_delta_payload(content_size: usize) -> WirePayload {
     let content: String = "x".repeat(content_size);
     WirePayload::PaneDelta(PaneDelta {
+        capture_uuid: None,
         pane_id: 1,
         seq: 0,
         content_len: content.len(),

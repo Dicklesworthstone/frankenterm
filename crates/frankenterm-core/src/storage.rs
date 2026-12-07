@@ -122,6 +122,7 @@ pub const PANE_INVENTORY_MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug)]
 pub struct PaneInventory {
     pub panes: Vec<PaneRecord>,
+    pub distributed_capture_uuids: HashMap<u64, String>,
     pub total: usize,
 }
 
@@ -373,7 +374,7 @@ pub(crate) use capture_context::{
     CAPTURE_CONTEXT_MAX_ROWS, CAPTURE_CONTEXT_TOO_LARGE, CaptureContextDirection,
     CaptureContextPage, CaptureContextQuery,
 };
-pub use capture_identity::PaneCaptureIdentity;
+pub use capture_identity::{DistributedCaptureIdentity, PaneCaptureIdentity, validate_capture_uuid};
 #[cfg(feature = "web")]
 pub(crate) use capture_search::CAPTURE_SEARCH_MAX_RESULTS;
 pub use capture_search::{
@@ -975,6 +976,34 @@ fn action_plan_record_from_plan(
 // Writer Command Types
 // =============================================================================
 
+/// Only the distributed receiver may prepare a source-attested binding on append.
+enum SegmentCapture {
+    Local(String),
+    Distributed(Option<DistributedCaptureIdentity>),
+}
+
+impl SegmentCapture {
+    /// Called within the segment transaction before the redactor sees any bytes.
+    fn prepare<'a>(
+        capture: Option<&'a Self>,
+        backend: &dyn StorageBackend,
+        pane_id: u64,
+        redactors: &mut SegmentRedactionState,
+    ) -> Result<Option<&'a str>> {
+        match capture {
+            None => Ok(None),
+            Some(Self::Local(uuid)) => Ok(Some(uuid)),
+            Some(Self::Distributed(source)) => {
+                let uuid = source.as_ref().map(DistributedCaptureIdentity::as_str);
+                if capture_identity::prepare_distributed_segment_backend(backend, pane_id, uuid)? {
+                    redactors.panes.remove(&pane_id);
+                }
+                Ok(uuid)
+            }
+        }
+    }
+}
+
 /// Commands sent to the writer thread
 enum WriteCommand {
     ConnectorMutation {
@@ -988,7 +1017,7 @@ enum WriteCommand {
         content_hash: Option<String>,
         zone_type: Option<String>,
         /// Immutable producer capture UUID; never resolved from mutable panes metadata.
-        capture_uuid: Option<String>,
+        capture_uuid: Option<SegmentCapture>,
         /// Selected-recorder event to enqueue atomically with this segment.
         recorder_delivery: Option<RecorderDeliverySeed>,
         /// Delegated capture hold retained through durable writer completion.
@@ -4600,6 +4629,42 @@ impl StorageHandle {
                 .into());
             }
         }
+        self.enqueue_segment_with_cx(
+            cx, pane_id, content, content_hash, zone_type, recorder_delivery, capture_hold,
+            capture_uuid.map(|uuid| SegmentCapture::Local(uuid.to_owned())),
+        )
+        .await
+    }
+
+    /// Persist only the immutable identity asserted for this particular remote
+    /// segment. A legacy sender supplies None even when it advertised pane metadata.
+    pub async fn append_distributed_segment_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+        content: &str,
+        content_hash: Option<String>,
+        capture: Option<DistributedCaptureIdentity>,
+    ) -> Result<Segment> {
+        Self::checkpoint_storage_operation(cx, "append_distributed_segment")?;
+        self.enqueue_segment_with_cx(
+            cx, pane_id, content, content_hash, None, None, None,
+            Some(SegmentCapture::Distributed(capture)),
+        )
+        .await
+    }
+
+    async fn enqueue_segment_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+        content: &str,
+        content_hash: Option<String>,
+        zone_type: Option<&str>,
+        recorder_delivery: Option<RecorderDeliverySeed>,
+        capture_hold: Option<CapturePersistenceHold>,
+        capture_uuid: Option<SegmentCapture>,
+    ) -> Result<Segment> {
         let timer = SwarmCapacityStageTimer::start(SwarmCapacityStage::StorageWrite, 0);
         let (tx, rx) = oneshot::channel();
         self.write_tx
@@ -4610,7 +4675,7 @@ impl StorageHandle {
                     content: content.to_string(),
                     content_hash,
                     zone_type: zone_type.map(str::to_string),
-                    capture_uuid: capture_uuid.map(str::to_string),
+                    capture_uuid,
                     recorder_delivery,
                     capture_hold,
                     respond: tx,
@@ -14611,7 +14676,7 @@ struct PendingAppendSegmentWrite {
     content: String,
     content_hash: Option<String>,
     zone_type: Option<String>,
-    capture_uuid: Option<String>,
+    capture_uuid: Option<SegmentCapture>,
     recorder_delivery: Option<RecorderDeliverySeed>,
     capture_hold: Option<CapturePersistenceHold>,
     respond: WriterResultResponder<Segment>,
@@ -20809,7 +20874,7 @@ fn dispatch_write_command_raw(
                 zone_type.as_deref(),
                 recorder_delivery.as_ref(),
                 segment_redactors,
-                capture_uuid.as_deref(),
+                capture_uuid.as_ref(),
             );
             let reply_trace = result
                 .as_ref()
@@ -22879,7 +22944,7 @@ fn append_segment_commit_with_capture_backend(
     zone_type: Option<&str>,
     recorder_delivery: Option<&RecorderDeliverySeed>,
     segment_redactors: &mut SegmentRedactionState,
-    capture_uuid: Option<&str>,
+    capture: Option<&SegmentCapture>,
 ) -> Result<CommittedAppendSegment> {
     let snapshot = segment_redactors.panes.get(&pane_id).cloned();
     let transaction_trace = AppendTransactionTrace::start(1);
@@ -22891,6 +22956,7 @@ fn append_segment_commit_with_capture_backend(
         WriterTransactionBeginMode::Immediate,
         "append segment commit",
         || {
+            let capture_uuid = SegmentCapture::prepare(capture, backend, pane_id, segment_redactors)?;
             let (redacted_content, retained_tail_moved) =
                 redact_segment_for_persistence(backend, pane_id, content, segment_redactors)?;
             maybe_fail_singleton_append_after_redaction_for_test()?;
@@ -23003,6 +23069,9 @@ fn append_segment_group_commit_inner(
     };
 
     for (write_index, write) in writes.iter().enumerate() {
+        let capture_uuid = SegmentCapture::prepare(
+            write.capture_uuid.as_ref(), backend, write.pane_id, segment_redactors,
+        )?;
         let (content, retained_tail_moved) = redact_segment_for_persistence(
             backend,
             write.pane_id,
@@ -23043,7 +23112,7 @@ fn append_segment_group_commit_inner(
         capture_identity::record_segment_capture_backend(
             backend,
             &segment,
-            write.capture_uuid.as_deref(),
+            capture_uuid,
         )?;
         committed_segments.push(CommittedAppendSegment {
             segment,
@@ -38175,6 +38244,7 @@ fn query_pane_inventory_backend(backend: &dyn StorageBackend) -> Result<PaneInve
 
     let mut inventory = PaneInventory {
         panes: Vec::with_capacity(rows.len()),
+        distributed_capture_uuids: HashMap::new(),
         total: 0,
     };
     for row in &rows {
@@ -38193,6 +38263,30 @@ fn query_pane_inventory_backend(backend: &dyn StorageBackend) -> Result<PaneInve
             inventory
                 .panes
                 .push(pane_record_from_backend_cells(&row[1..])?);
+        }
+    }
+    // Resolve only the exact current advertised lifetime. Replayed deltas from
+    // a previous registration must never make its capture current again.
+    let candidates: Vec<_> = inventory.panes.iter().filter_map(|pane| {
+        let capture = DistributedCaptureIdentity::from_pane_record(pane)?;
+        Some((pane.pane_id, capture.as_str().to_owned()))
+    }).collect();
+    if !candidates.is_empty() {
+        let json = serde_json::to_string(&candidates)
+            .map_err(|error| StorageError::Database(format!("Encode inventory capture IDs: {error}")))?;
+        let rows = backend.query_map_cells(
+            "SELECT b.pane_id, b.capture_uuid FROM json_each(?1) AS item
+             JOIN pane_capture_bindings AS b ON b.capture_uuid = json_extract(item.value, '$[1]')
+             AND b.pane_id = json_extract(item.value, '$[0]')",
+            &[ToSqlValue::Text(&json)],
+        ).map_err(|err| storage_backend_error("Query inventory capture bindings", err))?;
+        for row in rows {
+            let reader = CellRowReader::new(&row);
+            let id = reader.i64(0).map_err(|err| storage_backend_error("Inventory capture pane", err))?;
+            let uuid = reader.string(1).map_err(|err| storage_backend_error("Inventory capture UUID", err))?;
+            inventory.distributed_capture_uuids.insert(
+                u64::try_from(id).map_err(|_| StorageError::Database("invalid inventory pane".into()))?, uuid,
+            );
         }
     }
     Ok(inventory)

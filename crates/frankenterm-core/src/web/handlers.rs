@@ -70,6 +70,9 @@ pub(super) struct PanesResponse {
 #[derive(Serialize)]
 pub(super) struct PaneView {
     pub(super) pane_id: u64,
+    /// Segment-backed browser identity for a distributed pane registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) capture_uuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pane_uuid: Option<String>,
     pub(super) domain: String,
@@ -89,6 +92,7 @@ impl PaneView {
     pub(super) fn from_record(r: PaneRecord, redactor: &Redactor) -> Self {
         Self {
             pane_id: r.pane_id,
+            capture_uuid: None,
             pane_uuid: r.pane_uuid,
             domain: r.domain,
             title: r.title.map(|t| redactor.redact(&t)),
@@ -127,7 +131,7 @@ fn pane_inventory_cancelled() -> Response {
 
 fn pane_inventory_response(
     cx: &crate::cx::Cx,
-    inventory: PaneInventory,
+    mut inventory: PaneInventory,
     redactor: &Redactor,
 ) -> Response {
     let mut response = PanesResponse {
@@ -154,7 +158,8 @@ fn pane_inventory_response(
         }
         // Redact complete fields before measuring. Truncating before
         // redaction could turn a recognizable secret into a leaking prefix.
-        let view = PaneView::from_record(record, redactor);
+        let mut view = PaneView::from_record(record, redactor);
+        view.capture_uuid = inventory.distributed_capture_uuids.remove(&view.pane_id);
         let mut row_bytes = JsonByteCounter::default();
         if serde_json::to_writer(&mut row_bytes, &view).is_err() {
             return Response::internal_error();
@@ -1382,6 +1387,40 @@ mod tests {
     }
 
     #[test]
+    fn remote_inventory_requires_a_binding_for_the_advertised_lifetime() {
+        run_async_test(async {
+            use crate::storage::DistributedCaptureIdentity;
+
+            let (_dir, storage) = temp_storage().await;
+            let cx = crate::cx::for_testing();
+            let id = (1_u64 << 62) + 7;
+            let raw_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let raw_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let mut pane = sample_pane(id);
+            pane.domain = "distributed:build:local".to_string();
+            pane.pane_uuid = Some(format!("distributed:build:7:{raw_b}"));
+            storage.upsert_pane(pane).await.unwrap();
+            let a = DistributedCaptureIdentity::new("build", 7, raw_a).unwrap();
+            let b = DistributedCaptureIdentity::new("build", 7, raw_b).unwrap();
+            let req = make_request("/panes", None, Some(storage.clone()));
+
+            for (source, expected) in [
+                (None, None), (Some(a.clone()), None),
+                (Some(b.clone()), Some(b.as_str())), (Some(a), Some(b.as_str())),
+            ] {
+                storage.append_distributed_segment_with_cx(&cx, id, "output", None, source)
+                    .await.unwrap();
+                let json = response_json(handle_panes(&cx, &req).await);
+                let row = &json["data"]["panes"][0];
+                assert_eq!(row["pane_id"].as_u64(), Some(id));
+                assert_eq!(row["capture_uuid"].as_str(), expected);
+                assert_eq!(row["pane_uuid"], format!("distributed:build:7:{raw_b}"));
+            }
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn pane_inventory_bounds_escaped_json_including_the_success_envelope() {
         let count = crate::storage::PANE_INVENTORY_MAX_METADATA_BYTES
             / crate::storage::PANE_INVENTORY_MAX_ROW_BYTES;
@@ -1406,6 +1445,7 @@ mod tests {
         let response = pane_inventory_response(
             &crate::cx::for_testing(),
             PaneInventory {
+                distributed_capture_uuids: Default::default(),
                 panes,
                 total: count,
             },

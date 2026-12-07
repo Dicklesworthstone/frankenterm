@@ -22,6 +22,7 @@ fn schedule_task(runtime: &LabRuntime, task_id: TaskId) {
 
 fn pane_delta(pane_id: u64, seq: u64, content: String) -> PaneDelta {
     PaneDelta {
+        capture_uuid: None,
         pane_id,
         seq,
         content_len: content.len(),
