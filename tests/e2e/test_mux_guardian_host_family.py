@@ -497,7 +497,7 @@ class GuardianHostOperations(unittest.TestCase):
             'sys.exit(1)\n')
         self.executable(self.bin / "pgrep", '#!/bin/sh\n[ "$1" = -P ] || exit 2\nprintf "101\\n102\\n"\n')
 
-    def call_host_function(self, function, env=None):
+    def call_host_function(self, function, env=None, timeout=5):
         # Exercise the production functions with real subprocess I/O. Only
         # their external binaries and manager responses are controlled.
         functions = SCRIPT.read_text().rsplit('case "${1:-}" in', 1)[0]
@@ -654,6 +654,41 @@ class GuardianHostOperations(unittest.TestCase):
         self.assertIn("cannot verify the running mux pane ids", result.stderr)
         self.assertNotIn("--user restart", self.services.read_text())
         self.assertEqual((self.base / "mux-current").readlink(), self.installed)
+
+    def test_swap_recaptures_pane_or_child_changes_before_restarting(self):
+        self.install_inventory_fixture('{"ok":true,"data":[{"pane_id":7},{"pane_id":8}]}')
+        # Interpose at the completed publication and service restart boundaries.
+        # The ordinary guardian, manager, ft CLI and broker-child census all
+        # still run. Equal counts must not conceal a different pane or child.
+        result = self.call_host_function("""
+fresh_round=0
+wait_fresh_publication() {
+  fresh_round=$((fresh_round+1))
+  case $fresh_round in
+    1) printf '%s' '{"ok":true,"data":[{"pane_id":7},{"pane_id":9}]}' > "$FTG_TEST_INVENTORY" ;;
+    2) printf '%s\\n' '#!/bin/sh' 'echo 101' 'echo 103' > "$(command -v pgrep)" ;;
+    3) ;;
+    *) exit 82 ;;
+  esac
+}
+svc_restart_mux() { [ "$fresh_round" -eq 3 ]; }
+verify_mux() { [ "$3" = "7 9" ] && [ "$4" = "101 103 " ]; }
+swap_mux "$BASE/mux-current" "$FTG_TEST_CANDIDATE" 1 upgrade
+""", env=dict(self.env, FTG_TEST_CANDIDATE=str(self.source)), timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("inventory changed while checkpointing"), 2)
+        self.assertIn("upgrade complete", result.stderr)
+
+    def test_failed_second_inventory_keeps_running_family(self):
+        self.install_inventory_fixture('{"ok":true,"data":[{"pane_id":7}]}')
+        result = self.call_host_function("""
+wait_fresh_publication() { printf '%s' '{"ok":false}' > "$FTG_TEST_INVENTORY"; }
+swap_mux "$BASE/mux-current" "$FTG_TEST_CANDIDATE" 1 rollback
+""", env=dict(self.env, FTG_TEST_CANDIDATE=str(self.source)), timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot verify the running mux pane ids", result.stderr)
+        self.assertEqual((self.base / "mux-current").readlink(), self.installed)
+        self.assertNotIn("--user restart", self.services.read_text())
 
     def test_successfully_empty_inventory_allows_recovery_admission(self):
         self.install_inventory_fixture()

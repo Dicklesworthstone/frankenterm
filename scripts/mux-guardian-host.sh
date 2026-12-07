@@ -1293,20 +1293,30 @@ recover_mux() {  # <from dir> <to dir> <timeout>: start <to> to serve the panes 
   die "recover: mux $(basename "$to") did not restore the panes, which the guardian still holds; mux-current is $(basename "$from") again (see the mux log)"
 }
 
+# Populate the calling swap's mux_pid, panes, ids and children. The manager
+# may restart the service independently of the host-operation lock.
+read_swap_census() {
+  local verb=$1 probe
+  mux_pid=$(svc_pid mux-server)
+  [[ "$mux_pid" =~ ^[1-9][0-9]*$ ]] || die "cannot identify the running mux; refusing to $verb"
+  probe=$(wait_guardian_ready 60) || die "guardian is not ready; refusing"
+  case "$probe" in ready\ [0-9]*) ;; *) die "guardian is not ready; refusing" ;; esac
+  panes=${probe#ready }
+  [[ "$panes" =~ ^[0-9]+$ ]] || die "invalid guardian pane count; refusing to $verb"
+  ids=$(mux_pane_ids) || die "mux_inventory_unavailable: cannot verify the running mux pane ids; refusing to $verb"
+  children=$(broker_children) || die "cannot verify the running broker's pane processes; refusing to $verb"
+  [ "$mux_pid" = "$(svc_pid mux-server)" ] || die "mux changed during pane inventory; refusing to $verb"
+  [ "$panes" -gt 0 ] || die "guardian holds no panes; nothing to preserve (use install for a fresh start)"
+  [ -n "$ids" ] || die "cannot read the running mux's pane ids"
+}
+
 swap_mux() {  # <from dir> <to dir> <timeout> <verb>
   local from=$1 to=$2 timeout=$3 verb=$4 previous
   previous=$(link_target "$BASE/mux-previous")
   svc_active mux-server \
     || die "mux is not running; refusing to $verb a stopped mux (if the guardian still holds panes, upgrade --recover starts a family's mux to restore them)"
-  # A guardian busy with checkpoints and replay closes probes retryably.
-  local probe panes ids children
-  probe=$(wait_guardian_ready 60) || die "guardian is not ready; refusing"
-  case "$probe" in ready\ [0-9]*) ;; *) die "guardian is not ready; refusing" ;; esac
-  panes=$(echo "$probe" | awk '{print $2}')
-  ids=$(mux_pane_ids) || die "mux_inventory_unavailable: cannot verify the running mux pane ids; refusing to $verb"
-  children=$(broker_children) || die "cannot verify the running broker's pane processes; refusing to $verb"
-  [ "${panes:-0}" -gt 0 ] || die "guardian holds no panes; nothing to preserve (use install for a fresh start)"
-  [ -n "$ids" ] || die "cannot read the running mux's pane ids"
+  local mux_pid panes ids children
+  read_swap_census "$verb"
   log "before: $panes guardian pane(s), pane ids [$ids], pane processes [$children]"
 
   # The restored layout is the last published snapshot: wait for one taken
@@ -1315,13 +1325,26 @@ swap_mux() {  # <from dir> <to dir> <timeout> <verb>
   # capture, and a restore, take seconds a pane when its panes hold long
   # history (ft-4wrv7), and a capture under way when this starts does not
   # count, so the waits grow with the panes.
-  local fresh_within verify_within
+  local fresh_within verify_within before deadline remaining
   # Six scheduled intervals leave room for retries. Sixty seconds covers
   # the base capture budgets for both slots, plus fleet-size allowance.
   fresh_within=$(( RECOVERY_INTERVAL * 6 + 60 + 4 * panes ))
+  deadline=$(( $(python3 -c 'import time; print(int(time.monotonic()))') + fresh_within ))
+  remaining=$fresh_within
+  while [ "$remaining" -gt 0 ]; do
+    before="$mux_pid|$panes|$ids|$children"
+    wait_fresh_publication "$remaining" \
+      || die "no fresh recovery snapshot within ${fresh_within}s; refusing (see the mux log)"
+    read_swap_census "$verb"
+    if [ "$before" = "$mux_pid|$panes|$ids|$children" ]; then break; fi
+    # A pane opened, exited, or changed identity during the wait. The just
+    # committed image might predate that change. Require a new capture and
+    # verify the successor against this census, within the original budget.
+    log "mux or pane inventory changed while checkpointing; waiting for a new capture"
+    remaining=$(( deadline - $(python3 -c 'import time; print(int(time.monotonic()))') ))
+  done
+  [ "$remaining" -gt 0 ] || die "pane inventory did not settle before the checkpoint deadline; refusing to $verb"
   verify_within=$(( timeout + 5 * panes ))
-  wait_fresh_publication "$fresh_within" \
-    || die "no fresh recovery snapshot within ${fresh_within}s; refusing (see the mux log)"
   log "fresh recovery snapshot published"
 
   # A family installed before scripts were recorded keeps the one it runs.
