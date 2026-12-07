@@ -39,7 +39,6 @@ use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
 use procinfo::LocalProcessInfo;
 use rangeset::RangeSet;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::io::{Result as IoResult, Write};
@@ -3392,7 +3391,6 @@ impl Pane for LocalPane {
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<SearchResult>> {
         const CHUNK: StableRowIndex = 1000;
-        const CONTEXT: StableRowIndex = 1024;
         const MAX_RESULTS: usize = 100_000;
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -3423,22 +3421,11 @@ impl Pane for LocalPane {
             let limit = limit.map_or(MAX_RESULTS, |limit| (limit as usize).min(MAX_RESULTS));
             let mut results = Vec::new();
             let mut unique = SearchMatchSet::default();
-            let mut literal = StreamingLiteralSearch::new(&pattern, range.clone(), history.start)?;
+            let mut search = StreamingPaneSearch::new(&pattern, range, history.clone())?;
             let mut source_witness = None;
-            let mut first = range.start;
             while results.len() < limit {
-                let end = first.saturating_add(CHUNK).min(range.end);
-                let captured = if let Some(literal) = &literal {
-                    match literal.capture_range(&history, CHUNK) {
-                        Some(range) => range,
-                        None => break,
-                    }
-                } else {
-                    if first >= range.end {
-                        break;
-                    }
-                    first.saturating_sub(CONTEXT).max(history.start)
-                        ..end.saturating_add(CONTEXT).min(history.end)
+                let Some(captured) = search.capture_range(CHUNK) else {
+                    break;
                 };
                 let captured_start = captured.start;
                 let captured_end = captured.end;
@@ -3449,9 +3436,6 @@ impl Pane for LocalPane {
                 let worker_cancel = Arc::clone(&cancelled);
                 let matcher_cancel = Arc::clone(&cancelled);
                 let terminal = Arc::clone(&self.terminal);
-                let requested = first..end;
-                let worker_pattern = pattern.clone();
-                let worker_history = history.clone();
                 let remaining = limit - results.len();
                 let worker = permit.start(
                     move || worker_cancel.load(Ordering::Acquire),
@@ -3489,26 +3473,14 @@ impl Pane for LocalPane {
                             );
                             let lines: Vec<_> = read.lines().collect();
                             let mut unique = unique;
-                            let mut literal = literal;
-                            let matches = if let Some(literal) = &mut literal {
-                                literal.consume(
-                                    captured_start..captured_end,
-                                    &lines,
-                                    remaining,
-                                    &mut unique,
-                                    &matcher_cancel,
-                                )?
-                            } else {
-                                search_owned_lines(
-                                    worker_pattern,
-                                    requested,
-                                    remaining,
-                                    (read.first_row(), &lines),
-                                    &worker_history,
-                                    &mut unique,
-                                    &matcher_cancel,
-                                )?
-                            };
+                            let mut search = search;
+                            let matches = search.consume(
+                                captured_start..captured_end,
+                                &lines,
+                                remaining,
+                                &mut unique,
+                                &matcher_cancel,
+                            )?;
                             let term = terminal
                                 .try_lock()
                                 .ok_or_else(|| anyhow::anyhow!("search publication busy"))?;
@@ -3524,7 +3496,7 @@ impl Pane for LocalPane {
                                 !matcher_cancel.load(Ordering::Acquire),
                                 "search cancelled"
                             );
-                            Ok((matches, unique, literal))
+                            Ok((matches, unique, search))
                         })();
                         completion.result(outcome);
                     },
@@ -3540,21 +3512,15 @@ impl Pane for LocalPane {
                 if source_witness.is_none() && captured.start < resident_start {
                     source_witness = Some(plan.failure_witness());
                 }
-                let plan = if matches!(pattern, Pattern::Regex(_)) {
-                    plan
-                } else {
-                    plan.with_requested_physical_rows_only()
-                };
-                worker.submit(vec![plan]);
-                let (matches, next_unique, next_literal) = match future.await {
+                worker.submit(vec![plan.with_requested_physical_rows_only()]);
+                let (matches, next_unique, next_search) = match future.await {
                     Ok(value) => value,
                     Err(error) if error.is::<SearchLayoutRefreshed>() => continue 'restart,
                     Err(error) => return Err(error),
                 };
                 unique = next_unique;
-                literal = next_literal;
+                search = next_search;
                 results.extend(matches);
-                first = end;
             }
             let term = self
                 .terminal
@@ -3608,10 +3574,154 @@ struct LiteralByteCoordinate {
     end_column: usize,
 }
 
-enum LiteralSearchPhase {
+enum SearchPhase {
     FindHead(StableRowIndex),
     Forward(StableRowIndex),
     Done,
+}
+
+struct StreamingPaneSearch {
+    requested: Range<StableRowIndex>,
+    history: Range<StableRowIndex>,
+    phase: SearchPhase,
+    matcher: PaneSearchMatcher,
+}
+
+enum PaneSearchMatcher {
+    Literal(StreamingLiteralSearch),
+    Regex(ParagraphRegexSearch),
+}
+
+impl StreamingPaneSearch {
+    fn new(
+        pattern: &Pattern,
+        requested: Range<StableRowIndex>,
+        history: Range<StableRowIndex>,
+    ) -> anyhow::Result<Self> {
+        let matcher = match pattern {
+            Pattern::CaseSensitiveString(text) => {
+                PaneSearchMatcher::Literal(StreamingLiteralSearch::new(text, false)?)
+            }
+            Pattern::CaseInSensitiveString(text) => {
+                PaneSearchMatcher::Literal(StreamingLiteralSearch::new(text, true)?)
+            }
+            Pattern::Regex(pattern) => PaneSearchMatcher::Regex(ParagraphRegexSearch {
+                pattern: pattern.clone(),
+                compiled: None,
+                text: String::new(),
+                runs: Vec::new(),
+            }),
+        };
+        let empty_literal = pattern.is_empty() && !matches!(pattern, Pattern::Regex(_));
+        let phase = if requested.is_empty() || empty_literal {
+            SearchPhase::Done
+        } else if requested.start == history.start {
+            SearchPhase::Forward(history.start)
+        } else {
+            SearchPhase::FindHead(requested.start)
+        };
+        Ok(Self {
+            requested,
+            history,
+            phase,
+            matcher,
+        })
+    }
+
+    fn capture_range(&self, chunk: StableRowIndex) -> Option<Range<StableRowIndex>> {
+        let history = &self.history;
+        match self.phase {
+            SearchPhase::FindHead(end) => {
+                Some(end.saturating_sub(chunk).max(history.start)..end)
+            }
+            SearchPhase::Forward(first) if first < history.end => {
+                Some(first..first.saturating_add(chunk).min(history.end))
+            }
+            _ => None,
+        }
+    }
+
+    fn consume(
+        &mut self,
+        captured: Range<StableRowIndex>,
+        lines: &[&Line],
+        limit: usize,
+        unique: &mut SearchMatchSet,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        anyhow::ensure!(
+            usize::try_from(
+                captured
+                    .end
+                    .checked_sub(captured.start)
+                    .ok_or_else(|| anyhow::anyhow!("search row range overflow"))?
+            )? == lines.len(),
+            "search capture has a row gap"
+        );
+        if let SearchPhase::FindHead(expected_end) = self.phase {
+            anyhow::ensure!(
+                captured.end == expected_end,
+                "search prefix discontinuity"
+            );
+            for (offset, line) in lines.iter().enumerate().rev() {
+                anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
+                if !line.last_cell_was_wrapped() {
+                    self.phase =
+                        SearchPhase::Forward(captured.start + offset as StableRowIndex + 1);
+                    return Ok(Vec::new());
+                }
+            }
+            self.phase = if captured.start == self.history.start {
+                SearchPhase::Forward(captured.start)
+            } else {
+                SearchPhase::FindHead(captured.start)
+            };
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            matches!(self.phase, SearchPhase::Forward(row) if row == captured.start),
+            "search payload discontinuity"
+        );
+        let mut results = Vec::new();
+        for (offset, line) in lines.iter().enumerate() {
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
+            let row = captured.start + offset as StableRowIndex;
+            match &mut self.matcher {
+                PaneSearchMatcher::Literal(literal) => {
+                    if literal.consume_row(
+                        row,
+                        line,
+                        &self.requested,
+                        limit,
+                        unique,
+                        cancelled,
+                        &mut results,
+                    )? {
+                        self.phase = SearchPhase::Done;
+                        return Ok(results);
+                    }
+                }
+                PaneSearchMatcher::Regex(regex) => {
+                    regex.push_row(row, line, cancelled)?;
+                    if !line.last_cell_was_wrapped() || row + 1 == self.history.end {
+                        regex.finish_paragraph(
+                            &self.requested,
+                            limit,
+                            unique,
+                            cancelled,
+                            &mut results,
+                        )?;
+                        if row + 1 >= self.requested.end || results.len() == limit {
+                            self.phase = SearchPhase::Done;
+                            return Ok(results);
+                        }
+                    }
+                }
+            }
+        }
+        self.phase = SearchPhase::Forward(captured.end);
+        Ok(results)
+    }
 }
 
 /// KMP state survives payload retirement. Only query-sized byte coordinates
@@ -3622,9 +3732,6 @@ struct StreamingLiteralSearch {
     matched: usize,
     coordinates: std::collections::VecDeque<LiteralByteCoordinate>,
     folded: bool,
-    requested: Range<StableRowIndex>,
-    history_start: StableRowIndex,
-    phase: LiteralSearchPhase,
 }
 
 impl StreamingLiteralSearch {
@@ -3637,16 +3744,7 @@ impl StreamingLiteralSearch {
             .collect()
     }
 
-    fn new(
-        pattern: &Pattern,
-        requested: Range<StableRowIndex>,
-        history_start: StableRowIndex,
-    ) -> anyhow::Result<Option<Self>> {
-        let (text, folded) = match pattern {
-            Pattern::CaseSensitiveString(text) => (text, false),
-            Pattern::CaseInSensitiveString(text) => (text, true),
-            Pattern::Regex(_) => return Ok(None),
-        };
+    fn new(text: &str, folded: bool) -> anyhow::Result<Self> {
         let bytes_per_query_byte =
             2 * std::mem::size_of::<LiteralByteCoordinate>() + std::mem::size_of::<usize>() + 4;
         let maximum_query_bytes =
@@ -3658,7 +3756,7 @@ impl StreamingLiteralSearch {
         let needle = if folded {
             Self::fold(text)
         } else {
-            text.clone()
+            text.to_owned()
         };
         anyhow::ensure!(
             needle.len() <= maximum_query_bytes,
@@ -3680,499 +3778,251 @@ impl StreamingLiteralSearch {
         }
         let mut coordinates = std::collections::VecDeque::new();
         coordinates.try_reserve_exact(needle.len())?;
-        let phase = if needle.is_empty() || requested.is_empty() {
-            LiteralSearchPhase::Done
-        } else if requested.start == history_start {
-            LiteralSearchPhase::Forward(history_start)
-        } else {
-            LiteralSearchPhase::FindHead(requested.start)
-        };
-        Ok(Some(Self {
+        Ok(Self {
             needle,
             failure,
             matched: 0,
             coordinates,
             folded,
-            requested,
-            history_start,
-            phase,
-        }))
+        })
     }
 
-    fn capture_range(
-        &self,
-        history: &Range<StableRowIndex>,
-        chunk: StableRowIndex,
-    ) -> Option<Range<StableRowIndex>> {
-        match self.phase {
-            LiteralSearchPhase::FindHead(end) => {
-                Some(end.saturating_sub(chunk).max(history.start)..end)
-            }
-            LiteralSearchPhase::Forward(first) if first < history.end => {
-                Some(first..first.saturating_add(chunk).min(history.end))
-            }
-            _ => None,
-        }
-    }
-
-    fn consume(
+    fn consume_row(
         &mut self,
-        captured: Range<StableRowIndex>,
-        lines: &[&Line],
+        row: StableRowIndex,
+        line: &Line,
+        requested: &Range<StableRowIndex>,
         limit: usize,
         unique: &mut SearchMatchSet,
         cancelled: &AtomicBool,
-    ) -> anyhow::Result<Vec<SearchResult>> {
-        anyhow::ensure!(
-            usize::try_from(
-                captured
-                    .end
-                    .checked_sub(captured.start)
-                    .ok_or_else(|| anyhow::anyhow!("search literal row range overflow"))?
-            )? == lines.len(),
-            "search literal capture has a row gap"
-        );
-        if let LiteralSearchPhase::FindHead(expected_end) = self.phase {
-            anyhow::ensure!(
-                captured.end == expected_end,
-                "search literal prefix discontinuity"
-            );
-            for (offset, line) in lines.iter().enumerate().rev() {
-                anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-                if !line.last_cell_was_wrapped() {
-                    self.phase =
-                        LiteralSearchPhase::Forward(captured.start + offset as StableRowIndex + 1);
-                    return Ok(Vec::new());
-                }
-            }
-            self.phase = if captured.start == self.history_start {
-                LiteralSearchPhase::Forward(captured.start)
-            } else {
-                LiteralSearchPhase::FindHead(captured.start)
-            };
-            return Ok(Vec::new());
+        results: &mut Vec<SearchResult>,
+    ) -> anyhow::Result<bool> {
+        if row >= requested.end && self.matched == 0 {
+            return Ok(true);
         }
-        anyhow::ensure!(
-            matches!(self.phase, LiteralSearchPhase::Forward(row) if row == captured.start),
-            "search literal payload discontinuity"
-        );
-        let mut results = Vec::new();
-        for (offset, line) in lines.iter().enumerate() {
+        let mut cells = line.visible_cells().peekable();
+        while let Some(cell) = cells.next() {
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-            let row = captured.start + offset as StableRowIndex;
-            if row >= self.requested.end && self.matched == 0 {
-                self.phase = LiteralSearchPhase::Done;
-                return Ok(results);
-            }
-            let mut cells = line.visible_cells().peekable();
-            while let Some(cell) = cells.next() {
-                anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-                let wrap_end = cells.peek().is_none() && line.last_cell_was_wrapped();
-                let coordinate = LiteralByteCoordinate {
-                    row,
-                    column: cell.cell_index(),
-                    end_row: if wrap_end { row + 1 } else { row },
-                    end_column: if wrap_end {
-                        0
-                    } else {
-                        cell.cell_index() + cell.width()
-                    },
-                };
-                for character in cell.str().chars() {
-                    // Lowercase expansion is at most three Unicode scalars.
-                    // Encode one scalar's comparison bytes at a time rather
-                    // than allocating a folded copy of a large grapheme.
-                    let mut encoded = [0u8; 12];
-                    let mut count = 0;
-                    if self.folded {
-                        for lowered in character.to_lowercase() {
-                            let lowered = if lowered == '\u{3c2}' {
-                                '\u{3c3}'
-                            } else {
-                                lowered
-                            };
-                            count += lowered.encode_utf8(&mut encoded[count..]).len();
-                        }
-                    } else {
-                        count = character.encode_utf8(&mut encoded).len();
+            let wrap_end = cells.peek().is_none() && line.last_cell_was_wrapped();
+            let coordinate = LiteralByteCoordinate {
+                row,
+                column: cell.cell_index(),
+                end_row: if wrap_end { row + 1 } else { row },
+                end_column: if wrap_end {
+                    0
+                } else {
+                    cell.cell_index() + cell.width()
+                },
+            };
+            for character in cell.str().chars() {
+                // Lowercase expansion is at most three Unicode scalars.
+                // Encode one scalar's comparison bytes at a time rather
+                // than allocating a folded copy of a large grapheme.
+                let mut encoded = [0u8; 12];
+                let mut count = 0;
+                if self.folded {
+                    for lowered in character.to_lowercase() {
+                        let lowered = if lowered == '\u{3c2}' {
+                            '\u{3c3}'
+                        } else {
+                            lowered
+                        };
+                        count += lowered.encode_utf8(&mut encoded[count..]).len();
                     }
-                    for byte in encoded[..count].iter().copied() {
-                        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-                        if self.coordinates.len() == self.needle.len() {
-                            self.coordinates.pop_front();
+                } else {
+                    count = character.encode_utf8(&mut encoded).len();
+                }
+                for byte in encoded[..count].iter().copied() {
+                    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
+                    if self.coordinates.len() == self.needle.len() {
+                        self.coordinates.pop_front();
+                    }
+                    self.coordinates.push_back(coordinate);
+                    while self.matched > 0 && self.needle.as_bytes()[self.matched] != byte {
+                        self.matched = self.failure[self.matched - 1];
+                    }
+                    if self.needle.as_bytes()[self.matched] == byte {
+                        self.matched += 1;
+                    }
+                    if self.matched == self.needle.len() {
+                        let start = self
+                            .coordinates
+                            .front()
+                            .expect("complete literal has coordinates");
+                        if requested.contains(&start.row) {
+                            results.push(SearchResult {
+                                start_x: start.column,
+                                start_y: start.row,
+                                end_x: coordinate.end_column,
+                                end_y: coordinate.end_row,
+                                match_id: unique.id_for(&self.needle)?,
+                            });
                         }
-                        self.coordinates.push_back(coordinate);
-                        while self.matched > 0 && self.needle.as_bytes()[self.matched] != byte {
-                            self.matched = self.failure[self.matched - 1];
+                        // Match the non-overlapping literal semantics of
+                        // str::match_indices, including across capture windows.
+                        self.matched = 0;
+                        if results.len() == limit {
+                            return Ok(true);
                         }
-                        if self.needle.as_bytes()[self.matched] == byte {
-                            self.matched += 1;
-                        }
-                        if self.matched == self.needle.len() {
-                            let start = self
-                                .coordinates
-                                .front()
-                                .expect("complete literal has coordinates");
-                            if self.requested.contains(&start.row) {
-                                results.push(SearchResult {
-                                    start_x: start.column,
-                                    start_y: start.row,
-                                    end_x: coordinate.end_column,
-                                    end_y: coordinate.end_row,
-                                    match_id: unique.id_for(&self.needle)?,
-                                });
-                            }
-                            // Match the non-overlapping literal semantics of
-                            // str::match_indices, including across capture windows.
-                            self.matched = 0;
-                            if results.len() == limit {
-                                self.phase = LiteralSearchPhase::Done;
-                                return Ok(results);
-                            }
-                        }
-                        if row >= self.requested.end {
-                            let eligible_prefix = self.matched > 0
-                                && self.coordinates[self.coordinates.len() - self.matched].row
-                                    < self.requested.end;
-                            if !eligible_prefix {
-                                self.phase = LiteralSearchPhase::Done;
-                                return Ok(results);
-                            }
+                    }
+                    if row >= requested.end {
+                        let eligible_prefix = self.matched > 0
+                            && self.coordinates[self.coordinates.len() - self.matched].row
+                                < requested.end;
+                        if !eligible_prefix {
+                            return Ok(true);
                         }
                     }
                 }
             }
-            if !line.last_cell_was_wrapped() {
-                self.matched = 0;
-                self.coordinates.clear();
-            }
         }
-        self.phase = LiteralSearchPhase::Forward(captured.end);
-        Ok(results)
+        if !line.last_cell_was_wrapped() {
+            self.matched = 0;
+            self.coordinates.clear();
+        }
+        Ok(false)
     }
 }
 
-fn search_owned_lines(
-    pattern: Pattern,
-    range: Range<StableRowIndex>,
-    limit: usize,
-    (first_row, physical): (StableRowIndex, &[&Line]),
-    history: &Range<StableRowIndex>,
-    uniq_matches: &mut SearchMatchSet,
-    cancelled: &AtomicBool,
-) -> anyhow::Result<Vec<SearchResult>> {
-    enum CompiledPattern {
-        CaseSensitiveString(String),
-        CaseInSensitiveString(String),
-        Regex(Regex),
-    }
+/// A regex may inspect either side of its reported match, including with a
+/// lookaround. Keep the text and byte-to-cell positions of just one logical
+/// paragraph. Physical read windows never introduce regex anchors.
+struct ParagraphRegexSearch {
+    pattern: String,
+    compiled: Option<Regex>,
+    text: String,
+    runs: Vec<RegexCellRun>,
+}
 
-    let pattern = match pattern {
-        Pattern::CaseSensitiveString(s) => CompiledPattern::CaseSensitiveString(s),
-        Pattern::CaseInSensitiveString(s) => {
-            // normalize the case so we match everything lowercase
-            CompiledPattern::CaseInSensitiveString(s.to_lowercase())
-        }
-        Pattern::Regex(r) => CompiledPattern::Regex(Regex::new(&r)?),
-    };
+/// Adjacent display cells of equal UTF-8 length and width have an affine
+/// byte-to-column mapping. Ordinary ASCII output needs one entry per row.
+struct RegexCellRun {
+    byte: usize,
+    row: StableRowIndex,
+    column: usize,
+    bytes_per_cell: usize,
+    columns_per_cell: usize,
+}
 
-    let mut results = vec![];
-    let folded = matches!(pattern, CompiledPattern::CaseInSensitiveString(_));
-    let mut match_error: Option<anyhow::Error> = None;
-    search_logical_lines(
-        first_row,
-        physical,
-        &range,
-        history,
-        cancelled,
-        |sr, lines| {
-            if results.len() >= limit || cancelled.load(Ordering::Acquire) {
-                // We've reach the limit, stop iteration.
-                return false;
-            }
-
-            if lines.is_empty() {
-                // Nothing to do on this iteration, carry on with the next.
-                return true;
-            }
-            // Bound concatenation, case-fold expansion and the lazily allocated
-            // coordinate map together, before allocating matcher scratch space.
-            let mut haystack_bytes = 0usize;
-            let mut scratch_bytes = 0usize;
-            for line in lines {
-                if cancelled.load(Ordering::Acquire) {
-                    return false;
-                }
-                let bytes = line.as_str().len();
-                let bounded = (|| {
-                    haystack_bytes = haystack_bytes.checked_add(bytes)?;
-                    scratch_bytes = scratch_bytes
-                        .checked_add(bytes.checked_mul(if folded { 4 } else { 2 })?)?
-                        .checked_add(line.len().checked_mul(2 * std::mem::size_of::<Coord>())?)?;
-                    (scratch_bytes <= frankenterm_term::screen::ScreenLineRead::MAX_PAYLOAD_BYTES)
-                        .then_some(())
-                })();
-                if bounded.is_none() {
-                    match_error = Some(anyhow::anyhow!(
-                        "search logical group exceeds matcher memory budget"
-                    ));
-                    return false;
-                }
-            }
-            let haystack = if lines.len() == 1 {
-                lines[0].as_str()
-            } else {
-                let mut s = String::with_capacity(haystack_bytes);
-                for line in lines {
-                    s.push_str(&line.as_str());
-                }
-                Cow::Owned(s)
-            };
-            let stable_idx = sr.start;
-
-            if haystack.is_empty() {
-                return true;
-            }
-
-            let haystack = match &pattern {
-                CompiledPattern::CaseInSensitiveString(_) => Cow::Owned(haystack.to_lowercase()),
-                _ => haystack,
-            };
-            let mut coords = None;
-
-            match &pattern {
-                CompiledPattern::CaseInSensitiveString(s)
-                | CompiledPattern::CaseSensitiveString(s) => {
-                    for (idx, s) in haystack.match_indices(s) {
-                        if results.len() >= limit || cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Err(error) = found_match(
-                            s,
-                            idx,
-                            lines,
-                            stable_idx,
-                            uniq_matches,
-                            &mut coords,
-                            &mut results,
-                            &range,
-                            folded,
-                        ) {
-                            match_error = Some(error);
-                            return false;
-                        }
-                    }
-                }
-                CompiledPattern::Regex(re) => {
-                    // Allow for the regex to contain captures
-                    for capture_res in re.captures_iter(&*haystack) {
-                        if results.len() >= limit || cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let c = match capture_res {
-                            Ok(c) => c,
-                            Err(error) => {
-                                match_error = Some(error.into());
-                                return false;
-                            }
-                        };
-                        {
-                            // Look for the captures in reverse order, as index==0 is
-                            // the whole matched string.  We can't just call
-                            // `c.iter().rev()` as the capture iterator isn't double-ended.
-                            for idx in (0..c.len()).rev() {
-                                if let Some(m) = c.get(idx) {
-                                    if let Err(error) = found_match(
-                                        m.as_str(),
-                                        m.start(),
-                                        lines,
-                                        stable_idx,
-                                        uniq_matches,
-                                        &mut coords,
-                                        &mut results,
-                                        &range,
-                                        folded,
-                                    ) {
-                                        match_error = Some(error);
-                                        return false;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Keep iterating
-            results.len() < limit
-        },
-    )?;
-
-    #[derive(Copy, Clone, Debug)]
-    struct Coord {
-        byte_idx: usize,
-        grapheme_idx: usize,
-        width: usize,
-        stable_row: StableRowIndex,
-    }
-
-    fn found_match(
-        text: &str,
-        byte_idx: usize,
-        lines: &[&Line],
-        stable_idx: StableRowIndex,
-        uniq_matches: &mut SearchMatchSet,
-        coords: &mut Option<Vec<Coord>>,
-        results: &mut Vec<SearchResult>,
-        range: &Range<StableRowIndex>,
-        folded: bool,
+impl ParagraphRegexSearch {
+    fn push_row(
+        &mut self,
+        row: StableRowIndex,
+        line: &Line,
+        cancelled: &AtomicBool,
     ) -> anyhow::Result<()> {
-        // Zero-width regex alternatives are not selectable text. Do not let
-        // them exhaust the result budget before a later nonempty match.
-        if text.is_empty() {
-            return Ok(());
-        }
-        if coords.is_none() {
-            coords.replace(make_coords(lines, stable_idx, folded));
-        }
-        let Some(coords) = coords.as_ref() else {
-            return Ok(());
-        };
-        if coords.is_empty() {
-            return Ok(());
+        // Compile on the background search worker once per query.
+        if self.compiled.is_none() {
+            self.compiled = Some(Regex::new(&self.pattern)?);
         }
 
-        let (start_x, start_y) = haystack_idx_to_coord(byte_idx, coords, false);
-        if !range.contains(&start_y) {
-            return Ok(());
+        const HALF_BUDGET: usize = frankenterm_term::screen::ScreenLineRead::MAX_PAYLOAD_BYTES / 2;
+        const MAX_RUNS: usize = HALF_BUDGET / std::mem::size_of::<RegexCellRun>();
+        for cell in line.visible_cells() {
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
+            let text = cell.str();
+            if text.is_empty() {
+                continue;
+            }
+            let byte = self.text.len();
+            anyhow::ensure!(
+                text.len() <= HALF_BUDGET - byte,
+                "search logical group exceeds matcher memory budget"
+            );
+            let same_run = self.runs.last().is_some_and(|run| {
+                run.row == row
+                    && run.bytes_per_cell == text.len()
+                    && run.columns_per_cell == cell.width()
+                    && run.column + (byte - run.byte) / run.bytes_per_cell * run.columns_per_cell
+                        == cell.cell_index()
+            });
+            if !same_run {
+                let len = self.runs.len();
+                anyhow::ensure!(len < MAX_RUNS, "search logical group exceeds matcher memory budget");
+                if len == self.runs.capacity() {
+                    let capacity = (len * 2).clamp(1, MAX_RUNS);
+                    self.runs.try_reserve_exact(capacity - len)?;
+                }
+                self.runs.push(RegexCellRun {
+                    byte,
+                    row,
+                    column: cell.cell_index(),
+                    bytes_per_cell: text.len(),
+                    columns_per_cell: cell.width(),
+                });
+            }
+            let needed = byte + text.len();
+            if needed > self.text.capacity() {
+                let capacity = (self.text.capacity() * 2).clamp(needed, HALF_BUDGET);
+                self.text.try_reserve_exact(capacity - byte)?;
+            }
+            self.text.push_str(text);
         }
-        let match_id = uniq_matches.id_for(text)?;
-        let (end_x, end_y) = haystack_idx_to_coord(byte_idx + text.len(), coords, true);
-        results.push(SearchResult {
-            start_x,
-            start_y,
-            end_x,
-            end_y,
-            match_id,
-        });
         Ok(())
     }
 
-    fn make_coords(lines: &[&Line], stable_row: StableRowIndex, folded: bool) -> Vec<Coord> {
-        let mut byte_idx = 0;
-        let mut coords = vec![];
-
-        for (row_idx, line) in lines.iter().enumerate() {
-            let Ok(row_offset) = StableRowIndex::try_from(row_idx) else {
-                break;
-            };
-            let Some(stable_row) = stable_row.checked_add(row_offset) else {
-                break;
-            };
-            for cell in line.visible_cells() {
-                coords.push(Coord {
-                    byte_idx,
-                    grapheme_idx: cell.cell_index(),
-                    width: cell.width(),
-                    stable_row,
-                });
-                byte_idx += if folded {
-                    cell.str().to_lowercase().len()
-                } else {
-                    cell.str().len()
-                };
-            }
-        }
-
-        coords
-    }
-
-    fn haystack_idx_to_coord(
-        idx: usize,
-        coords: &[Coord],
-        is_end: bool,
-    ) -> (usize, StableRowIndex) {
-        let c = match coords.binary_search_by(|ele| ele.byte_idx.cmp(&idx)) {
-            Ok(index) => index,
-            // A Unicode match can start inside one displayed grapheme (or
-            // inside its case-fold expansion). Select that containing cell;
-            // the exclusive end still rounds up to include the entire cell.
-            Err(index) if !is_end => index.saturating_sub(1),
-            Err(index) => index,
-        };
-        let coord = coords.get(c).map(|c| *c).unwrap_or_else(|| {
-            let Some(last) = coords.last() else {
-                return Coord {
-                    byte_idx: 0,
-                    grapheme_idx: 0,
-                    width: 0,
-                    stable_row: 0,
-                };
-            };
-            Coord {
-                grapheme_idx: next_search_grapheme_idx(last.grapheme_idx, last.width),
-                ..*last
-            }
-        });
-        (coord.grapheme_idx, coord.stable_row)
-    }
-
-    if let Some(error) = match_error {
-        return Err(error);
-    }
-    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-    results.retain(|result| range.contains(&result.start_y));
-    results.truncate(limit);
-    Ok(results)
-}
-
-fn search_logical_lines(
-    first: StableRowIndex,
-    physical: &[&Line],
-    requested: &Range<StableRowIndex>,
-    history: &Range<StableRowIndex>,
-    cancelled: &AtomicBool,
-    mut visit: impl FnMut(Range<StableRowIndex>, &[&Line]) -> bool,
-) -> anyhow::Result<()> {
-    let mut start = usize::try_from(requested.start.saturating_sub(first))
-        .unwrap_or(usize::MAX)
-        .min(physical.len());
-    while start > 0 && physical[start - 1].last_cell_was_wrapped() {
-        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-        start -= 1;
-    }
-    // A match can cross any physical row boundary. Splitting a logical line
-    // at an arbitrary cell count loses literals and changes regex anchors.
-    // Hydration already bounds rows and payload; if its context is incomplete,
-    // refuse rather than report an authoritative empty or partial result.
-    anyhow::ensure!(
-        start != 0 || first == history.start || physical.is_empty(),
-        "search logical group exceeds captured prefix context"
-    );
-    while start < physical.len() && first.saturating_add(start as StableRowIndex) < requested.end {
-        let mut end = start;
-        while end < physical.len() {
+    fn finish_paragraph(
+        &mut self,
+        requested: &Range<StableRowIndex>,
+        limit: usize,
+        unique: &mut SearchMatchSet,
+        cancelled: &AtomicBool,
+        results: &mut Vec<SearchResult>,
+    ) -> anyhow::Result<()> {
+        let compiled = self.compiled.as_ref().expect("regex compiled on its first row");
+        for captures in compiled.captures_iter(&self.text) {
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
-            end += 1;
-            if !physical[end - 1].last_cell_was_wrapped() {
+            let captures = captures?;
+            // The last participating capture is selectable. Capture zero is
+            // the whole match when the expression has no participating groups.
+            let Some(found) = (0..captures.len()).rev().find_map(|i| captures.get(i)) else {
+                continue;
+            };
+            if found.start() == found.end() {
+                continue;
+            }
+            let (start_x, start_y) = self.coordinate(found.start(), false);
+            if !requested.contains(&start_y) {
+                continue;
+            }
+            let (end_x, end_y) = self.coordinate(found.end(), true);
+            results.push(SearchResult {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                match_id: unique.id_for(found.as_str())?,
+            });
+            if results.len() == limit {
                 break;
             }
         }
-        anyhow::ensure!(
-            end < physical.len()
-                || !physical[end - 1].last_cell_was_wrapped()
-                || first.saturating_add(end as StableRowIndex) == history.end,
-            "search logical group exceeds captured suffix context"
-        );
-        let rows = first.saturating_add(start as StableRowIndex)
-            ..first.saturating_add(end as StableRowIndex);
-        if !visit(rows, &physical[start..end]) {
-            break;
-        }
-        start = end;
+        self.text.clear();
+        self.runs.clear();
+        Ok(())
     }
-    Ok(())
+
+    fn coordinate(&self, byte: usize, is_end: bool) -> (usize, StableRowIndex) {
+        // A byte match inside a grapheme still selects its whole display cell.
+        // At an exact wrap boundary use column zero of the following row.
+        let next = self.runs.partition_point(|run| run.byte <= byte);
+        let run = &self.runs[next - 1];
+        let offset = byte - run.byte;
+        let cells = if is_end {
+            offset.div_ceil(run.bytes_per_cell)
+        } else {
+            offset / run.bytes_per_cell
+        };
+        if let Some(following) = self.runs.get(next) {
+            if run.byte + cells * run.bytes_per_cell == following.byte {
+                return (following.column, following.row);
+            }
+        }
+        (
+            next_search_grapheme_idx(run.column, cells.saturating_mul(run.columns_per_cell)),
+            run.row,
+        )
+    }
 }
 
 struct LocalPaneDCSHandler {
@@ -11110,9 +10960,8 @@ mod tests {
                 );
             }
         }
-        // Literals stream through a group larger than the captured context.
-        // Regex must still refuse incomplete context rather than reinterpret
-        // anchors or claim a complete empty result.
+        // Both matchers can retire physical payload windows while preserving
+        // the real boundaries of a 3,501-row logical paragraph.
         let mut term = Terminal::new(
             term_size(4, 4100),
             Arc::new(ColdResizeTestConfig(
@@ -11137,31 +10986,34 @@ mod tests {
                 "a satisfied limit must stop before unrelated incomplete context"
             );
             assert_eq!((found[0].start_y, found[0].start_x), (0, 0));
-            let more = promise::spawn::block_on(pane.search(pattern.clone(), 0..4100, Some(2)));
-            if matches!(pattern, Pattern::Regex(_)) {
-                assert!(more.is_err());
-            } else {
-                assert_eq!(more.unwrap().len(), 1);
-            }
+            let more = promise::spawn::block_on(pane.search(pattern, 0..4100, Some(2))).unwrap();
+            assert_eq!(more, found);
         }
         for pattern in [
             Pattern::CaseSensitiveString("XY".into()),
             Pattern::CaseInSensitiveString("xy".into()),
+            Pattern::Regex("^a+(XY)".into()),
         ] {
             let found = promise::spawn::block_on(pane.search(pattern, 0..4100, Some(10))).unwrap();
             assert_eq!(found.len(), 1);
             assert_eq!((found[0].start_y, found[0].start_x), (3502, 0));
             assert_eq!((found[0].end_y, found[0].end_x), (3502, 2));
         }
-        {
-            let error = promise::spawn::block_on(pane.search(
-                Pattern::Regex("XY".into()),
-                0..4100,
-                Some(10),
-            ))
-            .expect_err("truncated logical context must not claim complete search");
-            assert!(error.to_string().contains("captured suffix context"));
-        }
+        let subrange = promise::spawn::block_on(pane.search(
+            Pattern::Regex("^a+(XY)".into()),
+            3502..3503,
+            Some(1),
+        ))
+        .unwrap();
+        assert_eq!(subrange.len(), 1);
+        assert_eq!((subrange[0].start_y, subrange[0].start_x), (3502, 0));
+        let artificial_anchor = promise::spawn::block_on(pane.search(
+            Pattern::Regex("^XY".into()),
+            3502..3503,
+            Some(1),
+        ))
+        .unwrap();
+        assert!(artificial_anchor.is_empty());
         // Both sides of a streaming capture boundary are genuinely spilled,
         // inside one logical paragraph longer than the former context cap.
         let sink = Arc::new(ColdResizeTestSink::default());
@@ -11190,6 +11042,7 @@ mod tests {
         for pattern in [
             Pattern::CaseSensitiveString("İY".into()),
             Pattern::CaseInSensitiveString("i\u{307}y".into()),
+            Pattern::Regex("(?<=a)(İY)(?=b)".into()),
         ] {
             let found = promise::spawn::block_on(pane.search(
                 pattern,
@@ -11267,9 +11120,7 @@ mod tests {
         let mut first = Line::from_text("A", &termwiz::cell::CellAttributes::blank(), 1, None);
         first.set_last_cell_was_wrapped(true, 1);
         let second = Line::from_text("B", &termwiz::cell::CellAttributes::blank(), 1, None);
-        let mut stream = StreamingLiteralSearch::new(&pattern, 0..2, 0)
-            .unwrap()
-            .unwrap();
+        let mut stream = StreamingPaneSearch::new(&pattern, 0..2, 0..2).unwrap();
         assert!(stream
             .consume(0..1, &[&first], 10, &mut unique, &cancelled)
             .unwrap()
@@ -11304,9 +11155,7 @@ mod tests {
             ),
             (0, 0, 1, 1)
         );
-        let mut prefix = StreamingLiteralSearch::new(&pattern, 1..2, 0)
-            .unwrap()
-            .unwrap();
+        let mut prefix = StreamingPaneSearch::new(&pattern, 1..2, 0..2).unwrap();
         cancelled.store(true, Ordering::Release);
         assert!(prefix
             .consume(0..1, &[&first], 10, &mut unique, &cancelled)
@@ -11315,12 +11164,43 @@ mod tests {
             .contains("cancelled"));
         let maximum = frankenterm_term::screen::ScreenLineRead::MAX_PAYLOAD_BYTES
             / (2 * std::mem::size_of::<LiteralByteCoordinate>() + std::mem::size_of::<usize>() + 4);
-        assert!(StreamingLiteralSearch::new(
+        assert!(StreamingPaneSearch::new(
             &Pattern::CaseSensitiveString("a".repeat(maximum + 1)),
             0..2,
-            0
+            0..2
         )
         .is_err());
+    }
+
+    #[test]
+    fn regex_stream_maps_grapheme_bytes_and_never_matches_a_synthetic_row_boundary() {
+        let attrs = termwiz::cell::CellAttributes::blank();
+        let mut first = Line::from_text("A界界", &attrs, 1, None);
+        first.set_last_cell_was_wrapped(true, 1);
+        let second = Line::from_text("e\u{301}Z", &attrs, 1, None);
+        let third = Line::from_text("e\u{301}Z", &attrs, 1, None);
+        let rows = [&first, &second, &third];
+        let mut stream =
+            StreamingPaneSearch::new(&Pattern::Regex("(?<=界)(界e)".into()), 0..1, 0..3).unwrap();
+        let mut matches = Vec::new();
+        let mut unique = SearchMatchSet::default();
+        let cancelled = AtomicBool::new(false);
+        while let Some(range) = stream.capture_range(1) {
+            matches.extend(
+                stream
+                    .consume(
+                        range.clone(),
+                        &rows[range.start as usize..range.end as usize],
+                        10,
+                        &mut unique,
+                        &cancelled,
+                    )
+                    .unwrap(),
+            );
+        }
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].start_y, matches[0].start_x), (0, 3));
+        assert_eq!((matches[0].end_y, matches[0].end_x), (1, 1));
     }
 
     #[test]
@@ -11335,45 +11215,29 @@ mod tests {
             .collect();
         let physical: Vec<_> = lines.iter().collect();
         let cancelled = AtomicBool::new(false);
-        let first = search_owned_lines(
-            Pattern::Regex(".".into()),
-            0..1,
-            1,
-            (0, &physical),
-            &(0..3),
-            &mut unique,
-            &cancelled,
-        )
-        .unwrap();
+        let search_row = |row: StableRowIndex, unique: &mut SearchMatchSet| {
+            let history = 0..3;
+            let mut search =
+                StreamingPaneSearch::new(&Pattern::Regex(".".into()), row..row + 1, history.clone())?;
+            let mut found = Vec::new();
+            while let Some(range) = search.capture_range(1) {
+                let lines = &physical[range.start as usize..range.end as usize];
+                found.extend(search.consume(range, lines, 1, unique, &cancelled)?);
+            }
+            Ok::<_, anyhow::Error>(found)
+        };
+        let first = search_row(0, &mut unique).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(
             unique.retained_bytes,
             frankenterm_term::screen::ScreenLineRead::MAX_PAYLOAD_BYTES
         );
-        let error = search_owned_lines(
-            Pattern::Regex(".".into()),
-            1..2,
-            1,
-            (0, &physical),
-            &(0..3),
-            &mut unique,
-            &cancelled,
-        )
-        .unwrap_err();
+        let error = search_row(1, &mut unique).unwrap_err();
         assert!(error
             .to_string()
             .contains("unique match text exceeds memory budget"));
         assert_eq!(unique.values.len(), 2);
-        let repeated = search_owned_lines(
-            Pattern::Regex(".".into()),
-            2..3,
-            1,
-            (0, &physical),
-            &(0..3),
-            &mut unique,
-            &cancelled,
-        )
-        .unwrap();
+        let repeated = search_row(2, &mut unique).unwrap();
         assert_eq!(repeated.len(), 1);
         assert_eq!(repeated[0].match_id, first[0].match_id);
         assert_eq!((repeated[0].start_y, repeated[0].start_x), (2, 0));
@@ -11382,16 +11246,7 @@ mod tests {
             frankenterm_term::screen::ScreenLineRead::MAX_PAYLOAD_BYTES
         );
         cancelled.store(true, Ordering::Release);
-        assert!(search_owned_lines(
-            Pattern::Regex(".".into()),
-            2..3,
-            1,
-            (0, &physical),
-            &(0..3),
-            &mut unique,
-            &cancelled
-        )
-        .is_err());
+        assert!(search_row(2, &mut unique).is_err());
     }
 
     fn cold_resize_read_all(pane: &LocalPane) -> anyhow::Result<String> {
