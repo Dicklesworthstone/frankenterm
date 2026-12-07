@@ -9,8 +9,11 @@ import fcntl
 import json
 import os
 import pathlib
+import socket
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -127,6 +130,87 @@ class GuardianHostStartup(unittest.TestCase):
             "uncommitted recovery object",
         )
         self.assertEqual(list(self.recovery.glob("store.retired-*")), [])
+
+    def test_broker_launcher_retires_only_an_explicitly_refused_socket(self):
+        run = pathlib.Path(self.env["FTG_RUN"])
+        run.mkdir()
+        endpoint = run / "broker.sock"
+        # Hold an actual socket inode. The process-level injection below
+        # selects kernel connect outcomes independently of sandbox networking.
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(endpoint))
+        except PermissionError:
+            os.mknod(endpoint, stat.S_IFSOCK | 0o600)
+        original = endpoint.stat()
+        started = self.directory / "broker-started"
+        self.write_executable(self.base / "guardian-family/frankenterm-pty-guardian",
+                              '#!/bin/sh\n[ "$1" = broker-serve ] && touch "$TEST_STARTED"\n')
+        (self.bin / "sitecustomize.py").write_text(
+            'import errno, os, socket\n'
+            'class Probe(socket.socket):\n'
+            '    def connect(self, path):\n'
+            '        assert self.gettimeout() == 1\n'
+            '        outcome = os.environ["TEST_CONNECT"]\n'
+            '        if outcome != "live":\n'
+            '            n = getattr(errno, outcome)\n'
+            '            raise OSError(n, os.strerror(n))\n'
+            'socket.socket = Probe\n')
+        env = dict(self.env, PYTHONPATH=str(self.bin), TEST_STARTED=str(started))
+        for outcome in ("live", "EACCES", "EAGAIN", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED"):
+            with self.subTest(outcome=outcome):
+                result = subprocess.run(["bash", str(SCRIPT), "run-broker"], cwd=self.directory,
+                                        env=dict(env, TEST_CONNECT=outcome), capture_output=True,
+                                        text=True, timeout=10)
+                archived = list(run.glob(".stale-*/broker.sock"))
+                if outcome == "ECONNREFUSED":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(started.exists())
+                    self.assertFalse(endpoint.exists())
+                    self.assertEqual(len(archived), 1)
+                    self.assertTrue(os.path.samestat(original, archived[0].stat()))
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(started.exists())
+                    self.assertTrue(os.path.samestat(original, endpoint.stat()))
+                    self.assertEqual(archived, [])
+
+    def test_broker_startup_ownership_spans_exec_and_ends_with_service(self):
+        marker = self.directory / "service-ready"
+        release = self.directory / "release-service"
+        self.write_executable(self.base / "guardian-family/frankenterm-pty-guardian",
+                              '#!/bin/sh\n[ "$1" = broker-serve ] || exit 2\n'
+                              'touch "$TEST_READY"\nwhile [ ! -f "$TEST_RELEASE" ]; do sleep 0.05; done\n')
+        env = dict(self.env, TEST_READY=str(marker), TEST_RELEASE=str(release))
+        cmd = ["bash", str(SCRIPT), "run-broker"]
+        with subprocess.Popen(cmd, cwd=self.directory, env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as first:
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                self.assertTrue(marker.exists(), "first broker did not enter its executable")
+                other = subprocess.run(cmd, cwd=self.directory, env=env, capture_output=True,
+                                       text=True, timeout=5)
+                self.assertNotEqual(other.returncode, 0, other.stderr)
+                self.assertIsNone(first.poll())
+            finally:
+                release.touch()
+                first.communicate(timeout=5)
+        restarted = subprocess.run(cmd, cwd=self.directory, env=env, capture_output=True,
+                                   text=True, timeout=5)
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+
+    def test_broker_launcher_preserves_non_socket_paths(self):
+        run = pathlib.Path(self.env["FTG_RUN"])
+        run.mkdir()
+        endpoint = run / "broker.sock"
+        endpoint.write_text("existing file")
+        result = subprocess.run(["bash", str(SCRIPT), "run-broker"], cwd=self.directory,
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-socket endpoint", result.stderr)
+        self.assertEqual(endpoint.read_text(), "existing file")
 
     def test_live_guardian_without_committed_root_never_starts_fresh(self):
         # This mux predates adoption, so it is refused as before.

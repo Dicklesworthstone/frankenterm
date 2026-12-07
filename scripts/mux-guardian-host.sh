@@ -40,8 +40,8 @@
 #     ends every pane.
 #   * The guardian and broker keep running the family pinned at install
 #     (`guardian-family`); `upgrade` replaces only the mux (`mux-current`).
-#   * Nothing is deleted. Stale sockets are moved to $STATE/stale-sockets after
-#     a connect attempt proves no listener.
+#   * A refused stale socket is retired by rename into a private .stale-*
+#     directory alongside the endpoint. Indeterminate probes leave it in place.
 set -euo pipefail
 # The guardian refuses group- or world-writable directories on its paths, and
 # a host umask of 002 creates exactly those. Keep any stricter umask.
@@ -283,7 +283,7 @@ provision_state() {
   g=$(guardian_bin)
   private_dir "$STATE"; private_dir "$STATE/receiver"; private_dir "$STATE/broker"
   private_dir "$STATE/broker/spawn"; private_dir "$STATE/broker/lease"
-  private_dir "$STATE/stale-sockets"; private_dir "$REC"; private_dir "$RUN"
+  private_dir "$REC"; private_dir "$RUN"
   # Provision only a missing token. An existing one is what the services
   # validate on every request, and a pinned guardian whose provision-token
   # predates the lock-free existing-token check waits for a running guardian
@@ -348,23 +348,65 @@ write_default_mux_toml() {
 }
 
 # ----------------------------------------------------------------- sockets ---
-socket_has_listener() {  # <path>
-  # A real connect. `nc -U -z` differs between netcat flavours (busybox and
-  # netcat-traditional report a live socket as dead), so it is a last resort.
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' "$1" 2>/dev/null
-    return
-  fi
-  nc -U -z "$1" >/dev/null 2>&1
+socket_has_listener() {  # <path>; readiness probe, never authority to retire
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(sys.argv[1])' "$1" 2>/dev/null
 }
 
-retire_stale_socket() {  # <path>; only when nothing is listening
-  local sock=$1
-  [ -e "$sock" ] || return 0
-  if socket_has_listener "$sock"; then die "$sock is live; refusing to start a second listener"; fi
-  private_dir "$STATE/stale-sockets"
-  mv "$sock" "$STATE/stale-sockets/$(basename "$sock").$(date +%s)"
-  log "moved stale socket $sock aside"
+exec_socket_service() {  # <socket> <service executable> <args...>
+  # Hold a per-endpoint POSIX record lock through exec. Forked pane children
+  # do not inherit record locks. A second launcher cannot retire an endpoint
+  # while the first is between removing the stale socket and listening.
+  exec python3 - "$@" <<'PY'
+import fcntl
+import os
+import socket
+import stat
+import sys
+import tempfile
+
+path = sys.argv[1]
+try:
+    lock = os.open(path + ".service-lock",
+                   os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    opened = os.fstat(lock)
+    if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid()
+            or opened.st_nlink != 1 or opened.st_mode & 0o022):
+        sys.exit(f"invalid service lock for {path}")
+    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.set_inheritable(lock, True)
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        before = None
+    if before is not None:
+        if not stat.S_ISSOCK(before.st_mode):
+            sys.exit(f"refusing to move non-socket endpoint {path}")
+        # A full backlog, timeout or permissions error cannot establish that
+        # the owner of an endpoint (including an older family) has exited.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(path)
+            except ConnectionRefusedError:
+                pass
+            else:
+                sys.exit(f"{path} is live; refusing to start a second listener")
+        # RUN may be a tmpfs while STATE is on disk. A same-filesystem rename
+        # retains the exact socket, including on repeated recovery attempts.
+        archive = tempfile.mkdtemp(prefix=".stale-", dir=os.path.dirname(path))
+        try:
+            if not os.path.samestat(before, os.lstat(path)):
+                raise OSError("socket endpoint changed during probe")
+            destination = os.path.join(archive, os.path.basename(path))
+            os.rename(path, destination)
+        except OSError:
+            os.rmdir(archive)
+            raise
+        print(f"moved stale socket {path} to {destination}", file=sys.stderr)
+    os.execv(sys.argv[2], sys.argv[2:])
+except OSError as error:
+    sys.exit(f"cannot start service on {path}: {error}")
+PY
 }
 
 guardian_probe() {  # prints "ready <panes>" or "down"; logs why when down
@@ -397,15 +439,13 @@ wait_guardian_ready() {  # <timeout secs>; prints the first "ready <panes>" prob
 # ------------------------------------------------------- service entry points ---
 run_broker() {
   private_dir "$RUN"
-  retire_stale_socket "$BROKER_SOCK"
-  exec "$(guardian_bin)" broker-serve --socket-path "$BROKER_SOCK" --token-path "$STATE/broker/token" \
+  exec_socket_service "$BROKER_SOCK" "$(guardian_bin)" broker-serve --socket-path "$BROKER_SOCK" --token-path "$STATE/broker/token" \
     --spawn-catalog-path "$STATE/broker/spawn" --lease-catalog-path "$STATE/broker/lease"
 }
 
 run_guardian() {
   for _ in $(seq 30); do [ -S "$BROKER_SOCK" ] && socket_has_listener "$BROKER_SOCK" && break; sleep 1; done
-  retire_stale_socket "$GUARDIAN_SOCK"
-  exec "$(guardian_bin)" serve --socket-path "$GUARDIAN_SOCK" --token-path "$STATE/receiver/token" \
+  exec_socket_service "$GUARDIAN_SOCK" "$(guardian_bin)" serve --socket-path "$GUARDIAN_SOCK" --token-path "$STATE/receiver/token" \
     --broker-socket-path "$BROKER_SOCK" --broker-token-path "$STATE/broker/token"
 }
 
