@@ -304,7 +304,7 @@ function repairSymbols(state, envelope, pageNumber, limit, requests) {
         selected.push({ page, columns, prefix });
     }
     requireValue(missing > 0, "No missing QR symbols for the selected transfer or page");
-    requireValue(missing <= limit, missing + " symbols exceed this recording's limit; use --repair-frames or request one page");
+    requireValue(missing <= limit, missing + " symbols exceed this recording's limit; use --repair-apng-set for playable pages or --repair-frames for text");
     return selected.flatMap(({ page, columns, prefix }) => columns.map(column =>
         encodeSystematicSymbol(prefix, page.message, page.checksum, column)));
 }
@@ -559,6 +559,7 @@ Use --request-file IN to answer either text format in one transfer.
 Use --request-apng OUT to display every incomplete page request in one animation.
 Answer that animation with --request-animation IN. Each frame must contain one readable page request.
 Use --repair-mp4 repair.mp4 for a verified H.264 movie, or --repair-frames repair.txt for scanner text.
+Use --repair-apng-set pages.zip for any number of missing pieces. Unzip it and play the numbered page animations.
 APNG and MP4 repairs hold up to 256 symbols. MP4 output requires av with libx264.
 Repair output contains one systematic symbol for each missing independent piece. Page numbers start at 1.
 Inputs: a Mac/iPhone .ftqrprogress file, --frames FILE (or --frames - for stdin), or --recording FILE.
@@ -576,7 +577,8 @@ async function main(args) {
     const progress = args[0] === "--save-progress";
     const movieRepair = args[0] === "--repair-mp4";
     const animatedRepair = movieRepair || args[0] === "--repair-apng";
-    const repair = animatedRepair || args[0] === "--repair-frames";
+    const pageSet = args[0] === "--repair-apng-set";
+    const repair = pageSet || animatedRepair || args[0] === "--repair-frames";
     const requestQR = args[0] === "--request-qr";
     const requestAnimation = args[0] === "--request-apng";
     const requestAll = requestAnimation || args[0] === "--request-all-text";
@@ -645,9 +647,16 @@ async function main(args) {
         const requests = requestInput ? await readRequest(requestInput.path, requestInput.kind) : null;
         const original = await readBoundedFile(source, 4170, MAX_ENVELOPE);
         const symbols = repairSymbols(state, original, pageNumber, animatedRepair ? 256 : Infinity, requests);
-        await publish(args[1], file => animatedRepair
-            ? writeRepairRecording(file, symbols, movieRepair ? ["--mp4"] : [])
-            : file.writeFile(symbols.join("\n") + "\n", "ascii"));
+        await publish(args[1], async file => {
+            if (pageSet) {
+                await writeRepairRecording(file, symbols, ["--apng-set"]);
+                requireValue((await file.stat()).size <= 256 * 1024 * 1024, "Repair set exceeds 256 MiB");
+            } else if (animatedRepair) {
+                await writeRepairRecording(file, symbols, movieRepair ? ["--mp4"] : []);
+            } else {
+                await file.writeFile(symbols.join("\n") + "\n", "ascii");
+            }
+        });
         console.log("Saved " + symbols.length + " QR repair symbols in " + args[1]);
         return;
     }

@@ -1,5 +1,6 @@
 """Render FTQR1 ciphertext repair symbols as an APNG or verified H.264 movie."""
 from math import isqrt
+from itertools import groupby
 import re
 import struct
 import sys
@@ -25,19 +26,24 @@ FRAME = re.compile(
 )
 
 
-def read_symbols(source):
-    symbols = []
+def symbol_lines(source):
     while line := source.readline(MAX_LINE + 3):
         text = line.removesuffix(b"\n").removesuffix(b"\r")
-        if len(symbols) == MAX_FRAMES:
-            raise ValueError("A repair animation holds at most 256 symbols.")
         if len(text) > MAX_LINE or not FRAME.fullmatch(text):
             raise ValueError("Expected one FTQR1 ciphertext symbol per line.")
         # 767 bytes is the maximum valid frame of this wire format and the
         # capacity guaranteed by the fixed native presentation profile.
         if len(text) > 767:
             raise ValueError("Ciphertext symbol exceeds the FTQR1 presentation profile.")
-        symbols.append(text.decode("ascii"))
+        yield text.decode("ascii")
+
+
+def read_symbols(source):
+    symbols = []
+    for text in symbol_lines(source):
+        if len(symbols) == MAX_FRAMES:
+            raise ValueError("A repair animation holds at most 256 symbols.")
+        symbols.append(text)
     if not symbols:
         raise ValueError("A repair animation needs at least one ciphertext symbol.")
     return symbols
@@ -207,6 +213,34 @@ def write_animation(symbols, output):
     output.flush()
 
 
+def write_page_set(source, output):
+    from zipfile import ZIP_STORED, ZipFile
+
+    # The planner emits requested columns in page order. Keep just one page
+    # in the encoder at a time. Finder and Files can open the resulting ZIP.
+    last_page = -1
+    identity = None
+    with ZipFile(output, "w", compression=ZIP_STORED, allowZip64=False) as archive:
+        for extent, group in groupby(symbol_lines(source), key=lambda text: text.split("/", 4)[3]):
+            page, count = map(int, extent.split("-"))
+            if not last_page < page < count <= 128:
+                raise ValueError("Expected distinct repair pages in ascending order.")
+            symbols = []
+            for text in group:
+                _, transfer, length, _, digest, _, _ = text.split("/", 6)
+                current = (transfer, length, count, digest)
+                if identity is None:
+                    identity = current
+                if current != identity or len(symbols) >= 129:
+                    raise ValueError("Invalid transfer or too many symbols in a repair page.")
+                symbols.append(text)
+            with archive.open(f"Page-{page + 1:03d}.apng", "w") as member:
+                write_animation(symbols, member)
+            last_page = page
+        if last_page < 0:
+            raise ValueError("A repair set needs at least one incomplete page.")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--request-image"]:
@@ -215,6 +249,8 @@ if __name__ == "__main__":
             write_animation(read_requests(sys.stdin.buffer, 128), sys.stdout.buffer)
         elif sys.argv[1:] == ["--mp4"]:
             write_movie(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
+        elif sys.argv[1:] == ["--apng-set"]:
+            write_page_set(sys.stdin.buffer, sys.stdout.buffer)
         elif not sys.argv[1:]:
             write_animation(read_symbols(sys.stdin.buffer), sys.stdout.buffer)
         else:

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZIP_STORED, ZipFile
 
 try:
     import zxingcpp
@@ -23,6 +24,48 @@ def render(payload):
 
 
 class RepairAnimationTests(unittest.TestCase):
+    @unittest.skipUnless(zxingcpp, "page-set round trip needs Pillow and zxing-cpp")
+    def test_large_request_exports_playable_pages_and_recovers_exact_ciphertext(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def run(*args, success=True):
+                result = subprocess.run(["node", ROOT / "scripts/recover-qr-checkpoints.mjs", *args],
+                                        capture_output=True, timeout=120)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                return result
+
+            source, frames = root / "original.ftairgap", root / "frames.txt"
+            data = bytearray((index * 31 + (index >> 8)) & 255 for index in range(2 * 32768 + 74))
+            data[:8] = b"FTAG\x01\x01\x00\x00"
+            data[24:28] = (len(data) - 58).to_bytes(4, "big")
+            data[28:30] = (28).to_bytes(2, "big")
+            source.write_bytes(data)
+            run("--repair-frames", frames, "--source", source)
+            all_symbols = frames.read_text("ascii").splitlines()
+            self.assertEqual(len(all_symbols), 259)
+            frames.write_text(all_symbols[0] + "\n", "ascii")
+            progress, request = root / "scan.ftqrprogress", root / "request.txt"
+            run("--save-progress", progress, "--frames", frames)
+            run("--request-all-text", request, progress)
+            args = ["--source", source, "--request-file", request]
+            refused = root / "too-large.apng"
+            self.assertIn(b"258 symbols", run("--repair-apng", refused, *args, success=False).stderr)
+            self.assertFalse(refused.exists())
+            bundle, recovered = root / "pages.zip", root / "recovered.ftairgap"
+            run("--repair-apng-set", bundle, *args)
+            recordings = []
+            with ZipFile(bundle) as archive:
+                self.assertEqual(archive.namelist(), ["Page-001.apng", "Page-002.apng", "Page-003.apng"])
+                for member, count in zip(archive.infolist(), [128, 129, 1]):
+                    self.assertEqual(member.compress_type, ZIP_STORED)
+                    page = root / member.filename
+                    page.write_bytes(archive.read(member))
+                    with Image.open(page) as animation:
+                        self.assertEqual(animation.n_frames, count)
+                    recordings.extend(["--recording", page])
+            run("--output", recovered, progress, *recordings)
+            self.assertEqual(recovered.read_bytes(), data)
+
     def test_refuses_non_ciphertext_and_excess_input_before_writing(self):
         invalid = [b"", b"FTCODE1:never-print-this", b"FTQR1/garbage", SYMBOLS[0] + b" ",
                    SYMBOLS[0] + b"\xff", b"FTQR1/" + b"A" * 2043, b"\n".join([SYMBOLS[0]] * 257)]
