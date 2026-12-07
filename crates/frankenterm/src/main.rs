@@ -47679,14 +47679,28 @@ async fn distributed_agent_send_pane_snapshot(
 }
 
 #[cfg(feature = "distributed")]
-async fn distributed_segment_captures(
+async fn distributed_agent_segment_page(
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
-    segments: &[frankenterm_core::storage::Segment],
-) -> anyhow::Result<std::collections::HashMap<i64, frankenterm_core::storage::PaneCaptureIdentity>> {
+    pane_id: u64,
+    after_id: Option<i64>,
+    limit: usize,
+) -> anyhow::Result<frankenterm_core::storage::SegmentStreamPage> {
+    use frankenterm_core::storage::SegmentScanQuery;
+
     let cx = frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
     let storage_handle = storage.lock().await.clone(); // ubs:ignore
+    // Read bytes and producer identity in one snapshot. A failed lookup must
+    // leave the cursor retryable, even if the connection itself is healthy.
     Ok(storage_handle
-        .get_segment_capture_identities_with_cx(&cx, segments.iter().map(|row| row.id).collect())
+        .get_segments_stream_page_with_cx(
+            &cx,
+            SegmentScanQuery {
+                after_id,
+                pane_id: Some(pane_id),
+                limit,
+                ..Default::default()
+            },
+        )
         .await?)
 }
 
@@ -47700,7 +47714,6 @@ async fn distributed_agent_flush_pane_deltas(
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
 ) -> anyhow::Result<usize> {
     use frankenterm_core::events::Event;
-    use frankenterm_core::storage::SegmentScanQuery;
     use frankenterm_core::wire_protocol::WirePayload;
 
     const BATCH_LIMIT: usize = 256;
@@ -47708,29 +47721,15 @@ async fn distributed_agent_flush_pane_deltas(
     let mut after_id = segment_cursors.get(&pane_id).copied();
 
     loop {
-        let mut segments = {
-            let storage_handle = storage.lock().await.clone(); // ubs:ignore
-            storage_handle
-                .scan_segments(SegmentScanQuery {
-                    after_id,
-                    pane_id: Some(pane_id),
-                    since: None,
-                    until: None,
-                    limit: BATCH_LIMIT,
-                })
-                .await?
-        };
-        if let Some(cursor) = after_id {
-            segments.retain(|segment| segment.id > cursor);
-        }
+        let mut page =
+            distributed_agent_segment_page(storage, pane_id, after_id, BATCH_LIMIT).await?;
 
-        if segments.is_empty() {
+        if page.segments.is_empty() {
             break;
         }
-        let mut captures = distributed_segment_captures(storage, &segments).await?;
-        let batch_len = segments.len();
+        let batch_len = page.segments.len();
 
-        for segment in segments {
+        for segment in page.segments {
             let Some(mut envelope) = streamer.event_to_envelope(&Event::SegmentCaptured {
                 pane_id: segment.pane_id,
                 seq: segment.seq,
@@ -47740,7 +47739,7 @@ async fn distributed_agent_flush_pane_deltas(
             };
 
             if let WirePayload::PaneDelta(delta) = &mut envelope.payload {
-                delta.capture_uuid = captures.remove(&segment.id).map(|identity| identity.capture_uuid);
+                delta.capture_uuid = page.capture_uuids.remove(&segment.id);
                 delta.seq = segment.seq;
                 delta.content = segment.content;
                 delta.content_len = segment.content_len;
@@ -47829,7 +47828,6 @@ async fn distributed_agent_flush_pane_history(
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
 ) -> anyhow::Result<usize> {
     use frankenterm_core::events::Event;
-    use frankenterm_core::storage::SegmentScanQuery;
     use frankenterm_core::wire_protocol::WirePayload;
 
     const BATCH_LIMIT: usize = 256;
@@ -47838,35 +47836,25 @@ async fn distributed_agent_flush_pane_history(
     let mut after_gap_id = gap_cursors.get(&pane_id).copied();
 
     loop {
-        let mut segments = {
-            let storage_handle = storage.lock().await.clone(); // ubs:ignore
-            storage_handle
-                .scan_segments(SegmentScanQuery {
-                    after_id: after_segment_id,
-                    pane_id: Some(pane_id),
-                    since: None,
-                    until: None,
-                    limit: BATCH_LIMIT,
-                })
-                .await?
-        };
-        if let Some(cursor) = after_segment_id {
-            segments.retain(|segment| segment.id > cursor);
-        }
+        let mut page =
+            distributed_agent_segment_page(storage, pane_id, after_segment_id, BATCH_LIMIT).await?;
         let pending_gaps =
             distributed_agent_collect_pending_gaps(storage, pane_id, after_gap_id, BATCH_LIMIT)
                 .await?;
 
-        if segments.is_empty() && pending_gaps.is_empty() {
+        if page.segments.is_empty() && pending_gaps.is_empty() {
             break;
         }
 
-        let mut captures = distributed_segment_captures(storage, &segments).await?;
-        let segments_full = segments.len() == BATCH_LIMIT;
+        let segments_full = page.segments.len() == BATCH_LIMIT;
         let gaps_full = pending_gaps.len() == BATCH_LIMIT;
 
-        let mut items = Vec::with_capacity(segments.len() + pending_gaps.len());
-        items.extend(segments.into_iter().map(DistributedReplayItem::Segment));
+        let mut items = Vec::with_capacity(page.segments.len() + pending_gaps.len());
+        items.extend(
+            page.segments
+                .into_iter()
+                .map(DistributedReplayItem::Segment),
+        );
         items.extend(pending_gaps.into_iter().map(DistributedReplayItem::Gap));
         items.sort_by_key(DistributedReplayItem::sort_key);
 
@@ -47882,7 +47870,7 @@ async fn distributed_agent_flush_pane_history(
                     };
 
                     if let WirePayload::PaneDelta(delta) = &mut envelope.payload {
-                        delta.capture_uuid = captures.remove(&segment.id).map(|identity| identity.capture_uuid);
+                        delta.capture_uuid = page.capture_uuids.remove(&segment.id);
                         delta.seq = segment.seq;
                         delta.content = segment.content;
                         delta.content_len = segment.content_len;
@@ -124053,6 +124041,17 @@ recorder_backend = "rusqlite"
                     insert_distributed_replay_test_gap(&conn, pane_id, 0, 1, "repair-gap", now + 1);
                 let second_segment =
                     insert_distributed_replay_test_segment(&conn, pane_id, 1, "after-gap", now + 2);
+                let capture = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                conn.execute(
+                    "INSERT INTO pane_capture_bindings (capture_uuid, pane_id, created_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![capture, pane_id, now],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO output_segment_captures (segment_id, capture_uuid) VALUES (?1, ?2)",
+                    rusqlite::params![second_segment.id, capture],
+                )
+                .unwrap();
                 drop(conn);
 
                 let bind_probe =
@@ -124126,12 +124125,57 @@ recorder_backend = "rusqlite"
                         assert_eq!(delta.pane_id, pane_id);
                         assert_eq!(delta.seq, second_segment.seq);
                         assert_eq!(delta.content, "after-gap");
+                        assert_eq!(delta.capture_uuid.as_deref(), Some(capture));
                     }
                     other => panic!("expected pane delta replay second, got {other:?}"),
                 }
 
                 assert_eq!(segment_cursors.get(&pane_id), Some(&second_segment.id));
                 assert_eq!(gap_cursors.get(&pane_id), Some(&recorded_gap.id));
+                // A storage fault must not turn identified output into a legacy
+                // delta or advance its cursor. The same live flush can retry.
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "ALTER TABLE output_segment_captures RENAME TO unavailable_captures",
+                )
+                .unwrap();
+                segment_cursors.insert(pane_id, first_segment.id);
+                let failed = distributed_agent_flush_pane_deltas(
+                    pane_id,
+                    &mut streamer,
+                    &storage,
+                    &mut segment_cursors,
+                    &mut stream,
+                    default_wire_limits(),
+                )
+                .await;
+                assert!(failed.is_err());
+                assert_eq!(segment_cursors.get(&pane_id), Some(&first_segment.id));
+                conn.execute_batch(
+                    "ALTER TABLE unavailable_captures RENAME TO output_segment_captures",
+                )
+                .unwrap();
+                drop(conn);
+                let retried = distributed_agent_flush_pane_deltas(
+                    pane_id,
+                    &mut streamer,
+                    &storage,
+                    &mut segment_cursors,
+                    &mut stream,
+                    default_wire_limits(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(retried, 1);
+                line.clear();
+                distributed_read_test_line(&mut reader, &mut line, "read retried delta").await;
+                let retried = WireEnvelope::from_json(line.trim().as_bytes()).unwrap();
+                let WirePayload::PaneDelta(delta) = retried.payload else {
+                    panic!("expected retried pane delta")
+                };
+                assert_eq!(delta.capture_uuid.as_deref(), Some(capture));
+                assert_eq!(delta.content, "after-gap");
+                assert_eq!(segment_cursors.get(&pane_id), Some(&second_segment.id));
                 drop(stream);
 
                 let storage_handle = storage.lock().await.clone(); // ubs:ignore
