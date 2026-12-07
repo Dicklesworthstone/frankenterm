@@ -446,10 +446,16 @@ class Element {
   }
   append(child) { this.children.push(child); }
   replaceChildren(...children) { this.children = children; }
-  replaceChild(node, old) {
-    const index = this.children.indexOf(old);
+  removeChild(child) {
+    const index = this.children.indexOf(child);
     assert.notEqual(index, -1);
-    this.children[index] = node;
+    this.children.splice(index, 1);
+  }
+  insertBefore(node, before) {
+    if (this.children.includes(node)) this.removeChild(node);
+    const index = before === null ? this.children.length : this.children.indexOf(before);
+    assert.notEqual(index, -1);
+    this.children.splice(index, 0, node);
   }
   addEventListener(type, listener) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
@@ -516,6 +522,42 @@ test("native polling preserves selected text nodes on unaffected rows and cursor
   assert.throws(() => renderNativeScreen(doc, screen, invalid, changed));
   assert.equal(screen.children[0], original[0]); assert.equal(screen.children[1], original[1]);
   assert.equal(screen.children[0].children[0].textContent, "é");
+});
+
+test("scrolling retains attached selection endpoints on surviving rows in both directions", () => {
+  const screen = new Element("div");
+  const snapshot = ids => ({
+    paneId: target.pane_id,
+    metadata: { ...metadata, dimensions: { ...dimensions, rows: ids.length } },
+    rows: ids.map((id, index) => ({ ...structuredClone(row), row: index, stable_row: String(9007199254740993n + BigInt(id)) })),
+  });
+  let previous = renderNativeScreen(doc, screen, snapshot([1, 2, 3, 4]));
+  const [a, b] = screen.children.slice(1, 3);
+  const remove = screen.removeChild.bind(screen);
+  screen.removeChild = child => {
+    assert.ok(child !== a && child !== b, "detaching a selected row collapses a browser Range");
+    remove(child);
+  };
+  for (const ids of [[2, 3, 4, 5], [0, 1, 2, 3]]) {
+    previous = renderNativeScreen(doc, screen, snapshot(ids), previous);
+    assert.equal(screen.children.length, ids.length);
+    assert.equal(screen.children[ids.indexOf(2)], a);
+    assert.equal(screen.children[ids.indexOf(3)], b);
+    assert.match(screen.children[0].children[1].className, /cursor-bar/);
+    for (const other of screen.children.slice(1)) assert.doesNotMatch(other.children[1].className, /cursor-bar/);
+  }
+
+  screen.removeChild = remove;
+  const retained = screen.children[1];
+  const changed = snapshot([1, 2, 3, 4]);
+  changed.rows[1].cells[1].text = "🧑‍🚀";
+  changed.rows[2].cells[1].style = { ...style, underline: "double" };
+  renderNativeScreen(doc, screen, changed, previous);
+  assert.equal(screen.children[0], retained);
+  assert.notEqual(screen.children[1], a);
+  assert.notEqual(screen.children[2], b);
+  assert.equal(screen.children[1].children[1].textContent, "🧑‍🚀");
+  assert.equal(screen.children[2].children[1].style.textDecorationStyle, "double");
 });
 
 test("native row reuse is fenced by registration, buffer, geometry, and stable row identity", () => {

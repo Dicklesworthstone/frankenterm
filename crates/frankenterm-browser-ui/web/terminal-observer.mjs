@@ -429,7 +429,8 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
   const reuse = previous && sameIdentity(identity, previous.identity)
     && screen.paneId === previous.paneId && alternate === previous.alternate
     && columns === previous.columns && rows.length === previous.lines.length;
-  const lines = rows.map((row, index) => {
+  const previousByRow = reuse && new Map(previous.lines.map(line => [line.stableRow, line]));
+  const lines = rows.map(row => {
     // Keep concealed source text out of the retained presentation cache.
     const cells = row.cells.some(cell => cell.style?.attributes & 32)
       ? row.cells.map(cell => {
@@ -437,9 +438,9 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
         if (!validCellText(cell.text)) fail("invalid");
         return { ...cell, text: "" };
       }) : row.cells;
-    const key = JSON.stringify([row.stable_row, cells]);
-    const old = reuse && previous.lines[index];
-    return old && old.key === key ? old : { key, node: renderNativeRow(doc, row) };
+    const key = JSON.stringify(cells);
+    const old = reuse && previousByRow.get(row.stable_row);
+    return old && old.key === key ? old : { stableRow: row.stable_row, key, node: renderNativeRow(doc, row) };
   });
   let cursorNode = null, cursorClass = null;
   const cursor = metadata.cursor;
@@ -462,10 +463,18 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
 
   // Build and validate every changed row before touching the live screen.
   if (!reuse) container.replaceChildren(...lines.map(line => line.node));
-  else lines.forEach((line, index) => {
-    const old = previous.lines[index];
-    if (old !== line) container.replaceChild(line.node, old.node);
-  });
+  else {
+    // Remove departing/changed rows first. An ordinary scroll then leaves the
+    // surviving text nodes attached and in order, so browser Ranges survive.
+    const retained = new Set(lines);
+    for (const old of previous.lines) {
+      if (!retained.has(old)) container.removeChild(old.node);
+    }
+    lines.forEach((line, index) => {
+      const atIndex = container.children[index];
+      if (atIndex !== line.node) container.insertBefore(line.node, atIndex ?? null);
+    });
+  }
   if (cursorNode !== previous?.cursorNode || cursorClass !== previous?.cursorClass) {
     previous?.cursorNode?.classList.remove(previous.cursorClass);
     cursorNode?.classList.add(cursorClass);
