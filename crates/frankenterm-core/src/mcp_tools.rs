@@ -13,6 +13,8 @@ use frankenterm_sigpipe::catch_recoverable;
 use frankenterm_sigpipe::{RecoverablePanicSite, catch_recoverable_future};
 use serde::de::DeserializeOwned;
 
+use crate::wezterm::PaneTextSource;
+
 use super::mcp_missions::mcp_save_mission_tx_contract_to_path;
 use super::mcp_types::{
     self, AccountsParams, AccountsRefreshParams, AttentionParams, AwaitEventParams,
@@ -1126,8 +1128,8 @@ impl McpKillSwitchGate {
         engine: &mut PolicyEngine,
     ) -> std::result::Result<crate::policy_kill_switch_state::KillSwitchFence, McpToolError> {
         use crate::policy_kill_switch_state::{
-            KILL_SWITCH_FENCE_WAIT, KillSwitchRestore, acquire_kill_switch_fence_within_with_cx,
-            load_kill_switch_state_from_path_with_cx,
+            KILL_SWITCH_FENCE_WAIT, KillSwitchRestore, KillSwitchStateError,
+            acquire_kill_switch_fence, load_kill_switch_state_from_path_with_cx,
         };
 
         let authority_error = |code: &str| {
@@ -1137,9 +1139,30 @@ impl McpKillSwitchGate {
                 Some(MCP_KILL_SWITCH_AUTHORITY_HINT.to_string()),
             )
         };
-        let fence = acquire_kill_switch_fence_within_with_cx(cx, db_path, KILL_SWITCH_FENCE_WAIT)
-            .await
-            .map_err(|error| authority_error(error.code()))?;
+        // A request can own a parked timer driver while its synchronous
+        // handler runs another runtime. Retry on the active service timer,
+        // retaining caller checkpoints and the same bounded fence budget.
+        let started = Instant::now();
+        let mut delay = std::time::Duration::from_millis(2);
+        let fence = loop {
+            cx.checkpoint()
+                .map_err(|_| authority_error("request_cancelled"))?;
+            match acquire_kill_switch_fence(db_path) {
+                Ok(fence) => break fence,
+                Err(KillSwitchStateError::FencePending)
+                    if started.elapsed() < KILL_SWITCH_FENCE_WAIT =>
+                {
+                    let remaining = KILL_SWITCH_FENCE_WAIT.saturating_sub(started.elapsed());
+                    mcp_request_wait_with_cx(cx, delay.min(remaining), "MCP kill-switch admission")
+                        .await
+                        .map_err(|_| authority_error("request_cancelled"))?;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(authority_error(error.code())),
+            }
+        };
+        cx.checkpoint()
+            .map_err(|_| authority_error("request_cancelled"))?;
         let path = db_path
             .to_str()
             .ok_or_else(|| authority_error("invalid_workspace_path"))?;
@@ -1153,6 +1176,42 @@ impl McpKillSwitchGate {
             return Err(authority_error(error.code()));
         }
         Ok(fence)
+    }
+
+    /// Revalidate a live read without retaining the operator's fence while
+    /// waiting on mux I/O. Admission charged policy/rate limits once; polling
+    /// only refreshes stop authority and must not charge that budget again.
+    async fn revalidate_read(
+        &self,
+        cx: &crate::cx::Cx,
+        db_path: &Path,
+        engine: &mut PolicyEngine,
+        storage: Option<&StorageHandle>,
+        tool_name: &str,
+        summary: &str,
+    ) -> crate::Result<()> {
+        mcp_request_checkpoint(cx, tool_name)?;
+        let fence = self
+            .refresh(cx, db_path, engine)
+            .await
+            .map_err(|error| crate::Error::Policy(error.message))?;
+        let emergency = engine.kill_switch_state().is_emergency();
+        drop(fence);
+        if emergency {
+            let reason = "System kill switch is in emergency halt";
+            audit_mcp_policy_denial_async(
+                storage,
+                tool_name,
+                summary,
+                reason,
+                Some("policy.kill_switch"),
+                crate::storage::PolicyDeniedAuditRecord::DECISION_DENIED,
+                crate::storage::PolicyDeniedAuditRecord::REASON_CODE_DENIED,
+            )
+            .await;
+            return Err(crate::Error::Policy(reason.to_string()));
+        }
+        mcp_request_checkpoint(cx, tool_name)
     }
 }
 
@@ -3506,11 +3565,13 @@ impl ToolHandler for WaGetTextTool {
                     Arc::clone(&policy_rate_limiter),
                 );
                 // Require existing authority before storage initialization can
-                // create a missing database. Retain it through the actual read.
-                let _read_fence = self
-                    .kill_switch_gate
-                    .refresh(&open_cx, &authority_path, &mut engine)
-                    .await?;
+                // create a missing database. Never hold the operator's fence
+                // across mux I/O; validate again at the observation boundary.
+                drop(
+                    self.kill_switch_gate
+                        .refresh(&open_cx, &authority_path, &mut engine)
+                        .await?,
+                );
                 let storage = if let Some(path) = db_path.as_ref() {
                     Some(
                         StorageHandle::new_with_cx(&open_cx, &path.to_string_lossy())
@@ -3645,6 +3706,17 @@ impl ToolHandler for WaGetTextTool {
                 // Bound native hydration at the source, just as robot get-text
                 // does. Retain the request Cx through the RPC and do not fetch
                 // old cold rows merely to fill original_bytes in the response.
+                self.kill_switch_gate
+                    .revalidate_read(
+                        &open_cx,
+                        &authority_path,
+                        &mut engine,
+                        storage.as_ref(),
+                        "wa.get_text",
+                        &summary,
+                    )
+                    .await
+                    .map_err(McpToolError::from_error)?;
                 let pane_text = wezterm
                     .get_text_tail_with_cx(
                         &wezterm_cx,
@@ -3652,8 +3724,19 @@ impl ToolHandler for WaGetTextTool {
                         params.escapes,
                         Some(params.tail),
                     )
+                    .await;
+                self.kill_switch_gate
+                    .revalidate_read(
+                        &open_cx,
+                        &authority_path,
+                        &mut engine,
+                        storage.as_ref(),
+                        "wa.get_text",
+                        &summary,
+                    )
                     .await
                     .map_err(McpToolError::from_error)?;
+                let pane_text = pane_text.map_err(McpToolError::from_error)?;
                 let (text, truncated, truncation_info) =
                     finalize_pane_text_tail(pane_text, params.tail);
 
@@ -3710,6 +3793,9 @@ pub(super) struct WaDomTool {
     config: Arc<Config>,
     db_path: Option<Arc<PathBuf>>,
     policy_rate_limiter: SharedRateLimiter,
+    kill_switch_gate: McpKillSwitchGate,
+    #[cfg(test)]
+    wezterm_override: Option<crate::wezterm::WeztermHandle>,
 }
 
 impl WaDomTool {
@@ -3728,7 +3814,18 @@ impl WaDomTool {
             config,
             db_path,
             policy_rate_limiter,
+            kill_switch_gate: McpKillSwitchGate::default(),
+            #[cfg(test)]
+            wezterm_override: None,
         }
+    }
+
+    fn wezterm_handle(&self) -> crate::wezterm::WeztermHandle {
+        #[cfg(test)]
+        if let Some(wezterm) = &self.wezterm_override {
+            return Arc::clone(wezterm);
+        }
+        crate::wezterm::wezterm_handle_from_config(self.config.as_ref())
     }
 }
 
@@ -3790,6 +3887,27 @@ impl ToolHandler for WaDomTool {
         let result: std::result::Result<crate::robot_types::DomData, McpToolError> = runtime
             .block_on(async move {
                 let open_cx = ctx.cx().clone();
+                let authority_path = match db_path.as_ref() {
+                    Some(path) => path.as_ref().clone(),
+                    None => {
+                        config
+                            .workspace_layout(None)
+                            .map_err(McpToolError::from_error)?
+                            .db_path
+                    }
+                };
+                let mut engine = build_policy_engine_with_shared_rate_limiter(
+                    &config,
+                    false,
+                    Arc::clone(&policy_rate_limiter),
+                );
+                // Admission must not initialize missing stop authority.
+                drop(
+                    self.kill_switch_gate
+                        .refresh(&open_cx, &authority_path, &mut engine)
+                        .await?,
+                );
+                let summary = format!("wa.dom pane_id={}", params.pane_id);
                 let storage = if let Some(path) = db_path.as_ref() {
                     Some(
                         StorageHandle::new_with_cx(&open_cx, &path.to_string_lossy())
@@ -3802,7 +3920,7 @@ impl ToolHandler for WaDomTool {
 
                 let redactor = crate::redactor::Redactor::new();
                 // GH#72: honor any configured vendored mux socket.
-                let wezterm = crate::wezterm::wezterm_handle_from_config(config.as_ref());
+                let wezterm = self.wezterm_handle();
                 let wezterm_cx = open_cx.clone();
 
                 // Semantic zones require a live local pane; no remote-pane path.
@@ -3811,6 +3929,17 @@ impl ToolHandler for WaDomTool {
                 let pane_info = match wezterm.get_pane_with_cx(&wezterm_cx, params.pane_id).await {
                     Ok(pane_info) => pane_info,
                     Err(_) => {
+                        self.kill_switch_gate
+                            .revalidate_read(
+                                &open_cx,
+                                &authority_path,
+                                &mut engine,
+                                storage.as_ref(),
+                                "wa.dom",
+                                &summary,
+                            )
+                            .await
+                            .map_err(McpToolError::from_error)?;
                         return Ok(crate::robot_dom::dom_unavailable(
                             params.pane_id,
                             params.query,
@@ -3832,12 +3961,6 @@ impl ToolHandler for WaDomTool {
                 .await;
                 let capabilities = resolution.capabilities;
 
-                let mut engine = build_policy_engine_with_shared_rate_limiter(
-                    &config,
-                    false,
-                    Arc::clone(&policy_rate_limiter),
-                );
-                let summary = format!("wa.dom pane_id={}", params.pane_id);
                 let mut input = mcp_get_text_policy_input(
                     params.pane_id,
                     domain.clone(),
@@ -3910,10 +4033,32 @@ impl ToolHandler for WaDomTool {
 
                 // Fetch live OSC 133 zones and build the byte-equal envelope via
                 // the same core builder the robot CLI uses.
-                let snapshot = match wezterm
-                    .get_semantic_zones_with_cx(&wezterm_cx, params.pane_id)
+                self.kill_switch_gate
+                    .revalidate_read(
+                        &open_cx,
+                        &authority_path,
+                        &mut engine,
+                        storage.as_ref(),
+                        "wa.dom",
+                        &summary,
+                    )
                     .await
-                {
+                    .map_err(McpToolError::from_error)?;
+                let snapshot = wezterm
+                    .get_semantic_zones_with_cx(&wezterm_cx, params.pane_id)
+                    .await;
+                self.kill_switch_gate
+                    .revalidate_read(
+                        &open_cx,
+                        &authority_path,
+                        &mut engine,
+                        storage.as_ref(),
+                        "wa.dom",
+                        &summary,
+                    )
+                    .await
+                    .map_err(McpToolError::from_error)?;
+                let snapshot = match snapshot {
                     Ok(snapshot) => snapshot,
                     Err(err) => {
                         return Ok(crate::robot_dom::dom_unavailable(
@@ -3949,11 +4094,161 @@ impl ToolHandler for WaDomTool {
     }
 }
 
+/// Every poll validates the same handler's monotone stop authority before and
+/// after observing the mux. No operator fence survives a read or a backoff.
+struct McpWaitPaneSource<'a> {
+    source: WeztermHandleSource,
+    gate: &'a McpKillSwitchGate,
+    request_cx: &'a crate::cx::Cx,
+    db_path: &'a Path,
+    engine: crate::runtime_async::OwnedMutex<PolicyEngine>,
+    storage: Option<&'a StorageHandle>,
+    summary: &'a str,
+    pane_id: u64,
+    tail_lines: usize,
+    polls: std::sync::atomic::AtomicUsize,
+}
+
+impl McpWaitPaneSource<'_> {
+    async fn revalidate(&self, cx: &crate::cx::Cx) -> crate::Result<()> {
+        mcp_request_checkpoint(cx, "wa.wait_for")?;
+        let mut engine = self.engine.lock_owned_with_cx(cx).await.map_err(|_| {
+            crate::Error::Policy(mcp_kill_switch_authority_unavailable(
+                "read_authority_lock_unavailable",
+            ))
+        })?;
+        self.gate
+            .revalidate_read(
+                cx,
+                self.db_path,
+                &mut engine,
+                self.storage,
+                "wa.wait_for",
+                self.summary,
+            )
+            .await
+    }
+
+    async fn wait_for(
+        &self,
+        matcher: &crate::wezterm::WaitMatcher,
+        timeout: std::time::Duration,
+    ) -> crate::Result<WaitResult> {
+        // The synchronous MCP caller can park its own timer driver while this
+        // handler runs a fresh runtime. Only scheduling uses that active
+        // runtime; the source and cancellation monitor retain caller authority.
+        let timer_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+        mcp_request_checkpoint(self.request_cx, "wa.wait_for")?;
+        mcp_request_checkpoint(&timer_cx, "wa.wait_for scheduling")?;
+        let started = Instant::now();
+        let waiter = PaneWaiter::new(self).with_options(WaitOptions {
+            tail_lines: self.tail_lines,
+            escapes: false,
+            ..WaitOptions::default()
+        });
+        // Bound the whole observation, including a pending mux RPC. The
+        // PaneWaiter deadline alone is checked only between source reads.
+        let wait = async {
+            match crate::runtime_async::timeout_with_cx_typed(
+                &timer_cx,
+                timeout,
+                waiter.wait_for_with_cx(&timer_cx, self.pane_id, matcher, timeout),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(crate::runtime_async::TimeoutError::Elapsed) => {
+                    mcp_request_checkpoint(&timer_cx, "wa.wait_for scheduling")?;
+                    Ok(WaitResult::TimedOut {
+                        elapsed_ms: elapsed_ms(started),
+                        polls: self.polls.load(Ordering::Relaxed),
+                        last_tail_hash: None,
+                    })
+                }
+            }
+        };
+        let cancelled = async {
+            loop {
+                if let Err(error) = mcp_request_wait_with_cx(
+                    self.request_cx,
+                    std::time::Duration::from_secs(1),
+                    "wa.wait_for",
+                )
+                .await
+                {
+                    return error;
+                }
+            }
+        };
+        let result = crate::runtime_async::select! {
+            result = wait => result,
+            error = cancelled => Err(error),
+        };
+        mcp_request_checkpoint(self.request_cx, "wa.wait_for")?;
+        result
+    }
+}
+
+impl crate::wezterm::PaneTextSource for McpWaitPaneSource<'_> {
+    type Fut<'a>
+        = crate::wezterm::WeztermFuture<'a, String>
+    where
+        Self: 'a;
+
+    fn get_text(&self, pane_id: u64, escapes: bool) -> Self::Fut<'_> {
+        self.get_text_tail_with_cx(self.request_cx, pane_id, escapes, self.tail_lines)
+    }
+
+    fn get_text_with_cx<'a>(
+        &'a self,
+        _cx: &'a crate::cx::Cx,
+        pane_id: u64,
+        escapes: bool,
+    ) -> crate::wezterm::WeztermFuture<'a, String>
+    where
+        Self: 'a,
+    {
+        self.get_text_tail_with_cx(self.request_cx, pane_id, escapes, self.tail_lines)
+    }
+
+    fn get_text_tail_with_cx<'a>(
+        &'a self,
+        _cx: &'a crate::cx::Cx,
+        pane_id: u64,
+        escapes: bool,
+        tail_lines: usize,
+    ) -> crate::wezterm::WeztermFuture<'a, String>
+    where
+        Self: 'a,
+    {
+        Box::pin(async move {
+            let cx = self.request_cx;
+            if pane_id != self.pane_id {
+                return Err(crate::Error::Policy(
+                    "Wait observation does not match its authorized pane".to_string(),
+                ));
+            }
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.revalidate(cx).await?;
+            if tail_lines == 0 {
+                return Ok(String::new());
+            }
+            let text = self
+                .source
+                .get_text_tail_with_cx(cx, pane_id, escapes, tail_lines.min(self.tail_lines))
+                .await;
+            self.revalidate(cx).await?;
+            text
+        })
+    }
+}
+
 pub(super) struct WaWaitForTool {
     config: Arc<Config>,
     db_path: Option<Arc<PathBuf>>,
     wezterm: crate::wezterm::WeztermHandle,
     policy_rate_limiter: SharedRateLimiter,
+    kill_switch_gate: McpKillSwitchGate,
 }
 
 impl WaWaitForTool {
@@ -4004,6 +4299,7 @@ impl WaWaitForTool {
             db_path,
             wezterm,
             policy_rate_limiter,
+            kill_switch_gate: McpKillSwitchGate::default(),
         }
     }
 }
@@ -4114,6 +4410,26 @@ impl ToolHandler for WaWaitForTool {
 
         let result = runtime.block_on(async move {
             let open_cx = ctx.cx().clone();
+            let authority_path = match db_path.as_ref() {
+                Some(path) => path.as_ref().clone(),
+                None => {
+                    config
+                        .workspace_layout(None)
+                        .map_err(McpToolError::from_error)?
+                        .db_path
+                }
+            };
+            let mut engine = build_policy_engine_with_shared_rate_limiter(
+                &config,
+                false,
+                Arc::clone(&policy_rate_limiter),
+            );
+            // This fence is only for admission; waits must not delay a stop.
+            drop(
+                self.kill_switch_gate
+                    .refresh(&open_cx, &authority_path, &mut engine)
+                    .await?,
+            );
             let storage = if let Some(path) = db_path.as_ref() {
                 Some(
                     StorageHandle::new_with_cx(&open_cx, &path.to_string_lossy())
@@ -4149,11 +4465,6 @@ impl ToolHandler for WaWaitForTool {
                 resolve_pane_capabilities(&wezterm_cx, &config, storage.as_ref(), pane_id).await;
             let capabilities = resolution.capabilities;
 
-            let mut engine = build_policy_engine_with_shared_rate_limiter(
-                &config,
-                false,
-                Arc::clone(&policy_rate_limiter),
-            );
             let summary = format!("wa.wait_for pane_id={pane_id}");
             let mut input = mcp_get_text_policy_input(pane_id, domain, capabilities, &summary);
             if let Some(pane_info) = pane_info.as_ref() {
@@ -4232,16 +4543,21 @@ impl ToolHandler for WaWaitForTool {
                 ));
             }
 
-            let options = WaitOptions {
+            let source = McpWaitPaneSource {
+                source: WeztermHandleSource::new(Arc::clone(&wezterm)),
+                gate: &self.kill_switch_gate,
+                request_cx: &open_cx,
+                db_path: &authority_path,
+                engine: crate::runtime_async::OwnedMutex::new(engine),
+                storage: storage.as_ref(),
+                summary: &summary,
+                pane_id,
                 tail_lines: tail,
-                escapes: false,
-                ..WaitOptions::default()
+                polls: std::sync::atomic::AtomicUsize::new(0),
             };
-            let source = WeztermHandleSource::new(Arc::clone(&wezterm));
-            let waiter = PaneWaiter::new(&source).with_options(options);
             let timeout = std::time::Duration::from_secs(timeout_secs);
-            waiter
-                .wait_for(pane_id, &matcher, timeout)
+            source
+                .wait_for(&matcher, timeout)
                 .await
                 .map_err(McpToolError::from_error)
         });
@@ -7061,9 +7377,10 @@ fn mcp_await_event_checkpoint(cx: &crate::cx::Cx) -> crate::Result<()> {
     mcp_request_checkpoint(cx, "wa.await_event")
 }
 
-async fn mcp_await_event_wait_with_cx(
+async fn mcp_request_wait_with_cx(
     cx: &crate::cx::Cx,
     wait: std::time::Duration,
+    operation: &str,
 ) -> crate::Result<()> {
     // The service executes on its own runtime while the request's runtime
     // may be synchronously waiting for our reply. Registering the poll timer
@@ -7073,7 +7390,7 @@ async fn mcp_await_event_wait_with_cx(
     let timer_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
     let started = Instant::now();
     loop {
-        mcp_await_event_checkpoint(cx)?;
+        mcp_request_checkpoint(cx, operation)?;
         let remaining = wait.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Ok(());
@@ -7083,10 +7400,17 @@ async fn mcp_await_event_wait_with_cx(
             .await
             .map_err(|error| {
                 crate::Error::Cancelled(format!(
-                    "wa.await_event poll/retry delay cancelled or budget exhausted: {error}"
+                    "{operation} poll/retry delay cancelled or budget exhausted: {error}"
                 ))
             })?;
     }
+}
+
+async fn mcp_await_event_wait_with_cx(
+    cx: &crate::cx::Cx,
+    wait: std::time::Duration,
+) -> crate::Result<()> {
+    mcp_request_wait_with_cx(cx, wait, "wa.await_event").await
 }
 
 async fn complete_mcp_await_event_deliveries_with_storage(
@@ -28732,15 +29056,19 @@ exit 17",
 
     const MCP_TAIL_TEST_PANE_ID: u64 = 942_001;
 
-    /// A source that only implements bounded text reads. A regression to the
-    /// full-history API fails the real handler call instead of silently using
-    /// an in-memory mock that can serve either route.
+    /// A source that only implements bounded text and semantic reads. A
+    /// regression to full-history text fails the real handler call.
     struct TailOnlyMux {
         pane: crate::wezterm::PaneInfo,
         response: crate::wezterm::MuxPaneText,
+        first_read_text: Option<String>,
         requests: std::sync::Mutex<Vec<(u64, bool, Option<usize>)>>,
+        semantic_requests: std::sync::Mutex<Vec<u64>>,
         cancel_on_read: bool,
+        stall_on_read: bool,
+        pending_read: std::sync::atomic::AtomicBool,
         fence_path: Option<PathBuf>,
+        halt_on_read: Option<PathBuf>,
     }
 
     impl TailOnlyMux {
@@ -28754,10 +29082,39 @@ exit 17",
                 }))
                 .expect("tail fixture pane metadata"),
                 response,
+                first_read_text: None,
                 requests: std::sync::Mutex::new(Vec::new()),
+                semantic_requests: std::sync::Mutex::new(Vec::new()),
                 cancel_on_read: false,
+                stall_on_read: false,
+                pending_read: std::sync::atomic::AtomicBool::new(false),
                 fence_path: None,
+                halt_on_read: None,
             }
+        }
+
+        fn read_count(&self) -> usize {
+            self.requests.lock().unwrap().len() + self.semantic_requests.lock().unwrap().len()
+        }
+
+        fn observe_read(&self, cx: &crate::cx::Cx) -> crate::Result<()> {
+            if let Some(path) = &self.fence_path {
+                let _fence = crate::policy_kill_switch_state::acquire_kill_switch_fence(path)
+                    .expect("mux I/O must not retain the operator's stop fence");
+            }
+            if let Some(path) = &self.halt_on_read {
+                // The real transition fails promptly if the caller has kept
+                // its fence. Successful admission before this callback must
+                // not authorize publishing the returned content afterward.
+                transition_mcp_test_kill_switch(
+                    path,
+                    Some(crate::policy_quarantine::KillSwitchLevel::EmergencyHalt),
+                );
+            }
+            if self.cancel_on_read {
+                cx.set_cancel_requested(true);
+            }
+            super::mcp_request_checkpoint(cx, "live read fixture")
         }
 
         fn unexpected<T: Send + 'static>() -> crate::wezterm::WeztermFuture<'static, T> {
@@ -28803,25 +29160,54 @@ exit 17",
             tail: Option<usize>,
         ) -> crate::wezterm::WeztermFuture<'a, crate::wezterm::MuxPaneText> {
             Box::pin(async move {
-                if let Some(path) = &self.fence_path {
-                    assert!(
-                        matches!(
-                            crate::policy_kill_switch_state::acquire_kill_switch_fence(path),
-                            Err(
-                                crate::policy_kill_switch_state::KillSwitchStateError::FencePending
-                            )
-                        ),
-                        "the real read must retain workspace effect authority"
-                    );
+                let first_read = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push((pane_id, escapes, tail));
+                    requests.len() == 1
+                };
+                self.observe_read(cx)?;
+                if self.stall_on_read {
+                    struct PendingRead<'a>(&'a std::sync::atomic::AtomicBool);
+                    impl Drop for PendingRead<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    self.pending_read
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let _pending = PendingRead(&self.pending_read);
+                    return std::future::pending::<crate::Result<crate::wezterm::MuxPaneText>>()
+                        .await;
                 }
-                self.requests.lock().unwrap().push((pane_id, escapes, tail));
-                if self.cancel_on_read {
-                    cx.set_cancel_requested(true);
+                let mut response = self.response.clone();
+                if first_read && let Some(text) = &self.first_read_text {
+                    response.text = text.clone();
+                    response.original_lines = text.lines().count();
+                    response.original_bytes = Some(text.len());
                 }
-                cx.checkpoint().map_err(|_| {
-                    crate::Error::Cancelled("bounded pane read cancelled".to_string())
-                })?;
-                Ok(self.response.clone())
+                Ok(response)
+            })
+        }
+
+        fn get_semantic_zones_with_cx<'a>(
+            &'a self,
+            cx: &'a crate::cx::Cx,
+            pane_id: u64,
+        ) -> crate::wezterm::WeztermFuture<'a, crate::wezterm::MuxSemanticSnapshot> {
+            Box::pin(async move {
+                self.semantic_requests.lock().unwrap().push(pane_id);
+                self.observe_read(cx)?;
+                Ok(crate::wezterm::MuxSemanticSnapshot {
+                    zones: vec![crate::wezterm::MuxSemanticZone {
+                        start_y: 0,
+                        start_x: 0,
+                        end_y: 0,
+                        end_x: self.response.text.chars().count(),
+                        semantic_type: crate::wezterm::MuxSemanticZoneKind::Output,
+                        text: self.response.text.clone(),
+                    }],
+                    last_exit_code: Some(0),
+                })
             })
         }
 
@@ -28904,6 +29290,381 @@ exit 17",
 
         fn circuit_status(&self) -> crate::circuit_breaker::CircuitBreakerStatus {
             crate::circuit_breaker::CircuitBreakerStatus::default()
+        }
+    }
+
+    fn live_read_test_tool(
+        name: &str,
+        config: Arc<Config>,
+        db_path: Option<Arc<PathBuf>>,
+        mux: Arc<TailOnlyMux>,
+    ) -> Box<dyn ToolHandler> {
+        match name {
+            "wa.get_text" => Box::new(WaGetTextTool::with_wezterm_handle(config, db_path, mux)),
+            "wa.wait_for" => Box::new(WaWaitForTool::with_wezterm_handle(config, db_path, mux)),
+            "wa.dom" => {
+                let mut tool = WaDomTool::new(config, db_path);
+                tool.wezterm_override = Some(mux);
+                Box::new(tool)
+            }
+            _ => panic!("unsupported live read fixture: {name}"),
+        }
+    }
+
+    fn live_read_test_arguments(name: &str) -> serde_json::Value {
+        match name {
+            "wa.get_text" => serde_json::json!({"pane_id": MCP_TAIL_TEST_PANE_ID, "tail": 1}),
+            "wa.wait_for" => serde_json::json!({
+                "pane_id": MCP_TAIL_TEST_PANE_ID,
+                "pattern": "ready",
+                "timeout_secs": 1,
+                "tail": 1
+            }),
+            "wa.dom" => serde_json::json!({"pane_id": MCP_TAIL_TEST_PANE_ID, "query": "zones"}),
+            _ => panic!("unsupported live read fixture: {name}"),
+        }
+    }
+
+    fn live_read_test_source() -> TailOnlyMux {
+        TailOnlyMux::new(crate::wezterm::MuxPaneText {
+            text: "ready".to_string(),
+            original_lines: 1,
+            original_bytes: Some(5),
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn live_read_tools_observe_stop_tiers_and_reset() {
+        use crate::policy_quarantine::KillSwitchLevel;
+
+        for name in ["wa.get_text", "wa.wait_for", "wa.dom"] {
+            for explicit_database in [true, false] {
+                let (_directory, path) = kill_switch_test_db_path();
+                let mut source = live_read_test_source();
+                source.fence_path = Some(path.as_ref().clone());
+                let mux = Arc::new(source);
+                let tool = live_read_test_tool(
+                    name,
+                    config_with_db_path(&path),
+                    explicit_database.then(|| Arc::clone(&path)),
+                    mux.clone(),
+                );
+                let arguments = live_read_test_arguments(name);
+                let call = || {
+                    parse_json_content(tool.call(&test_mcp_context(), arguments.clone()).unwrap())
+                };
+
+                transition_mcp_test_kill_switch(&path, Some(KillSwitchLevel::HardStop));
+                let readable = call();
+                assert_eq!(readable["ok"], true, "{name}: {readable}");
+                assert_eq!(mux.read_count(), 1, "{name}");
+                transition_mcp_test_kill_switch(&path, Some(KillSwitchLevel::EmergencyHalt));
+                let denied = call();
+                assert_eq!(denied["error_code"], MCP_ERR_POLICY, "{name}: {denied}");
+                assert!(!denied.to_string().contains("private operator reason"));
+                assert_eq!(
+                    mux.read_count(),
+                    1,
+                    "{name} must not read during emergency halt"
+                );
+                transition_mcp_test_kill_switch(&path, None);
+                assert_eq!(mux.read_count(), 1, "reset must not replay refused reads");
+                let readable = call();
+                assert_eq!(readable["ok"], true, "{name}: {readable}");
+                assert_eq!(mux.read_count(), 2, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_read_tools_reject_stop_committed_during_observation() {
+        for name in ["wa.get_text", "wa.wait_for", "wa.dom"] {
+            let (_directory, path) = kill_switch_test_db_path();
+            let mut source = live_read_test_source();
+            source.halt_on_read = Some(path.as_ref().clone());
+            let mux = Arc::new(source);
+            let tool = live_read_test_tool(
+                name,
+                config_with_db_path(&path),
+                Some(Arc::clone(&path)),
+                mux.clone(),
+            );
+            let response = parse_json_content(
+                tool.call(&test_mcp_context(), live_read_test_arguments(name))
+                    .unwrap(),
+            );
+            assert_eq!(mux.read_count(), 1, "{name}");
+            assert_eq!(response["error_code"], MCP_ERR_POLICY, "{name}: {response}");
+            assert!(
+                response.get("data").is_none(),
+                "post-stop content leaked: {response}"
+            );
+            assert!(!response.to_string().contains("private operator reason"));
+        }
+    }
+
+    fn frozen_live_read_request_cx() -> crate::cx::Cx {
+        let clock = Arc::new(asupersync::time::VirtualClock::starting_at(
+            asupersync::Time::ZERO,
+        ));
+        let driver = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let identity = crate::cx::Cx::for_testing();
+        crate::cx::Cx::new_with_drivers(
+            identity.region_id(),
+            identity.task_id(),
+            asupersync::Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(driver),
+            None,
+        )
+    }
+
+    #[test]
+    fn wait_for_uses_active_timer_with_foreign_request_clock() {
+        let (_directory, path) = kill_switch_test_db_path();
+        let mut fixture = live_read_test_source();
+        fixture.first_read_text = Some("pending".to_string());
+        let mux = Arc::new(fixture);
+        let request = frozen_live_read_request_cx();
+        let driver = request.timer_driver().expect("frozen request timer");
+        let config = config_with_db_path(&path);
+        let engine = build_policy_engine_with_shared_rate_limiter(
+            &config,
+            false,
+            build_mcp_shared_rate_limiter(&config),
+        );
+        let gate = super::McpKillSwitchGate::default();
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let owner = crate::cx::Cx::current().expect("handler runtime context");
+            let source = super::McpWaitPaneSource {
+                source: super::WeztermHandleSource::new(mux.clone()),
+                gate: &gate,
+                request_cx: &request,
+                db_path: &path,
+                engine: crate::runtime_async::OwnedMutex::new(engine),
+                storage: None,
+                summary: "wa.wait_for foreign timer fixture",
+                pane_id: MCP_TAIL_TEST_PANE_ID,
+                tail_lines: 1,
+                polls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let matcher = crate::wezterm::WaitMatcher::substring("ready");
+            let result = crate::runtime_async::timeout_with_cx(
+                &owner,
+                std::time::Duration::from_secs(2),
+                source.wait_for(&matcher, std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect("wait backoff must not await the frozen request clock")
+            .expect("second live observation should match");
+            assert!(
+                matches!(result, super::WaitResult::Matched { polls: 2, .. }),
+                "{result:?}"
+            );
+            assert_eq!(mux.read_count(), 2);
+            assert_eq!(driver.now(), asupersync::Time::ZERO);
+            assert_eq!(
+                driver.pending_count(),
+                0,
+                "wait must not borrow caller timers"
+            );
+            assert!(request.checkpoint().is_ok());
+        });
+    }
+
+    #[test]
+    fn live_read_admission_retries_on_active_timer_with_foreign_request_clock() {
+        let (_directory, path) = kill_switch_test_db_path();
+        let held = crate::policy_kill_switch_state::acquire_kill_switch_fence(&path).unwrap();
+        let request = frozen_live_read_request_cx();
+        let driver = request.timer_driver().expect("frozen request timer");
+        let config = config_with_db_path(&path);
+        let mut engine = build_policy_engine_with_shared_rate_limiter(
+            &config,
+            false,
+            build_mcp_shared_rate_limiter(&config),
+        );
+        let gate = super::McpKillSwitchGate::default();
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let owner = crate::cx::Cx::current().expect("handler runtime context");
+            let admission = async {
+                let (result, ()) = crate::runtime_async::join!(
+                    gate.refresh(&request, &path, &mut engine),
+                    async {
+                        // One yield forces admission to encounter the held
+                        // fence before releasing it; no wall-clock sleep.
+                        crate::runtime_async::yield_now().await;
+                        drop(held);
+                    }
+                );
+                result
+            };
+            let acquired = crate::runtime_async::timeout_with_cx(
+                &owner,
+                std::time::Duration::from_secs(2),
+                admission,
+            )
+            .await
+            .expect("fence retry must not await the frozen request clock")
+            .expect("admission should observe the released real fence");
+            drop(acquired);
+            assert_eq!(driver.now(), asupersync::Time::ZERO);
+            assert_eq!(driver.pending_count(), 0);
+            assert!(request.checkpoint().is_ok());
+        });
+    }
+
+    #[test]
+    fn wait_for_bounds_stalled_read_with_foreign_request_clock() {
+        let (_directory, path) = kill_switch_test_db_path();
+        let mut fixture = live_read_test_source();
+        fixture.stall_on_read = true;
+        let mux = Arc::new(fixture);
+        let request = frozen_live_read_request_cx();
+        let driver = request.timer_driver().expect("frozen request timer");
+        let config = config_with_db_path(&path);
+        let engine = build_policy_engine_with_shared_rate_limiter(
+            &config,
+            false,
+            build_mcp_shared_rate_limiter(&config),
+        );
+        let gate = super::McpKillSwitchGate::default();
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let owner = crate::cx::Cx::current().expect("handler runtime context");
+            let source = super::McpWaitPaneSource {
+                source: super::WeztermHandleSource::new(mux.clone()),
+                gate: &gate,
+                request_cx: &request,
+                db_path: &path,
+                engine: crate::runtime_async::OwnedMutex::new(engine),
+                storage: None,
+                summary: "wa.wait_for stalled read fixture",
+                pane_id: MCP_TAIL_TEST_PANE_ID,
+                tail_lines: 1,
+                polls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let matcher = crate::wezterm::WaitMatcher::substring("ready");
+            let result = crate::runtime_async::timeout_with_cx(
+                &owner,
+                std::time::Duration::from_secs(2),
+                source.wait_for(&matcher, std::time::Duration::from_millis(20)),
+            )
+            .await
+            .expect("stalled read must obey the active wait deadline")
+            .expect("deadline returns the existing timeout outcome");
+            assert!(
+                matches!(result, super::WaitResult::TimedOut { polls: 1, .. }),
+                "{result:?}"
+            );
+            assert_eq!(mux.read_count(), 1);
+            assert!(!mux.pending_read.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(driver.now(), asupersync::Time::ZERO);
+            assert_eq!(driver.pending_count(), 0);
+            assert!(
+                request.checkpoint().is_ok(),
+                "tool timeout must not cancel caller authority"
+            );
+        });
+    }
+
+    #[test]
+    fn wait_and_dom_preserve_explicit_request_cancellation() {
+        for name in ["wa.wait_for", "wa.dom"] {
+            let (_directory, path) = kill_switch_test_db_path();
+            let mut source = live_read_test_source();
+            source.cancel_on_read = true;
+            let mux = Arc::new(source);
+            let tool = live_read_test_tool(name, config_with_db_path(&path), None, mux.clone());
+            let context = test_mcp_context();
+            let response =
+                parse_json_content(tool.call(&context, live_read_test_arguments(name)).unwrap());
+            assert_eq!(
+                response["error_code"], MCP_ERR_TIMEOUT,
+                "{name}: {response}"
+            );
+            assert!(
+                context.cx().checkpoint().is_err(),
+                "{name} discarded caller Cx"
+            );
+            assert_eq!(mux.read_count(), 1, "{name}");
+            assert!(response.get("data").is_none());
+        }
+    }
+
+    #[test]
+    fn wait_and_dom_do_not_create_missing_stop_authority() {
+        for name in ["wa.wait_for", "wa.dom"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = Arc::new(directory.path().join("missing-read-authority.db"));
+            let mux = Arc::new(live_read_test_source());
+            for db_path in [None, Some(Arc::clone(&path))] {
+                let tool =
+                    live_read_test_tool(name, config_with_db_path(&path), db_path, mux.clone());
+                let response = parse_json_content(
+                    tool.call(&test_mcp_context(), live_read_test_arguments(name))
+                        .unwrap(),
+                );
+                assert_eq!(response["error_code"], MCP_ERR_POLICY, "{name}: {response}");
+                assert!(!path.exists(), "{name} created disarmed authority");
+            }
+            assert_eq!(mux.read_count(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn wait_and_dom_reject_regressed_stop_authority() {
+        use crate::policy_kill_switch_state::{KILL_SWITCH_REVISION_KEY, KILL_SWITCH_STATE_KEY};
+        use crate::policy_quarantine::KillSwitchLevel;
+
+        for name in ["wa.wait_for", "wa.dom"] {
+            let (_directory, path) = kill_switch_test_db_path();
+            let initial = transition_mcp_test_kill_switch(&path, None);
+            let mux = Arc::new(live_read_test_source());
+            let tool = live_read_test_tool(
+                name,
+                config_with_db_path(&path),
+                Some(Arc::clone(&path)),
+                mux.clone(),
+            );
+            transition_mcp_test_kill_switch(&path, Some(KillSwitchLevel::EmergencyHalt));
+            let halted = parse_json_content(
+                tool.call(&test_mcp_context(), live_read_test_arguments(name))
+                    .unwrap(),
+            );
+            assert_eq!(halted["error_code"], MCP_ERR_POLICY, "{name}: {halted}");
+            let connection = rusqlite::Connection::open(path.as_path()).unwrap();
+            for (key, value) in [
+                (
+                    KILL_SWITCH_STATE_KEY,
+                    serde_json::to_string(&initial).unwrap(),
+                ),
+                (KILL_SWITCH_REVISION_KEY, initial.revision.to_string()),
+            ] {
+                connection
+                    .execute(
+                        "UPDATE config SET value = ?1 WHERE key = ?2",
+                        [value.as_str(), key],
+                    )
+                    .unwrap();
+            }
+            let response = parse_json_content(
+                tool.call(&test_mcp_context(), live_read_test_arguments(name))
+                    .unwrap(),
+            );
+            assert_eq!(response["error_code"], MCP_ERR_POLICY, "{name}: {response}");
+            assert!(
+                response["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("authority unavailable")
+            );
+            assert_eq!(mux.read_count(), 0, "{name} forgot its observed revision");
         }
     }
 
@@ -29450,12 +30211,15 @@ exit 17",
 
     #[test]
     fn wait_for_tool_applies_policy_rules_before_waiting() {
+        let (_directory, path) = kill_switch_test_db_path();
         let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
+            let mut config = deny_mcp_read_output_config("local", "wait-for reads are blocked");
+            Arc::make_mut(&mut config).storage.db_path = path.to_string_lossy().into_owned();
             let mock = Arc::new(crate::wezterm::MockWezterm::new());
             mock.add_default_pane(42).await;
             let tool = WaWaitForTool::with_wezterm_handle(
-                deny_mcp_read_output_config("local", "wait-for reads are blocked"),
+                config,
                 None,
                 mock as crate::wezterm::WeztermHandle,
             );
@@ -29774,15 +30538,9 @@ exit 17",
         // call path (the policy_denied_audit row write) is never exercised.
         // Re-run the same Deny scenario with a real on-disk SQLite handle in
         // scope and assert that the audit row appeared.
+        let (_dir, db_path) = kill_switch_test_db_path();
         let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
-            let (_dir, db_path) = temp_db_path();
-
-            // ft-7tq4z is fixed: fresh DBs now run migrations, so the
-            // tool's StorageHandle::new opens with the v24
-            // policy_denied_audit table already created. No workaround
-            // needed.
-
             let mock = Arc::new(crate::wezterm::MockWezterm::new());
             mock.add_default_pane(42).await;
             let tool = WaWaitForTool::with_wezterm_handle(
