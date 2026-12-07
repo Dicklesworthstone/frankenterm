@@ -364,7 +364,19 @@ else
   PANES=$UP
 fi
 SILENT_PID=$(pgrep -f "^$SILENT\$")
-"$TOOL" status
+# An operator may run status or upgrade from a workspace bound to a different
+# mux. Its config and pane environment must not replace this instance's census.
+mkdir -m 700 "$S/other-workspace"
+printf '[vendored]\nmux_socket_path = "%s"\n' "$S/other.sock" > "$S/other-workspace/ft.toml"
+expected_ids=$(pane_ids "$OLD" | sort -n | paste -sd ' ' -)
+host_status=$(FT_WORKSPACE="$S/other-workspace" WEZTERM_UNIX_SOCKET="$S/other.sock" \
+  FRANKENTERM_UNIX_SOCKET="$S/other.sock" "$TOOL" status)
+printf '%s\n' "$host_status"
+if [ -n "$expected_ids" ] && printf '%s\n' "$host_status" | grep -Fxq "pane ids:        [$expected_ids]"; then
+  pass "host inventory pinned to managed mux from another workspace"
+else
+  fail "host inventory from another workspace did not match managed pane ids [$expected_ids]"
+fi
 
 if [ "$SOAK" -gt 0 ]; then
   step "soak ${SOAK}s"

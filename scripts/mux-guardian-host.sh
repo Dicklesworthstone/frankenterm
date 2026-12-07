@@ -860,8 +860,10 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 state, socket_path, executable, timeout_text = sys.argv[1:]
@@ -873,6 +875,7 @@ if re.fullmatch(r"[0-9]{1,2}", timeout_text) is None or not 1 <= int(timeout_tex
 
 process = None
 reader = None
+config_file = None
 finished = False
 def interrupted(signum, _frame):
     # Default TERM/HUP handlers bypass finally and would leave the detached
@@ -881,8 +884,20 @@ def interrupted(signum, _frame):
 for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(signum, interrupted)
 try:
-    process = subprocess.Popen([executable, "robot", "state"], cwd=state,
-        env=dict(os.environ, WEZTERM_UNIX_SOCKET=socket_path),
+    if not stat.S_ISSOCK(os.stat(socket_path).st_mode):
+        fail("mux_inventory_unavailable", "the managed mux endpoint is not a socket", 69)
+    # robot state normally honors a workspace's explicit socket ahead of the
+    # environment, can aggregate shards, and can include distributed DB rows.
+    # Recovery needs just the local panes of this family's managed endpoint.
+    config_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state,
+                                              prefix=".mux-inventory-", suffix=".toml")
+    config_file.write("[vendored]\nmux_socket_path = " +
+                      json.dumps(socket_path, ensure_ascii=False).replace("\x7f", "\\u007f") + "\n")
+    config_file.flush()
+    probe_env = dict(os.environ, FT_WORKSPACE=state, WEZTERM_UNIX_SOCKET=socket_path,
+                     FRANKENTERM_UNIX_SOCKET=socket_path, FT_WEZTERM_CLI=os.devnull)
+    process = subprocess.Popen([executable, "-c", config_file.name, "robot", "--format", "json", "state"],
+        cwd=state, env=probe_env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     reader = selectors.DefaultSelector()
     reader.register(process.stdout, selectors.EVENT_READ)
@@ -923,6 +938,8 @@ finally:
             except subprocess.TimeoutExpired:
                 pass
         process.stdout.close()
+    if config_file is not None:
+        config_file.close()
 
 def unique_object(pairs):
     result = {}

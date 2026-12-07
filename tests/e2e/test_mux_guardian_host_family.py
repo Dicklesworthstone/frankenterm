@@ -12,6 +12,7 @@ import os
 import pathlib
 import shlex
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -454,6 +455,12 @@ class GuardianHostOperations(unittest.TestCase):
         self.assert_lock_released()
 
     def install_inventory_fixture(self, reply='{"ok":true,"data":[]}'):
+        self.mux_socket = pathlib.Path(self.env["FTG_RUN"]) / "mux.sock"
+        self.mux_socket.parent.mkdir()
+        self.mux_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.mux_listener.close)
+        self.mux_listener.bind(str(self.mux_socket))
+        self.mux_listener.listen(1)
         self.inventory = self.directory / "inventory-response"
         self.inventory.write_text(reply)
         self.env.update(FTG_TEST_INVENTORY=str(self.inventory),
@@ -465,7 +472,7 @@ class GuardianHostOperations(unittest.TestCase):
             f'printf "%s\\n" {shlex.quote(GuardianHostFamily.version("frankenterm-mux-server"))}\n')
         self.executable(self.installed / "ft",
             '#!/usr/bin/env python3\nimport os, pathlib, sys\n'
-            'assert sys.argv[1:] == ["robot", "state"]\n'
+            'assert sys.argv[1] == "-c" and sys.argv[3:] == ["robot", "--format", "json", "state"]\n'
             'sys.stdout.buffer.write(pathlib.Path(os.environ["FTG_TEST_INVENTORY"]).read_bytes())\n'
             'sys.exit(int(os.environ["FTG_TEST_INVENTORY_STATUS"]))\n')
         self.executable(self.installed / "frankenterm-pty-guardian",
@@ -501,6 +508,39 @@ class GuardianHostOperations(unittest.TestCase):
         result = self.call_host_function("mux_pane_ids")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "0 7 18446744073709551615\n")
+
+    def test_inventory_uses_its_own_socket_and_workspace(self):
+        self.install_inventory_fixture()
+        other = self.directory / "another workspace"
+        other.mkdir()
+        (other / "ft.toml").write_text('[vendored]\nmux_socket_path = "/wrong/mux.sock"\n'
+                                       '[distributed]\nenabled = true\n')
+        self.env.update(FT_WORKSPACE=str(other), WEZTERM_UNIX_SOCKET="/wrong/mux.sock",
+                        FRANKENTERM_UNIX_SOCKET="/wrong/mux.sock", FT_WEZTERM_CLI="wrong-cli")
+        self.executable(self.installed / "ft",
+            '#!/usr/bin/env python3\nimport json, os, pathlib, sys\n'
+            'config = pathlib.Path(sys.argv[2])\n'
+            'assert sys.argv[1] == "-c" and sys.argv[3:] == ["robot", "--format", "json", "state"]\n'
+            'assert config.parent == pathlib.Path(os.environ["FTG_STATE"])\n'
+            'assert config.stat().st_mode & 0o077 == 0\n'
+            'assert os.environ["FT_WORKSPACE"] == os.environ["FTG_STATE"]\n'
+            'assert os.environ["FT_WEZTERM_CLI"] == os.devnull\n'
+            'endpoint = os.environ["FRANKENTERM_UNIX_SOCKET"]\n'
+            'assert endpoint == os.environ["WEZTERM_UNIX_SOCKET"] == os.environ["FTG_RUN"] + "/mux.sock"\n'
+            'assert config.read_text() == "[vendored]\\nmux_socket_path = " + json.dumps(endpoint) + "\\n"\n'
+            'print(json.dumps({"ok": True, "data": [{"pane_id": 73}]}))\n')
+        result = self.call_host_function("mux_pane_ids")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "73\n")
+        self.assertEqual(list(self.state.glob(".mux-inventory-*.toml")), [])
+
+    def test_inventory_cannot_use_another_socket_when_the_managed_endpoint_is_gone(self):
+        self.install_inventory_fixture()
+        self.mux_socket.rename(self.mux_socket.with_name("other.sock"))
+        result = self.call_host_function("mux_pane_ids")
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertIn("mux_inventory_unavailable", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_inventory_rejects_error_malformed_and_ambiguous_identity_data(self):
         self.install_inventory_fixture()
