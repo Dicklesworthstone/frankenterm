@@ -321,7 +321,7 @@ tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
 # Pattern matching
 aho-corasick = "1.1.4"
 memchr = "2.8.2"
-fancy-regex = { version = "0.20.0", default-features = false }
+fancy-regex = { version = "0.21.0", default-features = false }
 regex = "1.12.4"
 bloomfilter = "3.0.1"
 
@@ -441,7 +441,7 @@ libssh-rs = "0.3.6"
 lru = "0.19.0"
 maplit = "1.0.2"
 memmem = "0.1.1"
-metrics = "0.24.6"
+metrics = "0.25.1"
 miniz_oxide = "0.9.1"
 mlua = "0.12.1"
 names = { version = "0.14.0", default-features = false }
@@ -553,7 +553,7 @@ wayland-client = "0.31.14"
 wayland-egl = "0.32.11"
 # Windows GUI deps
 clipboard-win = "5.4.1"
-windows = "0.62.2"
+windows = "0.101.0"
 dwrote = "0.11.5"
 # Other GUI-layer deps
 xml-rs = "1.0.0"
