@@ -387,11 +387,19 @@ function validCellText(text) {
 }
 
 // Native widths determine cell boxes, including the continuation of wide glyphs.
-function renderNativeRow(doc, row) {
-  const line = doc.createElement("div"); line.className = "native-terminal-row";
+function nativeCellNodes(doc, row, comparableCells, previous) {
+  const oldCells = previous && JSON.parse(previous.key);
+  let oldSpan = 0;
+  const nodes = [];
   for (const [column, cell] of row.cells.entries()) {
+    const oldCell = oldCells?.[column];
+    const oldNode = oldCell?.width > 0 ? previous.node.children[oldSpan++] : null;
     if (cell.column !== column || ![0, 1, 2].includes(cell.width) || !validCellText(cell.text)) fail("invalid");
     if (cell.width === 0) continue;
+    if (oldNode && JSON.stringify(oldCell) === JSON.stringify(comparableCells[column])) {
+      nodes.push(oldNode);
+      continue;
+    }
     const node = doc.createElement("span");
     node.className = `native-terminal-cell native-terminal-width-${cell.width}`;
     const style = cell.style, flags = style?.attributes;
@@ -413,9 +421,22 @@ function renderNativeRow(doc, row) {
     node.style.textDecorationColor = terminalColor(style.underline_color, foreground);
     // Concealed cells remain concealed in native copying/accessibility too.
     node.textContent = flags & 32 ? " ".repeat(cell.width) : cell.text;
-    line.append(node);
+    nodes.push(node);
   }
-  return line;
+  return nodes;
+}
+
+// Leaving retained text attached keeps browser Range endpoints on those nodes.
+// Rows may scroll and a changed wide cell can add or remove a visible span.
+function reconcileChildren(parent, nodes) {
+  const retained = new Set(nodes);
+  for (const old of Array.from(parent.children)) {
+    if (!retained.has(old)) parent.removeChild(old);
+  }
+  nodes.forEach((node, index) => {
+    const atIndex = parent.children[index];
+    if (atIndex !== node) parent.insertBefore(node, atIndex ?? null);
+  });
 }
 
 // Keep a browser selection anchored to the original text nodes across polls.
@@ -430,6 +451,7 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
     && screen.paneId === previous.paneId && alternate === previous.alternate
     && columns === previous.columns && rows.length === previous.lines.length;
   const previousByRow = reuse && new Map(previous.lines.map(line => [line.stableRow, line]));
+  const pendingCells = new Map();
   const lines = rows.map(row => {
     // Keep concealed source text out of the retained presentation cache.
     const cells = row.cells.some(cell => cell.style?.attributes & 32)
@@ -440,7 +462,15 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
       }) : row.cells;
     const key = JSON.stringify(cells);
     const old = reuse && previousByRow.get(row.stable_row);
-    return old && old.key === key ? old : { stableRow: row.stable_row, key, node: renderNativeRow(doc, row) };
+    if (old && old.key === key) return old;
+    const spans = nativeCellNodes(doc, row, cells, old);
+    const node = old ? old.node : doc.createElement("div");
+    if (old) pendingCells.set(node, spans);
+    else {
+      node.className = "native-terminal-row";
+      for (const span of spans) node.append(span);
+    }
+    return { stableRow: row.stable_row, key, node };
   });
   let cursorNode = null, cursorClass = null;
   const cursor = metadata.cursor;
@@ -452,7 +482,8 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
     for (const cell of cells) {
       if (cell.width === 0) continue;
       if (cursor.column < cell.column + cell.width) {
-        cursorNode = lines[cursor.row].node.children[span];
+        const line = lines[cursor.row].node;
+        cursorNode = (pendingCells.get(line) ?? line.children)[span];
         break;
       }
       span++;
@@ -462,19 +493,10 @@ export function renderNativeScreen(doc, container, screen, previous = null) {
   }
 
   // Build and validate every changed row before touching the live screen.
-  if (!reuse) container.replaceChildren(...lines.map(line => line.node));
-  else {
-    // Remove departing/changed rows first. An ordinary scroll then leaves the
-    // surviving text nodes attached and in order, so browser Ranges survive.
-    const retained = new Set(lines);
-    for (const old of previous.lines) {
-      if (!retained.has(old)) container.removeChild(old.node);
-    }
-    lines.forEach((line, index) => {
-      const atIndex = container.children[index];
-      if (atIndex !== line.node) container.insertBefore(line.node, atIndex ?? null);
-    });
-  }
+  for (const [node, spans] of pendingCells) reconcileChildren(node, spans);
+  const nodes = lines.map(line => line.node);
+  if (!reuse) container.replaceChildren(...nodes);
+  else reconcileChildren(container, nodes);
   if (cursorNode !== previous?.cursorNode || cursorClass !== previous?.cursorClass) {
     previous?.cursorNode?.classList.remove(previous.cursorClass);
     cursorNode?.classList.add(cursorClass);

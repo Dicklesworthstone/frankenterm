@@ -511,7 +511,7 @@ test("native polling preserves selected text nodes on unaffected rows and cursor
   output.rows[1].cells[0].text = "x";
   const changed = renderNativeScreen(doc, screen, output, next);
   assert.equal(screen.children[0].children[1], selected);
-  assert.notEqual(screen.children[1], other);
+  assert.equal(screen.children[1], other);
   assert.equal(screen.children[1].children[0].textContent, "x");
   assert.match(screen.children[1].children[1].className, /cursor-block/);
 
@@ -549,15 +549,46 @@ test("scrolling retains attached selection endpoints on surviving rows in both d
 
   screen.removeChild = remove;
   const retained = screen.children[1];
+  const originalGlyph = a.children[1], originalStyle = b.children[1];
   const changed = snapshot([1, 2, 3, 4]);
   changed.rows[1].cells[1].text = "🧑‍🚀";
   changed.rows[2].cells[1].style = { ...style, underline: "double" };
   renderNativeScreen(doc, screen, changed, previous);
   assert.equal(screen.children[0], retained);
-  assert.notEqual(screen.children[1], a);
-  assert.notEqual(screen.children[2], b);
+  assert.equal(screen.children[1], a);
+  assert.equal(screen.children[2], b);
+  assert.notEqual(a.children[1], originalGlyph);
+  assert.notEqual(b.children[1], originalStyle);
   assert.equal(screen.children[1].children[1].textContent, "🧑‍🚀");
   assert.equal(screen.children[2].children[1].style.textDecorationStyle, "double");
+});
+
+test("updates to other cells on a selected row preserve text nodes across wide-cell transitions", () => {
+  const screen = new Element("div");
+  const wide = { paneId: target.pane_id, metadata, rows: [row] };
+  let previous = renderNativeScreen(doc, screen, wide);
+  const line = screen.children[0], left = line.children[0], right = line.children[2];
+  const remove = line.removeChild.bind(line);
+  line.removeChild = child => {
+    assert.ok(child !== left && child !== right, "range endpoints must remain attached");
+    remove(child);
+  };
+
+  const narrow = structuredClone(wide);
+  narrow.rows[0].cells[1] = { ...cells[1], text: "a", width: 1 };
+  narrow.rows[0].cells[2] = { ...cells[2], text: "b", width: 1 };
+  previous = renderNativeScreen(doc, screen, narrow, previous);
+  assert.equal(screen.children[0], line);
+  assert.equal(line.children[0], left); assert.equal(line.children[3], right);
+  assert.deepEqual(line.children.map(cell => cell.textContent), ["é", "a", "b", "界"]);
+  assert.match(line.children[2].className, /cursor-bar/);
+  assert.doesNotMatch(line.children[1].className, /cursor-bar/);
+
+  renderNativeScreen(doc, screen, wide, previous);
+  assert.equal(screen.children[0], line);
+  assert.equal(line.children[0], left); assert.equal(line.children[2], right);
+  assert.deepEqual(line.children.map(cell => cell.textContent), ["é", "👩‍💻", "界"]);
+  assert.match(line.children[1].className, /cursor-bar/);
 });
 
 test("native row reuse is fenced by registration, buffer, geometry, and stable row identity", () => {
