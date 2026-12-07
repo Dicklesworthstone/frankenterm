@@ -18172,7 +18172,10 @@ mod test {
             for (path, error) in errors {
                 assert!(
                     format!("{error:#}").contains("Frame requires too much memory"),
-                    "{path} rejected valid window {window_descriptor:#x} for the wrong reason: {error:#}"
+                    "{} rejected valid window {:#x} for the wrong reason: {:#}",
+                    path,
+                    window_descriptor,
+                    error
                 );
             }
         }

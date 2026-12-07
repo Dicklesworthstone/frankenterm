@@ -2928,7 +2928,7 @@ mod tests {
                             }
                             Poll::Pending
                         }
-                        other => panic!("unexpected delayed socket read: {other:?}"),
+                        other => panic!("unexpected delayed socket read: {:?}", other),
                     }
                 })
                 .await;

@@ -119146,7 +119146,8 @@ recorder_backend = "rusqlite"
                             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                         )
                         .unwrap();
-                        let in_use_bytes: u64 = connection
+                        // rusqlite reads u64 only with its fallible_uint feature (not enabled).
+                        let in_use_bytes: i64 = connection
                             .query_row(
                                 "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
                                 [],

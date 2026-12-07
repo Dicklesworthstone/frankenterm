@@ -310,7 +310,7 @@ mod tests {
                         .try_send(Err(anyhow::anyhow!("cancelled queued request")))
                         .unwrap();
                 }
-                other => panic!("unexpected SSH request: {other:?}"),
+                other => panic!("unexpected SSH request: {:?}", other),
             }
         });
 

@@ -1478,12 +1478,12 @@ mod tests {
         let (answer_tx, answers) = bounded(1);
         events_tx
             .try_send(SessionEvent::Authenticate(
-                frankenterm_ssh::AuthenticationEvent {
-                    username: "test".to_string(),
-                    instructions: String::new(),
-                    prompts: vec![],
-                    reply: answer_tx,
-                },
+                frankenterm_ssh::AuthenticationEvent::new(
+                    "test".to_string(),
+                    String::new(),
+                    vec![],
+                    answer_tx,
+                ),
             ))
             .unwrap();
         let cancellation = SshPtyCancellation::default();
@@ -1655,7 +1655,7 @@ mod tests {
             .expect("EOF must terminate authentication instead of spinning")
             .unwrap_err();
         thread.join().unwrap();
-        assert!(error.contains("input was closed"), "{error}");
+        assert!(error.contains("input was closed"), "{}", error);
     }
 
     #[test]
@@ -1675,7 +1675,7 @@ mod tests {
             .expect("a long configured poll must not hold a cancelled prompt open")
             .unwrap_err();
         thread.join().unwrap();
-        assert!(error.contains("cancelled"), "{error}");
+        assert!(error.contains("cancelled"), "{}", error);
     }
 
     fn test_domain(remote_address: &str) -> SshDomain {

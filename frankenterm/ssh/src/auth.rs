@@ -17,6 +17,22 @@ pub struct AuthenticationEvent {
 }
 
 impl AuthenticationEvent {
+    /// An event whose answers arrive on `reply`. Lets other crates (the mux's
+    /// SSH tests) queue prompts without reaching into the private reply field.
+    pub fn new(
+        username: String,
+        instructions: String,
+        prompts: Vec<AuthenticationPrompt>,
+        reply: Sender<Vec<String>>,
+    ) -> Self {
+        Self {
+            username,
+            instructions,
+            prompts,
+            reply,
+        }
+    }
+
     pub async fn answer(self, answers: Vec<String>) -> anyhow::Result<()> {
         Ok(self.reply.send(answers).await?)
     }
