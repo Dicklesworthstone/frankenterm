@@ -716,6 +716,21 @@ fn subscription_bound_and_explicit_incarnation_replacement_preserve_other_scopes
 #[test]
 fn retired_scopes_cannot_refund_ack_or_lease_fences() {
     let (mut server, mut browser) = pair(capabilities());
+    // Fill all but one of the distinct-identity slots before revisiting the
+    // remaining registration. Compaction must work at capacity, not just while
+    // there is room to append another tombstone.
+    for index in 0..127 {
+        let mut archived = scope();
+        archived.identity.pane = id(&format!("archived-{index}"));
+        server
+            .bind_scope(archived.clone(), dimensions(80), WireU64(0))
+            .unwrap();
+        browser
+            .bind_scope(archived.clone(), dimensions(80), WireU64(0))
+            .unwrap();
+        server.unbind_scope(&archived).unwrap();
+        browser.unbind_scope(&archived).unwrap();
+    }
     bind(&mut server, &mut browser, 10);
     let old = scope();
     let old_ack = browser.encode_request(ack(10)).unwrap();
@@ -748,7 +763,28 @@ fn retired_scopes_cannot_refund_ack_or_lease_fences() {
     server.unbind_scope(&old).unwrap();
     browser.unbind_scope(&old).unwrap();
 
-    for epoch in [old.epoch, WireU64(old.epoch.0 - 1), WireU64(0)] {
+    for advance in 1..=512 {
+        let mut revisited = old.clone();
+        revisited.epoch = WireU64(old.epoch.0 + advance);
+        server
+            .bind_scope(revisited.clone(), dimensions(80), WireU64(0))
+            .unwrap();
+        browser
+            .bind_scope(revisited.clone(), dimensions(80), WireU64(0))
+            .unwrap();
+        server.unbind_scope(&revisited).unwrap();
+        browser.unbind_scope(&revisited).unwrap();
+        assert_eq!(server.unbind_scope(&revisited), Err(WireError::StaleScope));
+        assert_eq!(browser.unbind_scope(&revisited), Err(WireError::StaleScope));
+    }
+
+    for epoch in [
+        WireU64(0),
+        WireU64(old.epoch.0 - 1),
+        old.epoch,
+        WireU64(old.epoch.0 + 256),
+        WireU64(old.epoch.0 + 512),
+    ] {
         let mut retired = old.clone();
         retired.epoch = epoch;
         assert_eq!(
@@ -783,7 +819,7 @@ fn retired_scopes_cannot_refund_ack_or_lease_fences() {
 
     // Resetting watermarks is valid only behind a fresh subscription epoch.
     let mut next = old;
-    next.epoch = next.epoch.next().unwrap();
+    next.epoch = WireU64(next.epoch.0 + 513);
     server
         .bind_scope(next.clone(), dimensions(80), WireU64(0))
         .unwrap();
@@ -878,12 +914,12 @@ fn exhausted_retirement_history_stops_new_bindings_without_retaining_live_author
     server.record_lease(&scope(), WireU64(7), true).unwrap();
     browser.record_lease(&scope(), WireU64(7), true).unwrap();
     let mut retired = scope();
-    retired.identity.pane = id("retirement-churn");
 
-    // The first 128 retirements fit the history; the next still removes the
-    // binding, but must stop future admissions instead of evicting a fence.
-    for epoch in 1..=129 {
-        retired.epoch = WireU64(epoch);
+    // The first 128 distinct identities fit the history; the next still
+    // removes the binding, but stops admission instead of evicting a fence.
+    for index in 1..=129 {
+        retired.identity.pane = id(&format!("retired-{index}"));
+        retired.epoch = WireU64(1);
         server
             .bind_scope(retired.clone(), dimensions(80), WireU64(0))
             .unwrap();
@@ -922,7 +958,7 @@ fn exhausted_retirement_history_stops_new_bindings_without_retaining_live_author
             Err(WireError::LimitExceeded)
         );
     }
-    retired.epoch = WireU64(1);
+    retired.identity.pane = id("retired-1");
     assert_eq!(
         server.bind_scope(retired.clone(), dimensions(80), WireU64(0)),
         Err(WireError::StaleScope)

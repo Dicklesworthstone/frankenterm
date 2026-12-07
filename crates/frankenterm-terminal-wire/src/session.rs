@@ -5,8 +5,10 @@ use crate::{
     encode_client, encode_server, validate_capabilities,
 };
 
-// Retain only identities, never screen data. As in the browser model, a session
-// that can no longer remember retired scopes must be replaced before rebinding.
+// Retain one retired epoch high-water mark per exact identity, never screen
+// data. Revisiting the same registration does not consume additional history.
+// As in the browser model, a session that cannot remember another distinct
+// retired identity must be replaced before rebinding.
 const MAX_RETIRED_SCOPES: usize = 128;
 
 #[derive(Debug, Clone)]
@@ -104,7 +106,13 @@ impl SessionState {
         // rebinding the same scope could admit delayed grants or old requests.
         // Retirement itself must still succeed when history is full, so stop
         // future bindings rather than retain authority or evict a tombstone.
-        if self.retired.len() < MAX_RETIRED_SCOPES {
+        if let Some(retired) = self
+            .retired
+            .iter_mut()
+            .find(|old| old.identity == scope.identity)
+        {
+            retired.epoch = retired.epoch.max(scope.epoch);
+        } else if self.retired.len() < MAX_RETIRED_SCOPES {
             self.retired.push(scope.clone());
         } else {
             self.retirement_exhausted = true;

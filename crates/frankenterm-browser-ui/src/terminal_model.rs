@@ -16,6 +16,7 @@ pub const MAX_MODEL_PANES: usize = 16;
 pub const MAX_MODEL_CELLS: usize = MAX_SCREEN_CELLS as usize * 4;
 pub const MAX_MODEL_BYTES: usize = MAX_SNAPSHOT_BYTES as usize * 2;
 pub const MAX_PENDING_SNAPSHOTS: usize = 4;
+/// Distinct exact pane identities, each with its greatest retired epoch.
 pub const MAX_RETIRED_SCOPES: usize = 128;
 pub const SNAPSHOT_TIMEOUT_MS: u64 = 15_000;
 pub const RECOVERY_INTERVAL_MS: u64 = 1_000;
@@ -193,13 +194,20 @@ impl TerminalModel {
         Ok(())
     }
 
-    /// Retirement always discards the scope, even at the tombstone bound. Once
-    /// history is full, new binding requires a fresh session instead of refunding
-    /// sequence/lease fences through unbind/rebind of an old exact scope.
+    /// Retirement always discards the scope, even at the tombstone bound. Store
+    /// only the greatest retired epoch per exact identity so repeated visits do
+    /// not exhaust history. If a distinct identity cannot be retained, binding
+    /// requires a fresh session instead of refunding sequence/lease fences.
     pub fn unbind_scope(&mut self, scope: &Scope) -> Result<(), WireError> {
         let index = self.index(scope)?;
         self.panes.remove(index);
-        if self.retired.len() < MAX_RETIRED_SCOPES {
+        if let Some(retired) = self
+            .retired
+            .iter_mut()
+            .find(|old| old.identity == scope.identity)
+        {
+            retired.epoch = retired.epoch.max(scope.epoch);
+        } else if self.retired.len() < MAX_RETIRED_SCOPES {
             self.retired.push(scope.clone());
         } else {
             self.retirement_exhausted = true;

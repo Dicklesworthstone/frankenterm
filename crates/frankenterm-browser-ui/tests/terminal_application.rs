@@ -1538,6 +1538,16 @@ fn terminal_state_only_client_recovers_resize_and_gap_and_retires_closed_panes()
 #[test]
 fn resize_and_retirement_discard_old_baseline_and_staging() {
     let mut fixture = Fixture::new(2, 2);
+    // Leave one identity slot for the pane revisited below. BrowserSession and
+    // TerminalModel must compact the same history at the capacity boundary.
+    for index in 0..(MAX_RETIRED_SCOPES - 1) {
+        let archived = scope(&format!("archived-{index}"), 1);
+        fixture
+            .client
+            .bind_scope(&json(&archived), &json(&dims(2, 2)), "0")
+            .unwrap();
+        fixture.client.unbind_scope(&json(&archived)).unwrap();
+    }
     let frames = fixture.publish(1, 10);
     fixture.apply(&frames, 0);
     let next = fixture.publish(2, 11);
@@ -1582,14 +1592,55 @@ fn resize_and_retirement_discard_old_baseline_and_staging() {
             .bind_scope(&json(&fixture.scope), &json(&dims(2, 2)), "0"),
         Err(WireError::StaleScope)
     );
+    for epoch in 2..=513 {
+        let mut revisited = fixture.scope.clone();
+        revisited.epoch = WireU64(epoch);
+        fixture
+            .client
+            .bind_scope(&json(&revisited), &json(&dims(2, 2)), "0")
+            .unwrap();
+        fixture.client.unbind_scope(&json(&revisited)).unwrap();
+    }
+    for epoch in [1, 257, 513] {
+        let mut stale = fixture.scope.clone();
+        stale.epoch = WireU64(epoch);
+        assert_eq!(
+            fixture
+                .client
+                .bind_scope(&json(&stale), &json(&dims(2, 2)), "0"),
+            Err(WireError::StaleScope)
+        );
+    }
     let mut replacement = fixture.scope.clone();
-    replacement.epoch = WireU64(2);
+    replacement.epoch = WireU64(514);
     fixture
         .client
         .bind_scope(&json(&replacement), &json(&dims(2, 2)), "0")
         .unwrap();
+    for stale in frames.iter().chain(&next) {
+        assert_eq!(
+            fixture.client.ingest_server(stale, 2),
+            Err(WireError::StaleScope)
+        );
+    }
+    let closed = bytes(ServerMessage::PaneEvent(PaneEvent {
+        scope: fixture.scope.clone(),
+        event: PaneEventKind::Closed,
+        title: None,
+        dimensions: None,
+    }));
     assert_eq!(
-        fixture.client.ingest_server(&frames[1], 2),
+        fixture.client.ingest_server(&closed, 2),
+        Err(WireError::StaleScope)
+    );
+    assert_eq!(
+        fixture.client.unbind_scope(&json(&fixture.scope)),
+        Err(WireError::StaleScope)
+    );
+    assert_eq!(
+        fixture
+            .client
+            .record_lease(&json(&fixture.scope), "9", true),
         Err(WireError::StaleScope)
     );
     assert!(
@@ -1599,6 +1650,41 @@ fn resize_and_retirement_discard_old_baseline_and_staging() {
             .screen(&replacement)
             .unwrap()
             .is_none()
+    );
+    // Late frames and callbacks cannot poison the next real publication. A new
+    // subscription can install a lower sequence and ACK only that new image.
+    fixture.server.unbind_scope(&fixture.scope).unwrap();
+    fixture
+        .server
+        .bind_scope(replacement.clone(), dims(2, 2), WireU64(0))
+        .unwrap();
+    fixture.scope = replacement;
+    let current = fixture.publish(3, 1);
+    fixture.apply(&current, 3);
+    assert_eq!(
+        fixture
+            .client
+            .model()
+            .applied_sequence(&fixture.scope)
+            .unwrap(),
+        Some(WireU64(1))
+    );
+    assert_eq!(fixture.text(), "a \na ");
+    fixture
+        .server
+        .record_delivery(&fixture.scope, WireU64(0), WireU64(1))
+        .unwrap();
+    let ack = fixture
+        .client
+        .take_applied_ack(&json(&fixture.scope))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture.server.decode_request(&ack).unwrap().message,
+        ClientMessage::AppliedAck(AppliedAck {
+            scope: fixture.scope.clone(),
+            sequence: WireU64(1),
+        })
     );
 }
 
@@ -1736,8 +1822,8 @@ fn recovery_retries_clock_exhaustion_and_tombstones_fail_closed() {
     );
 
     let mut model = TerminalModel::new();
-    for epoch in 1..=MAX_RETIRED_SCOPES + 1 {
-        let target = scope("retired", epoch as u64);
+    for index in 0..=MAX_RETIRED_SCOPES {
+        let target = scope(&format!("retired-{index}"), 1);
         model
             .bind_scope(target.clone(), dims(1, 1), WireU64(0))
             .unwrap();
