@@ -1036,6 +1036,15 @@ public final class TerminalMuxControl: @unchecked Sendable {
         }
     }
 
+    /// The wire addresses panes by number. Read only under the registration
+    /// captured by this search, including when inventory publication lags routing.
+    public func isCurrentSearchPane(_ pane: Int, searchID: UUID) -> Bool {
+        lock.withLock {
+            guard !queriesEnded, let search = state.search, search.id == searchID else { return false }
+            return currentSearchPlan(search, pane: pane) != nil
+        }
+    }
+
     private func currentSearchPlan(_ search: Search?, pane: Int) -> TerminalMuxInputRouting.NavigationPlan? {
         guard let plan = search?.navigationPlans[pane],
               (try? inputRouting.validateNavigation(plan)) != nil else { return nil }
@@ -1297,6 +1306,13 @@ public final class TerminalMuxControl: @unchecked Sendable {
             }
             var matches: [TerminalMuxSearchMatch] = [], identifiers = Set<String>()
             var issue = results.error.map(Self.boundedError)
+            if currentSearchPlan(search, pane: pane) == nil {
+                search.results[pane] = .init(search: results.search, matches: [], searchedRows: 0,
+                    error: "This pane closed or changed before its search finished.")
+                search.pending.remove(pane)
+                state.search = search
+                return true
+            }
             if results.searchedRows < 0 { issue = "The server returned an invalid searched-row count." }
             else if issue == nil {
                 for match in results.matches.prefix(Self.maximumMatchesPerPane) {
@@ -1465,8 +1481,13 @@ public final class TerminalMuxControl: @unchecked Sendable {
     private func removeQueryPane(_ pane: Int) {
         if state.search?.panes.contains(pane) == true {
             state.search?.pending.remove(pane)
-            state.search?.results[pane] = .init(search: 0, matches: [], searchedRows: 0,
-                                               error: "This pane closed before its search could be inspected.")
+            state.search?.navigationPlans.removeValue(forKey: pane)
+            // An answer accepted while this registration was current remains a
+            // readable capture. No later reply or action may use its pane number.
+            if state.search?.results[pane] == nil {
+                state.search?.results[pane] = .init(search: 0, matches: [], searchedRows: 0,
+                    error: "This pane closed before its search finished.")
+            }
         }
         if state.context?.pane == pane {
             pendingContext = nil; state.context?.lines = []; state.context?.error = "This pane is no longer available."

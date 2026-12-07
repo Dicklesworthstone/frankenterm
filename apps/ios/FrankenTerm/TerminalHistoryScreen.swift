@@ -177,7 +177,7 @@ struct MuxSearchScreen: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationDestination(item: $opened) { hit in
-                MuxSearchContextScreen(session: session, hit: hit, pane: pane(hit.pane)) { dismiss() }
+                MuxSearchContextScreen(session: session, hit: hit, pane: pane(hit.pane, searchID: hit.searchID)) { dismiss() }
             }
         }
         .onAppear { session.beginMuxSearch() }
@@ -226,7 +226,10 @@ struct MuxSearchScreen: View {
         }
     }
 
-    private func pane(_ id: Int) -> TerminalMuxPane? { state?.panes.first { $0.paneId == id } }
+    private func pane(_ id: Int, searchID: UUID) -> TerminalMuxPane? {
+        guard session.muxControl?.isCurrentSearchPane(id, searchID: searchID) == true else { return nil }
+        return state?.panes.first { $0.paneId == id }
+    }
 
     @ViewBuilder private func results(_ search: TerminalMuxControl.Search) -> some View {
         let answered = search.panes.compactMap { id in search.results[id].map { (id, $0) } }
@@ -258,7 +261,9 @@ struct MuxSearchScreen: View {
                     }
                 }
             } header: {
-                MuxPaneHeader(pane: pane(id), count: result.matches.count, shown: id == state?.shown)
+                let original = pane(id, searchID: search.id)
+                MuxPaneHeader(pane: original, paneID: id, count: result.matches.count,
+                              shown: original != nil && id == state?.shown)
             }
         }
     }
@@ -288,12 +293,12 @@ struct MuxSearchHit: Hashable, Identifiable {
 
 private struct MuxPaneHeader: View {
     let pane: TerminalMuxPane?
-    let count: Int
+    let paneID: Int, count: Int
     let shown: Bool
     var body: some View {
         HStack(spacing: 6) {
             if shown { Image(systemName: "eye").accessibilityLabel("On screen") }
-            Text(verbatim: pane.map(Self.name) ?? "Closed pane").lineLimit(1)
+            Text(verbatim: pane.map(Self.name) ?? "Closed or changed pane \(paneID)").lineLimit(1)
             Spacer()
             Text("\(count)").monospacedDigit()
         }
@@ -428,7 +433,7 @@ private struct MuxSearchContextScreen: View {
                 reader.scrollTo(hit.match.row, anchor: .center)
             }
         }
-        .navigationTitle(pane.map(MuxPaneHeader.name) ?? "Pane \(hit.pane)").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(hitIsCurrent ? (pane.map(MuxPaneHeader.name) ?? "Pane \(hit.pane)") : "Captured pane \(hit.pane)").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
                 Button(copied ? "Copied" : (verifiedLines == nil ? "Copy Match" : "Copy Context"),
@@ -441,7 +446,9 @@ private struct MuxSearchContextScreen: View {
             }
         }
         .onAppear {
-            requestID = session.muxControl?.readContext(for: hit.match, pane: hit.pane, searchID: hit.searchID)
+            if hitIsCurrent {
+                requestID = session.muxControl?.readContext(for: hit.match, pane: hit.pane, searchID: hit.searchID)
+            }
         }
         .onDisappear {
             if let requestID { session.muxControl?.clearContext(requestID) }

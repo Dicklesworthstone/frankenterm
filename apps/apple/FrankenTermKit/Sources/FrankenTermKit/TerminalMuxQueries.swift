@@ -94,6 +94,11 @@ public final class TerminalMuxQueryDriver {
             current = control.current
             guard current.search?.id == wanted.value.id else { search = nil; break }
             guard current.search?.pending.contains(pane) == true else { continue }
+            guard control.isCurrentSearchPane(pane, searchID: wanted.value.id) else {
+                control.deliver(search: wanted.value.id, pane: pane, results: .init(search: 0,
+                    matches: [], searchedRows: 0, error: "This pane changed before the search could be sent."))
+                continue
+            }
             do {
                 let query = wanted.value.query
                 let id = try client.search(pane: pane, text: query.text,

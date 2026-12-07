@@ -258,8 +258,9 @@ final class TerminalMuxControlTests: XCTestCase {
         }
     }
 
-    func testASearchFillsInPaneByPaneAndAReplacedOneIsIgnored() {
+    func testASearchFillsInPaneByPaneAndAReplacedOneIsIgnored() throws {
         let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory([1, 2, 3])
         control.publish(panes: [queryPane(1), queryPane(2), queryPane(3)], shown: 1)
         final class Wakes: @unchecked Sendable { let lock = NSLock(); var count = 0 }
         let wakes = Wakes()
@@ -330,6 +331,7 @@ final class TerminalMuxControlTests: XCTestCase {
 
     func testForeignPaneDuplicateAndStaleAnswersCannotReplaceResults() throws {
         let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory([1, 2])
         control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
         let id = control.search(queryNeedle, panes: [1])
         let before = control.current.revision
@@ -343,6 +345,7 @@ final class TerminalMuxControlTests: XCTestCase {
 
     func testResultCountAndTextBudgetsAreSharedAcrossAllPanes() throws {
         let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory(Array(1...10))
         control.publish(panes: (1...10).map(queryPane), shown: 1)
         var id = control.search(queryNeedle, panes: Array(1...10))
         for pane in 1...5 { control.deliver(search: id, pane: pane, results: queryResults(128)) }
@@ -358,7 +361,9 @@ final class TerminalMuxControlTests: XCTestCase {
     }
 
     func testMalformedMatchCoordinatesAndOversizedErrorsAreBounded() throws {
-        let control = TerminalMuxControl(); control.publish(panes: [queryPane(1)], shown: 1)
+        let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory([1])
+        control.publish(panes: [queryPane(1)], shown: 1)
         let bad: [TerminalMuxSearchMatch] = [
             .init(row: -1, startColumn: 0, endRow: 0, endColumn: 1, text: "x"),
             .init(row: 1, startColumn: 5, endRow: 1, endColumn: 4, text: "x"),
@@ -450,12 +455,17 @@ final class TerminalMuxControlTests: XCTestCase {
         XCTAssertNotNil(control.current.context?.error)
         control.readContext(pane: 1, row: 5, searchID: id)
         XCTAssertNil(control.takeContext()); XCTAssertNotNil(control.current.context?.error)
-        control.deliver(search: id, pane: 1, results: queryResults(1))
-        XCTAssertTrue(control.current.search?.results[1]?.matches.isEmpty == true)
+        control.deliver(search: id, pane: 1, results: queryResults(2, text: "replacement"))
+        let retained = try XCTUnwrap(control.current.search?.results[1])
+        XCTAssertEqual(retained.matches, queryResults(1).matches)
+        XCTAssertEqual(retained.searchedRows, 100)
+        XCTAssertNil(control.navigationForSearchMatch(retained.matches[0], pane: 1, searchID: id))
     }
 
-    func testCancellingAndClosingPreserveHitsButSettleSpinnersHonestly() {
-        let control = TerminalMuxControl(); control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
+    func testCancellingAndClosingPreserveHitsButSettleSpinnersHonestly() throws {
+        let control = TerminalMuxControl()
+        try control.inputRouting.replaceInventory([1, 2])
+        control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
         let id = control.search(queryNeedle, panes: [1, 2])
         control.deliver(search: id, pane: 1, results: queryResults(1))
         control.cancelSearch(UUID()); XCTAssertEqual(control.current.search?.pending, [2])
@@ -504,6 +514,7 @@ private final class QueryClient: TerminalMuxClient, @unchecked Sendable {
 final class TerminalMuxQueryDriverTests: XCTestCase {
     private func fixture(_ count: Int = 10) -> (TerminalMuxControl, QueryClient, TerminalMuxQueryDriver) {
         let control = TerminalMuxControl(), client = QueryClient()
+        XCTAssertNoThrow(try control.inputRouting.replaceInventory(Array(1...count)))
         control.publish(panes: (1...count).map(queryPane), shown: 1)
         return (control, client, TerminalMuxQueryDriver(client: client, control: control))
     }
@@ -523,6 +534,49 @@ final class TerminalMuxQueryDriverTests: XCTestCase {
         XCTAssertEqual(driver.outstandingCount, 0)
         XCTAssertTrue(control.current.search?.pending.isEmpty == true)
         XCTAssertEqual(control.current.search?.results.count, 128)
+    }
+
+    func testRoutingReplacementBeforeDispatchAndDuringFlightDoesNotReadTheReplacementPane() throws {
+        let (control, client, driver) = fixture(5), now = ContinuousClock.now
+        _ = try control.inputRouting.select(pane: 1)
+        let id = control.search(queryNeedle, panes: [1, 2, 3, 4, 5])
+        driver.step(now: now)
+        XCTAssertEqual(client.calls.map(\.pane), [1, 2, 3])
+
+        // Routing has already replaced these registrations. The UI inventory
+        // still lists the old pane numbers. Pane 2 was sent, pane 4 was queued.
+        control.inputRouting.remove(pane: 2)
+        control.inputRouting.remove(pane: 4)
+        try control.inputRouting.replaceInventory([1, 2, 3, 4, 5])
+        let sent = client.calls[1]
+        driver.receive(pane: 2, results: queryResults(1, request: sent.id, text: "replacement output"), now: now)
+        driver.step(now: now)
+        XCTAssertEqual(client.calls.map(\.pane), [1, 2, 3, 5])
+        XCTAssertEqual(driver.outstandingCount, 3)
+        for pane in [2, 4] {
+            let response = try XCTUnwrap(control.current.search?.results[pane])
+            XCTAssertTrue(response.matches.isEmpty)
+            XCTAssertEqual(response.searchedRows, 0)
+            XCTAssertNotNil(response.error)
+            XCTAssertFalse(control.isCurrentSearchPane(pane, searchID: id))
+        }
+        for call in client.calls where call.pane != 2 {
+            driver.receive(pane: call.pane, results: queryResults(1, request: call.id), now: now)
+            XCTAssertEqual(control.current.search?.results[call.pane]?.matches.count, 1)
+        }
+        XCTAssertTrue(control.current.search?.pending.isEmpty == true)
+        XCTAssertEqual(driver.outstandingCount, 0)
+    }
+
+    func testAnUnregisteredPaneInThePresentationInventoryCannotBeSearched() throws {
+        let (control, client, driver) = fixture(1)
+        control.publish(panes: [queryPane(1), queryPane(2)], shown: 1)
+        _ = control.search(queryNeedle, panes: [2, 1])
+        driver.step()
+        XCTAssertEqual(client.calls.map(\.pane), [1])
+        let response = try XCTUnwrap(control.current.search?.results[2])
+        XCTAssertTrue(response.matches.isEmpty)
+        XCTAssertNotNil(response.error)
     }
 
     func testTenThousandReplacementsCannotForgetOrReplenishOutstandingWork() {
