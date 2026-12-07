@@ -29,7 +29,8 @@ public struct OpticalVideoPlan: Sendable {
     public var frameCount: Int { symbolCount * framesPerSymbol }
     public var durationSeconds: Double { Double(frameCount) / Double(Self.framesPerSecond) }
 
-    public init(sender: OpticalSender, symbolsPerSecond: Int = 5, repairPage: Int? = nil) throws {
+    public init(sender: OpticalSender, symbolsPerSecond: Int = 5, repairPage: Int? = nil,
+                repairRequest: OpticalRepairRequest? = nil) throws {
         guard [3, 5, 10].contains(symbolsPerSecond) else { throw FTError.malformed("video.symbol_rate") }
         let hold = Self.framesPerSecond / symbolsPerSecond
         // Optional cadence padding must respect the duration budget too. A
@@ -37,7 +38,8 @@ public struct OpticalVideoPlan: Sendable {
         let animation: OpticalAnimationPlan
         do {
             animation = try OpticalAnimationPlan(sender: sender,
-                maximumFrames: min(Self.maximumSymbols, Self.maximumVideoFrames / hold), repairPage: repairPage)
+                maximumFrames: min(Self.maximumSymbols, Self.maximumVideoFrames / hold),
+                repairPage: repairPage, repairRequest: repairRequest)
         } catch FTError.limit("animation.use_live_transfer") {
             throw FTError.limit("video.use_live_transfer")
         }
@@ -68,14 +70,30 @@ struct OpticalVideoVerifier: Sendable {
     private(set) var receivedFrameCount = 0
     private var receiver: OpticalReceiver?
 
-    init<C: AirGapCryptography>(source: OpticalVideoSource, symbolsPerSecond: Int, repairPage: Int? = nil, using crypto: C) throws {
+    init<C: AirGapCryptography>(source: OpticalVideoSource, symbolsPerSecond: Int, repairPage: Int? = nil,
+                                repairRequest: OpticalRepairRequest? = nil, using crypto: C) throws {
         let sender = try OpticalSender(envelope: source.envelope, using: crypto)
         self.source = source
-        self.repairPage = repairPage
-        plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: symbolsPerSecond, repairPage: repairPage)
+        self.repairPage = repairRequest?.pageIndex ?? repairPage
+        plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: symbolsPerSecond,
+                                    repairPage: repairPage, repairRequest: repairRequest)
         expectedTexts = try plan.addresses.map { address in
             try Task.checkCancellation()
             return try sender.frame(page: address.page, sequence: address.sequence, using: crypto)
+        }
+        if let request = repairRequest {
+            // Seed the verifier with only the unrequested source columns.
+            // Every requested column must come from an actual decoded frame
+            // before finish() can verify the reconstructed page against FTAG.
+            let requested = Set(request.sequences)
+            let count = try sender.sourcePartCount(page: request.pageIndex)
+            for sequence in 1...UInt32(count) where !requested.contains(sequence) {
+                try Task.checkCancellation()
+                let text = try sender.frame(page: request.pageIndex, sequence: sequence, using: crypto)
+                let frame = try OpticalFrame(text: text)
+                if receiver == nil { receiver = OpticalReceiver(selecting: frame) }
+                try receiver?.receive(frame, using: crypto)
+            }
         }
     }
 
@@ -128,7 +146,7 @@ public actor NativeOpticalVideo {
     public init() {}
 
     public func save(source: OpticalVideoSource, to destination: URL, symbolsPerSecond: Int = 5,
-                     repairPage: Int? = nil) async throws -> OpticalVideoReceipt {
+                     repairPage: Int? = nil, repairRequest: OpticalRepairRequest? = nil) async throws -> OpticalVideoReceipt {
         try Task.checkCancellation()
         guard operationID == nil else { throw FTError.unsupported("video.export_in_progress") }
         guard destination.isFileURL, destination.pathExtension.lowercased() == "mp4" else { throw FTError.malformed("video.destination") }
@@ -149,7 +167,7 @@ public actor NativeOpticalVideo {
         do {
             return try await withTaskCancellationHandler {
                 try await produce(source: source, destination: destination, symbolsPerSecond: symbolsPerSecond,
-                                  repairPage: repairPage, deadline: deadline)
+                                  repairPage: repairPage, repairRequest: repairRequest, deadline: deadline)
             } onCancel: {
                 Task { await self.cancel(id) }
             }
@@ -229,9 +247,9 @@ public actor NativeOpticalVideo {
     }
 
     private func produce(source: OpticalVideoSource, destination: URL, symbolsPerSecond: Int,
-                         repairPage: Int?, deadline: ContinuousClock.Instant) async throws -> OpticalVideoReceipt {
+                         repairPage: Int?, repairRequest: OpticalRepairRequest?, deadline: ContinuousClock.Instant) async throws -> OpticalVideoReceipt {
         var verifier = try OpticalVideoVerifier(source: source, symbolsPerSecond: symbolsPerSecond,
-                                                repairPage: repairPage, using: crypto)
+                                                repairPage: repairPage, repairRequest: repairRequest, using: crypto)
         let plan = verifier.plan
         for text in verifier.expectedTexts {
             try checkpoint(deadline)

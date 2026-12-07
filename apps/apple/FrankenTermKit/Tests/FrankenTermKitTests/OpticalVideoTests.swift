@@ -84,6 +84,42 @@ final class OpticalVideoTests: XCTestCase {
         XCTAssertThrowsError(try missingLast.finish(using: crypto), "complete fountain recovery does not excuse a truncated movie")
     }
 
+    func testRequestedMovieUsesOnlyMissingColumnsAndRequiresEveryDecodedHold() throws {
+        let input = try source(bytes: 1000)
+        let sender = try OpticalSender(envelope: input.envelope, using: crypto)
+        let count = UInt32(try sender.sourcePartCount(page: 0))
+        let missing: [UInt32] = [2, count]
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 1, using: crypto))
+        var partial = OpticalReceiver(selecting: first)
+        for sequence in 1...count where !missing.contains(sequence) {
+            let frame = try OpticalFrame(text: sender.frame(page: 0, sequence: sequence, using: crypto))
+            try partial.receive(frame, using: crypto)
+        }
+        let request = try partial.repairRequest(page: 0)
+        XCTAssertEqual(request.sequences, missing)
+        let original = try OpticalVideoVerifier(source: input, symbolsPerSecond: 10, repairRequest: request, using: crypto)
+        XCTAssertEqual(original.plan.symbolCount, 11)
+        XCTAssertEqual(Set(original.plan.addresses.map(\.sequence)), Set(missing))
+        XCTAssertTrue(original.plan.addresses.allSatisfy { $0.page == 0 })
+        XCTAssertThrowsError(try OpticalVideoPlan(sender: sender, symbolsPerSecond: 10, repairPage: 0, repairRequest: request))
+        XCTAssertThrowsError(try OpticalVideoVerifier(source: source(bytes: 1000, transferByte: 9),
+            symbolsPerSecond: 10, repairRequest: request, using: crypto))
+
+        var invalid = original
+        let unrequested = try sender.frame(page: 0, sequence: 1, using: crypto)
+        XCTAssertThrowsError(try invalid.receive(decodedText: unrequested, presentationFrame: 0, durationFrames: 1, using: crypto))
+        XCTAssertThrowsError(try invalid.receive(decodedText: original.expectedTexts[0], presentationFrame: 1, durationFrames: 1, using: crypto))
+        var verified = original
+        for index in 0..<verified.plan.frameCount {
+            if index == verified.plan.frameCount - 1 { XCTAssertThrowsError(try verified.finish(using: crypto)) }
+            let text = verified.expectedTexts[index / verified.plan.framesPerSymbol]
+            try verified.receive(decodedText: text, presentationFrame: index, durationFrames: 1, using: crypto)
+            try partial.receive(OpticalFrame(text: text), using: crypto)
+        }
+        try verified.finish(using: crypto)
+        XCTAssertEqual(try partial.envelope(using: crypto), input.envelope)
+    }
+
     func testMovieValidationDoesNotAcceptPayloadsFromAnotherEncryptedTransfer() throws {
         var expected = try OpticalVideoVerifier(source: source(bytes: 1000), symbolsPerSecond: 10, using: crypto)
         let foreign = try OpticalVideoVerifier(source: source(bytes: 1000, transferByte: 9), symbolsPerSecond: 10, using: crypto)

@@ -29,9 +29,11 @@ final class AppleOpticalVideoTests: XCTestCase {
     /// Independently reread the published file, converting decoded pixels to
     /// CGImage before Vision. Production verifies CVPixelBuffer directly.
     private func decodePublishedMovie(_ url: URL, source: OpticalVideoSource, rate: Int,
-                                      repairPage: Int? = nil, continuing initial: OpticalReceiver? = nil) async throws -> OpticalReceiver {
+                                      repairPage: Int? = nil, repairRequest: OpticalRepairRequest? = nil,
+                                      continuing initial: OpticalReceiver? = nil) async throws -> OpticalReceiver {
         let sender = try OpticalSender(envelope: source.envelope, using: crypto)
-        let plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: rate, repairPage: repairPage)
+        let plan = try OpticalVideoPlan(sender: sender, symbolsPerSecond: rate,
+                                        repairPage: repairPage, repairRequest: repairRequest)
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.load(.tracks)
         let duration = try await asset.load(.duration)
@@ -90,6 +92,31 @@ final class AppleOpticalVideoTests: XCTestCase {
     private func assertPublishedMovie(_ url: URL, source: OpticalVideoSource, rate: Int) async throws {
         let receiver = try await decodePublishedMovie(url, source: source, rate: rate)
         XCTAssertEqual(try receiver.envelope(using: crypto), source.envelope)
+    }
+
+    func testRequestedPiecesMovieCompletesTheOriginalPartialScan() async throws {
+        try skipIfSimulatorLacksVisionBarcodeInference()
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = try source(bytes: 1000)
+        let sender = try OpticalSender(envelope: input.envelope, using: crypto)
+        let count = UInt32(try sender.sourcePartCount(page: 0))
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 1, using: crypto))
+        var partial = OpticalReceiver(selecting: first)
+        for sequence in 1...count where sequence != 2 && sequence != count {
+            let frame = try OpticalFrame(text: sender.frame(page: 0, sequence: sequence, using: crypto))
+            try partial.receive(frame, using: crypto)
+        }
+        let request = try partial.repairRequest(page: 0)
+        XCTAssertEqual(request.sequences, [2, count])
+        let url = root.appendingPathComponent("Requested.mp4")
+        let renderer = NativeOpticalVideo()
+        let receipt = try await renderer.save(source: input, to: url, symbolsPerSecond: 10, repairRequest: request)
+        XCTAssertEqual(receipt.symbolCount, 11)
+        XCTAssertEqual(receipt.frameCount, 33)
+        let recovered = try await decodePublishedMovie(url, source: input, rate: 10,
+            repairRequest: request, continuing: partial)
+        XCTAssertEqual(try recovered.envelope(using: crypto), input.envelope)
     }
 
     func testPageSetPublishesTwoNumberedMoviesThatRecoverTheOriginalEnvelope() async throws {

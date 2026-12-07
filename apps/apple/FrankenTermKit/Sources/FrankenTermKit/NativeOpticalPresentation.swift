@@ -160,8 +160,23 @@ public struct OpticalAnimationPlan: Sendable {
         return best
     }
 
-    public init(sender: OpticalSender, maximumFrames: Int = 4096, repairPage: Int? = nil) throws {
+    public init(sender: OpticalSender, maximumFrames: Int = 4096, repairPage: Int? = nil,
+                repairRequest: OpticalRepairRequest? = nil) throws {
         guard maximumFrames > 0, maximumFrames <= 4096 else { throw FTError.limit("animation.frames") }
+        if let request = repairRequest {
+            guard repairPage == nil else { throw FTError.malformed("qr.repair_mode") }
+            guard request.identity == sender.identity else { throw FTError.malformed("qr.repair_transfer") }
+            let count = request.sequences.count
+            guard count > 0, count <= maximumFrames else { throw FTError.limit("animation.use_live_transfer") }
+            // Hold only requested pieces. Pad a short loop so cameras that
+            // sample every few symbols can still see each missing column.
+            let minimum = max(count, min(11, maximumFrames))
+            let slots = count == 1 ? 1 : Self.recordingLength(required: minimum, maximum: maximumFrames)
+            addresses = (0..<slots).map { slot in
+                Address(page: request.pageIndex, sequence: request.sequences[slot * count / slots])
+            }
+            return
+        }
         let pages: Range<Int>
         if let repairPage {
             guard (0..<sender.identity.pageCount).contains(repairPage) else { throw FTError.malformed("qr.page") }

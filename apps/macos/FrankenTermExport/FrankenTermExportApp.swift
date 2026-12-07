@@ -1922,32 +1922,48 @@ private final class MacExportModel {
         }
     }
 
-    func saveVideo(repairPage: Int? = nil) {
-        guard !busy, let prepared else { return }
+    func saveVideo(repairPage: Int? = nil, request: OpticalRepairRequest? = nil) {
+        guard !busy, let prepared, request == nil || (repairPage == nil && request == repairRequest) else { return }
         let resume = playing, exportID = prepared.id
         pause()
         if let repairPage, !(0..<prepared.pages).contains(repairPage) {
             if resume { play() }; return
         }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = repairPage.map { "FrankenTerm-QR-page-\($0 + 1)-of-\(prepared.pages).mp4" } ?? "FrankenTerm-QR.mp4"
+        if let request {
+            panel.nameFieldStringValue = "FrankenTerm-repair-page-\(request.pageIndex + 1).mp4"
+        } else {
+            panel.nameFieldStringValue = repairPage.map { "FrankenTerm-QR-page-\($0 + 1)-of-\(prepared.pages).mp4" } ?? "FrankenTerm-QR.mp4"
+        }
         panel.allowedContentTypes = [.mpeg4Movie]
         let recipientOnly = prepared.protection == .recipient
-        let description = repairPage.map { "Save page \($0 + 1) of \(prepared.pages) for a partial scan of this transfer. A complete restore requires every page." }
-            ?? "Save an encrypted QR video. Every decoded frame and the reconstructed package must pass verification before the new file is published."
+        let description: String
+        if let request {
+            description = "Save the \(request.sequences.count) requested pieces for page \(request.pageIndex + 1). Keep the partial scan on the iPhone and scan this movie to add them."
+        } else if let repairPage {
+            description = "Save page \(repairPage + 1) of \(prepared.pages) for a partial scan of this transfer. A complete restore requires every page."
+        } else {
+            description = "Save an encrypted QR video. Every decoded frame and the reconstructed package must pass verification before the new file is published."
+        }
         panel.message = description
             + (recipientOnly ? " The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : " Keep its transfer code separate.")
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
         }
+        guard self.prepared?.id == exportID, request == nil || request == repairRequest else { return }
         let speed = rate
         perform(resumingPlayback: resume) { [self] operation in
             let bytes = try await engine.encryptedEnvelope(exportID: exportID)
             try requireCurrentWork(operation)
             let source = try OpticalVideoSource(envelope: bytes)
-            let receipt = try await videoRenderer.save(source: source, to: url, symbolsPerSecond: speed, repairPage: repairPage)
+            let receipt = try await videoRenderer.save(source: source, to: url, symbolsPerSecond: speed,
+                                                       repairPage: repairPage, repairRequest: request)
             try requireCurrentWork(operation)
             let duration = String(format: "%.1f", receipt.durationSeconds)
+            if let request {
+                message = "Saved and verified the \(request.sequences.count) requested pieces for page \(request.pageIndex + 1) in a \(duration)-second MP4. Continue the same scan on the iPhone."
+                return
+            }
             let subject = repairPage.map { "page \($0 + 1) of \(prepared.pages) with " } ?? ""
             message = "Saved and verified \(subject)\(receipt.symbolCount) encrypted QR symbols in a \(duration)-second MP4 (\(receipt.frameCount) frames). "
                 + (recipientOnly ? "The confirmed iPhone must retain its active request key; this is not an independent recovery backup." : "Keep its transfer code separate.")
@@ -2370,6 +2386,7 @@ private struct MacExportView: View {
                         if let request = model.repairRequest {
                             Text("Playback cycles through \(request.sequences.count) requested pieces on page \(request.pageIndex + 1).")
                                 .font(.caption)
+                            Button("Save Requested Pieces as MP4…") { model.saveVideo(request: request) }
                             Button("Use All Pages") { model.selectRepairPage(-1) }
                         }
                     }.disabled(model.busy)
