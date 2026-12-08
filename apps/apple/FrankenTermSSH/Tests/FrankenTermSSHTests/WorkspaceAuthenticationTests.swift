@@ -369,8 +369,9 @@ final class WorkspaceAuthenticationTests: XCTestCase {
         static func load() throws -> Self {
             var root = URL(fileURLWithPath: #filePath)
             for _ in 0..<6 { root.deleteLastPathComponent() }
-            return try JSONDecoder().decode(Self.self,
-                from: Data(contentsOf: root.appendingPathComponent("fixtures/ios-airgap/rsa-source-keys.json")))
+            let fixture = Bundle(for: WorkspaceAuthenticationTests.self).url(forResource: "rsa-source-keys", withExtension: "json")
+                ?? root.appendingPathComponent("fixtures/ios-airgap/rsa-source-keys.json")
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: fixture))
         }
     }
 

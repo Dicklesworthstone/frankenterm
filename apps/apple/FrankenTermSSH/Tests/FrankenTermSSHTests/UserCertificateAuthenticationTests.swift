@@ -26,8 +26,9 @@ final class UserCertificateAuthenticationTests: XCTestCase {
         static func load() throws -> Self {
             var root = URL(fileURLWithPath: #filePath)
             for _ in 0..<6 { root.deleteLastPathComponent() }
-            return try JSONDecoder().decode(Self.self,
-                from: Data(contentsOf: root.appendingPathComponent("fixtures/ios-airgap/ssh-user-certificates.json")))
+            let fixture = Bundle(for: UserCertificateAuthenticationTests.self).url(forResource: "ssh-user-certificates", withExtension: "json")
+                ?? root.appendingPathComponent("fixtures/ios-airgap/ssh-user-certificates.json")
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: fixture))
         }
     }
 
