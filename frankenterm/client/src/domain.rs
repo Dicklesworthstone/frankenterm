@@ -7450,7 +7450,9 @@ mod tests {
             Some(91_039),
             ClientDomainConfig::Unix(UnixDomain::default()),
         );
-        peer.replace_ready_generation(&client, codec::GET_PANE_USER_VARS_V1_MIN_CODEC_VERSION - 1)
+        // Every current dialect has GetPaneUserVarsV1; the older peer a client
+        // can still agree with is Legacy46.
+        peer.replace_ready_generation(&client, codec::LEGACY46_CODEC_VERSION)
             .unwrap();
         let inner = Arc::new(ClientInner::new(91_039, client, None, None, false));
         ClientDomain::request_user_var_hydration(

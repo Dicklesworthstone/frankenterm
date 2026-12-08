@@ -7211,137 +7211,6 @@ mod tests {
     }
 
     #[test]
-    fn traced_reliable_input_generation_race_restores_context_and_preserves_fifo() {
-        let scope = MuxTestScope::enter_with_parked_main_thread_scheduler();
-        let mux = Arc::new(Mux::new(None));
-        scope.set_mux(&mux);
-        let (inner, peer) = test_client_inner_with_rpc_peer(17);
-        let pane: Arc<dyn Pane> = test_client_pane(&inner, 49, 35);
-        mux.add_pane(&pane)
-            .expect("register codec-generation race pane");
-        let registration = mux
-            .capture_pane_registration(&pane)
-            .expect("capture codec-generation race pane registration");
-        inner.reliable_input_queue.state.lock().worker_running = true;
-        let pane_registration = ReliablePaneRegistrationIdentityV1::from_bytes([0x74; 16]);
-        let pane_authority = test_pane_authority(pane_registration);
-        let first_request = ReliableKeyEventV1 {
-            pane_id: 35,
-            pane_registration: None,
-            event: KeyEvent {
-                key: KeyCode::Char('u'),
-                modifiers: KeyModifiers::CTRL,
-            },
-            input_serial: InputSerial::from_millis_since_epoch(44),
-            kind: ReliableKeyEventKindV1::KeyDown,
-        };
-        let second_request = ReliableKeyEventV1 {
-            pane_id: 35,
-            pane_registration: None,
-            event: KeyEvent {
-                key: KeyCode::Char('u'),
-                modifiers: KeyModifiers::CTRL,
-            },
-            input_serial: InputSerial::from_millis_since_epoch(45),
-            kind: ReliableKeyEventKindV1::KeyUp,
-        };
-        let context = sampled_reliable_key_context();
-        inner
-            .reliable_input_queue
-            .enqueue_with_trace_context(
-                &inner,
-                registration.clone(),
-                Arc::clone(&pane_authority),
-                first_request.clone(),
-                Some(context),
-                None,
-            )
-            .expect("sampled first input queues under v62");
-        inner
-            .reliable_input_queue
-            .enqueue(&inner, registration, pane_authority, second_request.clone())
-            .expect("successor input queues behind sampled first input");
-        let first = inner.reliable_input_queue.state.lock().pending[0].clone();
-
-        inner
-            .reliable_input_queue
-            .arm_after_claim_generation_barrier(
-                peer.clone(),
-                RELIABLE_KEY_EVENT_TRACED_V1_MIN_CODEC_VERSION - 1,
-            );
-        let raced = promise::spawn::block_on(ReliableInputQueue::attempt(
-            &inner.reliable_input_queue,
-            &inner,
-            &first,
-        ));
-        assert!(matches!(
-            raced,
-            ReliableInputAttempt::Retry(delay, "transport_retired")
-                if delay == RELIABLE_INPUT_TRANSPORT_RETRY_DELAY
-        ));
-        assert!(
-            peer.is_empty(),
-            "the retired exact v62 scope must never redirect PDU98 onto its v61 successor"
-        );
-        assert_eq!(
-            inner.client.agreed_codec_version(),
-            Some(RELIABLE_KEY_EVENT_TRACED_V1_MIN_CODEC_VERSION - 1)
-        );
-        assert_eq!(
-            inner
-                .client
-                .rpc_scope()
-                .connection_generation()
-                .map(std::num::NonZeroU64::get),
-            Some(2),
-            "the retry must observe the replacement v61 generation"
-        );
-        assert_eq!(
-            inner.reliable_input_queue.state.lock().pending[0].key_trace_context(),
-            Some(context),
-            "definitely-not-sent local rejection restores the sampled context"
-        );
-
-        let (first_outcome, first_wire) = promise::spawn::block_on(futures::future::join(
-            ReliableInputQueue::attempt(&inner.reliable_input_queue, &inner, &first),
-            peer.respond_next_reliable_applied(),
-        ));
-        let first_wire = first_wire.expect("v61 peer applies the first PDU96");
-        assert!(matches!(
-            first_outcome,
-            ReliableInputAttempt::Complete("applied")
-        ));
-        assert!(!first_wire.traced);
-        assert_eq!(first_wire.request.input_serial, first_request.input_serial);
-        assert_eq!(
-            first_wire.request.pane_registration,
-            Some(pane_registration)
-        );
-        assert!(inner.reliable_input_queue.complete_front(&first, "applied"));
-
-        let second = inner.reliable_input_queue.state.lock().pending[0].clone();
-        let (second_outcome, second_wire) = promise::spawn::block_on(futures::future::join(
-            ReliableInputQueue::attempt(&inner.reliable_input_queue, &inner, &second),
-            peer.respond_next_reliable_applied(),
-        ));
-        let second_wire = second_wire.expect("successor FIFO entry reaches the v61 peer");
-        assert!(matches!(
-            second_outcome,
-            ReliableInputAttempt::Complete("applied")
-        ));
-        assert!(!second_wire.traced);
-        assert_eq!(
-            second_wire.request.input_serial,
-            second_request.input_serial
-        );
-        assert!(inner
-            .reliable_input_queue
-            .complete_front(&second, "applied"));
-        assert!(inner.reliable_input_queue.state.lock().pending.is_empty());
-        assert!(peer.is_empty());
-    }
-
-    #[test]
     fn ambiguous_reliable_key_cannot_cross_server_incarnation() {
         let scope = MuxTestScope::enter_with_parked_main_thread_scheduler();
         let mux = Arc::new(Mux::new(None));
@@ -10037,11 +9906,10 @@ mod tests {
         let mux = Arc::new(Mux::new(None));
         scope.set_mux(&mux);
         let (inner, peer) = test_client_inner_with_rpc_peer(17);
-        peer.replace_ready_generation(
-            &inner.client,
-            RELIABLE_KEY_EVENT_TRACED_V1_MIN_CODEC_VERSION,
-        )
-        .expect("install exact traced reliable-key generation");
+        // The oldest current dialect carries traced reliable keys; Legacy46 is
+        // the only older peer left to downgrade to.
+        peer.replace_ready_generation(&inner.client, CODEC_VERSION_MIN_SUPPORTED)
+            .expect("install the oldest current traced reliable-key generation");
         let pane = test_client_pane(&inner, 154, 140);
         let pane_for_mux: Arc<dyn Pane> = pane.clone();
         mux.add_pane(&pane_for_mux)
@@ -10107,11 +9975,8 @@ mod tests {
                 .reliable_input_queue
                 .complete_front(&entry, "test_complete"));
 
-            peer.replace_ready_generation(
-                &inner.client,
-                RELIABLE_KEY_EVENT_TRACED_V1_MIN_CODEC_VERSION,
-            )
-            .expect("restore reliable generation for the next downgrade control");
+            peer.replace_ready_generation(&inner.client, CODEC_VERSION_MIN_SUPPORTED)
+                .expect("restore reliable generation for the next downgrade control");
         }
     }
 
@@ -10121,11 +9986,8 @@ mod tests {
         let mux = Arc::new(Mux::new(None));
         scope.set_mux(&mux);
         let (inner, peer) = test_client_inner_with_rpc_peer(17);
-        peer.replace_ready_generation(
-            &inner.client,
-            RELIABLE_KEY_EVENT_TRACED_V1_MIN_CODEC_VERSION,
-        )
-        .expect("install exact traced reliable-key generation");
+        peer.replace_ready_generation(&inner.client, CODEC_VERSION_MIN_SUPPORTED)
+            .expect("install the oldest current traced reliable-key generation");
         let pane = test_client_pane(&inner, 157, 143);
         let pane_for_mux: Arc<dyn Pane> = pane.clone();
         mux.add_pane(&pane_for_mux)
@@ -10308,7 +10170,7 @@ mod tests {
             .reliable_input_queue
             .arm_after_interactive_scope_capture_generation_barrier(
                 peer.clone(),
-                CONDITIONAL_PANE_INPUT_V1_MIN_CODEC_VERSION,
+                CODEC_VERSION_MIN_SUPPORTED,
             );
         pane.send_paste(payload)
             .expect_err("a captured legacy request must not redirect onto a current successor");
@@ -10358,8 +10220,11 @@ mod tests {
         assert_eq!(pane.renderable.lock().inner.borrow().input_serial, before);
     }
 
+    /// Every current dialect (75 and up) carries conditional pane input, so
+    /// the one peer that still takes paste and mouse by pane number is a
+    /// Legacy46 mux (ft-wratz). It also predates the traced paste.
     #[test]
-    fn pre74_current_peers_take_paste_and_mouse_by_pane_number() {
+    fn legacy46_peers_take_paste_and_mouse_by_pane_number() {
         let scope = MuxTestScope::enter();
         let executor = promise::spawn::SimpleExecutor::new();
         let mux = Arc::new(Mux::new(None));
@@ -10367,59 +10232,41 @@ mod tests {
         let (inner, peer) = test_client_inner_with_rpc_peer(17);
         let pane = register_resize_test_pane(&mux, &executor, &inner, &peer, 40, 29);
         let press = mouse_test_event(wezterm_term::MouseEventKind::Press);
-        for version in [
-            CODEC_VERSION_MIN_SUPPORTED,
-            SEND_PASTE_TRACED_V1_MIN_CODEC_VERSION,
-            CONDITIONAL_PANE_INPUT_V1_MIN_CODEC_VERSION - 1,
-        ] {
-            peer.replace_ready_generation(&inner.client, version)
-                .unwrap();
-            pane.send_paste("by pane number").unwrap();
-            let Pdu::SendPaste(request) =
-                promise::spawn::block_on(peer.respond_next_unit()).unwrap()
-            else {
-                panic!("codec {} paste must use PDU13", version);
-            };
-            assert_eq!(request.pane_id, 29);
-            assert_eq!(request.data, "by pane number");
-            assert_eq!(
-                pane.renderable.lock().inner.borrow().input_serial,
-                request.input_serial
-            );
-            pump_mouse_test(&executor);
+        peer.replace_ready_generation(&inner.client, LEGACY46_CODEC_VERSION)
+            .unwrap();
+        pane.send_paste("by pane number").unwrap();
+        let Pdu::SendPaste(request) = promise::spawn::block_on(peer.respond_next_unit()).unwrap()
+        else {
+            panic!("Legacy46 paste must use PDU13");
+        };
+        assert_eq!(request.pane_id, 29);
+        assert_eq!(request.data, "by pane number");
+        assert_eq!(
+            pane.renderable.lock().inner.borrow().input_serial,
+            request.input_serial
+        );
+        pump_mouse_test(&executor);
 
-            pane.send_paste_with_trace_context("sampled", sampled_paste_context())
-                .unwrap();
-            let sent = promise::spawn::block_on(peer.respond_next_unit()).unwrap();
-            pump_mouse_test(&executor);
-            if version >= SEND_PASTE_TRACED_V1_MIN_CODEC_VERSION {
-                let Pdu::SendPasteTracedV1(traced) = sent else {
-                    panic!("codec {} sampled paste must keep its trace", version);
-                };
-                assert_eq!(traced.request.pane_id, 29);
-                assert_eq!(traced.request.data, "sampled");
-                assert_eq!(traced.trace_context, sampled_paste_context());
-            } else {
-                assert!(
-                    matches!(&sent, Pdu::SendPaste(request) if request.data == "sampled"),
-                    "codec {} predates the traced paste: {:?}",
-                    version,
-                    sent
-                );
-            }
+        pane.send_paste_with_trace_context("sampled", sampled_paste_context())
+            .unwrap();
+        let sent = promise::spawn::block_on(peer.respond_next_unit()).unwrap();
+        pump_mouse_test(&executor);
+        assert!(
+            matches!(&sent, Pdu::SendPaste(request) if request.data == "sampled"),
+            "Legacy46 predates the traced paste: {:?}",
+            sent
+        );
 
-            pane.mouse_event(press).unwrap();
-            pump_mouse_test(&executor);
-            let sent = promise::spawn::block_on(peer.respond_next_unit()).unwrap();
-            assert!(
-                matches!(&sent, Pdu::SendMouseEvent(request) if request.pane_id == 29 && request.event == press),
-                "codec {} mouse must use the pane number: {:?}",
-                version,
-                sent
-            );
-            pump_mouse_test(&executor);
-            assert!(peer.is_empty());
-        }
+        pane.mouse_event(press).unwrap();
+        pump_mouse_test(&executor);
+        let sent = promise::spawn::block_on(peer.respond_next_unit()).unwrap();
+        assert!(
+            matches!(&sent, Pdu::SendMouseEvent(request) if request.pane_id == 29 && request.event == press),
+            "Legacy46 mouse must use the pane number: {:?}",
+            sent
+        );
+        pump_mouse_test(&executor);
+        assert!(peer.is_empty());
     }
 
     #[test]
@@ -11381,14 +11228,16 @@ mod tests {
                 b"upgrade",
             )
             .expect("an unready transport may retain bounded pane bytes");
-        peer.replace_ready_generation(&inner.client, RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION - 1)
-            .expect("install the exact pre-v64 generation at the audit cut");
+        // A Legacy46 mux (no reliable pane writes) replaced by a current one,
+        // as when a fleet host's legacy mux is retired for a current mux.
+        peer.replace_ready_generation(&inner.client, LEGACY46_CODEC_VERSION)
+            .expect("install the exact Legacy46 generation at the audit cut");
         let entry = inner.reliable_input_queue.state.lock().pending[0].clone();
         inner
             .reliable_input_queue
             .arm_after_pane_write_scope_capture_generation_barrier(
                 peer.clone(),
-                RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION,
+                CODEC_VERSION_MIN_SUPPORTED,
             );
 
         let raced = promise::spawn::block_on(ReliableInputQueue::attempt(
@@ -11403,12 +11252,12 @@ mod tests {
         ));
         assert_eq!(
             inner.client.agreed_codec_version(),
-            Some(RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION),
-            "the successor v64 generation must remain authoritative"
+            Some(CODEC_VERSION_MIN_SUPPORTED),
+            "the successor current generation must remain authoritative"
         );
         assert!(
             peer.is_empty(),
-            "the retired pre-v64 scope must not enqueue PDU100 on its successor"
+            "the retired Legacy46 scope must not enqueue PDU100 on its successor"
         );
         assert_eq!(delivery.pending_chunks(), 1);
         assert_eq!(delivery.sticky_failure(), None);
@@ -11439,8 +11288,8 @@ mod tests {
         let mux = Arc::new(Mux::new(None));
         scope.set_mux(&mux);
         let (inner, peer) = test_client_inner_with_rpc_peer(17);
-        peer.replace_ready_generation(&inner.client, RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION)
-            .expect("install exact v64 admission generation");
+        peer.replace_ready_generation(&inner.client, CODEC_VERSION_MIN_SUPPORTED)
+            .expect("install the oldest current admission generation");
         let pane: Arc<dyn Pane> = test_client_pane(&inner, 157, 143);
         mux.add_pane(&pane)
             .expect("register temporary codec-downgrade pane");
@@ -11467,7 +11316,7 @@ mod tests {
             .reliable_input_queue
             .arm_after_pane_write_scope_capture_generation_barrier(
                 peer.clone(),
-                RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION - 1,
+                LEGACY46_CODEC_VERSION,
             );
 
         let retired_scope = promise::spawn::block_on(ReliableInputQueue::attempt(
@@ -11480,7 +11329,7 @@ mod tests {
             ReliableInputAttempt::Retry(delay, "transport_not_ready")
                 if delay == RELIABLE_INPUT_TRANSPORT_RETRY_DELAY
         ));
-        // A pre-v64 peer (e.g. a 0.15.1 mux) has no reliable-write dialect:
+        // A Legacy46 peer (a codec-46 fleet mux) has no reliable-write dialect:
         // the retained bytes go out once as a legacy PDU9 WriteToPane instead
         // of being held back forever (release-wave B-M5).
         let (pre_v64, wire) = promise::spawn::block_on(futures::future::join(
@@ -11510,20 +11359,20 @@ mod tests {
         let mux = Arc::new(Mux::new(None));
         scope.set_mux(&mux);
         let (inner, peer) = test_client_inner_with_rpc_peer(17);
-        peer.replace_ready_generation(&inner.client, RELIABLE_PANE_WRITE_V1_MIN_CODEC_VERSION - 1)
-            .expect("install an explicit v63 test peer");
+        peer.replace_ready_generation(&inner.client, LEGACY46_CODEC_VERSION)
+            .expect("install an explicit Legacy46 test peer");
         let pane = test_client_pane(&inner, 149, 135);
         let pane_for_mux: Arc<dyn Pane> = pane.clone();
         mux.add_pane(&pane_for_mux)
             .expect("register old-codec pane");
         inner.reliable_input_queue.state.lock().worker_running = true;
 
-        // Release-wave B-M5: a 0.15.21 GUI on a 0.15.1 (v63) mux must still
+        // Release-wave B-M5: a GUI on a Legacy46 (codec 46) mux must still
         // accept typed input; it is queued for at-most-once legacy delivery.
-        let accepted = b"typed-on-v63";
+        let accepted = b"typed-on-legacy46";
         assert_eq!(
             std::io::Write::write(&mut *pane.writer.lock(), accepted)
-                .expect("a v63 peer accepts writer-path input"),
+                .expect("a Legacy46 peer accepts writer-path input"),
             accepted.len()
         );
         assert_eq!(inner.reliable_input_queue.state.lock().pending.len(), 1);
