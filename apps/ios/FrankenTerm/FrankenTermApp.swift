@@ -1789,7 +1789,6 @@ final class MobileWorkspaceModel {
         certificateRenewalReview = nil; credentialMessage = nil
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(core.workspaceID)
-        if workspaceDestination?.workspaceID == core.workspaceID { workspaceDestination = nil }
         if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == core.workspaceID {
             UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
@@ -1987,7 +1986,6 @@ final class MobileWorkspaceModel {
         if case .generate = review.action { changesRoute = false } else { changesRoute = true }
         if changesRoute {
             deviceKeyConnectionHolds.insert(review.workspaceID)
-            if workspaceDestination?.workspaceID == review.workspaceID { workspaceDestination = nil }
             if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
                let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
                screen.workspaceID == review.workspaceID {
@@ -2426,7 +2424,6 @@ final class MobileWorkspaceModel {
         hostKeyPinReview = nil; credentialMessage = nil; busy = true
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(review.workspaceID)
-        if workspaceDestination?.workspaceID == review.workspaceID { workspaceDestination = nil }
         if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == review.workspaceID {
             UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
@@ -2575,22 +2572,25 @@ final class MobileWorkspaceModel {
     private(set) var openingSavedWorkspace = false
     private static let disconnectedWorkspaceKey = "last-disconnected-workspace"
 
-    /// Use the configured machine first, then the first usable machine in
-    /// the phone's group order. Opening workspace settings is always possible
-    /// by going back from its terminal.
-    func savedDestination(_ saved: InstalledWorkspace, document: WorkspaceDocument, entry: WorkspaceTerminalScene.Entry) -> WorkspaceDestination {
-        var machineID: String?
+    /// Prefer the configured initial machine, then use the phone's group order.
+    func savedDestination(_ saved: InstalledWorkspace, document: WorkspaceDocument,
+                          entry: WorkspaceTerminalScene.Entry) -> WorkspaceDestination {
+        let settings = WorkspaceDestination(workspaceID: saved.id, revision: saved.revision, machineID: nil, entry: entry)
+        guard let group = document.groups.first(where: { $0.id == document.initialGroupID }),
+              let local = localPolicies[saved.id], local.workspace.revision == saved.revision else { return settings }
         let explicit = entry == .openTerminal
-        if explicit || (document.connectOnOpen && !requiresConnectionApproval(saved.id) && !deviceKeyConnectionHolds.contains(saved.id)),
-           let group = document.groups.first(where: { $0.id == document.initialGroupID && (explicit || $0.autoConnect) }),
-           let local = localPolicies[saved.id], local.workspace.revision == saved.revision {
-            let order = local.navigationPreferences.machineOrder(for: group)
-            let candidates = [document.initialMachineID] + order.filter { $0 != document.initialMachineID }
-            machineID = candidates.first { id in
-                (explicit || (liveScenes[saved.id]?.disconnected.contains(id) != true
-                    && document.machines.first(where: { $0.id == id }).map(local.connectionPreferences.automaticallyConnect) == true))
-                    && canOpenTerminal(id, in: local, document: document)
+        guard explicit || (document.connectOnOpen && group.autoConnect && !requiresConnectionApproval(saved.id)
+                            && !deviceKeyConnectionHolds.contains(saved.id)) else { return settings }
+
+        let order = local.navigationPreferences.machineOrder(for: group)
+        let candidates = [document.initialMachineID] + order.filter { $0 != document.initialMachineID }
+        let machineID = candidates.first { id in
+            if !explicit {
+                guard let machine = document.machines.first(where: { $0.id == id }),
+                      local.connectionPreferences.automaticallyConnect(machine),
+                      liveScenes[saved.id]?.disconnected.contains(id) != true else { return false }
             }
+            return canOpenTerminal(id, in: local, document: document)
         }
         return .init(workspaceID: saved.id, revision: saved.revision, machineID: machineID, entry: entry)
     }
@@ -2637,12 +2637,8 @@ final class MobileWorkspaceModel {
             }
         }
     }
-    /// The terminal screen reports what it shows, nil once the user leaves it
-    /// or disconnects that machine, so a relaunch returns only to a terminal
-    /// the user was still using (plan 12.1: navigation is persisted). Only
-    /// reports while the app is active count: going inactive suspends
-    /// navigation and can rebuild the screen, and the app switcher, where it
-    /// may then be ended, is inactive too.
+    /// Track the last terminal while the app is active. Leaving it clears the
+    /// bookmark. An explicit disconnect also suppresses automatic group entry.
     func showing(machineID: String?, in workspaceID: UUID) {
         guard active, !showRestore else { return }
         let screen = machineID.map { LiveScreen(workspaceID: workspaceID, machineID: $0) }
@@ -3377,13 +3373,14 @@ struct MobileWorkspaceRoot: View {
         List(model.workspaces) { saved in
             if let document = try? saved.document() {
                 let destination = model.savedDestination(saved, document: document, entry: .openTerminal)
+                let themes = model.machineThemes(saved.id, document: document)
                 HStack {
                     Button { model.openSavedWorkspace(destination) } label: {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(verbatim: document.name).font(.headline).lineLimit(1)
                             HStack(spacing: 5) {
                                 ForEach(document.machines.prefix(12)) { machine in
-                                    let theme = model.machineThemes(saved.id, document: document)?.theme(for: machine)
+                                    let theme = themes?.theme(for: machine)
                                         ?? document.themes.first { $0.id == machine.themeID }
                                     Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
                                 }
@@ -3472,7 +3469,7 @@ struct OfflineRestoreSheet: View {
                 else if let state = model.state {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
-                            Text(title(state.phase)).font(.title2.bold())
+                            if let heading = title(state.phase) { Text(heading).font(.title2.bold()) }
                             if let message = model.message {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Label { Text(verbatim: message) } icon: { Image(systemName: "exclamationmark.circle") }
@@ -3569,11 +3566,17 @@ struct OfflineRestoreSheet: View {
                 } else { ProgressView("Opening protected workspace…") }
             }.navigationTitle("Restore").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        if model.isReadingRecording {
-                            Button("Stop Reading") { model.stopReadingRecording() }
-                        } else {
-                            Button("Close") { model.setRestoreVisible(false) }.disabled(model.busy)
+                    if model.state?.phase == .complete {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { model.setRestoreVisible(false) }.disabled(model.busy)
+                        }
+                    } else {
+                        ToolbarItem(placement: .cancellationAction) {
+                            if model.isReadingRecording {
+                                Button("Stop Reading") { model.stopReadingRecording() }
+                            } else {
+                                Button("Close") { model.setRestoreVisible(false) }.disabled(model.busy)
+                            }
                         }
                     }
                 }
@@ -3777,9 +3780,6 @@ struct OfflineRestoreSheet: View {
                 Text("\(receipt.missingCredentialIDs.count) keys were not included, so their machines cannot connect yet.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button { model.setRestoreVisible(false) } label: {
-                Text("Done").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-            }.buttonStyle(.bordered).controlSize(.large)
         }.frame(maxWidth: .infinity)
     }
 
@@ -4012,7 +4012,7 @@ struct OfflineRestoreSheet: View {
         return ListFormatter.localizedString(byJoining: effects) + "."
     }
 
-    private func title(_ phase: OfflineRestorePhase) -> String {
+    private func title(_ phase: OfflineRestorePhase) -> String? {
         switch phase {
         case .idle: "Restore from your Mac"
         case .candidate: "Found your Mac"
@@ -4020,7 +4020,7 @@ struct OfflineRestoreSheet: View {
         case .locked: "Unlocking"
         case .documentReady, .preparingReview, .review: "Ready to restore"
         case .committing: "Saving"
-        case .complete: "All set"
+        case .complete: nil
         case .recoveryRequired: "Check the save result"
         }
     }
@@ -6294,6 +6294,9 @@ private struct MachineWorkspaceView: View {
                     liveWorkspace(connections: connections, local: open.local, initial: open.machineID,
                         selectedTarget: open.selectedTarget, entry: open.entry).id(open.id)
                         .onChange(of: model.showRestore) { _, _ in reopenClosedTerminal() }
+                        .onChange(of: model.deviceKeyConnectionHolds.contains(workspaceID)) { _, held in
+                            if held { terminal = nil }
+                        }
                         .onChange(of: model.localPolicies[workspaceID]?.workspace.revision) { _, _ in reopenClosedTerminal() }
                 }
             }

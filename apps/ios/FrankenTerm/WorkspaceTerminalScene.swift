@@ -1065,6 +1065,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         appearanceSelection = nil
         navigation.suspend()
         updatePresentationVisibility()
+        for id in displayedMachineIDs { displayedSession(id)?.releaseScreenView() }
     }
 
     func setForeground(_ active: Bool) {
@@ -1456,7 +1457,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         return TerminalUnseenOutput.next(after: current, ring: ring, unseen: unseen)
     }
 
-    /// SwiftUI loads the system paste payload asynchronously. Bind the control
+    /// The system loads the paste payload asynchronously. Bind the control
     /// to the displayed visit so a late callback cannot deliver to a successor
     /// when a tab closes remotely or the person leaves and returns.
     struct ToolbarPasteTarget: Hashable {
@@ -2345,7 +2346,24 @@ struct WorkspaceTerminalScreen: View {
         // background, so their text follows it.
         let chrome: ColorScheme = TerminalSessionTarget.isDark(backgroundHex) ? .dark : .light
         VStack(spacing: 0) {
-            MachineStrip(scene: scene).environment(\.colorScheme, chrome)
+            HStack(spacing: 0) {
+                MachineStrip(scene: scene)
+                if let session = scene.selectedSession, let target = scene.toolbarPasteTarget {
+                    // The navigation bar's glass filter makes iOS ask again even
+                    // after a real paste-button tap. Keep the system control on
+                    // the unfiltered machine strip, accessible with no keyboard.
+                    PasteButton(payloadType: String.self) { strings in
+                        Task { @MainActor in scene.deliverToolbarPaste(strings, to: target) }
+                    }
+                    .id(target)
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
+                    .accessibilityIdentifier("terminal.paste")
+                    .padding(.trailing, 8)
+                }
+            }
+            .environment(\.colorScheme, chrome)
             if let machine, scene.additionalSessions[machine.id]?.isEmpty == false
                 || scene.sessions[machine.id]?.additionalTerminalTarget != nil {
                 directTerminalStrip(machine).environment(\.colorScheme, chrome)
@@ -2550,17 +2568,6 @@ struct WorkspaceTerminalScreen: View {
                     .disabled(session.clipboardIsPresenting || session.localInputNeedsDecision)
                     .keyboardShortcut("f", modifiers: .command)
                     .accessibilityIdentifier("terminal.history.open")
-                // The system paste control reads the pasteboard without iOS
-                // asking for permission each time, and needs no keyboard.
-                if let target = scene.toolbarPasteTarget {
-                    PasteButton(payloadType: String.self) { strings in
-                        Task { @MainActor in scene.deliverToolbarPaste(strings, to: target) }
-                    }
-                    .id(target)
-                    .labelStyle(.iconOnly)
-                    .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
-                    .accessibilityIdentifier("terminal.paste")
-                }
             }
             Menu {
                 if let session = scene.selectedSession, session.phase == .live, session.attachedToMux {

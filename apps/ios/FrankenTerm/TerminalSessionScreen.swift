@@ -1682,6 +1682,21 @@ final class TerminalSessionController {
         return true
     }
 
+    /// A new workspace screen gets its own drawable and text responder. The
+    /// PTY, model, tab, scrollback and SSH connection continue running here.
+    func releaseScreenView() {
+        guard !presentationVisible, !stopped, phase == .live, viewAttachment == nil,
+              paneHandoff == nil, let view = terminal else { return }
+        clipboard?.retire()
+        clipboard = nil
+        presenter?.clipboard = nil
+        presenter?.view = nil
+        view.retire()
+        terminal = nil
+        displayedMuxDestination = nil
+        lastViewportRevision = 0
+    }
+
     func setPresentationVisible(_ visible: Bool) {
         let visible = visible && !stopped
         let focused = visible && focus?.shows(controllerID: id, machineID: target.machineID) == true

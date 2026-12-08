@@ -1,8 +1,9 @@
 import XCTest
+import UIKit
 
 // The M0 user journey through the real app UI: open an encrypted .ftairgap
 // workspace, enter its transfer code, review, restore into the protected
-// Keychain, open the machine, Connect over direct SSH and use the shell.
+// Keychain, tap a machine on the receipt and type into its SSH shell.
 // Signing uses the production user-presence signer, so the operator must enroll
 // and match simulated Face ID from the host while the test runs (see the runner
 // notes in apps/apple/README.md). Inputs via xcodebuild's TEST_RUNNER_ prefix:
@@ -78,6 +79,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let terminal = app.descendants(matching: .any)["Terminal output"].firstMatch
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal surface must appear")
         XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 5), "the strip shows the machine live")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20), "the terminal must be ready to type without another tap")
         snapshot("5-terminal")
         return terminal
     }
@@ -119,6 +121,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         if allow.waitForExistence(timeout: 3) { allow.tap() }
         XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 60),
                       "the terminal a relaunch returns to connects again")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20), "the reopened terminal must take the keyboard")
         snapshot("4r-returned")
         return terminal
     }
@@ -242,6 +245,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let inputs = try inputs()
         var app = launch()
         let saved = savedWorkspace(app, inputs)
+        var returningToLiveShell = false
         func returnToList() {
             let list = app.buttons["Add machines"]
             for _ in 0..<3 where !list.exists {
@@ -255,13 +259,23 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             if !surface.waitForExistence(timeout: 5) {
                 restore(app, inputs)
                 app.buttons["Done"].tap()
-            } else { returnToList() }
+            } else {
+                _ = waitForTerminal(app, inputs)
+                app.typeText("export PHONE_VISIT=alive\n")
+                returningToLiveShell = true
+                returnToList()
+            }
         }
         XCTAssertTrue(saved.waitForExistence(timeout: 10))
         saved.tap()
         let opened = waitForTerminal(app, inputs)
         app.typeText("echo LIST-$((6*7))\n")
         waitFor("LIST-42", in: opened, "one tap on the saved workspace opens a shell")
+        if returningToLiveShell {
+            app.typeText("echo RETAINED-$PHONE_VISIT\n")
+            waitFor("RETAINED-alive", in: opened, "opening the same machine returns to the running shell")
+        }
+        snapshot("one-tap-saved-shell")
         returnToList()
         app.terminate()
         app = launch()
@@ -281,12 +295,17 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let command = "echo PHONE-PASTE-$((6*7))"
         UIPasteboard.general.setItems([["public.utf8-plain-text": command]],
                                       options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-        let paste = app.descendants(matching: .any)["terminal.paste"].firstMatch
+        let paste = app.buttons["terminal.paste"].firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: paste)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
         paste.tap()
+        let allowPaste = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow Paste"]
+        XCTAssertFalse(allowPaste.waitForExistence(timeout: 2), "tapping Paste must authorize the transfer itself")
         waitFor("PHONE-PASTE-$", in: terminal, "the system paste control delivers the command immediately")
         XCTAssertFalse(keyboard.exists)
         XCTAssertFalse(screen(terminal).contains("PHONE-PASTE-42"))
+        snapshot("paste-without-keyboard")
         terminal.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
         app.typeText("\n")
@@ -383,7 +402,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
 
         // A full-screen program on the alternate screen, left with Esc: if Esc
         // is lost, ":q!" is inserted as text and vim never exits.
-        app.typeText("vim -u NONE -N; printf '\\nFT-VIM-EXIT-%s\\n' $((40+2))\n")
+        app.typeText("vim -u NONE -N --cmd 'set shortmess+=I'; printf '\\nFT-VIM-EXIT-%s\\n' $((40+2))\n")
         waitFor("\n~\n~\n~", in: terminal, "vim must draw its empty buffer")
         snapshot("7-vim")
         app.typeText("iFT-INSERT")

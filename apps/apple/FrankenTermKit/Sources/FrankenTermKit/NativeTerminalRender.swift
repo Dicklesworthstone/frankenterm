@@ -401,8 +401,11 @@ public final class NativeTerminalRenderView: MTKView {
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { setSceneActive(false) }
-        else { setSceneActive(window?.windowScene?.activationState == .foregroundActive) }
+        guard let window else { setSceneActive(false); return }
+        setSceneActive(window.windowScene?.activationState == .foregroundActive)
+        // Selection can activate the renderer while it is offscreen. Resume the
+        // pending draw even when the window arrives without a size change.
+        startPreparation()
     }
 
     private func invalidatePreparation() throws {

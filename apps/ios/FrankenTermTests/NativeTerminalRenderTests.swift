@@ -150,6 +150,19 @@ final class NativeTerminalRenderTests: XCTestCase {
         XCTFail("bounded test input did not drain")
     }
 
+    func testRemountingAnAlreadyActiveRendererDrawsTheRetainedFrameAndCaret() async throws {
+        _ = try await render("\u{1b}[2 qREADY", name: "before-remount")
+        let view = try XCTUnwrap(self.view), window = try XCTUnwrap(view.window)
+        view.removeFromSuperview()
+        var caret: NativeTerminalCaret?
+        view.onCaret = { caret = $0 }
+        // The scene can select this live terminal while its canvas is still detached.
+        view.setSceneActive(true)
+        XCTAssertNil(caret)
+        window.addSubview(view)
+        try await waitFor("remounting the same size must restore the input caret without new SSH output") { caret != nil }
+    }
+
     func testIdleTerminalRecoversAfterMissingDrawablesWithoutAnotherOutputOrLayout() async throws {
         var configuration = NativeTerminalRenderConfiguration()
         configuration.cursorBlink = false
