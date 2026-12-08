@@ -561,12 +561,17 @@ final class TerminalSessionControllerTests: XCTestCase {
         model.active = true
         let firstVisit = UUID(), nextVisit = UUID()
         model.showing(machineID: "alpha", in: saved.id, visit: firstVisit)
-        model.showing(machineID: "beta", in: saved.id, visit: nextVisit)
+        model.showing(machineID: "beta", terminalWasOpen: true, in: saved.id, visit: nextVisit)
         model.showing(machineID: nil, in: saved.id, visit: firstVisit)
         let retained = try JSONDecoder().decode(MobileWorkspaceModel.LiveScreen.self,
                                                 from: XCTUnwrap(defaults.data(forKey: "live-screen")))
         XCTAssertEqual(retained.machineID, "beta")
         XCTAssertEqual(retained.revision, saved.revision)
+        XCTAssertEqual(model.launchDestination(resuming: retained, disconnected: nil)?.entry, .resumeTerminal)
+        model.showing(machineID: "beta", terminalWasOpen: false, in: saved.id, visit: nextVisit)
+        let signedIn = try JSONDecoder().decode(MobileWorkspaceModel.LiveScreen.self,
+                                                from: XCTUnwrap(defaults.data(forKey: "live-screen")))
+        XCTAssertEqual(model.launchDestination(resuming: signedIn, disconnected: nil)?.entry, .resume)
         model.showing(machineID: nil, in: saved.id, visit: nextVisit)
         XCTAssertNil(defaults.data(forKey: "live-screen"))
         let removed = MobileWorkspaceModel.LiveScreen(workspaceID: saved.id, machineID: "removed", revision: saved.revision)
@@ -588,6 +593,36 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertNil(model.launchDestination(resuming: beta, disconnected: nil))
         await fixture.scene.close()
         await second.scene.close()
+    }
+
+    func testAColdLaunchReopensOnlyAPreviouslyOpenManualTerminal() async throws {
+        let signedIn = try await liveScene(creation: .manual, machineIDs: ["alpha"], entry: .resume)
+        addTeardownBlock { [scene = signedIn.scene] in await scene.close() }
+        for _ in 0..<400 where signedIn.scene.sessions["alpha"]?.phase != .ready {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(signedIn.scene.sessions["alpha"]?.phase, .ready)
+        XCTAssertNil(signedIn.scene.sessions["alpha"]?.terminal)
+        XCTAssertFalse(signedIn.scene.shouldReopenSelectedTerminal)
+        signedIn.scene.appear(selecting: "alpha", active: false, entry: .resumeTerminal)
+        XCTAssertTrue(signedIn.scene.shouldReopenSelectedTerminal, "An interruption keeps the outstanding reopen")
+        XCTAssertNil(signedIn.scene.sessions["alpha"]?.terminal)
+        await signedIn.scene.close()
+
+        let restored = try await liveScene(creation: .manual, machineIDs: ["alpha", "beta"])
+        addTeardownBlock { [scene = restored.scene] in await scene.close() }
+        try await appear(restored.scene, selecting: "beta", entry: .resumeTerminal)
+        for _ in 0..<400 where restored.scene.sessions["beta"]?.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let session = try XCTUnwrap(restored.scene.sessions["beta"])
+        let terminal = try shown(session)
+        defer { terminal.removeFromSuperview() }
+        try await type("echo RETURNED-$((6*7))", into: terminal)
+        let output = try await rows(of: terminal) { self.shows($0, "RETURNED-42") }
+        XCTAssertTrue(shows(output, "RETURNED-42"))
+        XCTAssertTrue(restored.scene.shouldReopenSelectedTerminal)
+        XCTAssertNil(restored.scene.sessions["alpha"])
     }
 
     func testInterruptedMachineEntryResumesOnlyWhileItsScreenIsStillOpen() async throws {

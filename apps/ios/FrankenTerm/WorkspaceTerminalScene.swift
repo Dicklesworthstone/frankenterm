@@ -35,9 +35,9 @@ struct SceneMachine: Identifiable {
 final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// What a machine is doing, for its chip and card.
     enum Status: Equatable { case live, ready, connecting, attention, disconnected, unavailable }
-    /// A group can warm its opted-in machines. A bookmark can resume its
-    /// selected connection. A person's terminal action also opens a manual shell.
-    enum Entry: Hashable { case group, resume, openTerminal }
+    /// A bookmark resumes the selected connection or its previously open terminal.
+    /// Only a direct user action can clear a workspace's connection hold.
+    enum Entry: Hashable { case group, resume, resumeTerminal, openTerminal }
 
     let workspaceID: UUID, revision: UUID
     let workspaceName: String
@@ -215,6 +215,19 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     var selectedMachine: SceneMachine? { machines.first { $0.id == selectedMachineID } }
     var selectedSession: TerminalSessionController? { selectedMachineID.flatMap { displayedSession($0) } }
+    var shouldReopenSelectedTerminal: Bool {
+        guard let id = selectedMachineID else { return false }
+        // Preserve the bookmark if the app is interrupted again while restoring it.
+        if let appearance = pendingGroupAppearance, appearance.machineID == id,
+           appearance.entry == .resumeTerminal { return true }
+        guard let session = selectedSession else { return false }
+        switch session.phase {
+        case .live: return true
+        case .idle, .connecting, .ready:
+            return connectionIntent.opening(id, creation: session.route.sessionCreation) == .explicit
+        case .ended, .failed, .couldNotConnect: return false
+        }
+    }
 
     func displayedSession(_ machineID: String) -> TerminalSessionController? {
         session(machineID: machineID, terminalSessionID: selectedTerminalSessionIDs[machineID])
@@ -1017,7 +1030,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                 guard self.navigation.navigation.group == request.navigationGroup,
                       self.selectedMachineID == request.machineID else { throw TerminalNavigationError.stale }
                 if request.entry != .group {
-                    if request.entry == .openTerminal, request.terminalSessionID == nil,
+                    if request.entry == .openTerminal || request.entry == .resumeTerminal, request.terminalSessionID == nil,
                        self.sessions[request.machineID]?.phase != .live {
                         try self.connectionIntent.requestTerminal(request.machineID)
                     } else {
@@ -2295,7 +2308,7 @@ struct LiveWorkspaceView: View {
     var themes: SceneThemeSource? = nil
     var group: TerminalConnectionIntent.Group? = nil
     var entry: WorkspaceTerminalScene.Entry = .group
-    var onShowing: (@MainActor (_ machineID: String?) -> Void)? = nil
+    var onShowing: (@MainActor (_ machineID: String?, _ terminalWasOpen: Bool) -> Void)? = nil
     let makeScene: @MainActor () throws -> WorkspaceTerminalScene
     @State private var scene: WorkspaceTerminalScene?
     @State private var failed = false
@@ -2328,10 +2341,14 @@ struct WorkspaceTerminalScreen: View {
     /// on leaving: a relaunch returns there (MobileWorkspaceModel.showing).
     /// A screen whose scene a restore closed keeps the record on leaving: its
     /// page opens that terminal again when the machine can connect.
-    var onShowing: (@MainActor (_ machineID: String?) -> Void)? = nil
-    private var returnableMachineID: String? {
-        guard scene.screenVisit == visit else { return nil }
-        return scene.selectedMachineID.flatMap { scene.disconnected.contains($0) ? nil : $0 }
+    var onShowing: (@MainActor (_ machineID: String?, _ terminalWasOpen: Bool) -> Void)? = nil
+    private struct ShownMachine: Equatable {
+        let id: String
+        let terminalWasOpen: Bool
+    }
+    private var shownMachine: ShownMachine? {
+        guard scene.screenVisit == visit, let id = scene.selectedMachineID, !scene.disconnected.contains(id) else { return nil }
+        return ShownMachine(id: id, terminalWasOpen: scene.shouldReopenSelectedTerminal)
     }
     @State private var visit = UUID()
     @Environment(\.scenePhase) private var scenePhase
@@ -2496,12 +2513,14 @@ struct WorkspaceTerminalScreen: View {
             scene.appear(selecting: machine, active: scenePhase == .active,
                          group: group, entry: opening, visit: visit)
         }
-        .onChange(of: returnableMachineID, initial: true) { _, id in onShowing?(id) }
+        .onChange(of: shownMachine, initial: true) { _, machine in
+            onShowing?(machine?.id, machine?.terminalWasOpen == true)
+        }
         .onDisappear {
             historyInspection?.retire(); historyInspection = nil; retainedOutput = nil
             hostKeyReview = nil
             scene.disappear(visit: visit)
-            if !scene.closed { onShowing?(nil) }
+            if !scene.closed { onShowing?(nil, false) }
         }
         .onChange(of: scenePhase) { _, phase in
             // The app forwards its phase to the scene (MobileWorkspaceModel).

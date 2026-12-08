@@ -2567,6 +2567,7 @@ final class MobileWorkspaceModel {
         let workspaceID: UUID, machineID: String
         var revision: UUID?
         var groupID: String?
+        var terminalWasOpen: Bool?
     }
     private static let liveScreenKey = "live-screen"
     struct WorkspaceDestination: Hashable {
@@ -2646,7 +2647,7 @@ final class MobileWorkspaceModel {
     }
     /// Track the last terminal while the app is active. Leaving it clears the
     /// bookmark. An explicit disconnect also suppresses automatic group entry.
-    func showing(machineID: String?, in workspaceID: UUID, visit: UUID) {
+    func showing(machineID: String?, terminalWasOpen: Bool = false, in workspaceID: UUID, visit: UUID) {
         guard active, !showRestore else { return }
         // SwiftUI can deliver the outgoing screen's disappearance after the
         // next one appeared. Only the visit that owns the bookmark can clear it.
@@ -2654,7 +2655,7 @@ final class MobileWorkspaceModel {
         visibleTerminalVisit = machineID == nil ? nil : visit
         let screen = machineID.map {
             LiveScreen(workspaceID: workspaceID, machineID: $0, revision: localPolicies[workspaceID]?.workspace.revision,
-                       groupID: liveScenes[workspaceID]?.navigation.navigation.group?.id)
+                       groupID: liveScenes[workspaceID]?.navigation.navigation.group?.id, terminalWasOpen: terminalWasOpen)
         }
         if let screen, let workspace = workspaces.first(where: { $0.id == screen.workspaceID }),
            let document = try? workspace.document(), let machine = document.machines.first(where: { $0.id == screen.machineID }) {
@@ -2698,7 +2699,7 @@ final class MobileWorkspaceModel {
            liveScenes[saved.id]?.disconnected.contains(screen.machineID) != true,
            let document = try? saved.document(), canOpenTerminal(screen.machineID, in: local, document: document) {
             return .init(workspaceID: saved.id, revision: saved.revision, machineID: screen.machineID,
-                         entry: .resume, groupID: screen.groupID)
+                         entry: screen.terminalWasOpen == true ? .resumeTerminal : .resume, groupID: screen.groupID)
         }
         guard workspaces.count == 1, let saved = workspaces.first, saved.id != disconnected,
               let document = try? saved.document() else { return nil }
@@ -6229,7 +6230,7 @@ private struct MachineWorkspaceView: View {
                                 .disabled(model.busy || !model.active || model.localPolicies[workspaceID] == nil)
                                 .tint(Color(ftHex: theme?.accent ?? "#3B82F6"))
                                 .accessibilityIdentifier("machine.autoconnect.\(machine.id)")
-                            Text("Connect this machine when an automatic group opens. Saved on this phone across imports. Existing sessions stay connected, and Connect is always available.")
+                            Text("Sign in automatically when this machine’s group opens. This device remembers your choice across imports.")
                                 .font(.caption).opacity(0.75)
                             if model.localPolicies[workspaceID]?.connectionPreferences.autoConnectOverrides[machine.id] != nil {
                                 Button("Use Workspace Default (\(machine.autoConnect ? "On" : "Off"))") {
@@ -6592,8 +6593,8 @@ private struct MachineWorkspaceView: View {
             TerminalConnectionIntent.Group(id: $0.id, machineIDs: model.machineOrder($0, workspaceID: workspaceID), autoConnect: $0.autoConnect)
         }
         return LiveWorkspaceView(initialMachineID: initial, themes: themes, group: group, entry: entry,
-                                 onShowing: { [model, workspaceID] machineID in
-            model.showing(machineID: machineID, in: workspaceID, visit: visit)
+                                 onShowing: { [model, workspaceID] machineID, terminalWasOpen in
+            model.showing(machineID: machineID, terminalWasOpen: terminalWasOpen, in: workspaceID, visit: visit)
         }) { [model, workspaceID, document] in
             try model.liveScene(workspaceID: workspaceID, revision: local.workspace.revision, expectedTarget: selectedTarget) {
                 try WorkspaceTerminalScene(workspaceID: workspaceID, revision: local.workspace.revision,
