@@ -767,6 +767,7 @@ final class TerminalSessionController {
     private(set) var route: TerminalSessionRoute
     private(set) var credentialID: String?
     private(set) var terminal: NativeTerminalView?
+    @ObservationIgnored private weak var previousScreenView: NativeTerminalView?
     /// True only after every owned cleanup operation actually succeeds.
     private(set) var settled = false { didSet { if settled != oldValue { onChange?() } } }
     /// The connection went away underneath a live session (lost, failed, or
@@ -1682,11 +1683,14 @@ final class TerminalSessionController {
         return true
     }
 
-    /// A new workspace screen gets its own drawable and text responder. The
-    /// PTY, model, tab, scrollback and SSH connection continue running here.
-    func releaseScreenView() {
-        guard !presentationVisible, !stopped, phase == .live, viewAttachment == nil,
-              paneHandoff == nil, let view = terminal else { return }
+    func screenDidDisappear() { previousScreenView = terminal }
+
+    /// A split observer can keep drawing when the workspace is reopened.
+    /// Its first focused visit needs a text responder for the new screen.
+    private func renewScreenViewIfNeeded() {
+        guard let view = previousScreenView, view === terminal,
+              viewAttachment == nil, paneHandoff == nil else { return }
+        previousScreenView = nil
         clipboard?.retire()
         clipboard = nil
         presenter?.clipboard = nil
@@ -1700,6 +1704,7 @@ final class TerminalSessionController {
     func setPresentationVisible(_ visible: Bool) {
         let visible = visible && !stopped
         let focused = visible && focus?.shows(controllerID: id, machineID: target.machineID) == true
+        if focused { renewScreenViewIfNeeded() }
         // A selected mux needs its first output before its view can attach. A
         // companion whose connection was replaced waits for explicit focus;
         // an empty tile must not consume or mark unseen pane output as read.
@@ -2010,9 +2015,10 @@ final class TerminalSessionController {
     func showView() {
         guard !stopped, !overviewBlocking, phase == .live, presentationVisible, !clipboardIsPresenting,
               focus?.shows(controllerID: id, machineID: target.machineID) == true,
-              terminal == nil, viewAttachment == nil,
-              paneHandoff == nil, requestedMuxPane == nil,
+              viewAttachment == nil, paneHandoff == nil, requestedMuxPane == nil,
               connection?.muxControl?.inputRouting.current.ready != false else { return }
+        renewScreenViewIfNeeded()
+        guard terminal == nil else { return }
         viewAttachment = Task { [weak self] in
             await self?.attachView()
             self?.viewAttachment = nil

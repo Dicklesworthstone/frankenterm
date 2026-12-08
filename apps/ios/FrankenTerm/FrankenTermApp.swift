@@ -310,7 +310,7 @@ final class MobileWorkspaceModel {
         didSet {
             // Retire remembered launch intent before any actor hop. Existing
             // live sessions still require the explicit disconnection choice.
-            if showRestore && !oldValue { UserDefaults.standard.removeObject(forKey: Self.liveScreenKey) }
+            if showRestore && !oldValue { navigationDefaults.removeObject(forKey: Self.liveScreenKey) }
             updateIdleTimer(); reconcileOpticalScanMonitoring()
         }
     }
@@ -409,8 +409,12 @@ final class MobileWorkspaceModel {
     var hasPendingImport: Bool { pendingImport != nil }
     var pendingImportNeedsRetry: Bool { pendingImport?.needsExplicitRetry == true }
 
-    init(restore: OfflineRestore<AppleCryptography>? = nil,
+    private let navigationDefaults: UserDefaults
+    @ObservationIgnored private var visibleTerminalVisit: UUID?
+
+    init(restore: OfflineRestore<AppleCryptography>? = nil, navigationDefaults: UserDefaults = .standard,
          opticalScanNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.navigationDefaults = navigationDefaults
         self.restore = restore; self.opticalScanNow = opticalScanNow
     }
 
@@ -964,7 +968,7 @@ final class MobileWorkspaceModel {
         for owner in owners { owner.requestClose() }
         offlineConnectionHolds.formUnion(owners.map(\.workspaceID))
         workspaceDestination = nil
-        UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+        navigationDefaults.removeObject(forKey: Self.liveScreenKey)
         let job = Task { [weak self] in
             // The model retains this task even after leaving restore. Closing
             // joins each owner's timers, startup, input and transport cleanup;
@@ -1789,9 +1793,9 @@ final class MobileWorkspaceModel {
         certificateRenewalReview = nil; credentialMessage = nil
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(core.workspaceID)
-        if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
+        if let data = navigationDefaults.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == core.workspaceID {
-            UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+            navigationDefaults.removeObject(forKey: Self.liveScreenKey)
         }
         let scene = liveScenes[core.workspaceID]
         scene?.requestClose()
@@ -1986,10 +1990,10 @@ final class MobileWorkspaceModel {
         if case .generate = review.action { changesRoute = false } else { changesRoute = true }
         if changesRoute {
             deviceKeyConnectionHolds.insert(review.workspaceID)
-            if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
+            if let data = navigationDefaults.data(forKey: Self.liveScreenKey),
                let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
                screen.workspaceID == review.workspaceID {
-                UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+                navigationDefaults.removeObject(forKey: Self.liveScreenKey)
             }
         }
         let scene = changesRoute ? liveScenes[review.workspaceID] : nil
@@ -2424,9 +2428,9 @@ final class MobileWorkspaceModel {
         hostKeyPinReview = nil; credentialMessage = nil; busy = true
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(review.workspaceID)
-        if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
+        if let data = navigationDefaults.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == review.workspaceID {
-            UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+            navigationDefaults.removeObject(forKey: Self.liveScreenKey)
         }
         let scene = liveScenes[review.workspaceID]
         scene?.requestClose()
@@ -2561,12 +2565,15 @@ final class MobileWorkspaceModel {
     /// A live terminal on screen: its workspace and machine.
     struct LiveScreen: Codable, Hashable {
         let workspaceID: UUID, machineID: String
+        var revision: UUID?
+        var groupID: String?
     }
     private static let liveScreenKey = "live-screen"
     struct WorkspaceDestination: Hashable {
         let workspaceID: UUID, revision: UUID
         let machineID: String?
         let entry: WorkspaceTerminalScene.Entry
+        var groupID: String?
     }
     var workspaceDestination: WorkspaceDestination?
     private(set) var openingSavedWorkspace = false
@@ -2639,9 +2646,16 @@ final class MobileWorkspaceModel {
     }
     /// Track the last terminal while the app is active. Leaving it clears the
     /// bookmark. An explicit disconnect also suppresses automatic group entry.
-    func showing(machineID: String?, in workspaceID: UUID) {
+    func showing(machineID: String?, in workspaceID: UUID, visit: UUID) {
         guard active, !showRestore else { return }
-        let screen = machineID.map { LiveScreen(workspaceID: workspaceID, machineID: $0) }
+        // SwiftUI can deliver the outgoing screen's disappearance after the
+        // next one appeared. Only the visit that owns the bookmark can clear it.
+        if machineID == nil, visibleTerminalVisit != visit { return }
+        visibleTerminalVisit = machineID == nil ? nil : visit
+        let screen = machineID.map {
+            LiveScreen(workspaceID: workspaceID, machineID: $0, revision: localPolicies[workspaceID]?.workspace.revision,
+                       groupID: liveScenes[workspaceID]?.navigation.navigation.group?.id)
+        }
         if let screen, let workspace = workspaces.first(where: { $0.id == screen.workspaceID }),
            let document = try? workspace.document(), let machine = document.machines.first(where: { $0.id == screen.machineID }) {
             connections?.setAuthenticationScope(.init(workspaceID: screen.workspaceID, revision: workspace.revision,
@@ -2649,13 +2663,15 @@ final class MobileWorkspaceModel {
                                                        destinationRouteIDs: Set(machine.routeIDs)))
         } else { connections?.setAuthenticationScope(nil) }
         if let screen, let data = try? JSONEncoder().encode(screen) {
-            UserDefaults.standard.set(data, forKey: Self.liveScreenKey)
-            UserDefaults.standard.removeObject(forKey: Self.disconnectedWorkspaceKey)
+            navigationDefaults.set(data, forKey: Self.liveScreenKey)
+            if navigationDefaults.string(forKey: Self.disconnectedWorkspaceKey) == workspaceID.uuidString {
+                navigationDefaults.removeObject(forKey: Self.disconnectedWorkspaceKey)
+            }
         } else {
-            UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+            navigationDefaults.removeObject(forKey: Self.liveScreenKey)
             if let scene = liveScenes[workspaceID], let selected = scene.selectedMachineID,
                scene.disconnected.contains(selected) {
-                UserDefaults.standard.set(workspaceID.uuidString, forKey: Self.disconnectedWorkspaceKey)
+                navigationDefaults.set(workspaceID.uuidString, forKey: Self.disconnectedWorkspaceKey)
             }
         }
     }
@@ -2667,18 +2683,27 @@ final class MobileWorkspaceModel {
         liveScreenChecked = true
         guard workspaceDestination == nil, !showRestore, pendingImport == nil, pendingDocumentURL == nil,
               documentInspection == nil, documentRetryURL == nil, enrollmentResults == nil else { return }
-        if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
-           let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
+        let screen = navigationDefaults.data(forKey: Self.liveScreenKey).flatMap { try? JSONDecoder().decode(LiveScreen.self, from: $0) }
+        let disconnected = navigationDefaults.string(forKey: Self.disconnectedWorkspaceKey).flatMap(UUID.init(uuidString:))
+        workspaceDestination = launchDestination(resuming: screen, disconnected: disconnected)
+    }
+
+    func launchDestination(resuming screen: LiveScreen?, disconnected: UUID?) -> WorkspaceDestination? {
+        if let screen, screen.workspaceID != disconnected,
            let saved = workspaces.first(where: { $0.id == screen.workspaceID }),
-           !requiresConnectionApproval(saved.id) {
-            workspaceDestination = .init(workspaceID: saved.id, revision: saved.revision,
-                                         machineID: screen.machineID, entry: .resume)
-        } else if workspaces.count == 1, let saved = workspaces.first,
-                  UserDefaults.standard.string(forKey: Self.disconnectedWorkspaceKey) != saved.id.uuidString,
-                  let document = try? saved.document() {
-            let destination = savedDestination(saved, document: document, entry: .group)
-            if destination.machineID != nil { workspaceDestination = destination }
+           screen.revision == nil || screen.revision == saved.revision,
+           !requiresConnectionApproval(saved.id), !deviceKeyConnectionHolds.contains(saved.id),
+           let local = localPolicies[saved.id], local.workspace.revision == saved.revision,
+           local.connectionPreferences.autoConnectOverrides[screen.machineID] != false,
+           liveScenes[saved.id]?.disconnected.contains(screen.machineID) != true,
+           let document = try? saved.document(), canOpenTerminal(screen.machineID, in: local, document: document) {
+            return .init(workspaceID: saved.id, revision: saved.revision, machineID: screen.machineID,
+                         entry: .resume, groupID: screen.groupID)
         }
+        guard workspaces.count == 1, let saved = workspaces.first, saved.id != disconnected,
+              let document = try? saved.document() else { return nil }
+        let destination = savedDestination(saved, document: document, entry: .group)
+        return destination.machineID == nil ? nil : destination
     }
     private func startObservations(restore: OfflineRestore<AppleCryptography>) {
         let channel = AsyncStream<CameraObservation>.makeStream(bufferingPolicy: .bufferingNewest(8))
@@ -6292,7 +6317,7 @@ private struct MachineWorkspaceView: View {
                     // Watched here: this page is not updated while the
                     // terminal covers it.
                     liveWorkspace(connections: connections, local: open.local, initial: open.machineID,
-                        selectedTarget: open.selectedTarget, entry: open.entry).id(open.id)
+                        selectedTarget: open.selectedTarget, entry: open.entry, visit: open.id).id(open.id)
                         .onChange(of: model.showRestore) { _, _ in reopenClosedTerminal() }
                         .onChange(of: model.deviceKeyConnectionHolds.contains(workspaceID)) { _, held in
                             if held { terminal = nil }
@@ -6306,7 +6331,10 @@ private struct MachineWorkspaceView: View {
             .onAppear {
                 if selection.isEmpty {
                     let id = destination.machineID ?? document.initialMachineID
-                    if !machines.contains(where: { $0.id == id }),
+                    if let remembered = destination.groupID,
+                       document.groups.contains(where: { $0.id == remembered && $0.machineOrder.contains(id) }) {
+                        groupID = remembered
+                    } else if !machines.contains(where: { $0.id == id }),
                        let group = document.groups.first(where: { $0.machineOrder.contains(id) }) { groupID = group.id }
                     selection = machines.first(where: { $0.id == id })?.id ?? document.initialMachineID
                 }
@@ -6551,18 +6579,21 @@ private struct MachineWorkspaceView: View {
     /// `initial`. Every machine remains navigable, while only this group's
     /// opted-in peers prepare authenticated connections in the background.
     private func liveWorkspace(connections: MobileConnections, local: WorkspaceLocalState, initial: String,
-                               selectedTarget: TerminalSessionTarget?, entry: WorkspaceTerminalScene.Entry) -> some View {
+                               selectedTarget: TerminalSessionTarget?, entry: WorkspaceTerminalScene.Entry, visit: UUID) -> some View {
         let themes = SceneThemeSource(
             themes: { [model, workspaceID, document] in model.machineThemes(workspaceID, document: document) },
             choose: { [model, workspaceID] machineID, choice in model.chooseTheme(choice, machineID: machineID, workspaceID: workspaceID) })
         let ordered = machines + document.machines.filter { machine in !machines.contains { $0.id == machine.id } }
         let selectedGroupID = groupID.isEmpty ? document.initialGroupID : groupID
-        let group = document.groups.first(where: { $0.id == selectedGroupID }).map {
+        // A receipt can open any machine, including one outside every group.
+        let selectedGroup = document.groups.first { $0.id == selectedGroupID && $0.machineOrder.contains(initial) }
+            ?? document.groups.first { $0.machineOrder.contains(initial) }
+        let group = selectedGroup.map {
             TerminalConnectionIntent.Group(id: $0.id, machineIDs: model.machineOrder($0, workspaceID: workspaceID), autoConnect: $0.autoConnect)
         }
         return LiveWorkspaceView(initialMachineID: initial, themes: themes, group: group, entry: entry,
                                  onShowing: { [model, workspaceID] machineID in
-            model.showing(machineID: machineID, in: workspaceID)
+            model.showing(machineID: machineID, in: workspaceID, visit: visit)
         }) { [model, workspaceID, document] in
             try model.liveScene(workspaceID: workspaceID, revision: local.workspace.revision, expectedTarget: selectedTarget) {
                 try WorkspaceTerminalScene(workspaceID: workspaceID, revision: local.workspace.revision,

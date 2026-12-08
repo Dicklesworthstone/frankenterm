@@ -202,7 +202,8 @@ final class TerminalSessionControllerTests: XCTestCase {
     private func document(identity: SSHPublicIdentity, host: SSHPublicIdentity, port: UInt16, user: String,
                           creation: TerminalSessionCreation = .onSelect, muxCommand: String? = nil,
                           muxCommands: [String: String] = [:],
-                          directAfterMux: Bool = false, machineIDs: [String] = ["alpha", "beta"]) throws -> WorkspaceDocument {
+                          directAfterMux: Bool = false, machineIDs: [String] = ["alpha", "beta"],
+                          autoConnect: Bool = false) throws -> WorkspaceDocument {
         let theme: [String: Any] = ["id": "theme", "name": "Live", "foreground": "#E6E6E6", "background": "#10223C",
             "accent": "#3B82F6", "ansi": Array(repeating: "#808080", count: 16), "cursor_foreground": "#000000",
             "cursor_background": "#FFFFFF", "cursor_border": "#FFFFFF", "selection_foreground": "#FFFFFF",
@@ -210,12 +211,13 @@ final class TerminalSessionControllerTests: XCTestCase {
         // Two machines on the same loopback host, each with its own route, so
         // each gets its own SSH connection, shell and journal record.
         let workspace: [String: Any] = [
-            "id": "workspace", "name": "Scene", "groups": [["id": "group", "name": "Local", "machine_order": machineIDs]],
+            "id": "workspace", "name": "Scene", "groups": [["id": "group", "name": "Local", "machine_order": machineIDs,
+                                                            "auto_connect": autoConnect]],
             "machines": machineIDs.map { machine -> [String: Any] in
                 let muxCommand = muxCommands[machine] ?? muxCommand
                 let refs = muxCommand != nil && directAfterMux ? ["route-\(machine)-mux", "route-\(machine)"] : ["route-\(machine)"]
                 return ["id": machine, "name": machine.capitalized, "theme_ref": "theme", "route_refs": refs,
-                        "preferred_route_ref": refs[0], "auto_connect": false]
+                        "preferred_route_ref": refs[0], "auto_connect": autoConnect]
             },
             "routes": machineIDs.flatMap { machine -> [[String: Any]] in
                 func route(_ id: String) -> [String: Any] {
@@ -234,7 +236,7 @@ final class TerminalSessionControllerTests: XCTestCase {
                              "requirement": "matching_private_key", "private_material": "not_included"]],
             "host_trust": [["id": "trust", "host": "127.0.0.1", "port": Int(port), "revoked_keys": [],
                             "pins": [["algorithm": host.algorithm, "fingerprint": host.fingerprint]]]],
-            "themes": [theme], "preferences": ["initial_machine_ref": "alpha", "initial_group_ref": "group", "connect_on_open": false]
+            "themes": [theme], "preferences": ["initial_machine_ref": "alpha", "initial_group_ref": "group", "connect_on_open": autoConnect]
         ]
         return try WorkspaceDocument(data: JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1,
             "bundle_id": "scene-test", "source": ["exporter_id": "scene-test"], "required_capabilities": [],
@@ -243,6 +245,7 @@ final class TerminalSessionControllerTests: XCTestCase {
 
     private struct LiveScene {
         let connections: MobileConnections, scene: WorkspaceTerminalScene, outPath: String
+        let store: WorkspaceStore
         /// The app launched again: new connections and scene over the same
         /// installed workspace and session journal.
         let relaunch: () async throws -> LiveScene
@@ -272,7 +275,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         let archive = try AirGapArchive(workspace: document(identity: identity, host: host, port: port, user: user,
                                                             creation: creation, muxCommand: muxCommand,
                                                             muxCommands: muxCommands,
-                                                            directAfterMux: directAfterMux, machineIDs: machineIDs),
+                                                            directAfterMux: directAfterMux, machineIDs: machineIDs, autoConnect: autoConnect),
                                         keys: [key], using: crypto)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("scene-" + UUID().uuidString)
         let vault = SceneMemoryVault()
@@ -300,7 +303,7 @@ final class TerminalSessionControllerTests: XCTestCase {
                                                    connections: connections, autoConnect: autoConnect,
                                                    watchesNetworkPath: false, initialMuxAccessMode: initialMuxAccessMode)
             try await appear(scene, selecting: "alpha", entry: entry)
-            return LiveScene(connections: connections, scene: scene, outPath: outPath, relaunch: launch)
+            return LiveScene(connections: connections, scene: scene, outPath: outPath, store: store, relaunch: launch)
         }
         return try await launch()
     }
@@ -525,6 +528,100 @@ final class TerminalSessionControllerTests: XCTestCase {
         try await type("echo RETURN-$PHONE_VISIT", into: restored)
         let firstRows = try await rows(of: restored) { self.shows($0, "RETURN-alpha") }
         XCTAssertTrue(shows(firstRows, "RETURN-alpha"))
+        await scene.close()
+    }
+
+    func testColdLaunchValidatesTheBookmarkAndFindsTheNextEligibleMachine() async throws {
+        let fixture = try await liveScene(autoConnect: true)
+        let suite = "workspace-launch-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = MobileWorkspaceModel(navigationDefaults: defaults)
+        func loadWorkspace() async throws -> InstalledWorkspace {
+            let locals = try await fixture.store.loadWithLocalPolicy(support: WorkspaceNativeSSHAuthentication.routeSupport)
+            let local = try XCTUnwrap(locals.first)
+            model.workspaces = [local.workspace]
+            model.localPolicies[local.workspace.id] = local
+            return local.workspace
+        }
+        let saved = try await loadWorkspace()
+        let beta = MobileWorkspaceModel.LiveScreen(workspaceID: saved.id, machineID: "beta", revision: saved.revision, groupID: "group")
+        XCTAssertNil(model.launchDestination(resuming: beta, disconnected: nil), "a receipt left offline stays offline")
+        _ = try await fixture.store.approveConnections(workspaceID: saved.id, expectedRevision: saved.revision, confirmedByUser: true)
+        _ = try await loadWorkspace()
+        let previous = try JSONDecoder().decode(MobileWorkspaceModel.LiveScreen.self,
+            from: JSONSerialization.data(withJSONObject: ["workspaceID": saved.id.uuidString, "machineID": "beta"]))
+        XCTAssertEqual(model.launchDestination(resuming: previous, disconnected: nil)?.entry, .resume)
+        XCTAssertEqual(model.launchDestination(resuming: beta, disconnected: nil)?.groupID, "group")
+        model.active = true
+        let firstVisit = UUID(), nextVisit = UUID()
+        model.showing(machineID: "alpha", in: saved.id, visit: firstVisit)
+        model.showing(machineID: "beta", in: saved.id, visit: nextVisit)
+        model.showing(machineID: nil, in: saved.id, visit: firstVisit)
+        let retained = try JSONDecoder().decode(MobileWorkspaceModel.LiveScreen.self,
+                                                from: XCTUnwrap(defaults.data(forKey: "live-screen")))
+        XCTAssertEqual(retained.machineID, "beta")
+        XCTAssertEqual(retained.revision, saved.revision)
+        model.showing(machineID: nil, in: saved.id, visit: nextVisit)
+        XCTAssertNil(defaults.data(forKey: "live-screen"))
+        let removed = MobileWorkspaceModel.LiveScreen(workspaceID: saved.id, machineID: "removed", revision: saved.revision)
+        XCTAssertEqual(model.launchDestination(resuming: removed, disconnected: nil)?.machineID, "alpha")
+        let replaced = MobileWorkspaceModel.LiveScreen(workspaceID: saved.id, machineID: "beta", revision: UUID())
+        XCTAssertEqual(model.launchDestination(resuming: replaced, disconnected: nil)?.entry, .group)
+        _ = try await fixture.store.setMachineAutoConnect(workspaceID: saved.id, expectedRevision: saved.revision,
+                                                         machineID: "alpha", enabled: false)
+        _ = try await loadWorkspace()
+        let alpha = MobileWorkspaceModel.LiveScreen(workspaceID: saved.id, machineID: "alpha", revision: saved.revision)
+        XCTAssertEqual(model.launchDestination(resuming: alpha, disconnected: nil)?.machineID, "beta")
+        XCTAssertNil(model.launchDestination(resuming: beta, disconnected: saved.id))
+        let second = try await liveScene()
+        let other = try await second.store.loadWithLocalPolicy(support: WorkspaceNativeSSHAuthentication.routeSupport)
+        model.workspaces.append(try XCTUnwrap(other.first).workspace)
+        XCTAssertNil(model.launchDestination(resuming: removed, disconnected: nil), "multiple workspaces need a choice")
+        XCTAssertEqual(model.launchDestination(resuming: beta, disconnected: nil)?.machineID, "beta")
+        model.unconfirmedCredentialRevocations = Set(try saved.document().credentials.map(\.fingerprint))
+        XCTAssertNil(model.launchDestination(resuming: beta, disconnected: nil))
+        await fixture.scene.close()
+        await second.scene.close()
+    }
+
+    func testInterruptedMachineEntryResumesOnlyWhileItsScreenIsStillOpen() async throws {
+        let live = try await liveScene(creation: .manual), scene = live.scene
+        scene.appear(selecting: "beta", active: true, entry: .openTerminal)
+        scene.setForeground(false)
+        await scene.navigation.joinSuspension()
+        XCTAssertNil(scene.sessions["beta"])
+        scene.enteredBackground()
+        scene.setForeground(true)
+        try await appear(scene, selecting: "alpha")
+        XCTAssertNil(scene.sessions["beta"], "backgrounding retires the uncommitted start")
+
+        scene.appear(selecting: "beta", active: false, entry: .openTerminal)
+        scene.disappear()
+        scene.setForeground(true)
+        try await appear(scene, selecting: "alpha")
+        XCTAssertNil(scene.sessions["beta"], "Back retires the uncommitted start")
+
+        let oldVisit = UUID(), newVisit = UUID()
+        scene.appear(selecting: "alpha", active: true, visit: oldVisit)
+        scene.appear(selecting: "beta", active: true, entry: .openTerminal, visit: newVisit)
+        scene.disappear(visit: oldVisit)
+        scene.setForeground(false)
+        scene.setForeground(false)
+        await scene.navigation.joinSuspension()
+        XCTAssertNil(scene.sessions["beta"], "nothing starts behind the system sheet")
+        scene.setForeground(true)
+        for _ in 0..<200 where scene.sessions["beta"]?.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(scene.selectedMachineID, "beta")
+        XCTAssertNil(scene.sessions["alpha"])
+        let session = try XCTUnwrap(scene.sessions["beta"])
+        let view = try shown(session)
+        defer { view.removeFromSuperview() }
+        try await type("echo RESUMED-$((6*7))", into: view)
+        let output = try await rows(of: view) { self.shows($0, "RESUMED-42") }
+        XCTAssertTrue(shows(output, "RESUMED-42"))
         await scene.close()
     }
 
@@ -1723,6 +1820,29 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertEqual(recorded, "BETA\nALPHA\nSETTINGS-42\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: typed + ".settings-stale"))
 
+        // Back unmounts the whole canvas. Return on the other machine, whose
+        // shell must remain able to wake fresh output on the unfocused half.
+        try await type("(while [ ! -f \(gate).return ]; do sleep 0.05; done; echo BACK-$FT_SPLIT_WHO-$((6*7))) & echo ARMED > \(gate).armed", into: alpha)
+        _ = try await hostFile(gate + ".armed", containing: "ARMED")
+        scene.disappear()
+        canvas.show([])
+        await scene.navigation.joinSuspension()
+        try await appear(scene, selecting: "beta", entry: .openTerminal)
+        for _ in 0..<200 where second.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let returning = try XCTUnwrap(second.terminal)
+        let observing = try XCTUnwrap(first.terminal, "a previously displayed companion needs no focus tap")
+        show()
+        XCTAssertEqual(scene.displayedMachineIDs, ["alpha", "beta"])
+        XCTAssertFalse(observing.input.canBecomeFirstResponder)
+        try await type("touch \(gate).return; echo BACK-$FT_SPLIT_WHO-$((6*7))", into: returning)
+        let observerOutput = try await rows(of: observing) { self.shows($0, "BACK-ALPHA-42") }
+        let focusedOutput = try await rows(of: returning) { self.shows($0, "BACK-BETA-42") }
+        XCTAssertTrue(shows(observerOutput, "BACK-ALPHA-42"), observerOutput.joined(separator: "\n"))
+        XCTAssertTrue(shows(focusedOutput, "BACK-BETA-42"))
+        try await select(scene, "alpha"); show()
+
         scene.closeSplit(); show()
         XCTAssertEqual(scene.displayedMachineIDs, ["alpha"])
         XCTAssertNil(beta.window)
@@ -1779,15 +1899,17 @@ final class TerminalSessionControllerTests: XCTestCase {
         var size = "", grid = ""
         for attempt in 0..<5 where size.isEmpty || size != grid {
             if attempt > 0 { try await Task.sleep(for: .milliseconds(200)) }
-            try await type("stty size > \(sizes); echo SIZE-\(attempt)-$((6*7)) >> \(sizes)", into: beta)
+            try await type("stty size > \(sizes); echo SIZE-\(attempt)-$((6*7)) | tee -a \(sizes)", into: beta)
             let text = try await hostFile(sizes, containing: "SIZE-\(attempt)-42")
+            _ = try await rows(of: beta) { self.shows($0, "SIZE-\(attempt)-42") }
             size = text.split(separator: "\n").first.map(String.init) ?? ""
             grid = beta.renderer.admittedFrame.map { "\($0.rows) \($0.columns)" } ?? ""
         }
         XCTAssertEqual(size, grid, "Beta's pane has the grid its half draws")
         try await type(": > \(winch); trap 'stty size >> \(winch)' WINCH; "
             + "(while [ ! -f \(gate) ]; do sleep 0.05; done; echo LIVE-B-$((40+2)); "
-            + "while [ ! -f \(again) ]; do sleep 0.05; done; echo AGAIN-B-$((40+2))) & echo ARMED-B-$((40+2))", into: beta)
+            + "while [ ! -f \(again) ]; do sleep 0.05; done; stty size </dev/tty > \(again).size; "
+            + "echo AGAIN-B-$((40+2))) & echo ARMED-B-$((40+2))", into: beta)
         let armed = try await rows(of: beta) { self.shows($0, "ARMED-B-42") }
         XCTAssertTrue(shows(armed, "ARMED-B-42"), "Beta's shell installed its resize trap and output gates")
 
@@ -1834,7 +1956,8 @@ final class TerminalSessionControllerTests: XCTestCase {
             resized = (try? String(contentsOfFile: winch, encoding: .utf8)) ?? ""
         }
         let lines = resized.split(separator: "\n").map(String.init)
-        XCTAssertEqual(lines.count, 2, "one restore on hiding and one fit on showing (\(resized))")
+        let observedSize = try String(contentsOfFile: again + ".size", encoding: .utf8)
+        XCTAssertEqual(lines.count, 2, "one restore on hiding and one fit on showing (signals \(lines), shell \(observedSize))")
         let taken = lines.last?.split(separator: " ").compactMap { Int($0) } ?? []
         XCTAssertEqual(taken.count, 2)
         if taken.count == 2 {
@@ -2603,10 +2726,15 @@ final class TerminalSessionControllerTests: XCTestCase {
         let unreadView = try shown(unread)
         views.append(unreadView)
         let marker = URL(fileURLWithPath: live.outPath + ".attention-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: marker) }
-        // Release the waiting shell only after it is hidden. The loopback sshd
-        // shares the host file directory used by the other live scene tests.
-        try await type("while [ ! -f '\(marker.path)' ]; do sleep 0.1; done; echo OFFSCREEN", into: unreadView)
+        let armed = marker.appendingPathExtension("armed")
+        defer {
+            try? FileManager.default.removeItem(at: marker)
+            try? FileManager.default.removeItem(at: armed)
+        }
+        // Confirm the original shell is listening before switching. Keep emitting
+        // until observed, since an immediate post-switch redraw is intentionally quiet.
+        try await type("echo READY > '\(armed.path)'; while [ ! -f '\(marker.path)' ]; do sleep 0.1; done; while [ -f '\(marker.path)' ]; do echo OFFSCREEN; sleep 0.2; done", into: unreadView)
+        _ = try await hostFile(armed.path, containing: "READY")
         let failed = try await newTab()
         let failedView = try shown(failed)
         views.append(failedView)
@@ -2620,6 +2748,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(scene.selectedSession === primary)
         try Data().write(to: marker)
         for _ in 0..<400 where !unread.hasUnseenOutput { try await Task.sleep(for: .milliseconds(25)) }
+        try FileManager.default.removeItem(at: marker)
         XCTAssertTrue(scene.hasUnseenOutputElsewhere)
         XCTAssertTrue(scene.hasActionableAttentionElsewhere)
         XCTAssertTrue(scene.attentionReasons("alpha").contains(.connectionTrouble))

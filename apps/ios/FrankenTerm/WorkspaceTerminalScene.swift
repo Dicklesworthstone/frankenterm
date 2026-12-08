@@ -114,6 +114,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     @ObservationIgnored private var foreground = true
     /// The terminal screen is showing; sessions run whether or not it is.
     @ObservationIgnored private var onScreen = false
+    private(set) var screenVisit: UUID?
     /// A touch begun before a lifecycle or machine transition cannot become a
     /// fresh navigation request merely because the same screen returns later.
     private var canvasGeneration = UUID()
@@ -934,7 +935,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     /// Apply the entry action only after navigation has committed its machine.
     func appear(selecting machineID: String, active: Bool,
-                group: TerminalConnectionIntent.Group? = nil, entry: Entry = .group) {
+                group: TerminalConnectionIntent.Group? = nil, entry: Entry = .group, visit: UUID = UUID()) {
         guard !closed else { return }
         if let keyboard = owner.keyboard,
            keyboard.document.isMarked || keyboard.accounting.pendingEvents > 0 || keyboard.phase == .blocked {
@@ -954,13 +955,12 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         canvasGeneration = UUID()
         appearanceSelection = machineID
         onScreen = true
-        setForeground(active)
+        screenVisit = visit
         let id = UUID(); appearanceGeneration = id
         pendingGroupAppearance = GroupAppearance(id: id, machineID: machineID,
                                                  terminalSessionID: selectedTerminalSessionIDs[machineID], group: group,
                                                  navigationGroup: navigationGroup, entry: entry)
-        startGroupAppearance()
-        updatePresentationVisibility()
+        setForeground(active)
         refreshTerminalHistory()
     }
 
@@ -970,7 +970,6 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     private func startGroupAppearance() {
         guard groupAppearanceJob == nil, let request = pendingGroupAppearance,
               !closed, foreground, onScreen, !overviewBlocksInput else { return }
-        pendingGroupAppearance = nil
         let id = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
@@ -987,6 +986,9 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                 }
                 if self.groupAppearanceJob?.id == id {
                     self.groupAppearanceJob = nil
+                    if self.pendingGroupAppearance?.id == request.id, !Task.isCancelled {
+                        self.pendingGroupAppearance = nil
+                    }
                     if self.pendingGroupAppearance == nil { self.appearanceSelection = nil }
                     self.startGroupAppearance()
                     self.navigationChanged()
@@ -1053,8 +1055,9 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     /// Leaving the terminal screen keeps every session running; only the
     /// keyboard and rendering stop until it returns.
-    func disappear() {
-        guard !closed else { return }
+    func disappear(visit: UUID? = nil) {
+        guard !closed, visit == nil || screenVisit == visit else { return }
+        screenVisit = nil
         for controller in allControllers { controller.discardHostKeyMismatch() }
         splitGeneration = UUID(); splitJob?.cancel()
         cancelOverview()
@@ -1065,7 +1068,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         appearanceSelection = nil
         navigation.suspend()
         updatePresentationVisibility()
-        for id in displayedMachineIDs { displayedSession(id)?.releaseScreenView() }
+        for controller in allControllers { controller.screenDidDisappear() }
     }
 
     func setForeground(_ active: Bool) {
@@ -1075,7 +1078,10 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
             // Hide identity reviews and deny copying, but keep their evidence
             // and an admitted handshake's capture generation until background.
             if presentedPanel != .remoteFiles || remoteFiles == nil || !overviewPresented { cancelOverview() }
-            cancelGroupAppearance()
+            // Face ID can interrupt the exact tap that opened this screen.
+            // Join its handoff and retry the latest request on activation.
+            // Back and a real background transition revoke it separately.
+            groupAppearanceJob?.task.cancel()
             splitGeneration = UUID(); splitJob?.cancel()
         }
         if foreground != active { canvasGeneration = UUID() }
@@ -2129,7 +2135,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         if !groupAppearanceBlocksInput, appearanceSelection == selectedMachineID { appearanceSelection = nil }
         updatePresentationVisibility()
         if onScreen, !overviewBlocksInput, !groupAppearanceBlocksInput,
-           let session = selectedSession, session.phase == .live, session.terminal == nil { session.showView() }
+           let session = selectedSession, session.phase == .live { session.showView() }
         reconcile()
         guard !overviewBlocksInput, !groupAppearanceBlocksInput,
               navigation.phase == .ready, let selection, selection.paneID != nil,
@@ -2324,8 +2330,10 @@ struct WorkspaceTerminalScreen: View {
     /// page opens that terminal again when the machine can connect.
     var onShowing: (@MainActor (_ machineID: String?) -> Void)? = nil
     private var returnableMachineID: String? {
-        scene.selectedMachineID.flatMap { scene.disconnected.contains($0) ? nil : $0 }
+        guard scene.screenVisit == visit else { return nil }
+        return scene.selectedMachineID.flatMap { scene.disconnected.contains($0) ? nil : $0 }
     }
+    @State private var visit = UUID()
     @Environment(\.scenePhase) private var scenePhase
     /// A presentation returning to this screen is not another Connect action.
     @State private var initialConnectionConsumed = false
@@ -2483,15 +2491,16 @@ struct WorkspaceTerminalScreen: View {
         .toolbarColorScheme(chrome, for: .navigationBar)
         .task {
             let opening = initialConnectionConsumed ? .group : entry
+            let machine = initialConnectionConsumed ? scene.selectedMachineID ?? initialMachineID : initialMachineID
             initialConnectionConsumed = true
-            scene.appear(selecting: initialMachineID, active: scenePhase == .active,
-                         group: group, entry: opening)
+            scene.appear(selecting: machine, active: scenePhase == .active,
+                         group: group, entry: opening, visit: visit)
         }
         .onChange(of: returnableMachineID, initial: true) { _, id in onShowing?(id) }
         .onDisappear {
             historyInspection?.retire(); historyInspection = nil; retainedOutput = nil
             hostKeyReview = nil
-            scene.disappear()
+            scene.disappear(visit: visit)
             if !scene.closed { onShowing?(nil) }
         }
         .onChange(of: scenePhase) { _, phase in
