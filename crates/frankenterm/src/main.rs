@@ -124044,7 +124044,11 @@ recorder_backend = "rusqlite"
                 let capture = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
                 conn.execute(
                     "INSERT INTO pane_capture_bindings (capture_uuid, pane_id, created_at) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![capture, pane_id, now],
+                    rusqlite::params![
+                        capture,
+                        i64::try_from(pane_id).expect("test pane id should fit in i64"),
+                        now
+                    ],
                 )
                 .unwrap();
                 conn.execute(

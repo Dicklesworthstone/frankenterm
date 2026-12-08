@@ -13,8 +13,6 @@ use frankenterm_sigpipe::catch_recoverable;
 use frankenterm_sigpipe::{RecoverablePanicSite, catch_recoverable_future};
 use serde::de::DeserializeOwned;
 
-use crate::wezterm::PaneTextSource;
-
 use super::mcp_missions::mcp_save_mission_tx_contract_to_path;
 use super::mcp_types::{
     self, AccountsParams, AccountsRefreshParams, AttentionParams, AwaitEventParams,

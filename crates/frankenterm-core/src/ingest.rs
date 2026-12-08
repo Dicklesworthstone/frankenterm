@@ -4259,7 +4259,9 @@ mod tests {
                 "capture.persist.retry_exhausted" => &self.exhausted,
                 _ => return metrics::Counter::noop(),
             };
-            metrics::Counter::from_arc(std::sync::Arc::clone(counter))
+            // metrics 0.25 takes Arc<dyn CounterFn>: clone the concrete Arc so
+            // it coerces at the argument.
+            metrics::Counter::from_arc(counter.clone())
         }
 
         fn register_gauge(
