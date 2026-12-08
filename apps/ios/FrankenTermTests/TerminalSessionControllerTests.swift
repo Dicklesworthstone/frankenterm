@@ -1916,10 +1916,11 @@ final class TerminalSessionControllerTests: XCTestCase {
             grid = beta.renderer.admittedFrame.map { "\($0.rows) \($0.columns)" } ?? ""
         }
         XCTAssertEqual(size, grid, "Beta's pane has the grid its half draws")
-        try await type(": > \(winch); trap 'stty size >> \(winch)' WINCH; "
+        try await type(": > \(winch); trap 'stty size </dev/tty >> \(winch)' WINCH; "
             + "(while [ ! -f \(gate) ]; do sleep 0.05; done; echo LIVE-B-$((40+2)); "
-            + "while [ ! -f \(again) ]; do sleep 0.05; done; stty size </dev/tty > \(again).size; "
-            + "echo AGAIN-B-$((40+2))) & echo ARMED-B-$((40+2))", into: beta)
+            + "while [ ! -f \(again) ]; do sleep 0.05; done; echo AGAIN-B-$((40+2)); "
+            + "while [ ! -f \(again).measure ]; do sleep 0.05; done; "
+            + "stty size </dev/tty > \(again).size; echo MEASURED >> \(again).size) & echo ARMED-B-$((40+2))", into: beta)
         let armed = try await rows(of: beta) { self.shows($0, "ARMED-B-42") }
         XCTAssertTrue(shows(armed, "ARMED-B-42"), "Beta's shell installed its resize trap and output gates")
 
@@ -1960,20 +1961,16 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(shows(redrawn, "AGAIN-B-42"), "the companion draws the pane it could not draw at the desktop's size")
         XCTAssertEqual(second.phase, .live); XCTAssertFalse(second.paneTooLargeToView)
         XCTAssertTrue(scene.sessions["beta"] === second)
-        var resized = ""
-        for _ in 0..<200 where resized.split(separator: "\n").count < 2 {
-            try await Task.sleep(for: .milliseconds(50))
-            resized = (try? String(contentsOfFile: winch, encoding: .utf8)) ?? ""
-        }
-        let lines = resized.split(separator: "\n").map(String.init)
-        let observedSize = try String(contentsOfFile: again + ".size", encoding: .utf8)
-        XCTAssertEqual(lines.count, 2, "one restore on hiding and one fit on showing (signals \(lines), shell \(observedSize))")
-        let taken = lines.last?.split(separator: " ").compactMap { Int($0) } ?? []
-        XCTAssertEqual(taken.count, 2)
-        if taken.count == 2 {
-            XCTAssertLessThanOrEqual(taken[0] * taken[1], TerminalSessionGeometry.maximumShownCells,
-                "the companion gave the pane a size the phone draws")
-        }
+        try Data().write(to: URL(fileURLWithPath: again + ".measure"))
+        let measurement = try await hostFile(again + ".size", containing: "MEASURED")
+        let remoteSize = try XCTUnwrap(measurement.split(separator: "\n").first).description
+        let fitted = try XCTUnwrap(shownAgain.renderer.admittedFrame)
+        XCTAssertEqual(remoteSize, "\(fitted.rows) \(fitted.columns)", "the companion draws the grid of its actual PTY")
+        XCTAssertLessThanOrEqual(Int(fitted.rows) * Int(fitted.columns), TerminalSessionGeometry.maximumShownCells)
+        // POSIX permits coalesced WINCH notifications. The measurements above
+        // prove both transitions independently, and the trap detects extra sizes.
+        let signals = try String(contentsOfFile: winch, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertTrue(signals == ["120 300"] || signals == ["120 300", remoteSize], "unexpected sizes \(signals)")
         // The pane outlives this test: leave its shell without the trap.
         try await select(scene, "beta"); show()
         try await type("trap - WINCH; echo UNTRAP-$((40+2)) > \(back)", into: shownAgain)
