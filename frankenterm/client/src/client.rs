@@ -11567,13 +11567,6 @@ pub(crate) struct TestRpcPeer {
 }
 
 #[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TestReliableWireRequest {
-    pub(crate) traced: bool,
-    pub(crate) request: ReliableKeyEventV1,
-}
-
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TestReliablePaneWriteWireRequest {
     pub(crate) request: ReliablePaneWriteV1,
@@ -11738,55 +11731,6 @@ impl TestRpcPeer {
             .await
             .map_err(|_| anyhow!("selection consumer retired"))?;
         Ok(request)
-    }
-
-    pub(crate) async fn respond_next_reliable_applied(
-        &self,
-    ) -> anyhow::Result<TestReliableWireRequest> {
-        let message = self
-            .receiver
-            .recv()
-            .await
-            .context("test RPC peer queue closed before reliable input")?;
-        let ReaderMessage::SendPdu {
-            binding,
-            lease,
-            promise,
-        } = message
-        else {
-            bail!("test RPC peer received a non-PDU control message");
-        };
-        if !lease.matches(binding) {
-            bail!("test reliable RPC lease lost its exact binding");
-        }
-        let prepared = lease
-            .claim_for_reader()?
-            .ok_or_else(|| anyhow!("test reliable RPC was cancelled before reader claim"))?;
-        let wire_request = match prepared.pdu() {
-            Pdu::ReliableKeyEventV1(request) => TestReliableWireRequest {
-                traced: false,
-                request: request.clone(),
-            },
-            Pdu::ReliableKeyEventTracedV1(request) => TestReliableWireRequest {
-                traced: true,
-                request: request.request.clone(),
-            },
-            other => bail!(
-                "test reliable RPC peer received unexpected {}",
-                other.pdu_name()
-            ),
-        };
-        let response = Pdu::ReliableKeyEventV1Response(ReliableKeyEventV1Response {
-            pane_id: wire_request.request.pane_id,
-            input_serial: wire_request.request.input_serial,
-            outcome: ReliableKeyEventOutcomeV1::Applied,
-        });
-        promise
-            .send(Ok(PendingRpcReply::pdu(response)))
-            .await
-            .map_err(|_| anyhow!("test reliable RPC caller retired before response"))?;
-        drop(prepared);
-        Ok(wire_request)
     }
 
     pub(crate) async fn respond_next_reliable_pane_write(
