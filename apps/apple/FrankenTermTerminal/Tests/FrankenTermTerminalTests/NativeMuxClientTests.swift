@@ -4,7 +4,7 @@ import FrankenTermKit
 @testable import FrankenTermTerminal
 
 // These drive the real Rust mux client (frankenterm-mobile-mux) through
-// ft_mux_v1_* with the bytes a v0.13 (codec v46) mux server sends.
+// ft_mux_v1_* with independently encoded legacy and current server frames.
 
 private func leb(_ value: UInt64) -> [UInt8] {
     var value = value, out: [UInt8] = []
@@ -29,7 +29,7 @@ private final class MuxTestClock: @unchecked Sendable {
 }
 
 final class NativeMuxClientTests: XCTestCase {
-    /// Complete codec-v71 PDU25, including the line envelope and sequence
+    /// Complete current PDU25, including the line envelope and sequence
     /// fence required by GetPaneRenderStateV1 (114). A live PDU30 is only
     /// the legacy PDU24 reply and cannot establish this observation.
     private func renderObservation(serial: UInt64) -> Data {
@@ -70,7 +70,7 @@ final class NativeMuxClientTests: XCTestCase {
     private func currentClient(clock: MuxTestClock, consumeEvents: Bool = true) throws -> NativeMuxClient {
         let client = try NativeMuxClient(monotonicNanoseconds: { clock.read() })
         _ = try request(client, ident: 26, serial: 1)
-        try client.receive(frame(ident: 27, serial: 1, body: leb(71) + text("current")))
+        try client.receive(frame(ident: 27, serial: 1, body: leb(76) + text("current")))
         _ = try request(client, ident: 40, serial: 2)
         try client.receive(frame(ident: 10, serial: 2, body: []))
         _ = try request(client, ident: 81, serial: 3)
@@ -91,7 +91,7 @@ final class NativeMuxClientTests: XCTestCase {
     private func emptyCurrentClient(clock: MuxTestClock) throws -> NativeMuxClient {
         let client = try NativeMuxClient(monotonicNanoseconds: { clock.read() })
         _ = try request(client, ident: 26, serial: 1)
-        try client.receive(frame(ident: 27, serial: 1, body: leb(71) + text("current")))
+        try client.receive(frame(ident: 27, serial: 1, body: leb(76) + text("current")))
         _ = try request(client, ident: 40, serial: 2)
         try client.receive(frame(ident: 10, serial: 2, body: []))
         _ = try request(client, ident: 81, serial: 3)
@@ -182,10 +182,10 @@ final class NativeMuxClientTests: XCTestCase {
             try client.receive(frame(ident: 0, serial: operation, body: authority))
             let settled = try events(client)
             guard settled.count == 1,
-                  case let .shellCreationFailed(request, reason, actualUncertainty) = settled[0] else {
+                  case let .shellCreationFailed(requestID, reason, actualUncertainty) = settled[0] else {
                 return XCTFail("missing correlated shell creation failure: \(settled)")
             }
-            XCTAssertEqual(request, operation)
+            XCTAssertEqual(requestID, operation)
             XCTAssertEqual(actualUncertainty, uncertain)
             XCTAssertFalse(reason.isEmpty)
             XCTAssertLessThanOrEqual(reason.utf8.count, 512)
@@ -281,66 +281,54 @@ final class NativeMuxClientTests: XCTestCase {
                        "the complete paint must not repeat the separately charged reset")
     }
 
-    func testUnsupportedPasteAndMouseAreNoticesWithoutLosingKeysOrViewing() throws {
-        // v71 supports reliable keys/writes and exact identities, but not the
-        // v74 conditional paste/mouse RPC. Exercise the real Rust/C bridge.
+    func testPasteAndMouseCarryTheShownPanesIdentityAndWaitForTheirReceipts() throws {
         let client = try currentClient(clock: MuxTestClock())
-        let attempts: [() throws -> Void] = [
-            { try client.paste(pane: 7, text: "private pasted command") },
-            { try client.write(pane: 7, bytes: Data("\u{1b}[200~private pasted command\u{1b}[201~".utf8)) },
-            { try client.click(pane: 7, column: 0, row: 0) },
-            { try client.wheel(pane: 7, steps: -1, column: 0, row: 0) }
-        ]
-        for attempt in attempts {
-            try attempt()
-            let refused = try events(client)
-            guard refused.count == 1, case let .inputRejected(pane, reason) = refused[0] else {
-                return XCTFail("Expected one nonfatal refusal, received \(refused)")
-            }
-            XCTAssertEqual(pane, 7)
-            XCTAssertTrue(reason.contains("not sent") && reason.contains("74"), reason)
-            XCTAssertFalse(reason.contains("private pasted command"))
-            XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty, "no unsafe fallback reaches the channel")
-            XCTAssertFalse(try client.unansweredInput(pane: 7), "a refusal is not uncertain delivery")
-            XCTAssertNil(try client.pollInputTimer())
-        }
-        // Held pointer admission has an explicit no-effect status so the
-        // Swift route can forget a refused press without inventing its release.
-        XCTAssertThrowsError(try client.pointer(pane: 7, gesture: 1, phase: .down, button: .left,
-                                                column: 0, row: 0, modifiers: [])) {
-            XCTAssertEqual($0 as? TerminalModelError, .unsupported)
-        }
-        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+        let identity: [UInt8] = [7] + [UInt8](repeating: 0x1c, count: 16) + [UInt8](repeating: 0x27, count: 16)
+        try client.paste(pane: 7, text: "echo pasted")
+        XCTAssertEqual(try request(client, ident: 123, serial: 7), identity + [1, 0] + text("echo pasted"))
+        XCTAssertTrue(try client.unansweredInput(pane: 7))
+        try client.receive(frame(ident: 124, serial: 7, body: identity + [1, 0]))
         XCTAssertFalse(try client.unansweredInput(pane: 7))
-        XCTAssertNil(try client.pollInputTimer())
-        for _ in 0..<256 { try client.click(pane: 7, column: 0, row: 0) }
-        XCTAssertEqual(try events(client).count, 1, "undrained refusal notices stay bounded")
-        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
 
-        try client.write(pane: 7, bytes: Data("ok".utf8))
-        _ = try request(client, ident: 100, serial: 7)
-        // No refusal consumed an RPC or input serial; the supported write
-        // still settles against its original reliable receipt.
-        try client.receive(frame(ident: 101, serial: 7, body: [7, 1, 0, 2]))
+        try client.click(pane: 7, column: 0, row: 0)
+        var previous: UInt8 = 1
+        for rpc: UInt8 in [8, 9] {
+            let mouse = try request(client, ident: 123, serial: rpc)
+            XCTAssertEqual(Array(mouse.prefix(identity.count)), identity)
+            guard mouse.count > identity.count + 1 else { return XCTFail("missing mouse event") }
+            let sequence = mouse[identity.count]
+            XCTAssertGreaterThan(sequence, previous)
+            XCTAssertEqual(mouse[identity.count + 1], 1, "Mouse effect")
+            XCTAssertTrue(try client.unansweredInput(pane: 7))
+            try client.receive(frame(ident: 124, serial: UInt64(rpc), body: identity + [sequence, 0]))
+            previous = sequence
+        }
         XCTAssertFalse(try client.unansweredInput(pane: 7))
-        try client.hide(pane: 7)
-        try client.show(pane: 7)
-        XCTAssertEqual(try request(client, ident: 114, serial: 8), [7])
-        try settleRender(client, serial: 8)
-        let resumed = try events(client)
-        XCTAssertFalse(resumed.contains { if case .failed = $0 { return true }; return false })
-        XCTAssertTrue(resumed.contains {
-            if case let .output(pane, rows, columns, bytes) = $0 {
-                return pane == 7 && rows == 1 && columns == 1 && !bytes.isEmpty
-            }
-            return false
-        }, "the same session must still draw after refusing unsupported input")
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+        XCTAssertThrowsError(try client.click(pane: 7, column: 5000, row: 0))
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+    }
+
+    func testAReplacedPaneCannotReceiveAnUnconfirmedPaste() throws {
+        let client = try currentClient(clock: MuxTestClock())
+        let identity: [UInt8] = [7] + [UInt8](repeating: 0x1c, count: 16) + [UInt8](repeating: 0x27, count: 16)
+        let contents = "PRIVATE-PASTE"
+        try client.paste(pane: 7, text: contents)
+        XCTAssertEqual(try request(client, ident: 123, serial: 7), identity + [1, 0] + text(contents))
+        try client.receive(frame(ident: 124, serial: 7, body: identity + [1, 2]))
+        let settled = try events(client)
+        guard settled.count == 1, case let .failed(reason) = settled[0] else {
+            return XCTFail("Expected the original paste to end on its own receipt")
+        }
+        XCTAssertTrue(reason.contains("replaced") && reason.contains("not replayed"), reason)
+        XCTAssertFalse(reason.contains(contents))
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
     }
 
     func testACurrentServerNamesItsRunBeforeItsPanesAndPushesTheirChanges() throws {
         let client = try NativeMuxClient()
         XCTAssertEqual(Array(try client.outgoing(limit: 4096)), [2, 1, 26])
-        try client.receive(frame(ident: 27, serial: 1, body: leb(71) + text("current")))
+        try client.receive(frame(ident: 27, serial: 1, body: leb(76) + text("current")))
         XCTAssertEqual(try events(client), [], "client registration must be acknowledged first")
         _ = try request(client, ident: 40, serial: 2)
         try client.receive(frame(ident: 10, serial: 2, body: []))
@@ -392,12 +380,6 @@ final class NativeMuxClientTests: XCTestCase {
         XCTAssertEqual(try events(client), [.panes([pane])])
         XCTAssertEqual(pane.label, "agent")
 
-        // Showing it subscribes to its changes: GetPaneRenderChanges(7), serial 3.
-        try client.show(pane: 7)
-        XCTAssertEqual(Array(try client.outgoing(limit: 4096)), [3, 3, 24, 7])
-        try client.write(pane: 7, bytes: Data("ls\r".utf8))
-        XCTAssertEqual(Array(try client.outgoing(limit: 4096)), [7, 4, 9, 7, 3] + Array("ls\r".utf8))
-
         // Sizing the pane says what to give back. Queueing the restore must
         // not say it is done before the server's exact successful answer.
         try client.resize(pane: 7, rows: 40, columns: 54)
@@ -442,34 +424,33 @@ final class NativeMuxClientTests: XCTestCase {
         try client.receive(frame(ident: 10, serial: try takeRestoreSerial(), body: []))
         XCTAssertEqual(try events(client), [.phoneSizeRestored(paneID: 7)])
 
-        // A click is a press and a release: two SendMouseEvent (12) frames.
-        _ = try client.outgoing(limit: 4096)
-        try client.click(pane: 7, column: 3, row: 2)
-        let click = Array(try client.outgoing(limit: 4096))
-        XCTAssertEqual(click.count % 2, 0)
-        let half = click.count / 2
-        XCTAssertEqual(click[2], 12); XCTAssertEqual(click[half + 2], 12)
-        XCTAssertThrowsError(try client.click(pane: 7, column: 5000, row: 0))
+        // Legacy listing and geometry still work. Rendering demands cell-width
+        // information absent from this peer. No display or input RPC may follow.
+        try client.show(pane: 7)
+        let outcome = try events(client)
+        guard case let .failed(reason)? = outcome.first, outcome.count == 1 else { return XCTFail("missing upgrade reason") }
+        XCTAssertTrue(reason.contains("cell widths") && reason.contains("75"), reason)
+        XCTAssertThrowsError(try client.write(pane: 7, bytes: Data("ls".utf8)))
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
     }
 
     func testAServerOnAnotherProtocolEndsTheSessionWithItsReason() throws {
-        let client = try NativeMuxClient()
-        _ = try client.outgoing(limit: 4096)
-        // Newer than the current window this client speaks (61..74), and no
-        // longer accepting its newest: version, name, executable, no config
-        // file, oldest version accepted.
-        let body = leb(75) + text("v0.17") + text("/usr/local/bin/frankenterm-mux-server") + [0] + leb(75)
-        try client.receive(frame(ident: 27, serial: 1, body: body))
-        let all = try events(client)
-        guard case let .failed(reason)? = all.first, all.count == 1 else { return XCTFail("\(all)") }
-        XCTAssertTrue(reason.contains("75") && reason.contains("46") && reason.contains("74"), reason)
-        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty, "nothing more is sent")
+        for version: UInt64 in [71, 77] {
+            let client = try NativeMuxClient()
+            _ = try client.outgoing(limit: 4096)
+            let body = leb(version) + text("incompatible") + text("/usr/local/bin/frankenterm-mux-server") + [0] + leb(version)
+            try client.receive(frame(ident: 27, serial: 1, body: body))
+            let all = try events(client)
+            guard case let .failed(reason)? = all.first, all.count == 1 else { return XCTFail("missing version refusal") }
+            XCTAssertTrue(reason.contains(String(version)) && reason.contains("46") && reason.contains("76"), reason)
+            XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+        }
     }
 
     func testANewerServerThatStillAcceptsThisClientIsSpokenToInTheCurrentLayout() throws {
         let client = try NativeMuxClient()
         _ = try client.outgoing(limit: 4096)
-        let body = leb(75) + text("v0.17") + text("/usr/local/bin/frankenterm-mux-server") + [0] + leb(61)
+        let body = leb(77) + text("v0.17") + text("/usr/local/bin/frankenterm-mux-server") + [0] + leb(75)
         try client.receive(frame(ident: 27, serial: 1, body: body))
         XCTAssertEqual(try events(client), [])
         _ = try request(client, ident: 40, serial: 2)
@@ -532,7 +513,7 @@ final class NativeMuxClientTests: XCTestCase {
     func testAPaneWhoseBusyServerKeepsRefusingIsReportedWaitingUntilARepeatIsAnswered() throws {
         let clock = MuxTestClock(), client = try NativeMuxClient(monotonicNanoseconds: { clock.read() })
         _ = try request(client, ident: 26, serial: 1)
-        try client.receive(frame(ident: 27, serial: 1, body: leb(71) + text("current")))
+        try client.receive(frame(ident: 27, serial: 1, body: leb(76) + text("current")))
         _ = try request(client, ident: 40, serial: 2)
         try client.receive(frame(ident: 10, serial: 2, body: []))
         _ = try request(client, ident: 81, serial: 3)
