@@ -49,6 +49,12 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    private func signedInMachine(_ app: XCUIApplication, _ name: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label IN %@",
+            ["\(name), signed in, terminal not open", "\(name), connected"])).firstMatch
+    }
+
+    @MainActor
     private func restore(_ app: XCUIApplication, _ inputs: Inputs) {
         XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
         // A file carries no code frame, so the code is typed once.
@@ -282,6 +288,27 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let automatic = waitForTerminal(app, inputs)
         app.typeText("echo COLD-$((6*7))\n")
         waitFor("COLD-42", in: automatic, "an opted-in workspace opens its shell at launch without a tap")
+
+        if let second = ProcessInfo.processInfo.environment["FT_UI_SECOND_MACHINE_NAME"] {
+            let machine = signedInMachine(app, second)
+            XCTAssertTrue(machine.waitForExistence(timeout: 60))
+            machine.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "the selected shell accepts typing")
+            app.typeText("echo OPEN-$((7*7))\n")
+            waitFor("OPEN-49", in: automatic, "the selected machine has an open shell before leaving")
+            app.terminate()
+            app = launch()
+            let selected = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND selected == true",
+                                                           second + ", ")).firstMatch
+            XCTAssertTrue(selected.waitForExistence(timeout: 30), "a cold launch restores the last machine")
+            let resumed = app.descendants(matching: .any)["Terminal output"].firstMatch
+            XCTAssertTrue(resumed.waitForExistence(timeout: 60), "the previously open manual shell needs no tap")
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "the restored shell accepts typing")
+            app.typeText("echo RESUMED-$((7*7))\n")
+            waitFor("RESUMED-49", in: resumed, "the restored terminal takes input directly")
+            signedInMachine(app, inputs.machine).tap()
+            _ = waitForTerminal(app, inputs)
+        }
     }
 
     @MainActor
@@ -489,8 +516,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         app.typeText("export FT_WHO=first; echo WHO-$FT_WHO-$((1+1))\n")
         waitFor("WHO-first-2", in: terminal, timeout: 30, "the first machine's shell must run")
 
-        let secondChip = app.buttons.matching(NSPredicate(format: "label IN %@",
-            ["\(second), signed in, terminal not open", "\(second), connected"])).firstMatch
+        let secondChip = signedInMachine(app, second)
         XCTAssertTrue(secondChip.waitForExistence(timeout: 60), "the second machine signs in in the background")
         snapshot("11-second-machine-ready")
         secondChip.tap()
@@ -535,10 +561,20 @@ final class OfflineRestoreConnectUITests: XCTestCase {
                        "a machine just left is not marked for its redraw")
         snapshot("14-keyboard-switch")
 
-        // A machine that prints while another is on screen is marked on the
-        // strip until it is on screen again.
-        app.typeText("sleep 6; echo AWAY-$FT_WHO-$((5+5))\n")
-        waitFor("sleep 6; echo AWAY", in: screen, timeout: 10, "the command is running before the switch")
+        // Each shell keeps changing one row until Enter returns it to its prompt.
+        // A slow keyboard handoff cannot put all of its output before the switch.
+        func startOutput(_ label: String, who: String) {
+            let command = #"for n in {1..900}; do printf '\r\#(label)-%s-%s' "$FT_WHO" "$n"; "#
+                + "read -t 1 reply && break; done; "
+                + #"printf '\nENDED-\#(label)-%s\n' "$FT_WHO""#
+            app.typeText(command + "\n")
+            waitFor("\(label)-\(who)-", in: screen, "the remote program is drawing before the switch")
+        }
+        func stopOutput(_ label: String, who: String) {
+            app.typeText("\n")
+            waitFor("ENDED-\(label)-\(who)", in: screen, "the returned shell accepts input and finishes its program")
+        }
+        startOutput("AWAY", who: "first")
         app.typeKey("]", modifierFlags: [.command, .shift])
         waitForSwitch(app, to: second, who: "second", in: screen, "⇧⌘] shows the next machine")
         let marked = chip(app, inputs.machine, "connected", attention: "New output")
@@ -562,7 +598,8 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let nextNew = app.buttons["terminal.unseen.next"]
         XCTAssertTrue(nextNew.waitForExistence(timeout: 5), "Next New Output is offered while a machine is marked")
         nextNew.tap()
-        waitFor("AWAY-first-10", in: screen, timeout: 10, "Next New Output leads to the new output")
+        waitFor("AWAY-first-", in: screen, timeout: 10, "Next New Output leads to the new output")
+        stopOutput("AWAY", who: "first")
         XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 5), "being on screen clears the mark")
         XCTAssertFalse(chip(app, inputs.machine, "connected", attention: "New output").exists,
                        "viewing the first machine clears its unseen-output reason")
@@ -572,19 +609,19 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         // ⌘J does the same from a hardware keyboard, here to the second machine.
         app.typeKey("]", modifierFlags: [.command, .shift])
         waitForSwitch(app, to: second, who: "second", in: screen, "⇧⌘] shows the second machine")
-        app.typeText("sleep 6; echo LATER-$FT_WHO-$((6+6))\n")
-        waitFor("sleep 6; echo LATER", in: screen, timeout: 10, "the command is running before the switch")
+        startOutput("LATER", who: "second")
         app.typeKey("[", modifierFlags: [.command, .shift])
         waitForSwitch(app, to: inputs.machine, who: "first", in: screen, "⇧⌘[ shows the first machine")
         XCTAssertTrue(chip(app, second, "connected", attention: "New output").waitForExistence(timeout: 20),
                       "the second machine printed while away and is marked")
         app.typeKey("j", modifierFlags: .command)
-        waitFor("LATER-second-12", in: screen, timeout: 10, "⌘J leads to the new output")
+        waitFor("LATER-second-", in: screen, timeout: 10, "⌘J leads to the new output")
+        stopOutput("LATER", who: "second")
         XCTAssertTrue(chip(app, second, "connected").waitForExistence(timeout: 5), "being on screen clears the mark")
         XCTAssertFalse(chip(app, second, "connected", attention: "New output").exists,
                        "viewing the second machine clears its unseen-output reason")
         app.typeKey("j", modifierFlags: .command)
-        never("AWAY-first-10", in: screen, "with nothing unseen, ⌘J stays put")
+        never("AWAY-first-", in: screen, "with nothing unseen, ⌘J stays put")
         snapshot("15b-next-new-output")
         app.typeText("echo STAY-$FT_WHO-$((7+7))\n")
         waitFor("STAY-second-14", in: screen, timeout: 30, "typing after ⌘J reaches the machine it showed")
