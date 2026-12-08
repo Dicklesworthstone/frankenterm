@@ -1130,7 +1130,11 @@ final class TerminalSessionControllerTests: XCTestCase {
         scene.selectTerminal(survivor)
         for _ in 0..<400 where scene.selectedSession !== survivor { try await Task.sleep(for: .milliseconds(10)) }
         scene.select("beta")
-        for _ in 0..<400 where scene.selectedMachineID != "beta" { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<600 where scene.selectedMachineID != "beta" || scene.sessions["beta"]?.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let beforeRouteChange = await live.connections.manager.connections()
+        let betaScope = try XCTUnwrap(beforeRouteChange.first { $0.scope.machineID == "beta" }?.scope)
         scene.select("alpha")
         for _ in 0..<400 where scene.selectedSession !== survivor { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(scene.selectedSession === survivor, "Machine navigation remembers the exact ended local slot")
@@ -1148,7 +1152,8 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(scene.displayedSession("alpha") === replacement)
         XCTAssertTrue(scene.invalidatedTerminalSlots.contains(try XCTUnwrap(slotID)))
         let afterRouteChange = await live.connections.manager.connections()
-        XCTAssertTrue(afterRouteChange.isEmpty, "An old additional slot cannot reopen the account retired by Change Route")
+        XCTAssertEqual(afterRouteChange.map(\.scope), [betaScope],
+                       "Changing Alpha's route retires its old slots and preserves Beta's live shell")
         await scene.close()
         let remaining = await live.connections.manager.connections()
         XCTAssertTrue(remaining.isEmpty)
@@ -3453,14 +3458,32 @@ final class TerminalSessionControllerTests: XCTestCase {
         // A failed check must not leave a view in the window for later tests.
         defer { first.removeFromSuperview() }
         let existing = Set(try XCTUnwrap(session.muxState).panes.map(\.paneId))
+        let endOriginals = out + ".exit-panes-" + run
+        let exitFile = URL(fileURLWithPath: endOriginals)
+        defer { try? Data().write(to: exitFile) }
+        for paneID in existing.sorted() {
+            if session.muxState?.shown != paneID { session.showPane(paneID) }
+            for _ in 0..<400 where session.muxState?.shown != paneID || session.terminal == nil || session.paneNavigationBusy {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard session.muxState?.shown == paneID, !session.paneNavigationBusy else {
+                return XCTFail("Could not select the original pane \(paneID)")
+            }
+            let original = try shown(session)
+            defer { original.removeFromSuperview() }
+            let marker = endOriginals + ".armed-" + String(paneID)
+            try await type("echo READY > '\(marker)'; while [ ! -f '\(endOriginals)' ]; do sleep 0.1; done; exit", into: original)
+            _ = try await hostFile(marker, containing: "READY")
+        }
+        let previousView = try XCTUnwrap(session.terminal)
         for _ in 0..<400 where !session.canCreatePersistentShell { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertTrue(session.canCreatePersistentShell, "New Tab is offered")
         session.newPersistentShell()
         for _ in 0..<600 where session.muxState?.shown.map(existing.contains) != false
-            || session.terminal == nil || session.terminal === first || session.paneNavigationBusy {
+            || session.terminal == nil || session.terminal === previousView || session.paneNavigationBusy {
             try await Task.sleep(for: .milliseconds(25))
         }
-        if session.terminal == nil || session.terminal === first {
+        if session.terminal == nil || session.terminal === previousView {
             XCTFail("""
                 the new tab's screen never arrived: \(session.phase), problem \(String(describing: session.interactionProblem)), \
                 busy \(session.paneNavigationBusy), mux \(String(describing: session.muxState)), \
@@ -3472,10 +3495,9 @@ final class TerminalSessionControllerTests: XCTestCase {
         first.removeFromSuperview()
         let view = try shown(session)
         defer { view.removeFromSuperview() }
-        // Every pane's shell is a child of the mux server; end the others.
-        try await type("for p in $(pgrep -P $PPID); do [ $p = $$ ] || kill -HUP $p; done; echo LAST-\(run)-$((40+2)) > \(out)",
-                       into: view)
-        _ = try await hostFile(out, containing: "LAST-\(run)-42")
+        // Only the original shells were asked to exit. The newly selected tab
+        // must keep its current view as they disappear from the inventory.
+        try Data().write(to: exitFile)
         for _ in 0..<600 where session.muxState?.panes.map(\.paneId) != [tab] { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(session.muxState?.panes.map(\.paneId), [tab], "the tab is the mux's last pane")
         XCTAssertTrue(session.terminal === view, "the tab stays on screen while the others end")
@@ -3512,19 +3534,20 @@ final class TerminalSessionControllerTests: XCTestCase {
     }
 
     /// Plan 2.2, "lose Wi-Fi after pressing Enter", against a real mux. The
-    /// pane's program freezes its mux server, so what is typed next goes
-    /// unanswered, and then the phone's relay dies. The ended session records
+    /// phone's connection stalls, so what is typed next goes unanswered,
+    /// and then its relay drops the connection. The ended session records
     /// that its last input had no answer (the screen shows no notice for it).
     /// The next connection comes back to the same pane and program without
     /// reporting it, and one after an ordinary close has nothing recorded.
-    /// Needs a disposable mux (TEST_RUNNER_FT_LIVE_MUX_COMMAND): this test
-    /// stops and resumes its server and kills the relay processes running
-    /// that command.
     func testAMuxConnectionLostBeforeInputWasAnsweredReturnsToThePaneQuietly() async throws {
-        guard let command = ProcessInfo.processInfo.environment["FT_LIVE_MUX_COMMAND"] else {
-            throw XCTSkip("Set TEST_RUNNER_FT_LIVE_MUX_COMMAND to reach a disposable mux on the loopback host")
+        let environment = ProcessInfo.processInfo.environment
+        guard let command = environment["FT_LIVE_MUX_COMMAND"], let sshPort = environment["FT_LIVE_SSH_PORT"].flatMap(UInt16.init) else {
+            throw XCTSkip("Set the live SSH port and mux command")
         }
-        let live = try await liveScene(muxCommand: command), scene = live.scene, out = live.outPath
+        let relay = try LoopbackRelay(to: sshPort)
+        try await relay.up()
+        defer { relay.down() }
+        let live = try await liveScene(muxCommand: command, relayPort: relay.port), scene = live.scene, out = live.outPath
         let run = UUID().uuidString.prefix(8)
         let first = try await connect(scene, "alpha")
         let view = try shown(first)
@@ -3533,11 +3556,13 @@ final class TerminalSessionControllerTests: XCTestCase {
         let typed = try await hostFile(out, containing: "PID-\(run)-")
         let pid = try XCTUnwrap(typed.split(separator: "\n").first { $0.hasPrefix("PID-\(run)-") }, typed)
             .dropFirst("PID-\(run)-".count)
-        // The pane's shell is the server's child: it stops the server, and a
-        // background job kills the relay and resumes the server after.
-        try await type("(sleep 2; pkill -f '\(command)'; sleep 2; kill -CONT $PPID) & kill -STOP $PPID", into: view)
-        try await Task.sleep(for: .milliseconds(500))
+        relay.stall()
         try await type("echo LATE-\(run) >> \(out)", into: view)
+        for _ in 0..<200 where first.muxControl?.current.inputUnconfirmed != true {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(first.muxControl?.current.inputUnconfirmed, true)
+        relay.down()
         for _ in 0..<300 where !first.settled { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(first.phase, .ended(TerminalSessionController.describe(.disconnected)))
         XCTAssertTrue(first.dropped)
@@ -3547,7 +3572,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         view.removeFromSuperview()
         await assertReleased(first, connections: live.connections)
         first.dismissInputDelivery()
-        try await Task.sleep(for: .seconds(3))
+        try await relay.up()
 
         let second = try await connect(scene, "alpha")
         for _ in 0..<200 where second.muxState?.shown == nil { try await Task.sleep(for: .milliseconds(25)) }
@@ -3558,6 +3583,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         try await type("echo AGAIN-\(run)-$$ >> \(out)", into: again)
         let text = try await hostFile(out, containing: "AGAIN-\(run)-")
         XCTAssertTrue(text.contains("AGAIN-\(run)-\(pid)"), "the same program answered (\(text))")
+        XCTAssertFalse(text.contains("LATE-\(run)"), "the unanswered command was never replayed")
         again.removeFromSuperview()
         second.dismissInputDelivery()
         await second.stop()
