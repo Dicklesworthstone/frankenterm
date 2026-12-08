@@ -15331,9 +15331,11 @@ mod tests {
             legacy.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
             Err(OrdinaryMuxProtocolError::DialectViolation { required: 65, .. })
         ));
+        // The request dates from codec 65, but cf446c2a2 moved its reply to
+        // codec 75 when the reply's cell-width encoding changed.
         assert!(matches!(
             legacy.validate_inbound(reply, PduWireRole::CorrelatedReply),
-            Err(OrdinaryMuxProtocolError::DialectViolation { required: 65, .. })
+            Err(OrdinaryMuxProtocolError::DialectViolation { required: 75, .. })
         ));
     }
 
