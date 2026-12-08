@@ -13428,30 +13428,32 @@ mod tests {
                 serial_collision: Arc::new(MetricAtomicU64::new(0)),
                 protocol_reply_channel_full: Arc::new(MetricAtomicU64::new(0)),
             };
+            // metrics 0.25 takes Arc<dyn CounterFn/GaugeFn>: a method-call
+            // clone keeps the concrete Arc so it coerces at the argument.
             let metrics = RpcMetrics {
-                pending: Gauge::from_arc(Arc::clone(&probe.pending)),
-                admitted: Counter::from_arc(Arc::clone(&probe.admitted)),
-                preclosed: Counter::from_arc(Arc::clone(&probe.preclosed)),
-                delivered: Counter::from_arc(Arc::clone(&probe.delivered)),
-                abandoned: Counter::from_arc(Arc::clone(&probe.abandoned)),
-                transport_failed_live: Counter::from_arc(Arc::clone(&probe.transport_failed_live)),
-                transport_cleared_abandoned: Counter::from_arc(Arc::clone(
-                    &probe.transport_cleared_abandoned,
-                )),
-                retirement_reply_channel_full: Counter::from_arc(Arc::clone(
-                    &probe.retirement_reply_channel_full,
-                )),
-                future_serial: Counter::from_arc(Arc::clone(&probe.future_serial)),
-                unmatched_serial: Counter::from_arc(Arc::clone(&probe.unmatched_serial)),
-                unexpected_response_ident: Counter::from_arc(Arc::clone(
-                    &probe.unexpected_response_ident,
-                )),
-                serial_exhausted: Counter::from_arc(Arc::clone(&probe.serial_exhausted)),
-                reserve_failed: Counter::from_arc(Arc::clone(&probe.reserve_failed)),
-                serial_collision: Counter::from_arc(Arc::clone(&probe.serial_collision)),
-                protocol_reply_channel_full: Counter::from_arc(Arc::clone(
-                    &probe.protocol_reply_channel_full,
-                )),
+                pending: Gauge::from_arc(probe.pending.clone()),
+                admitted: Counter::from_arc(probe.admitted.clone()),
+                preclosed: Counter::from_arc(probe.preclosed.clone()),
+                delivered: Counter::from_arc(probe.delivered.clone()),
+                abandoned: Counter::from_arc(probe.abandoned.clone()),
+                transport_failed_live: Counter::from_arc(probe.transport_failed_live.clone()),
+                transport_cleared_abandoned: Counter::from_arc(
+                    probe.transport_cleared_abandoned.clone(),
+                ),
+                retirement_reply_channel_full: Counter::from_arc(
+                    probe.retirement_reply_channel_full.clone(),
+                ),
+                future_serial: Counter::from_arc(probe.future_serial.clone()),
+                unmatched_serial: Counter::from_arc(probe.unmatched_serial.clone()),
+                unexpected_response_ident: Counter::from_arc(
+                    probe.unexpected_response_ident.clone(),
+                ),
+                serial_exhausted: Counter::from_arc(probe.serial_exhausted.clone()),
+                reserve_failed: Counter::from_arc(probe.reserve_failed.clone()),
+                serial_collision: Counter::from_arc(probe.serial_collision.clone()),
+                protocol_reply_channel_full: Counter::from_arc(
+                    probe.protocol_reply_channel_full.clone(),
+                ),
             };
             (metrics, probe)
         }

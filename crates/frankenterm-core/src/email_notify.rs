@@ -1988,6 +1988,10 @@ mod transport_tests {
             .self_signed(&key)
             .unwrap();
         let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        #[expect(
+            deprecated,
+            reason = "ring is the workspace's only rustls provider (see distributed.rs, #67)"
+        )]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

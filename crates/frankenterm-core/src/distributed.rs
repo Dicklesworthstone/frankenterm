@@ -802,6 +802,10 @@ fn ensure_rustls_provider_installed() {
         // exit; ring has no such thread. aws-lc-rs is also compiled out of the
         // tree (see workspace `rustls` dependency), so this is the only
         // provider available.
+        #[expect(
+            deprecated,
+            reason = "ring is chosen on purpose (#67); rustls 0.23.48 deprecates it only for lacking post-quantum key exchange"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
