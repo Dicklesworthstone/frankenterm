@@ -4305,7 +4305,7 @@ pub fn export(
             "preferences": {
                 "initial_group_ref": initial_group_id,
                 "initial_machine_ref": initial_machine,
-                "connect_on_open": false,
+                "connect_on_open": true,
             },
         },
     });
@@ -5141,6 +5141,7 @@ socket = "/s"
         );
         // Opening the workspace on the phone signs every machine in.
         assert_eq!(workspace["groups"][0]["auto_connect"], true);
+        assert_eq!(workspace["preferences"]["connect_on_open"], true);
         for machine in workspace["machines"].as_array().unwrap() {
             assert_eq!(machine["auto_connect"], true, "{}", machine["id"]);
         }

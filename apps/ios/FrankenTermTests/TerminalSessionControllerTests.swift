@@ -256,6 +256,7 @@ final class TerminalSessionControllerTests: XCTestCase {
                            muxCommand: String? = nil, muxCommands: [String: String] = [:],
                            directAfterMux: Bool = false, machineIDs: [String] = ["alpha", "beta"],
                            autoConnect: Bool = false, relayPort: UInt16? = nil,
+                           entry: WorkspaceTerminalScene.Entry = .group,
                            initialMuxAccessMode: TerminalMuxAccessMode = .interactive) async throws -> LiveScene {
         let environment = ProcessInfo.processInfo.environment
         guard let sshPort = environment["FT_LIVE_SSH_PORT"].flatMap(UInt16.init), let user = environment["FT_LIVE_SSH_USER"],
@@ -298,7 +299,7 @@ final class TerminalSessionControllerTests: XCTestCase {
                                                    workspaceName: "Scene", machines: machines, initialMachineID: "alpha",
                                                    connections: connections, autoConnect: autoConnect,
                                                    watchesNetworkPath: false, initialMuxAccessMode: initialMuxAccessMode)
-            try await appear(scene, selecting: "alpha")
+            try await appear(scene, selecting: "alpha", entry: entry)
             return LiveScene(connections: connections, scene: scene, outPath: outPath, relaunch: launch)
         }
         return try await launch()
@@ -306,8 +307,9 @@ final class TerminalSessionControllerTests: XCTestCase {
 
     /// Appearing commits its group and selection asynchronously, and the scene
     /// refuses terminal actions until it has.
-    private func appear(_ scene: WorkspaceTerminalScene, selecting machineID: String) async throws {
-        scene.appear(selecting: machineID, active: true)
+    private func appear(_ scene: WorkspaceTerminalScene, selecting machineID: String,
+                        entry: WorkspaceTerminalScene.Entry = .group) async throws {
+        scene.appear(selecting: machineID, active: true, entry: entry)
         for _ in 0..<400 where !scene.permitsTerminalCreation {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -494,6 +496,36 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(output.contains("PREPARED-42"))
         await scene.close()
         await assertReleased(session, connections: live.connections)
+    }
+
+    func testChoosingAManualMachineOpensItsShellAndSwitchingBackKeepsIt() async throws {
+        let live = try await liveScene(creation: .manual, entry: .openTerminal), scene = live.scene
+        func opened(_ machineID: String) async throws -> TerminalSessionController {
+            for _ in 0..<400 where scene.selectedMachineID != machineID || scene.sessions[machineID]?.terminal == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(scene.selectedMachineID, machineID)
+            return try XCTUnwrap(scene.sessions[machineID])
+        }
+        let alpha = try await opened("alpha"), first = try shown(alpha)
+        defer { first.removeFromSuperview() }
+        try await type("export PHONE_VISIT=alpha", into: first)
+        XCTAssertNil(scene.sessions["beta"], "a machine outside background sign-in waits for selection")
+        scene.select("beta")
+        let beta = try await opened("beta"), second = try shown(beta)
+        defer { second.removeFromSuperview() }
+        try await type("echo SECOND-$((6*7))", into: second)
+        let secondRows = try await rows(of: second) { self.shows($0, "SECOND-42") }
+        XCTAssertTrue(shows(secondRows, "SECOND-42"))
+        scene.select("alpha")
+        let returned = try await opened("alpha")
+        XCTAssertTrue(returned === alpha)
+        let restored = try shown(returned)
+        defer { restored.removeFromSuperview() }
+        try await type("echo RETURN-$PHONE_VISIT", into: restored)
+        let firstRows = try await rows(of: restored) { self.shows($0, "RETURN-alpha") }
+        XCTAssertTrue(shows(firstRows, "RETURN-alpha"))
+        await scene.close()
     }
 
     func testManualConnectionNeedsExplicitTerminalActionAndCoalescesRepeatedActivation() async throws {

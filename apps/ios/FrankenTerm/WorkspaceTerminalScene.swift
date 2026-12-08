@@ -35,6 +35,9 @@ struct SceneMachine: Identifiable {
 final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// What a machine is doing, for its chip and card.
     enum Status: Equatable { case live, ready, connecting, attention, disconnected, unavailable }
+    /// A group can warm its opted-in machines. A bookmark can resume its
+    /// selected connection. A person's terminal action also opens a manual shell.
+    enum Entry: Hashable { case group, resume, openTerminal }
 
     let workspaceID: UUID, revision: UUID
     let workspaceName: String
@@ -124,7 +127,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         let terminalSessionID: UUID?
         let group: TerminalConnectionIntent.Group?
         let navigationGroup: TerminalNavigationGroup?
-        let connectOnOpen: Bool
+        let entry: Entry
     }
     @ObservationIgnored private var appearanceGeneration = UUID()
     @ObservationIgnored private var pendingGroupAppearance: GroupAppearance?
@@ -929,10 +932,9 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     // MARK: Screen lifecycle
 
-    /// Opening a group's scene scopes new warm-up work. A deliberate Connect
-    /// link approves its selected machine, without upgrading a manual route.
+    /// Apply the entry action only after navigation has committed its machine.
     func appear(selecting machineID: String, active: Bool,
-                group: TerminalConnectionIntent.Group? = nil, connectOnOpen: Bool = false) {
+                group: TerminalConnectionIntent.Group? = nil, entry: Entry = .group) {
         guard !closed else { return }
         if let keyboard = owner.keyboard,
            keyboard.document.isMarked || keyboard.accounting.pendingEvents > 0 || keyboard.phase == .blocked {
@@ -956,7 +958,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         let id = UUID(); appearanceGeneration = id
         pendingGroupAppearance = GroupAppearance(id: id, machineID: machineID,
                                                  terminalSessionID: selectedTerminalSessionIDs[machineID], group: group,
-                                                 navigationGroup: navigationGroup, connectOnOpen: connectOnOpen)
+                                                 navigationGroup: navigationGroup, entry: entry)
         startGroupAppearance()
         updatePresentationVisibility()
         refreshTerminalHistory()
@@ -1012,8 +1014,13 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                 }
                 guard self.navigation.navigation.group == request.navigationGroup,
                       self.selectedMachineID == request.machineID else { throw TerminalNavigationError.stale }
-                if request.connectOnOpen {
-                    try self.connectionIntent.approveConnection(request.machineID)
+                if request.entry != .group {
+                    if request.entry == .openTerminal, request.terminalSessionID == nil,
+                       self.sessions[request.machineID]?.phase != .live {
+                        try self.connectionIntent.requestTerminal(request.machineID)
+                    } else {
+                        try self.connectionIntent.approveConnection(request.machineID)
+                    }
                     self.explicitPreparations.insert(request.machineID)
                     if let session = self.sessions[request.machineID] {
                         switch session.phase {
@@ -1145,7 +1152,11 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// every other navigation.
     func select(_ machineID: String) {
         guard !closed, !overviewBlocksInput, !groupAppearanceBlocksInput,
-              navigationMachineIDs.contains(machineID), machineID != selectedMachineID else { return }
+              navigationMachineIDs.contains(machineID) else { return }
+        if selectedMachineID == machineID {
+            openVisitedMachine(machineID)
+            return
+        }
         let appearance = appearanceGeneration
         Task {
             do {
@@ -1153,9 +1164,26 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                     guard self.appearanceGeneration == appearance, !self.groupAppearanceBlocksInput,
                           self.navigationMachineIDs.contains(machineID) else { throw TerminalNavigationError.stale }
                     guard let plan = try self.machinePlan(machineID) else { return }
-                    try await self.navigation.perform(plan)
+                    try await self.visitMachine(plan)
                 }
             } catch { report(error) }
+        }
+    }
+
+    /// Tapping or swiping to a machine opens its terminal in the same gesture.
+    /// Only the committed destination can turn a background sign-in into a shell.
+    private func visitMachine(_ plan: TerminalNavigationPlan) async throws {
+        try await navigation.perform(plan)
+        openVisitedMachine(plan.destination.machineID)
+    }
+
+    private func openVisitedMachine(_ id: String) {
+        guard permitsTerminalCreation, onScreen, selectedMachineID == id,
+              !disconnected.contains(id), !requiresNewSession(id),
+              selectedSession?.terminalSessionID == nil else { return }
+        switch sessions[id]?.phase {
+        case nil, .idle, .connecting, .ready: openTerminal(id)
+        default: break
         }
     }
 
@@ -1229,7 +1257,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                     guard let adjacent = try self.navigation.navigation.plan(axis: .machine,
                                                                          direction: forward ? .next : .previous),
                           let plan = try self.machinePlan(adjacent.destination.machineID, requiringStableInventory: true) else { return }
-                    try await self.navigation.perform(plan)
+                    try await self.visitMachine(plan)
                 }
             } catch { report(error) }
         }
@@ -1480,7 +1508,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                   let plan = try? machinePlan(adjacent.destination.machineID, requiringStableInventory: true) else { return nil }
             return { [weak self] in
                 guard let self, stillCurrent() else { throw TerminalNavigationError.stale }
-                try await self.navigation.perform(plan)
+                try await self.visitMachine(plan)
             }
         case .pane:
             if selectedSession?.muxControl == nil {
@@ -1525,7 +1553,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     func retryConnection(_ controller: TerminalSessionController) {
         guard selectedSession === controller, owns(controller) else { return }
-        if controller.terminalSessionID == nil { connect(controller.target.machineID) }
+        if controller.terminalSessionID == nil { openTerminal(controller.target.machineID) }
         else { restartTerminal(controller) }
     }
 
@@ -2259,7 +2287,7 @@ struct LiveWorkspaceView: View {
     let initialMachineID: String
     var themes: SceneThemeSource? = nil
     var group: TerminalConnectionIntent.Group? = nil
-    var connectOnOpen = false
+    var entry: WorkspaceTerminalScene.Entry = .group
     var onShowing: (@MainActor (_ machineID: String?) -> Void)? = nil
     let makeScene: @MainActor () throws -> WorkspaceTerminalScene
     @State private var scene: WorkspaceTerminalScene?
@@ -2269,7 +2297,7 @@ struct LiveWorkspaceView: View {
         Group {
             if let scene {
                 WorkspaceTerminalScreen(scene: scene, initialMachineID: initialMachineID, themes: themes,
-                                        group: group, connectOnOpen: connectOnOpen, onShowing: onShowing)
+                                        group: group, entry: entry, onShowing: onShowing)
             }
             else if failed { Text("These machines could not be opened together.").padding() }
             else { Color.black.ignoresSafeArea() }
@@ -2288,7 +2316,7 @@ struct WorkspaceTerminalScreen: View {
     let initialMachineID: String
     var themes: SceneThemeSource? = nil
     var group: TerminalConnectionIntent.Group? = nil
-    var connectOnOpen = false
+    var entry: WorkspaceTerminalScene.Entry = .group
     /// Told the machine on screen, unless the user disconnected it, and nil
     /// on leaving: a relaunch returns there (MobileWorkspaceModel.showing).
     /// A screen whose scene a restore closed keeps the record on leaving: its
@@ -2436,10 +2464,10 @@ struct WorkspaceTerminalScreen: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbarColorScheme(chrome, for: .navigationBar)
         .task {
-            let connect = connectOnOpen && !initialConnectionConsumed
+            let opening = initialConnectionConsumed ? .group : entry
             initialConnectionConsumed = true
             scene.appear(selecting: initialMachineID, active: scenePhase == .active,
-                         group: group, connectOnOpen: connect)
+                         group: group, entry: opening)
         }
         .onChange(of: returnableMachineID, initial: true) { _, id in onShowing?(id) }
         .onDisappear {
@@ -2487,13 +2515,17 @@ struct WorkspaceTerminalScreen: View {
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("terminal.tab.\(controller.terminalSessionID?.uuidString ?? "primary")")
                     }
-                    Button("New Terminal", systemImage: "plus") { scene.newTerminal() }
-                        .font(.caption.weight(.semibold)).buttonStyle(.bordered)
-                        .disabled(!scene.canCreateAdditionalTerminal)
-                        .accessibilityHint("Opens a separate SSH shell using Terminal 1's route and sign-in choices. Up to four terminals per machine.")
-                        .accessibilityIdentifier("terminal.tab.new")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            .safeAreaInset(edge: .trailing, spacing: 0) {
+                Button { scene.newTerminal() } label: {
+                    Label("New Terminal", systemImage: "plus").labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                    .disabled(!scene.canCreateAdditionalTerminal)
+                    .accessibilityHint("Opens another SSH shell on this machine.")
+                    .accessibilityIdentifier("terminal.tab.new")
             }
             .background(.regularMaterial)
             .onChange(of: scene.selectedSession?.id) { _, id in
@@ -2643,7 +2675,7 @@ struct WorkspaceTerminalScreen: View {
                             Button(scene.sessions[machine.id]?.route.mux == true ? "Reconnect Existing Panes" : "New Session",
                                    systemImage: "plus.rectangle") { scene.openTerminal(machine.id) }
                         } else {
-                            Button("Connect \(machine.name)", systemImage: "bolt.horizontal") { scene.connect(machine.id) }
+                            Button("Connect \(machine.name)", systemImage: "bolt.horizontal") { scene.openTerminal(machine.id) }
                         }
                     case .ready:
                         Button(scene.sessions[machine.id]?.route.mux == true ? "Open Existing Panes"
@@ -2758,7 +2790,7 @@ struct WorkspaceTerminalScreen: View {
                 sceneCard(symbol: "bolt.horizontal.circle", title: "Unused sign-in released",
                           message: "This automatically prepared connection made room for another machine. No terminal was opened or closed.",
                           accent: accent) {
-                    Button("Connect") { scene.connect(machine.id) }.buttonStyle(.borderedProminent)
+                    Button("Connect") { scene.openTerminal(machine.id) }.buttonStyle(.borderedProminent)
                 }
             }
         } else if let session = scene.displayedSession(machine.id) {
@@ -2867,8 +2899,8 @@ struct WorkspaceTerminalScreen: View {
 
     private func disconnectedCard(_ machine: SceneMachine, accent: Color) -> some View {
         sceneCard(symbol: "bolt.horizontal.circle", title: "\(machine.name) is disconnected",
-                  message: "Connect to sign in to this machine. Its route decides when to open a terminal.", accent: accent) {
-            Button("Connect", systemImage: "bolt.horizontal") { scene.connect(machine.id) }
+                  message: "Open a terminal on this machine.", accent: accent) {
+            Button("Connect", systemImage: "bolt.horizontal") { scene.openTerminal(machine.id) }
                 .buttonStyle(.borderedProminent).controlSize(.large).tint(accent)
         }
     }
@@ -2961,7 +2993,7 @@ struct WorkspaceTerminalScreen: View {
                 .accessibilityIdentifier("terminal.host-key.review")
             Button("Try Again", systemImage: "arrow.clockwise") {
                 guard scene.hostKeyMismatch(for: session) != nil else { return }
-                scene.connect(session.target.machineID)
+                scene.openTerminal(session.target.machineID)
             }.buttonStyle(.bordered).disabled(!session.settled)
             Text("Retry checks the same permitted keys. To change paths, return to the machine page and choose Choose Route and Sign-In.")
                 .font(.caption).multilineTextAlignment(.center)
@@ -4118,18 +4150,6 @@ private struct PaneStrip: View {
                         Image(systemName: "square.split.2x1").font(.caption).foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                         ForEach(state.panes) { pane in chip(pane).id(pane.paneId) }
-                        if !session.isViewingOnly {
-                            Button(action: onNewTab) {
-                                Image(systemName: "plus").font(.callout.weight(.semibold))
-                                    .frame(width: 36, height: 32)
-                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-                                    .contentShape(RoundedRectangle(cornerRadius: 9))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!session.canCreatePersistentShell)
-                            .accessibilityLabel("New tab")
-                            .accessibilityIdentifier("terminal.mux.newTab")
-                        }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 }
@@ -4139,6 +4159,14 @@ private struct PaneStrip: View {
                 }
             }
             if !session.isViewingOnly {
+                Button(action: onNewTab) {
+                    Image(systemName: "plus").font(.callout.weight(.semibold))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canCreatePersistentShell)
+                .accessibilityLabel("New tab")
+                .accessibilityIdentifier("terminal.mux.newTab")
                 Button(action: onKeyboard) {
                     Image(systemName: state.mouseGrabbed ? "keyboard.badge.ellipsis" : "keyboard")
                         .font(.callout)

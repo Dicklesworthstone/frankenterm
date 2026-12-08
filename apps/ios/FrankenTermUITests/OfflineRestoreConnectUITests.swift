@@ -43,7 +43,8 @@ final class OfflineRestoreConnectUITests: XCTestCase {
 
     @MainActor
     private func savedWorkspace(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
-        app.buttons.containing(NSPredicate(format: "label CONTAINS %@", inputs.workspace)).firstMatch
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                          "workspace.open.", inputs.workspace)).firstMatch
     }
 
     @MainActor
@@ -64,20 +65,10 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 30), "the restore must publish")
         snapshot("3-restored")
-        done.tap()
     }
 
-    /// Opens the restored machine and connects; an earlier local owner is
-    /// retired while its recovery notice remains available.
     @MainActor
-    private func connect(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
-        let saved = savedWorkspace(app, inputs)
-        XCTAssertTrue(saved.waitForExistence(timeout: 20), "the restored workspace must be listed")
-        saved.tap()
-        let connect = app.buttons["Connect"].firstMatch
-        XCTAssertTrue(connect.waitForExistence(timeout: 20), "a ready direct SSH route must offer Connect")
-        snapshot("4-machine")
-        connect.tap()
+    private func waitForTerminal(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
         // A first-use Face ID permission is a system alert. It is answered
         // there: a tap on the app could land on a terminal that is already
         // shown (a prepared connection) and put its keyboard away.
@@ -91,6 +82,23 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         return terminal
     }
 
+    /// An approved workspace can already be on screen after launch. From
+    /// the list its primary button opens the named machine in one tap.
+    @MainActor
+    private func connect(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
+        let saved = savedWorkspace(app, inputs)
+        if saved.waitForExistence(timeout: 3) { saved.tap() }
+        return waitForTerminal(app, inputs)
+    }
+
+    @MainActor
+    private func connectFromReceipt(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
+        let machine = app.buttons["Connect to \(inputs.machine)"]
+        XCTAssertTrue(machine.waitForExistence(timeout: 20), "the restored machine opens directly from its receipt")
+        machine.tap()
+        return waitForTerminal(app, inputs)
+    }
+
     /// A new launch returns to the terminal the last one showed and connects
     /// it again, without a tap. A test run on its own, with nothing saved
     /// yet, imports and connects first.
@@ -101,7 +109,10 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             // Saved already: the list or the workspace's page is showing.
             if savedWorkspace(app, inputs).exists || app.navigationBars[inputs.workspace].exists {
                 XCTFail("a relaunch must return to the terminal the last launch showed")
-            } else { restore(app, inputs) }
+            } else {
+                restore(app, inputs)
+                return connectFromReceipt(app, inputs)
+            }
             return connect(app, inputs)
         }
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["OK"]
@@ -194,7 +205,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let inputs = try inputs()
         let app = launch()
         restore(app, inputs)
-        let terminal = connect(app, inputs)
+        let terminal = connectFromReceipt(app, inputs)
 
         // Keystrokes leave through SSH; only the remote shell can turn the
         // arithmetic into 42, and the result is read from the admitted frame.
@@ -221,12 +232,74 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         XCTAssertTrue(captured.waitForNonExistence(timeout: 5), "Done returns to the terminal")
     }
 
+    /// The previous launch can be left on the workspace list with no terminal bookmark.
+    /// A workspace configured to open on launch still goes directly to its initial machine.
+    @MainActor
+    func test2AAutomaticWorkspaceOpensFromTheListAndOnColdLaunch() throws {
+        guard ProcessInfo.processInfo.environment["FT_UI_CONNECT_ON_OPEN"] == "1" else {
+            throw XCTSkip("Set TEST_RUNNER_FT_UI_CONNECT_ON_OPEN for a workspace with automatic entry enabled")
+        }
+        let inputs = try inputs()
+        var app = launch()
+        let saved = savedWorkspace(app, inputs)
+        func returnToList() {
+            let list = app.buttons["Add machines"]
+            for _ in 0..<3 where !list.exists {
+                app.navigationBars.buttons.element(boundBy: 0).tap()
+                _ = list.waitForExistence(timeout: 3)
+            }
+            XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        }
+        if !saved.waitForExistence(timeout: 3) {
+            let surface = app.descendants(matching: .any)["Terminal output"].firstMatch
+            if !surface.waitForExistence(timeout: 5) {
+                restore(app, inputs)
+                app.buttons["Done"].tap()
+            } else { returnToList() }
+        }
+        XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        saved.tap()
+        let opened = waitForTerminal(app, inputs)
+        app.typeText("echo LIST-$((6*7))\n")
+        waitFor("LIST-42", in: opened, "one tap on the saved workspace opens a shell")
+        returnToList()
+        app.terminate()
+        app = launch()
+        let automatic = waitForTerminal(app, inputs)
+        app.typeText("echo COLD-$((6*7))\n")
+        waitFor("COLD-42", in: automatic, "an opted-in workspace opens its shell at launch without a tap")
+    }
+
+    @MainActor
+    func test2BSystemPasteWorksWithTheKeyboardHidden() throws {
+        let inputs = try inputs()
+        let app = launch()
+        let terminal = reopen(app, inputs)
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists { app.buttons["terminal.keyboard.hide"].tap() }
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        let command = "echo PHONE-PASTE-$((6*7))"
+        UIPasteboard.general.setItems([["public.utf8-plain-text": command]],
+                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+        let paste = app.descendants(matching: .any)["terminal.paste"].firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        paste.tap()
+        waitFor("PHONE-PASTE-$", in: terminal, "the system paste control delivers the command immediately")
+        XCTAssertFalse(keyboard.exists)
+        XCTAssertFalse(screen(terminal).contains("PHONE-PASTE-42"))
+        terminal.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+        app.typeText("\n")
+        waitFor("PHONE-PASTE-42", in: terminal, "the remote shell runs the pasted command when Return is pressed")
+    }
+
     private func rgb(_ hex: String) -> [Int]? {
         guard hex.count == 7, let value = Int(hex.dropFirst(), radix: 16) else { return nil }
         return [value >> 16 & 0xFF, value >> 8 & 0xFF, value & 0xFF]
     }
 
     /// The sRGB color at a unit point (top-left origin) of an element's screenshot.
+    @MainActor
     private func sample(_ element: XCUIElement, x: CGFloat, y: CGFloat) -> [Int] {
         guard let image = element.screenshot().image.cgImage,
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return [] }
@@ -546,7 +619,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 20), "the newer package must reach the unlock step")
         // Closing restore is not permission to reconnect a detached shell.
         app.navigationBars["Restore"].buttons["Close"].tap()
-        // This launch restored its navigation through model.returning. Ending
+        // This launch restored its navigation from the bookmark. Ending
         // the sessions clears that destination and returns to saved workspaces.
         XCTAssertTrue(savedWorkspace(app, inputs).waitForExistence(timeout: 20),
                       "cancelling restore must return to the retained saved workspace")
@@ -585,7 +658,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         snapshot("r2-replaced")
         done.tap()
 
-        XCTAssertTrue(app.buttons["Connect"].firstMatch.waitForExistence(timeout: 20))
+        XCTAssertTrue(savedWorkspace(app, inputs).waitForExistence(timeout: 20))
         XCTAssertFalse(chip(app, inputs.machine, "connected").waitForExistence(timeout: 3),
                        "Done must not execute imported auto-connect preferences")
         app.terminate()
@@ -604,7 +677,8 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             _ = list.waitForExistence(timeout: 5)
         }
         XCTAssertTrue(savedWorkspace(app, inputs).waitForExistence(timeout: 20), "the replaced workspace must be listed")
-        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", inputs.workspace)).count, 1,
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                        "workspace.open.", inputs.workspace)).count, 1,
                        "the saved workspace is replaced, not added")
     }
 
@@ -620,11 +694,14 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             throw XCTSkip("Set TEST_RUNNER_FT_UI_SECOND_MACHINE_NAME for a package with a second machine")
         }
         var app = launch()
-        // No terminal was reopened, so no group has signed anything in yet.
-        // (A terminal's back button also carries the workspace's name.)
-        XCTAssertTrue(app.buttons["Add machines"].waitForExistence(timeout: 20),
-                      "the previous test leaves the workspace list on screen")
-        savedWorkspace(app, inputs).tap()
+        // Reach machine settings from either the workspace list or a workspace
+        // configured to open its initial group at launch.
+        if app.buttons["Add machines"].waitForExistence(timeout: 3) {
+            app.buttons["Machine settings for \(inputs.workspace)"].tap()
+        } else {
+            XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 60))
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
         // The machine pager keeps its neighbors' pages in the tree; the one in
         // view is the hittable one.
         func onPage(_ query: XCUIElementQuery) -> XCUIElement? {
@@ -670,18 +747,18 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         XCTAssertEqual(groupSwitch()?.value as? String, "0")
         snapshot("g1-switched-off")
 
-        // The group opens without it, and the strip says it is not connected.
-        show(inputs.machine)
-        openTerminal()
+        // Start a fresh group. Turning off future sign-in keeps any owner
+        // that was already connected before this preference changed.
+        app.terminate()
+        app = launch()
+        _ = connect(app, inputs)
         XCTAssertTrue(chip(app, second, "disconnected").waitForExistence(timeout: 10), "the strip lists it disconnected")
         XCTAssertFalse(warmed().waitForExistence(timeout: 20), "a machine switched off stays out of the group's sign-in")
         snapshot("g2-group-without-it")
         // Asked, it connects.
         chip(app, second, "disconnected").tap()
-        let connect = app.buttons["Connect"].firstMatch
-        XCTAssertTrue(connect.waitForExistence(timeout: 10), "a disconnected machine offers Connect")
-        connect.tap()
-        XCTAssertTrue(chip(app, second, "connected").waitForExistence(timeout: 60), "Connect still connects it")
+        XCTAssertTrue(chip(app, second, "connected").waitForExistence(timeout: 60),
+                      "choosing the machine signs in and opens its terminal in one tap")
         let screen = app.descendants(matching: .any)["Terminal output"].firstMatch
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "its terminal takes the keyboard")
         app.typeText("echo ASKED-$((20+1))\n")

@@ -1206,7 +1206,7 @@ public struct SSHWorkspaceSource: Sendable {
                 "groups": .array([.object(["id": .string(registry.groupID), "name": .string(workspaceName), "machine_order": .array(order), "auto_connect": .boolean(true)])]),
                 "machines": .array(machines), "routes": .array(routes), "credentials": .array(credentials), "host_trust": .array(trusts),
                 "themes": .array([Self.theme(id: registry.themeID)]),
-                "preferences": .object(["initial_group_ref": .string(registry.groupID), "initial_machine_ref": first, "connect_on_open": .boolean(false)])])])
+                "preferences": .object(["initial_group_ref": .string(registry.groupID), "initial_machine_ref": first, "connect_on_open": .boolean(true)])])])
         if !revocationSources.isEmpty {
             var fields = try root.object(), workspace = try fields.required("workspace").object()
             workspace["host_revocation_sources"] = .array(revocationSources.keys.sorted().compactMap { revocationSources[$0]?.json })

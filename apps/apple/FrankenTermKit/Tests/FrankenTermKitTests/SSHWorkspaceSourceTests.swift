@@ -665,6 +665,7 @@ final class SSHWorkspaceSourceTests: XCTestCase {
         XCTAssertEqual(result.workspace.groups[0].machineOrder, result.workspace.machines.map(\.id))
         XCTAssertTrue(result.workspace.machines.allSatisfy(\.autoConnect), "every machine signs in in the background")
         XCTAssertTrue(result.workspace.groups[0].autoConnect)
+        XCTAssertTrue(result.workspace.connectOnOpen)
         XCTAssertThrowsError(try input.identityFileReferences(for: ["*.invalid"]))
         XCTAssertThrowsError(try input.identityFileReferences(for: ["build", "build"]))
     }

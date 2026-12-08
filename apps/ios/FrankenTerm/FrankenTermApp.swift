@@ -117,8 +117,8 @@ struct LocalRouteConnectionReview: Identifiable {
 /// and fresh-policy validation immediately before its publication.
 private enum WorkspaceTerminalTargets {
     static func make(local: WorkspaceLocalState, machineID: String, theme: WorkspaceDocument.Theme?,
-                     selection: WorkspaceSSHConnectionSelection? = nil) throws -> TerminalSessionTarget {
-        let document = try local.workspace.document()
+                     selection: WorkspaceSSHConnectionSelection? = nil, document: WorkspaceDocument? = nil) throws -> TerminalSessionTarget {
+        let document = try document ?? local.workspace.document()
         guard let machine = document.machines.first(where: { $0.id == machineID }) else { throw FTError.stale }
         var routes: [TerminalSessionRoute] = []
         if let selection {
@@ -963,7 +963,7 @@ final class MobileWorkspaceModel {
         // input/reconnect admission for every one of them.
         for owner in owners { owner.requestClose() }
         offlineConnectionHolds.formUnion(owners.map(\.workspaceID))
-        returning = nil
+        workspaceDestination = nil
         UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
         let job = Task { [weak self] in
             // The model retains this task even after leaving restore. Closing
@@ -1789,7 +1789,7 @@ final class MobileWorkspaceModel {
         certificateRenewalReview = nil; credentialMessage = nil
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(core.workspaceID)
-        if returning?.workspaceID == core.workspaceID { returning = nil }
+        if workspaceDestination?.workspaceID == core.workspaceID { workspaceDestination = nil }
         if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == core.workspaceID {
             UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
@@ -1987,7 +1987,7 @@ final class MobileWorkspaceModel {
         if case .generate = review.action { changesRoute = false } else { changesRoute = true }
         if changesRoute {
             deviceKeyConnectionHolds.insert(review.workspaceID)
-            if returning?.workspaceID == review.workspaceID { returning = nil }
+            if workspaceDestination?.workspaceID == review.workspaceID { workspaceDestination = nil }
             if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
                let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
                screen.workspaceID == review.workspaceID {
@@ -2426,7 +2426,7 @@ final class MobileWorkspaceModel {
         hostKeyPinReview = nil; credentialMessage = nil; busy = true
         workspaceRefreshEpoch = UUID(); workspaceRefresh?.cancel()
         deviceKeyConnectionHolds.insert(review.workspaceID)
-        if returning?.workspaceID == review.workspaceID { returning = nil }
+        if workspaceDestination?.workspaceID == review.workspaceID { workspaceDestination = nil }
         if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
            let screen = try? JSONDecoder().decode(LiveScreen.self, from: data), screen.workspaceID == review.workspaceID {
             UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
@@ -2566,17 +2566,86 @@ final class MobileWorkspaceModel {
         let workspaceID: UUID, machineID: String
     }
     private static let liveScreenKey = "live-screen"
-    /// Where this launch returns: the live terminal the last one showed. The
-    /// root opens it once, and popping it clears this (plan 2.1, return later).
-    var returning: LiveScreen?
+    struct WorkspaceDestination: Hashable {
+        let workspaceID: UUID, revision: UUID
+        let machineID: String?
+        let entry: WorkspaceTerminalScene.Entry
+    }
+    var workspaceDestination: WorkspaceDestination?
+    private(set) var openingSavedWorkspace = false
+    private static let disconnectedWorkspaceKey = "last-disconnected-workspace"
+
+    /// Use the configured machine first, then the first usable machine in
+    /// the phone's group order. Opening workspace settings is always possible
+    /// by going back from its terminal.
+    func savedDestination(_ saved: InstalledWorkspace, document: WorkspaceDocument, entry: WorkspaceTerminalScene.Entry) -> WorkspaceDestination {
+        var machineID: String?
+        let explicit = entry == .openTerminal
+        if explicit || (document.connectOnOpen && !requiresConnectionApproval(saved.id) && !deviceKeyConnectionHolds.contains(saved.id)),
+           let group = document.groups.first(where: { $0.id == document.initialGroupID && (explicit || $0.autoConnect) }),
+           let local = localPolicies[saved.id], local.workspace.revision == saved.revision {
+            let order = local.navigationPreferences.machineOrder(for: group)
+            let candidates = [document.initialMachineID] + order.filter { $0 != document.initialMachineID }
+            machineID = candidates.first { id in
+                (explicit || (liveScenes[saved.id]?.disconnected.contains(id) != true
+                    && document.machines.first(where: { $0.id == id }).map(local.connectionPreferences.automaticallyConnect) == true))
+                    && canOpenTerminal(id, in: local, document: document)
+            }
+        }
+        return .init(workspaceID: saved.id, revision: saved.revision, machineID: machineID, entry: entry)
+    }
+
+    func canOpenTerminal(_ machineID: String, in local: WorkspaceLocalState, document: WorkspaceDocument) -> Bool {
+        guard !document.credentials.contains(where: { unconfirmedCredentialRevocations.contains($0.fingerprint) }) else { return false }
+        let target = selectedTerminalTarget(workspaceID: local.workspace.id, revision: local.workspace.revision, machineID: machineID)
+            ?? (try? WorkspaceTerminalTargets.make(local: local, machineID: machineID, theme: nil, document: document))
+        return target?.routes.isEmpty == false
+    }
+
+    func connectAfterRestore(machineID: String, workspace: InstalledWorkspace) {
+        guard active, showRestore, !busy, state?.phase == .complete,
+              state?.receipt?.workspace.id == workspace.id, state?.receipt?.workspace.revision == workspace.revision,
+              let local = localPolicies[workspace.id], local.workspace.revision == workspace.revision,
+              let document = try? workspace.document(), canOpenTerminal(machineID, in: local, document: document) else { return }
+        workspaceDestination = nil
+        setRestoreVisible(false)
+        openSavedWorkspace(.init(workspaceID: workspace.id, revision: workspace.revision, machineID: machineID, entry: .openTerminal))
+    }
+
+    func openSavedWorkspace(_ destination: WorkspaceDestination) {
+        guard active, !busy, !openingSavedWorkspace, !showRestore,
+              let saved = workspaces.first(where: { $0.id == destination.workspaceID && $0.revision == destination.revision }) else { return }
+        guard let id = destination.machineID else { workspaceDestination = destination; return }
+        guard let local = localPolicies[saved.id], local.workspace.revision == saved.revision,
+              let document = try? saved.document(), canOpenTerminal(id, in: local, document: document) else { return }
+        if !requiresConnectionApproval(saved.id), !deviceKeyConnectionHolds.contains(saved.id) {
+            workspaceDestination = destination
+            return
+        }
+        guard destination.entry == .openTerminal else { return }
+        openingSavedWorkspace = true
+        let ticket = epoch
+        Task {
+            defer { openingSavedWorkspace = false }
+            guard active, !showRestore, epoch == ticket else { return }
+            do {
+                let approval = try await approveConnections(workspaceID: saved.id, expectedRevision: saved.revision)
+                guard connectionApprovalIsCurrent(approval) else { return }
+                workspaceDestination = destination
+            } catch {
+                if active, !showRestore, epoch == ticket { message = error.localizedDescription }
+            }
+        }
+    }
     /// The terminal screen reports what it shows, nil once the user leaves it
     /// or disconnects that machine, so a relaunch returns only to a terminal
     /// the user was still using (plan 12.1: navigation is persisted). Only
     /// reports while the app is active count: going inactive suspends
     /// navigation and can rebuild the screen, and the app switcher, where it
     /// may then be ended, is inactive too.
-    func showing(_ screen: LiveScreen?) {
+    func showing(machineID: String?, in workspaceID: UUID) {
         guard active, !showRestore else { return }
+        let screen = machineID.map { LiveScreen(workspaceID: workspaceID, machineID: $0) }
         if let screen, let workspace = workspaces.first(where: { $0.id == screen.workspaceID }),
            let document = try? workspace.document(), let machine = document.machines.first(where: { $0.id == screen.machineID }) {
             connections?.setAuthenticationScope(.init(workspaceID: screen.workspaceID, revision: workspace.revision,
@@ -2585,7 +2654,14 @@ final class MobileWorkspaceModel {
         } else { connections?.setAuthenticationScope(nil) }
         if let screen, let data = try? JSONEncoder().encode(screen) {
             UserDefaults.standard.set(data, forKey: Self.liveScreenKey)
-        } else { UserDefaults.standard.removeObject(forKey: Self.liveScreenKey) }
+            UserDefaults.standard.removeObject(forKey: Self.disconnectedWorkspaceKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.liveScreenKey)
+            if let scene = liveScenes[workspaceID], let selected = scene.selectedMachineID,
+               scene.disconnected.contains(selected) {
+                UserDefaults.standard.set(workspaceID.uuidString, forKey: Self.disconnectedWorkspaceKey)
+            }
+        }
     }
     @ObservationIgnored private var liveScreenChecked = false
     /// Once per launch, with the first workspaces loaded: a launch that is
@@ -2593,13 +2669,20 @@ final class MobileWorkspaceModel {
     private func restoreLiveScreen() {
         guard !liveScreenChecked else { return }
         liveScreenChecked = true
-        guard returning == nil, pendingImport == nil, pendingDocumentURL == nil,
-              documentInspection == nil, documentRetryURL == nil, enrollmentResults == nil,
-              let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
-              let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
-              workspaces.contains(where: { $0.id == screen.workspaceID && !$0.connectLater }),
-              !offlineConnectionHolds.contains(screen.workspaceID) else { return }
-        returning = screen
+        guard workspaceDestination == nil, !showRestore, pendingImport == nil, pendingDocumentURL == nil,
+              documentInspection == nil, documentRetryURL == nil, enrollmentResults == nil else { return }
+        if let data = UserDefaults.standard.data(forKey: Self.liveScreenKey),
+           let screen = try? JSONDecoder().decode(LiveScreen.self, from: data),
+           let saved = workspaces.first(where: { $0.id == screen.workspaceID }),
+           !requiresConnectionApproval(saved.id) {
+            workspaceDestination = .init(workspaceID: saved.id, revision: saved.revision,
+                                         machineID: screen.machineID, entry: .resume)
+        } else if workspaces.count == 1, let saved = workspaces.first,
+                  UserDefaults.standard.string(forKey: Self.disconnectedWorkspaceKey) != saved.id.uuidString,
+                  let document = try? saved.document() {
+            let destination = savedDestination(saved, document: document, entry: .group)
+            if destination.machineID != nil { workspaceDestination = destination }
+        }
     }
     private func startObservations(restore: OfflineRestore<AppleCryptography>) {
         let channel = AsyncStream<CameraObservation>.makeStream(bufferingPolicy: .bufferingNewest(8))
@@ -3156,11 +3239,11 @@ struct MobileWorkspaceRoot: View {
                 Group {
                     if model.workspaces.isEmpty { firstRun } else { savedWorkspaces }
                 }
-                .navigationDestination(item: $model.returning) { screen in
-                    if let saved = model.workspaces.first(where: { $0.id == screen.workspaceID }),
+                .navigationDestination(item: $model.workspaceDestination) { destination in
+                    if let saved = model.workspaces.first(where: { $0.id == destination.workspaceID }),
                        let document = try? saved.document() {
-                        MachineWorkspaceView(initialDocument: document, workspaceID: saved.id, model: model,
-                                             returningMachineID: screen.machineID)
+                        MachineWorkspaceView(initialDocument: document, workspaceID: saved.id, model: model, destination: destination)
+                            .id(destination)
                     }
                 }
                 .navigationTitle("FrankenTerm")
@@ -3293,19 +3376,35 @@ struct MobileWorkspaceRoot: View {
     private var savedWorkspaces: some View {
         List(model.workspaces) { saved in
             if let document = try? saved.document() {
-                NavigationLink { MachineWorkspaceView(initialDocument: document, workspaceID: saved.id, model: model) } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(verbatim: document.name).font(.headline).lineLimit(1)
-                        HStack(spacing: 5) {
-                            ForEach(document.machines.prefix(12)) { machine in
-                                let theme = model.machineThemes(saved.id, document: document)?.theme(for: machine)
-                                    ?? document.themes.first { $0.id == machine.themeID }
-                                Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
+                let destination = model.savedDestination(saved, document: document, entry: .openTerminal)
+                HStack {
+                    Button { model.openSavedWorkspace(destination) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(verbatim: document.name).font(.headline).lineLimit(1)
+                            HStack(spacing: 5) {
+                                ForEach(document.machines.prefix(12)) { machine in
+                                    let theme = model.machineThemes(saved.id, document: document)?.theme(for: machine)
+                                        ?? document.themes.first { $0.id == machine.themeID }
+                                    Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
+                                }
+                                Text("\(document.machines.count) machines").font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
                             }
-                            Text("\(document.machines.count) machines").font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
+                            if let id = destination.machineID, let machine = document.machines.first(where: { $0.id == id }) {
+                                Label("Connect to \(machine.name)", systemImage: "terminal").font(.subheadline)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityIdentifier("workspace.open.\(saved.id)")
+                    if destination.machineID != nil {
+                        Button {
+                            model.openSavedWorkspace(.init(workspaceID: saved.id, revision: saved.revision, machineID: nil, entry: .group))
+                        } label: {
+                            Image(systemName: "info.circle").frame(minWidth: 44, minHeight: 44)
                         }
-                    }.padding(.vertical, 6)
+                        .buttonStyle(.borderless).accessibilityLabel("Machine settings for \(document.name)")
+                        .accessibilityIdentifier("workspace.settings.\(saved.id)")
+                    }
                 }
+                .disabled(model.busy || model.openingSavedWorkspace)
             }
         }
     }
@@ -3640,28 +3739,37 @@ struct OfflineRestoreSheet: View {
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    /// The payoff: what arrived, in its colors, and one way out.
+    /// Each usable restored machine opens directly from its receipt.
     @ViewBuilder private func completeContent(_ state: OfflineRestoreStatus) -> some View {
         let document = try? state.receipt?.workspace.document()
         VStack(spacing: 18) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
                 .symbolEffect(.bounce, value: state.phase)
             Text(document.map { "\($0.machines.count) machines added" } ?? "Machines added").font(.title2.bold())
-            Label("Restored offline — Connect later", systemImage: "network.slash")
+            Label("Restored offline", systemImage: "checkmark.shield")
                 .font(.callout).accessibilityIdentifier("restore.connect_later")
-            Text("Nothing connects when you close this screen or reopen the app. Choose Connect on a machine when you are ready.")
+            Text("Choose a machine to open its terminal, or finish offline.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if let document {
+            if let document, let saved = state.receipt?.workspace {
                 VStack(spacing: 8) {
                     ForEach(document.machines) { machine in
                         let theme = document.themes.first { $0.id == machine.themeID }
-                        HStack(spacing: 10) {
-                            Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
-                            Text(verbatim: machine.name).foregroundStyle(Color(ftHex: theme?.foreground ?? "#FFFFFF")).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Color(ftHex: theme?.background ?? "#1C1C1E"), in: RoundedRectangle(cornerRadius: 12))
+                        let ready = model.localPolicies[saved.id].map {
+                            $0.workspace.revision == saved.revision && model.canOpenTerminal(machine.id, in: $0, document: document)
+                        } == true
+                        Button { model.connectAfterRestore(machineID: machine.id, workspace: saved) } label: {
+                            HStack(spacing: 10) {
+                                Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
+                                Text(verbatim: machine.name).lineLimit(1)
+                                Spacer(minLength: 0)
+                                if ready { Image(systemName: "terminal") }
+                            }
+                            .foregroundStyle(Color(ftHex: theme?.foreground ?? "#FFFFFF"))
+                            .padding(.horizontal, 14).frame(minHeight: 44)
+                            .background(Color(ftHex: theme?.background ?? "#1C1C1E"), in: RoundedRectangle(cornerRadius: 12))
+                        }.buttonStyle(.plain).disabled(!ready)
+                            .accessibilityLabel(ready ? "Connect to \(machine.name)" : machine.name)
+                            .accessibilityIdentifier("restore.connect.\(machine.id)")
                     }
                 }
             }
@@ -3671,7 +3779,7 @@ struct OfflineRestoreSheet: View {
             }
             Button { model.setRestoreVisible(false) } label: {
                 Text("Done").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+            }.buttonStyle(.bordered).controlSize(.large)
         }.frame(maxWidth: .infinity)
     }
 
@@ -5907,7 +6015,7 @@ private struct WorkspaceRouteChoiceScreen: View {
             Text(verbatim: "Mux command: " + (route.remoteCommand ?? WorkspaceNativeSSHConnection.defaultMuxCommand))
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
         } else if route.sessionCreation == "manual" {
-            Text("Sign in first, then choose Open Terminal to create this route's shell.").font(.caption)
+            Text("Connecting here opens a shell. Background sign-in waits until you choose this machine.").font(.caption)
         } else {
             Text("Opening this route may create a new SSH terminal. A previously ended terminal still requires New Session.").font(.caption)
         }
@@ -5995,8 +6103,7 @@ private struct MachineWorkspaceView: View {
     let initialDocument: WorkspaceDocument
     let workspaceID: UUID
     @Bindable var model: MobileWorkspaceModel
-    /// A relaunch's return: this machine's terminal opens, as Connect would.
-    var returningMachineID: String? = nil
+    let destination: MobileWorkspaceModel.WorkspaceDestination
     /// The open terminal carries the local state it opened with: deactivation
     /// clears model.localPolicies, and the pushed terminal must not be rebuilt
     /// for it. Each opening is a new terminal view; it shows the workspace's
@@ -6004,6 +6111,7 @@ private struct MachineWorkspaceView: View {
     private struct OpenTerminal: Hashable {
         let machineID: String, local: WorkspaceLocalState, id = UUID()
         var selectedTarget: TerminalSessionTarget? = nil
+        var entry: WorkspaceTerminalScene.Entry = .openTerminal
         static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
         func hash(into hasher: inout Hasher) { hasher.combine(id) }
     }
@@ -6184,7 +6292,7 @@ private struct MachineWorkspaceView: View {
                     // Watched here: this page is not updated while the
                     // terminal covers it.
                     liveWorkspace(connections: connections, local: open.local, initial: open.machineID,
-                        selectedTarget: open.selectedTarget).id(open.id)
+                        selectedTarget: open.selectedTarget, entry: open.entry).id(open.id)
                         .onChange(of: model.showRestore) { _, _ in reopenClosedTerminal() }
                         .onChange(of: model.localPolicies[workspaceID]?.workspace.revision) { _, _ in reopenClosedTerminal() }
                 }
@@ -6194,7 +6302,10 @@ private struct MachineWorkspaceView: View {
             }
             .onAppear {
                 if selection.isEmpty {
-                    selection = machines.first(where: { $0.id == returningMachineID })?.id ?? document.initialMachineID
+                    let id = destination.machineID ?? document.initialMachineID
+                    if !machines.contains(where: { $0.id == id }),
+                       let group = document.groups.first(where: { $0.machineOrder.contains(id) }) { groupID = group.id }
+                    selection = machines.first(where: { $0.id == id })?.id ?? document.initialMachineID
                 }
                 returnToTerminal()
             }
@@ -6297,21 +6408,17 @@ private struct MachineWorkspaceView: View {
         }
     }
 
-    /// Opens the returning machine's terminal once, when Connect would be
-    /// offered for it; until then this page shows what it still needs.
+    /// Consume the initial navigation once so Back always reaches machine settings.
     private func returnToTerminal() {
-        guard !returnHandled, let id = returningMachineID else { return }
+        guard !returnHandled, let id = destination.machineID else { return }
         guard !model.requiresConnectionApproval(workspaceID) else { returnHandled = true; return }
         guard !model.deviceKeyConnectionHolds.contains(workspaceID) else { returnHandled = true; return }
         guard let machine = document.machines.first(where: { $0.id == id }) else { returnHandled = true; return }
-        guard !document.credentials.contains(where: { model.unconfirmedCredentialRevocations.contains($0.fingerprint) }),
-              model.connections != nil, let local = model.localPolicies[workspaceID],
-              sceneMachine(machine, local: local).target?.attemptOrder().first != nil else { return }
+        guard model.active, model.connections != nil, let local = model.localPolicies[workspaceID],
+              local.workspace.revision == destination.revision, model.canOpenTerminal(id, in: local, document: document) else { return }
         returnHandled = true
-        // A remembered screen is not a new Connect action. An explicit local
-        // off choice also holds when this was the last machine on screen.
-        guard local.connectionPreferences.autoConnectOverrides[id] != false else { return }
-        terminal = OpenTerminal(machineID: id, local: local)
+        if destination.entry != .openTerminal, local.connectionPreferences.autoConnectOverrides[machine.id] == false { return }
+        terminal = OpenTerminal(machineID: id, local: local, entry: destination.entry)
     }
 
     /// A restore closes every session under its sheet. Its durable gate gives
@@ -6334,7 +6441,7 @@ private struct MachineWorkspaceView: View {
                   !document.credentials.contains(where: { model.unconfirmedCredentialRevocations.contains($0.fingerprint) }),
                   local.connectionPreferences.autoConnectOverrides[closed.machineID] != false,
                   sceneMachine(machine, local: local).target?.attemptOrder().first != nil else { terminal = nil; return }
-            terminal = OpenTerminal(machineID: closed.machineID, local: local)
+            terminal = OpenTerminal(machineID: closed.machineID, local: local, entry: .resume)
         }
     }
 
@@ -6441,7 +6548,7 @@ private struct MachineWorkspaceView: View {
     /// `initial`. Every machine remains navigable, while only this group's
     /// opted-in peers prepare authenticated connections in the background.
     private func liveWorkspace(connections: MobileConnections, local: WorkspaceLocalState, initial: String,
-                               selectedTarget: TerminalSessionTarget? = nil) -> some View {
+                               selectedTarget: TerminalSessionTarget?, entry: WorkspaceTerminalScene.Entry) -> some View {
         let themes = SceneThemeSource(
             themes: { [model, workspaceID, document] in model.machineThemes(workspaceID, document: document) },
             choose: { [model, workspaceID] machineID, choice in model.chooseTheme(choice, machineID: machineID, workspaceID: workspaceID) })
@@ -6450,9 +6557,9 @@ private struct MachineWorkspaceView: View {
         let group = document.groups.first(where: { $0.id == selectedGroupID }).map {
             TerminalConnectionIntent.Group(id: $0.id, machineIDs: model.machineOrder($0, workspaceID: workspaceID), autoConnect: $0.autoConnect)
         }
-        return LiveWorkspaceView(initialMachineID: initial, themes: themes, group: group, connectOnOpen: true,
+        return LiveWorkspaceView(initialMachineID: initial, themes: themes, group: group, entry: entry,
                                  onShowing: { [model, workspaceID] machineID in
-            model.showing(machineID.map { .init(workspaceID: workspaceID, machineID: $0) })
+            model.showing(machineID: machineID, in: workspaceID)
         }) { [model, workspaceID, document] in
             try model.liveScene(workspaceID: workspaceID, revision: local.workspace.revision, expectedTarget: selectedTarget) {
                 try WorkspaceTerminalScene(workspaceID: workspaceID, revision: local.workspace.revision,
@@ -6479,7 +6586,7 @@ private struct MachineWorkspaceView: View {
         let selected = selectedTarget ?? model.selectedTerminalTarget(workspaceID: workspaceID,
             revision: local.workspace.revision, machineID: machine.id)
         if let selected { return scene(theme.map { selected.wearing($0) } ?? selected) }
-        return scene(try? WorkspaceTerminalTargets.make(local: local, machineID: machine.id, theme: theme))
+        return scene(try? WorkspaceTerminalTargets.make(local: local, machineID: machine.id, theme: theme, document: document))
     }
 }
 
