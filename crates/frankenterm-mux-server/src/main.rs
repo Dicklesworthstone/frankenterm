@@ -354,6 +354,15 @@ fn run(generation_lifetime: &mut Option<GenerationLifetimeLease>) -> anyhow::Res
     // terminate-immediately path and skip `clear_storage()` cleanup.
     install_shutdown_signal_handlers();
 
+    // Resolve the directories the mux derives from its environment before
+    // mux_env_remove takes variables out of it: an isolated guardian
+    // instance's service sets XDG_DATA_HOME (or XDG_CACHE_HOME) for the mux
+    // and lists it there, so the mux keeps its own store while its panes get
+    // the user's values.
+    let _ = frankenterm_mux_server_impl::default_live_scrollback_dir();
+    let _ = config::CACHE_DIR.as_path();
+    let _ = config::DATA_DIR.as_path();
+
     // Remove some environment variables that aren't super helpful or
     // that are potentially misleading when we're starting up the
     // server.

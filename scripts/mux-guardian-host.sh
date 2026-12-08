@@ -336,6 +336,14 @@ write_default_mux_toml() {
     echo "scrollback_lines = 100000"
     echo "mux_output_parser_buffer_size = 524288"
     echo "mux_output_parser_coalesce_delay_ms = 3"
+    if [ -n "$INSTANCE" ] && [ -n "${XDG_DATA_HOME:-}" ]; then
+      # service_env hands this instance's units XDG_DATA_HOME to keep its
+      # scrollback store apart. The mux resolves its store first and then
+      # removes these variables, so its panes keep the user's own XDG_DATA_HOME
+      # (the first three are the mux's default removals). A top-level key, so
+      # it precedes the unix_domains table below.
+      echo "mux_env_remove = [\"SSH_AUTH_SOCK\", \"SSH_CLIENT\", \"SSH_CONNECTION\", \"XDG_DATA_HOME\"]"
+    fi
     if [ -n "$INSTANCE" ]; then
       # An isolated instance must not take the default mux socket.
       echo ""
@@ -508,6 +516,13 @@ run_mux() {
     fi
     log "fresh mux start (snapshot=$(snapshot_published && echo yes || echo no), guardian panes=${panes:-0})"
   fi
+  # The mux reads none of this script's FTG_* settings, and its panes must not
+  # inherit them: in a pane of an isolated instance they would point every
+  # host-tool command run there (for any instance) at this one.
+  local name
+  for name in $(compgen -e); do
+    case $name in FTG_*) unset "$name" ;; esac
+  done
   exec "$BASE/mux-current/frankenterm-mux-server" "${args[@]}"
 }
 
@@ -549,7 +564,8 @@ service_env() {  # NAME=value pairs, each ending in NUL: what a service needs to
     "FTG_CONFIG_DIR=$CONFIG_DIR" "FTG_MUX_TOML=$MUX_TOML" "FTG_RECOVERY_INTERVAL=$RECOVERY_INTERVAL"
   # launchd and systemd do not pass the installer's environment. The mux's
   # durable scrollback store follows XDG_DATA_HOME, so without it an isolated
-  # instance's mux would write into the default instance's store, and
+  # instance's mux would write into the default instance's store (its default
+  # mux TOML then keeps that XDG_DATA_HOME out of its panes), and
   # FT_GRID_ENGINE picks the mux's grid engine (a GUI login's `launchctl
   # setenv` reaches only gui/<uid>, never the user/<uid> the units run in).
   # Panes inherit the mux's locale, and launchd's user/<uid> sets none, so

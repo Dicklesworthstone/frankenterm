@@ -19965,13 +19965,23 @@ pub fn export_live_scrollback_transcript(
 }
 
 /// The live scrollback store's root, shared by the mux, the GUI and `ft`.
+///
+/// Resolved once per process. A mux removes `mux_env_remove` from its
+/// environment after startup (an isolated guardian instance lists the
+/// `XDG_DATA_HOME` its service set there, so panes keep the user's own), and
+/// every config reload reinstalls the spill-sink factory: the store must stay
+/// where the environment pointed it when the mux started.
 #[must_use]
 pub fn default_live_scrollback_dir() -> PathBuf {
-    live_scrollback_dir_from(
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("HOME"),
-        std::env::home_dir,
-    )
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        live_scrollback_dir_from(
+            std::env::var_os("XDG_DATA_HOME"),
+            std::env::var_os("HOME"),
+            std::env::home_dir,
+        )
+    })
+    .clone()
 }
 
 /// [`default_live_scrollback_dir`] from explicit inputs. Without HOME it
