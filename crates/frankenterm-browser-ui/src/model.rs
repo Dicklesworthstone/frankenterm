@@ -304,7 +304,9 @@ impl FleetModel {
         match self.view {
             View::Panes => {
                 let pane = self.panes.get(index)?;
-                pane.capture_uuid.as_deref().or(pane.pane_uuid.as_deref())
+                pane.capture_uuid
+                    .as_deref()
+                    .or(pane.pane_uuid.as_deref())
                     .filter(|uuid| !uuid.is_empty())
             }
             View::Events => {
@@ -314,7 +316,8 @@ impl FleetModel {
                     .panes
                     .iter()
                     .find(|pane| pane.pane_id == event.pane_id)?;
-                (pane.pane_uuid.as_deref() == Some(uuid)).then_some(pane.capture_uuid.as_deref().unwrap_or(uuid))
+                (pane.pane_uuid.as_deref() == Some(uuid))
+                    .then_some(pane.capture_uuid.as_deref().unwrap_or(uuid))
             }
         }
     }

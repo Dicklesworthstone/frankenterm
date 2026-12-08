@@ -594,17 +594,26 @@ pub(super) fn prepare_distributed_segment_backend(
             "SELECT c.capture_uuid FROM output_segments s
              LEFT JOIN output_segment_captures c ON c.segment_id = s.id
              WHERE s.pane_id = ?1 ORDER BY s.seq DESC LIMIT 1",
-            &[ToSqlValue::Integer(u64_to_i64(pane_id, "distributed pane_id")?)],
+            &[ToSqlValue::Integer(u64_to_i64(
+                pane_id,
+                "distributed pane_id",
+            )?)],
         )
         .map_err(|error| storage_backend_error("Read previous distributed capture", error))?;
-    let previous = latest.as_ref()
+    let previous = latest
+        .as_ref()
         .map(|row| CellRowReader::new(row).optional_string(0))
         .transpose()
         .map_err(|error| storage_backend_error("Read previous distributed capture UUID", error))?;
     if let Some(uuid) = uuid {
-        insert_binding_backend(backend, &PaneCaptureIdentity {
-            capture_uuid: uuid.to_owned(), pane_id, native_identity: None,
-        })?;
+        insert_binding_backend(
+            backend,
+            &PaneCaptureIdentity {
+                capture_uuid: uuid.to_owned(),
+                pane_id,
+                native_identity: None,
+            },
+        )?;
     }
     let changed = previous.is_some_and(|value| value.as_deref() != uuid);
     if changed {
@@ -650,9 +659,10 @@ pub fn record_segment_capture_backend(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        PendingAppendSegmentWrite, RusqliteBackend, SegmentCapture, SegmentRedactionState, WriterResultResponder,
-        append_segment_commit_with_capture_backend, append_segment_group_commit_backend,
-        initialize_schema, pending_append_segment_from_command,
+        PendingAppendSegmentWrite, RusqliteBackend, SegmentCapture, SegmentRedactionState,
+        WriterResultResponder, append_segment_commit_with_capture_backend,
+        append_segment_group_commit_backend, initialize_schema,
+        pending_append_segment_from_command,
     };
     use super::*;
     use crate::runtime_async::oneshot;
@@ -706,7 +716,9 @@ mod tests {
             None,
             None,
             &mut SegmentRedactionState::default(),
-            capture_uuid.map(|uuid| SegmentCapture::Local(uuid.to_owned())).as_ref(),
+            capture_uuid
+                .map(|uuid| SegmentCapture::Local(uuid.to_owned()))
+                .as_ref(),
         )
         .map(|committed| committed.segment)
     }
@@ -732,28 +744,71 @@ mod tests {
         upsert_pane_backend(&backend, &pane(id, CAPTURE_C)).unwrap();
         let old = DistributedCaptureIdentity::new("HOST-A", id, CAPTURE_A).unwrap();
         let new = DistributedCaptureIdentity::new("host-a", id, CAPTURE_B).unwrap();
-        assert_eq!(old, DistributedCaptureIdentity::new("host-a", id, CAPTURE_A).unwrap());
-        assert_ne!(old, DistributedCaptureIdentity::new("host-b", id, CAPTURE_A).unwrap());
-        assert_ne!(old, DistributedCaptureIdentity::new("host-a", id + (1 << 32), CAPTURE_A).unwrap());
+        assert_eq!(
+            old,
+            DistributedCaptureIdentity::new("host-a", id, CAPTURE_A).unwrap()
+        );
+        assert_ne!(
+            old,
+            DistributedCaptureIdentity::new("host-b", id, CAPTURE_A).unwrap()
+        );
+        assert_ne!(
+            old,
+            DistributedCaptureIdentity::new("host-a", id + (1 << 32), CAPTURE_A).unwrap()
+        );
         assert!(DistributedCaptureIdentity::new("host-a", id, "unknown").is_err());
 
-        let mut writes: Vec<_> = [None, Some(old.clone()), Some(new.clone()), Some(old.clone()), None]
-            .into_iter().map(|source| {
-                let mut write = pending(id, CAPTURE_C);
-                write.capture_uuid = Some(SegmentCapture::Distributed(source));
-                write
-            }).collect();
+        let mut writes: Vec<_> = [
+            None,
+            Some(old.clone()),
+            Some(new.clone()),
+            Some(old.clone()),
+            None,
+        ]
+        .into_iter()
+        .map(|source| {
+            let mut write = pending(id, CAPTURE_C);
+            write.capture_uuid = Some(SegmentCapture::Distributed(source));
+            write
+        })
+        .collect();
         let mut state = SegmentRedactionState::default();
         let last = writes.pop().unwrap();
-        let mut segments = append_segment_group_commit_backend(&backend, &writes, &mut state).unwrap();
-        segments.push(append_segment_commit_with_capture_backend(
-            &backend, id, "legacy", None, None, None, &mut state, last.capture_uuid.as_ref()
-        ).unwrap());
-        for (entry, expected) in segments.iter().zip([None, Some(&old), Some(&new), Some(&old), None]) {
-            let actual = query_segment_capture_identity_backend(&backend, entry.segment.id).unwrap();
-            assert_eq!(actual.as_ref().map(|row| row.capture_uuid.as_str()), expected.map(DistributedCaptureIdentity::as_str));
+        let mut segments =
+            append_segment_group_commit_backend(&backend, &writes, &mut state).unwrap();
+        segments.push(
+            append_segment_commit_with_capture_backend(
+                &backend,
+                id,
+                "legacy",
+                None,
+                None,
+                None,
+                &mut state,
+                last.capture_uuid.as_ref(),
+            )
+            .unwrap(),
+        );
+        for (entry, expected) in
+            segments
+                .iter()
+                .zip([None, Some(&old), Some(&new), Some(&old), None])
+        {
+            let actual =
+                query_segment_capture_identity_backend(&backend, entry.segment.id).unwrap();
+            assert_eq!(
+                actual.as_ref().map(|row| row.capture_uuid.as_str()),
+                expected.map(DistributedCaptureIdentity::as_str)
+            );
         }
-        assert_eq!(query_pane_backend(&backend, id).unwrap().unwrap().pane_uuid.as_deref(), Some(CAPTURE_C));
+        assert_eq!(
+            query_pane_backend(&backend, id)
+                .unwrap()
+                .unwrap()
+                .pane_uuid
+                .as_deref(),
+            Some(CAPTURE_C)
+        );
         let gaps = backend.query_map_cells(
             "SELECT reason FROM output_gaps WHERE pane_id = 7 AND reason = 'capture_identity_changed'", &[],
         ).unwrap();

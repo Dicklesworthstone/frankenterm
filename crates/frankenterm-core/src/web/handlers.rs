@@ -1405,11 +1405,15 @@ mod tests {
             let req = make_request("/panes", None, Some(storage.clone()));
 
             for (source, expected) in [
-                (None, None), (Some(a.clone()), None),
-                (Some(b.clone()), Some(b.as_str())), (Some(a), Some(b.as_str())),
+                (None, None),
+                (Some(a.clone()), None),
+                (Some(b.clone()), Some(b.as_str())),
+                (Some(a), Some(b.as_str())),
             ] {
-                storage.append_distributed_segment_with_cx(&cx, id, "output", None, source)
-                    .await.unwrap();
+                storage
+                    .append_distributed_segment_with_cx(&cx, id, "output", None, source)
+                    .await
+                    .unwrap();
                 let json = response_json(handle_panes(&cx, &req).await);
                 let row = &json["data"]["panes"][0];
                 assert_eq!(row["pane_id"].as_u64(), Some(id));

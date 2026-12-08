@@ -46274,10 +46274,16 @@ async fn distributed_persist_payload(
             distributed_persist_pane_meta(&canonical_sender, meta, storage, event_bus).await?;
         }
         WirePayload::PaneDelta(delta) => {
-            let capture = delta.capture_uuid.as_deref()
-                .map(|uuid| frankenterm_core::storage::DistributedCaptureIdentity::new(
-                    &canonical_sender, delta.pane_id, uuid,
-                ))
+            let capture = delta
+                .capture_uuid
+                .as_deref()
+                .map(|uuid| {
+                    frankenterm_core::storage::DistributedCaptureIdentity::new(
+                        &canonical_sender,
+                        delta.pane_id,
+                        uuid,
+                    )
+                })
                 .transpose()?;
             let remote_pane_id = distributed_remote_pane_id(&canonical_sender, delta.pane_id);
             let seq_key = (sequence_scope.clone(), delta.pane_id);
@@ -122692,11 +122698,20 @@ recorder_backend = "rusqlite"
 
                 let cx = frankenterm_core::cx::for_testing();
                 let expected_capture = frankenterm_core::storage::DistributedCaptureIdentity::new(
-                    sender, source_pane_id, source_capture,
-                ).unwrap();
-                let inventory = storage_handle.get_pane_inventory_with_cx(&cx).await.unwrap();
+                    sender,
+                    source_pane_id,
+                    source_capture,
+                )
+                .unwrap();
+                let inventory = storage_handle
+                    .get_pane_inventory_with_cx(&cx)
+                    .await
+                    .unwrap();
                 assert_eq!(
-                    inventory.distributed_capture_uuids.get(&remote_pane_id).map(String::as_str),
+                    inventory
+                        .distributed_capture_uuids
+                        .get(&remote_pane_id)
+                        .map(String::as_str),
                     Some(expected_capture.as_str()),
                 );
                 let search_hits = storage_handle.search(marker).await.unwrap();

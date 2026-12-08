@@ -935,7 +935,9 @@ fn validate_envelope_protocol_with_limits(
     if let WirePayload::PaneDelta(delta) = &envelope.payload {
         if let Some(uuid) = &delta.capture_uuid {
             crate::storage::validate_capture_uuid(uuid).map_err(|_| {
-                WireProtocolError::InvalidJson(serde_json::Error::custom("invalid PaneDelta capture UUID"))
+                WireProtocolError::InvalidJson(serde_json::Error::custom(
+                    "invalid PaneDelta capture UUID",
+                ))
             })?;
         }
         if delta.content_len != delta.content.len() {
@@ -1046,12 +1048,19 @@ mod tests {
     #[test]
     fn optional_segment_capture_roundtrips_without_changing_legacy_wire() {
         let mut delta = sample_pane_delta();
-        for uuid in [None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Some("unknown")] {
+        for uuid in [
+            None,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("unknown"),
+        ] {
             delta.capture_uuid = uuid.map(str::to_owned);
             let envelope = WireEnvelope::new(1, "source", WirePayload::PaneDelta(delta.clone()));
             let bytes = envelope.to_json().unwrap();
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(value["payload"].get("capture_uuid").is_some(), uuid.is_some());
+            assert_eq!(
+                value["payload"].get("capture_uuid").is_some(),
+                uuid.is_some()
+            );
             if uuid == Some("unknown") {
                 assert!(WireEnvelope::from_json(&bytes).is_err());
             } else {

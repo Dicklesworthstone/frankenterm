@@ -3643,9 +3643,7 @@ impl StreamingPaneSearch {
     fn capture_range(&self, chunk: StableRowIndex) -> Option<Range<StableRowIndex>> {
         let history = &self.history;
         match self.phase {
-            SearchPhase::FindHead(end) => {
-                Some(end.saturating_sub(chunk).max(history.start)..end)
-            }
+            SearchPhase::FindHead(end) => Some(end.saturating_sub(chunk).max(history.start)..end),
             SearchPhase::Forward(first) if first < history.end => {
                 Some(first..first.saturating_add(chunk).min(history.end))
             }
@@ -3671,10 +3669,7 @@ impl StreamingPaneSearch {
             "search capture has a row gap"
         );
         if let SearchPhase::FindHead(expected_end) = self.phase {
-            anyhow::ensure!(
-                captured.end == expected_end,
-                "search prefix discontinuity"
-            );
+            anyhow::ensure!(captured.end == expected_end, "search prefix discontinuity");
             for (offset, line) in lines.iter().enumerate().rev() {
                 anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
                 if !line.last_cell_was_wrapped() {
@@ -3950,7 +3945,10 @@ impl ParagraphRegexSearch {
             });
             if !same_run {
                 let len = self.runs.len();
-                anyhow::ensure!(len < MAX_RUNS, "search logical group exceeds matcher memory budget");
+                anyhow::ensure!(
+                    len < MAX_RUNS,
+                    "search logical group exceeds matcher memory budget"
+                );
                 if len == self.runs.capacity() {
                     let capacity = (len * 2).clamp(1, MAX_RUNS);
                     self.runs.try_reserve_exact(capacity - len)?;
@@ -3981,7 +3979,10 @@ impl ParagraphRegexSearch {
         cancelled: &AtomicBool,
         results: &mut Vec<SearchResult>,
     ) -> anyhow::Result<()> {
-        let compiled = self.compiled.as_ref().expect("regex compiled on its first row");
+        let compiled = self
+            .compiled
+            .as_ref()
+            .expect("regex compiled on its first row");
         for captures in compiled.captures_iter(&self.text) {
             anyhow::ensure!(!cancelled.load(Ordering::Acquire), "search cancelled");
             let captures = captures?;
@@ -11231,8 +11232,11 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let search_row = |row: StableRowIndex, unique: &mut SearchMatchSet| {
             let history = 0..3;
-            let mut search =
-                StreamingPaneSearch::new(&Pattern::Regex(".".into()), row..row + 1, history.clone())?;
+            let mut search = StreamingPaneSearch::new(
+                &Pattern::Regex(".".into()),
+                row..row + 1,
+                history.clone(),
+            )?;
             let mut found = Vec::new();
             while let Some(range) = search.capture_range(1) {
                 let lines = &physical[range.start as usize..range.end as usize];
