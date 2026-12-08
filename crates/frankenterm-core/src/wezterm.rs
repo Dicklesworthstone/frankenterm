@@ -7081,23 +7081,6 @@ mod tests {
 
     #[cfg(all(feature = "vendored", unix))]
     #[test]
-    fn native_listing_uses_legacy_metadata_only_after_older_codec_refusal() {
-        let (result, requests) =
-            coherent_pane_listing_fixture(72, coherent_domain_test_response(), false);
-        let panes = result.unwrap();
-        assert_eq!(requests, vec!["legacy"]);
-        assert_eq!(panes.len(), 3);
-        assert!(
-            panes
-                .iter()
-                .all(|observation| observation.pane.domain_id.is_none()
-                    && observation.pane.domain_name.is_none()
-                    && observation.registration.is_none())
-        );
-    }
-
-    #[cfg(all(feature = "vendored", unix))]
-    #[test]
     fn native_listing_does_not_downgrade_contended_or_invalid_coherent_inventory() {
         let mut duplicate = coherent_domain_test_response();
         if let codec::ListPanesWithDomainsOutcomeV1::Snapshot { panes, .. } = &mut duplicate.outcome

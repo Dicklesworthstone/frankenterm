@@ -7978,43 +7978,42 @@ mod tests {
         });
     }
 
+    /// The codec floor (CODEC_VERSION_MIN_SUPPORTED) refuses an older mux
+    /// at the handshake, so no request it could not answer is ever written to
+    /// it: the fixture panics on any request after the handshake. Before the
+    /// floor rose to 75 this was three per-request gate tests (pane-domain
+    /// listing at 72, pane identity at 70, layout-fenced text at 63); this
+    /// client has no Legacy46 dialect, so those gates are unreachable now
+    /// (ft-wratz).
     #[test]
-    fn coherent_pane_domain_listing_refuses_old_codec_before_writing() {
+    fn a_mux_below_the_codec_floor_is_refused_before_any_request() {
         run_async_test(async {
             let cx = crate::cx::for_testing();
-            let (_dir, path, server) = render_read_server_at_codec(72, 1, |_, request| {
+            for codec_vers in [63, 70, 72, CODEC_VERSION_MIN_SUPPORTED - 1] {
+                let (_dir, path, server) = render_read_server_at_codec(
+                    codec_vers,
+                    1,
+                    move |_, request| -> (Vec<Pdu>, Option<Pdu>, Vec<Pdu>) {
+                        panic!("a codec-{codec_vers} mux received {}", request.pdu_name())
+                    },
+                )
+                .await;
+                let error = DirectMuxClient::connect_with_cx(&cx, direct_mux_client_config(path))
+                    .await
+                    .err()
+                    .expect("a mux below the codec floor must be refused");
                 assert!(
-                    matches!(request, Pdu::ListPanes(_)),
-                    "unsupported request reached peer"
+                    matches!(
+                        error,
+                        DirectMuxError::IncompatibleCodec { remote, .. } if remote == codec_vers
+                    ),
+                    "{error}"
                 );
-                (Vec::new(), Some(empty_list_panes_response()), Vec::new())
-            })
-            .await;
-            let mut client = DirectMuxClient::connect_with_cx(&cx, direct_mux_client_config(path))
-                .await
-                .unwrap();
-            assert!(matches!(
-                client.list_panes_with_domains_with_cx(&cx).await,
-                Err(DirectMuxError::OutboundPduRequiresCodec {
-                    pdu: "ListPanesWithDomainsV1",
-                    agreed: 72,
-                    required: 73,
-                })
-            ));
-            assert!(!client.is_connection_poisoned());
-            assert!(
-                client
-                    .list_panes_with_cx(&cx)
+                timeout(Duration::from_secs(5), server)
                     .await
                     .unwrap()
-                    .tabs
-                    .is_empty()
-            );
-            drop(client);
-            timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
+                    .unwrap();
+            }
         });
     }
 
@@ -8114,51 +8113,6 @@ mod tests {
                 client.get_pane_identity_with_cx(&cx, 10).await,
                 Err(DirectMuxError::AlignedUnexpectedResponse { .. })
             ));
-            drop(client);
-            timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
-        });
-    }
-
-    #[test]
-    fn native_identity_read_refuses_codec_70_before_any_identity_request() {
-        run_async_test(async {
-            let cx = crate::cx::for_testing();
-            let (_dir, path, server) = render_read_server_at_codec(70, 1, |_, request| {
-                let Pdu::ListPanes(_) = request else {
-                    panic!("unsupported identity request reached the socket");
-                };
-                (
-                    Vec::new(),
-                    Some(Pdu::ListPanesResponse(ListPanesResponse {
-                        tabs: Vec::new(),
-                        tab_titles: Vec::new(),
-                        window_titles: HashMap::new(),
-                        floating_panes: Vec::new(),
-                    })),
-                    Vec::new(),
-                )
-            })
-            .await;
-            let mut client = DirectMuxClient::connect_with_cx(&cx, direct_mux_client_config(path))
-                .await
-                .unwrap();
-            let error = client.get_pane_identity_with_cx(&cx, 7).await.unwrap_err();
-            assert!(matches!(
-                error,
-                DirectMuxError::OutboundPduRequiresCodec { .. }
-            ));
-            assert!(!client.is_connection_poisoned());
-            assert!(
-                client
-                    .list_panes_with_cx(&cx)
-                    .await
-                    .unwrap()
-                    .tabs
-                    .is_empty()
-            );
             drop(client);
             timeout(Duration::from_secs(5), server)
                 .await
@@ -8519,74 +8473,6 @@ mod tests {
         assert!(!is_retryable_render_rejection(&busy(
             <ListPanes as PduWireIdent>::IDENT
         )));
-    }
-
-    /// Release-wave B-M6: a 0.15.1 mux (codec 63) has neither
-    /// `GetLinesAtLayout` nor the PDU114 fence. Its PDU24 reply is liveness
-    /// with the render delta on the unilateral stream, and rows come from
-    /// plain `GetLines`.
-    #[test]
-    fn text_read_against_a_pre_layout_mux_uses_plain_line_reads() {
-        run_async_test(async {
-            let cx = crate::cx::for_testing();
-            let ranges = Arc::new(StdMutex::new(Vec::new()));
-            let seen = Arc::clone(&ranges);
-            let (_dir, path, server) =
-                render_read_server_at_codec(63, 1, move |_, pdu| match pdu {
-                    Pdu::GetPaneRenderChanges(request) => {
-                        assert_eq!(request.pane_id, 9);
-                        (
-                            vec![text_read_state(7, -7, 600)],
-                            Some(Pdu::LivenessResponse(codec::LivenessResponse {
-                                pane_id: 9,
-                                is_alive: true,
-                            })),
-                            Vec::new(),
-                        )
-                    }
-                    Pdu::GetLines(request) => {
-                        assert_eq!(request.pane_id, 9);
-                        assert_eq!(request.lines.len(), 1);
-                        let range = request.lines[0].clone();
-                        seen.lock().unwrap().push(range.clone());
-                        let lines = range
-                            .map(|row| {
-                                let line = frankenterm_term::Line::from_text(
-                                    &text_read_row(row, "legacy"),
-                                    &termwiz::cell::CellAttributes::default(),
-                                    1,
-                                    None,
-                                );
-                                (row, line)
-                            })
-                            .collect::<Vec<_>>();
-                        (
-                            Vec::new(),
-                            Some(Pdu::GetLinesResponse(GetLinesResponse {
-                                pane_id: 9,
-                                lines: lines.into(),
-                            })),
-                            Vec::new(),
-                        )
-                    }
-                    other => panic!("a codec-63 peer cannot answer {}", other.pdu_name()),
-                })
-                .await;
-            let mut client = DirectMuxClient::connect_with_cx(&cx, direct_mux_client_config(path))
-                .await
-                .unwrap();
-            let result = client.get_text_with_cx(&cx, 9, 100_000).await.unwrap();
-            assert_eq!(
-                result,
-                MuxTextReadResult::Text(text_read_expected(-7..593, "legacy"))
-            );
-            assert_eq!(*ranges.lock().unwrap(), vec![-7..249, 249..505, 505..593]);
-            drop(client);
-            timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
-        });
     }
 
     /// ft-vllc3: a GUI refuses a fenced read of a client pane whose remote
