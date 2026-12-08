@@ -2491,6 +2491,41 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+    /// Supply a separate, newly started mux with a single idle 24-by-80 shell.
+    /// Its first reader must see the prompt before any input or resize can wake it.
+    func testViewOnlyDrawsAnIdleStartupPaneBeforeAnyoneTypesOrResizesIt() async throws {
+        guard let command = ProcessInfo.processInfo.environment["FT_LIVE_IDLE_MUX_COMMAND"] else {
+            throw XCTSkip("Set TEST_RUNNER_FT_LIVE_IDLE_MUX_COMMAND to a fresh single-pane 24-by-80 mux")
+        }
+        let reader = try await liveScene(muxCommand: command, machineIDs: ["alpha"], initialMuxAccessMode: .viewOnly)
+        addTeardownBlock { [scene = reader.scene] in await scene.close() }
+        let observer = try await connect(reader.scene, "alpha")
+        XCTAssertEqual(observer.muxState?.panes.count, 1)
+        let pane = try XCTUnwrap(observer.muxState?.shown)
+        let observed = try shown(observer)
+        defer { observed.removeFromSuperview() }
+        XCTAssertTrue(observed.input.isReadOnly)
+        for _ in 0..<200 where observed.renderer.admittedFrame == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let frame = try XCTUnwrap(observed.renderer.admittedFrame, "The first frame must arrive while the shell is idle")
+        XCTAssertEqual(frame.rows, 24)
+        XCTAssertEqual(frame.columns, 80)
+        XCTAssertFalse((observed.renderer.accessibilityValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        let writer = try await liveScene(muxCommand: command, machineIDs: ["alpha"], initialMuxAccessMode: .inputOnly)
+        addTeardownBlock { [scene = writer.scene] in await scene.close() }
+        let active = try await connect(writer.scene, "alpha")
+        XCTAssertEqual(active.muxState?.shown, pane)
+        let input = try shown(active)
+        defer { input.removeFromSuperview() }
+        let marker = "IDLE-" + UUID().uuidString.prefix(8)
+        try await type("echo \(marker)-$((6*7))", into: input)
+        let drawn = try await screen(observed, containing: marker + "-42")
+        XCTAssertTrue(drawn.contains(marker + "-42"), "The observer must receive the other client's shell output")
+        XCTAssertTrue(observed.input.isReadOnly)
+    }
+
     func testSharedMuxViewOnlyCanEnableInputWithoutTakingSharedSize() async throws {
         guard let command = ProcessInfo.processInfo.environment["FT_LIVE_MUX_COMMAND"] else {
             throw XCTSkip("Set TEST_RUNNER_FT_LIVE_MUX_COMMAND to reach a disposable mux")
