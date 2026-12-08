@@ -61,6 +61,7 @@ private final class LoopbackRelay: @unchecked Sendable {
     /// Bytes reach the relay and go no further, with no reset: a connection
     /// stranded on a route the device left looks like this to the phone.
     private var stalled = false
+    private var stalledUpload = false
     /// New connections are reset as soon as the first bytes pass: the phone
     /// reaches the machine, and the connection dies before sign-in finishes.
     private var cutting = false
@@ -115,7 +116,8 @@ private final class LoopbackRelay: @unchecked Sendable {
         }
     }
 
-    func stall() { queue.sync { stalled = true } }
+    func stall() { queue.sync { stalledUpload = false; stalled = true } }
+    var observedStalledUpload: Bool { queue.sync { stalledUpload } }
 
     /// Drops every relayed connection and resets each new one partway
     /// through its handshake, until down().
@@ -143,17 +145,20 @@ private final class LoopbackRelay: @unchecked Sendable {
             }
             connection.start(queue: queue)
         }
-        pipe(inbound, to: outbound); pipe(outbound, to: inbound)
+        pipe(inbound, to: outbound, uploading: true); pipe(outbound, to: inbound, uploading: false)
     }
 
-    private func pipe(_ from: NWConnection, to: NWConnection) {
+    private func pipe(_ from: NWConnection, to: NWConnection, uploading: Bool) {
         from.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
             if let data, !data.isEmpty, self?.cutting == true {
                 to.send(content: data, completion: .contentProcessed { _ in from.forceCancel(); to.forceCancel() })
                 return
             }
-            if let data, !data.isEmpty, self?.stalled == false { to.send(content: data, completion: .contentProcessed { _ in }) }
-            if complete || error != nil { from.cancel(); to.cancel() } else { self?.pipe(from, to: to) }
+            if let data, !data.isEmpty {
+                if self?.stalled == false { to.send(content: data, completion: .contentProcessed { _ in }) }
+                else if uploading { self?.stalledUpload = true }
+            }
+            if complete || error != nil { from.cancel(); to.cancel() } else { self?.pipe(from, to: to, uploading: uploading) }
         }
     }
 }
@@ -3540,6 +3545,14 @@ final class TerminalSessionControllerTests: XCTestCase {
     /// The next connection comes back to the same pane and program without
     /// reporting it, and one after an ordinary close has nothing recorded.
     func testAMuxConnectionLostBeforeInputWasAnsweredReturnsToThePaneQuietly() async throws {
+        try await verifyUnansweredMuxInput(dropConnection: true)
+    }
+
+    func testAMuxReceiptTimeoutReturnsToTheOriginalPaneWithoutReplayingInput() async throws {
+        try await verifyUnansweredMuxInput(dropConnection: false)
+    }
+
+    private func verifyUnansweredMuxInput(dropConnection: Bool) async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let command = environment["FT_LIVE_MUX_COMMAND"], let sshPort = environment["FT_LIVE_SSH_PORT"].flatMap(UInt16.init) else {
             throw XCTSkip("Set the live SSH port and mux command")
@@ -3558,13 +3571,19 @@ final class TerminalSessionControllerTests: XCTestCase {
             .dropFirst("PID-\(run)-".count)
         relay.stall()
         try await type("echo LATE-\(run) >> \(out)", into: view)
-        for _ in 0..<200 where first.muxControl?.current.inputUnconfirmed != true {
-            try await Task.sleep(for: .milliseconds(25))
+        for _ in 0..<200 where !relay.observedStalledUpload || view.input.session.accounting.pendingEvents > 0 {
+            try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(first.muxControl?.current.inputUnconfirmed, true)
-        relay.down()
+        XCTAssertTrue(relay.observedStalledUpload)
+        if dropConnection { relay.down() }
         for _ in 0..<300 where !first.settled { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertEqual(first.phase, .ended(TerminalSessionController.describe(.disconnected)))
+        if dropConnection {
+            XCTAssertEqual(first.phase, .ended(TerminalSessionController.describe(.disconnected)))
+        } else {
+            guard case let .ended(reason) = first.phase else { return XCTFail("The unresponsive pane never settled") }
+            XCTAssertTrue(reason.contains("deadline"), reason)
+            relay.down()
+        }
         XCTAssertTrue(first.dropped)
         let unconfirmed = "before Alpha answered it. It may or may not have arrived."
         XCTAssertTrue(first.inputDelivery.unanswered, "the server had not confirmed it (\(first.inputDelivery))")

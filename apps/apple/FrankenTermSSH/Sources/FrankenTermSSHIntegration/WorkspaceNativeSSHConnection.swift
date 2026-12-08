@@ -1514,7 +1514,11 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         } catch {
             // Only a failure that precedes any owner's close is a lost
             // connection; after one, a socket error is that close's effect.
-            let lost = !closed && (error as? NativeSSHError)?.isConnectionFailure == true
+            let muxEnded = !closed && mux?.ready == true && error as? TerminalModelError == .closed
+            // A native receipt deadline can close the mux during a timer poll,
+            // before the normal event drain sees its final failure reason.
+            if muxEnded { _ = try? drainMux() }
+            let lost = muxEnded || (!closed && (error as? NativeSSHError)?.isConnectionFailure == true)
             await close()
             throw lost ? TerminalTransportError.connectionLost : error
         }
