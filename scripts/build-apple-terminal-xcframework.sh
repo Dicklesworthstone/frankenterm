@@ -53,7 +53,7 @@ for target in $TARGETS; do
     esac
 done
 
-libraries=""
+libraries=()
 for target in $TARGETS; do
     echo "==> frankenterm-term native-ffi staticlib for $target ($PROFILE)"
     (cd "$ROOT" && RCH_CARGO_WRAPPER_BYPASS=1 CARGO_TARGET_DIR="$TARGET_DIR" \
@@ -61,12 +61,12 @@ for target in $TARGETS; do
         --crate-type staticlib --target "$target" --profile "$PROFILE")
     library="$TARGET_DIR/$target/$PROFILE/libfrankenterm_term.a"
     [ -f "$library" ] || { echo "error: cargo did not produce $library" >&2; exit 1; }
-    libraries="$libraries $library"
+    libraries+=("$library")
 done
 
 # Every slice must export exactly the functions the header declares.
 expected="$(grep -oE 'ft_(terminal|mux)_v1_[a-z_]+\(' "$HEADER" | tr -d '(' | sort -u)"
-for library in $libraries; do
+for library in "${libraries[@]}"; do
     # nm exits nonzero for archive members without symbols; the comparison below
     # is the check, so its status is not.
     exported="$({ nm -gU "$library" 2>/dev/null || true; } | awk '$2 == "T" && $3 ~ /^_ft_(terminal|mux)_v1_/ { sub(/^_/, "", $3); print $3 }' | sort -u)"
@@ -87,7 +87,7 @@ printf 'module CFrankenTermTerminal {\n    header "../frankenterm_terminal.h"\n 
 
 staging="$(mktemp -d "${TMPDIR:-/tmp}/ft-terminal-xcframework.XXXXXX")"
 arguments=()
-for library in $libraries; do
+for library in "${libraries[@]}"; do
     arguments+=(-library "$library" -headers "$headers")
 done
 xcodebuild -create-xcframework "${arguments[@]}" -output "$staging/CFrankenTermTerminal.xcframework"
@@ -101,4 +101,8 @@ if [ -e "$OUTPUT" ]; then
 fi
 mv "$staging/CFrankenTermTerminal.xcframework" "$OUTPUT"
 echo "==> $OUTPUT"
-echo "    source $(cd "$ROOT" && git rev-parse --short HEAD)$(cd "$ROOT" && git diff --quiet -- frankenterm crates Cargo.toml Cargo.lock || echo ' (dirty tree)')"
+if [[ -n "${DSR_RELEASE_GIT_SHA:-}" && ! -e "$ROOT/.git" ]]; then
+    echo "    source $DSR_RELEASE_GIT_SHA"
+elif git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+    echo "    source $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet -- frankenterm crates Cargo.toml Cargo.lock || echo ' (dirty tree)')"
+fi

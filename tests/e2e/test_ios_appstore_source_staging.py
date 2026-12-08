@@ -53,6 +53,23 @@ class SourceStagingTests(unittest.TestCase):
         (self.stage / 'unexpected.swift').write_text('new source')
         self.assertNotEqual(self.run_stage('verify').returncode, 0)
 
+    def test_xcode_can_create_empty_metadata_directories_only(self):
+        workspace = 'apps/apple/FrankenTerm.xcodeproj/project.xcworkspace/xcshareddata/swiftpm'
+        (self.source / workspace).mkdir(parents=True)
+        (self.source / 'apps/apple/FrankenTermKit').mkdir()
+        self.prepare()
+        (self.stage / workspace / 'configuration').mkdir()
+        for package in ('FrankenTermKit', 'FrankenTermSSH', 'FrankenTermTerminal'):
+            (self.stage / 'apps/apple' / package / '.swiftpm/xcode').mkdir(parents=True)
+        self.assertEqual(self.run_stage('verify').returncode, 0)
+        (self.stage / workspace / 'configuration/mirrors.json').write_text('{}')
+        self.assertNotEqual(self.run_stage('verify').returncode, 0)
+
+    def test_link_at_a_metadata_directory_is_rejected(self):
+        self.prepare()
+        (self.stage / 'apps/apple/FrankenTermSSH/.swiftpm').symlink_to(self.base)
+        self.assertNotEqual(self.run_stage('verify').returncode, 0)
+
     def test_changed_mode_fails(self):
         self.prepare()
         (self.stage / 'input.swift').chmod(0o700)

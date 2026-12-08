@@ -92,8 +92,15 @@ else:
         'apps/apple/FrankenTermTerminal/Artifacts',
         'apps/apple/FrankenTermSSH/Artifacts',
     )
+    # Xcode opens the local packages while archiving. It creates these
+    # directories even with package revisions pinned. Files or links in them
+    # still change the build inputs and must be reported.
+    metadata = {'apps/apple/FrankenTerm.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration'}
+    for package in ('FrankenTermKit', 'FrankenTermSSH', 'FrankenTermTerminal'):
+        metadata.update((f'apps/apple/{package}/.swiftpm', f'apps/apple/{package}/.swiftpm/xcode'))
     unexpected = [k for k in actual.keys() - expected.keys()
-                  if not any(k == d or k.startswith(d + '/') for d in generated)]
+                  if not any(k == d or k.startswith(d + '/') for d in generated)
+                  and not (k in metadata and actual[k] == ['directory'])]
     if unexpected:
         raise SystemExit(f'error: unexpected staged build inputs: {sorted(unexpected)[:10]}')
 PY
