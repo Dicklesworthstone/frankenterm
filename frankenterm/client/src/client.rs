@@ -15209,17 +15209,19 @@ mod tests {
                 bootstrap.validate_inbound(reply, PduWireRole::CorrelatedReply),
                 Err(OrdinaryMuxProtocolError::PhaseViolation { .. })
             ));
-            for version in [LEGACY46_CODEC_VERSION, 61, 62, 63, 64, 65] {
-                let older = RpcProtocolAuthority::established_for_test(generation, version);
-                assert!(matches!(
-                    older.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
-                    Err(OrdinaryMuxProtocolError::DialectViolation { required: 66, .. })
-                ));
-                assert!(matches!(
-                    older.validate_inbound(reply, PduWireRole::CorrelatedReply),
-                    Err(OrdinaryMuxProtocolError::DialectViolation { required: 66, .. })
-                ));
-            }
+            // Every current dialect is at least CODEC_VERSION_MIN_SUPPORTED
+            // (75); the only older peer a client can still agree with is
+            // Legacy46.
+            let older =
+                RpcProtocolAuthority::established_for_test(generation, LEGACY46_CODEC_VERSION);
+            assert!(matches!(
+                older.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
+                Err(OrdinaryMuxProtocolError::DialectViolation { required: 66, .. })
+            ));
+            assert!(matches!(
+                older.validate_inbound(reply, PduWireRole::CorrelatedReply),
+                Err(OrdinaryMuxProtocolError::DialectViolation { required: 66, .. })
+            ));
         }
     }
 
@@ -15246,7 +15248,8 @@ mod tests {
             bootstrap.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
             Err(OrdinaryMuxProtocolError::PhaseViolation { .. })
         ));
-        let older = RpcProtocolAuthority::established_for_test(generation, 69);
+        // The only older dialect left above the codec-75 floor is Legacy46.
+        let older = RpcProtocolAuthority::established_for_test(generation, LEGACY46_CODEC_VERSION);
         assert!(matches!(
             older.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
             Err(OrdinaryMuxProtocolError::DialectViolation { required: 70, .. })
@@ -15282,7 +15285,8 @@ mod tests {
             bootstrap.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
             Err(OrdinaryMuxProtocolError::PhaseViolation { .. })
         ));
-        let older = RpcProtocolAuthority::established_for_test(generation, 70);
+        // The only older dialect left above the codec-75 floor is Legacy46.
+        let older = RpcProtocolAuthority::established_for_test(generation, LEGACY46_CODEC_VERSION);
         assert!(matches!(
             older.validate_outbound(request, RpcOutboundAdmissionPoint::Preflight),
             Err(OrdinaryMuxProtocolError::DialectViolation { required: 71, .. })
@@ -18139,7 +18143,12 @@ mod tests {
 
     #[test]
     fn negotiated_bootstrap_quarantines_notifications_until_exact_replay() {
-        for version in [LEGACY46_CODEC_VERSION, 61, CODEC_VERSION] {
+        // Legacy46, the oldest current dialect, and the newest.
+        for version in [
+            LEGACY46_CODEC_VERSION,
+            codec::CODEC_VERSION_MIN_SUPPORTED,
+            CODEC_VERSION,
+        ] {
             let dialect = if version == LEGACY46_CODEC_VERSION {
                 MuxWireDialect::LEGACY46
             } else {
