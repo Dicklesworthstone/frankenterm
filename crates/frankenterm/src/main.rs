@@ -154042,8 +154042,9 @@ A  docs/new-proof.md\n";
                     .await
                     .unwrap();
 
-                // Ensure there is content to match (and to redact).
-                let content = format!("error: something happened {}", secret_token());
+                // Separate the log lines on the terminal byte stream. Otherwise
+                // the next word becomes part of the synthetic key and is redacted.
+                let content = format!("error: something happened {}\n", secret_token());
                 storage.append_segment(1, &content, None).await.unwrap();
 
                 let mut record = SavedSearchRecord::new(
@@ -154058,6 +154059,7 @@ A  docs/new-proof.md\n";
                 record.schedule_interval_ms = Some(1_000);
                 storage.insert_saved_search(record.clone()).await.unwrap();
 
+                let mut sub = bus.subscribe_detections();
                 let scheduler_handle =
                     frankenterm_core::runtime_async::task::spawn(run_saved_search_scheduler(
                         storage.clone(),
@@ -154065,7 +154067,6 @@ A  docs/new-proof.md\n";
                         Arc::clone(&shutdown_flag),
                     ));
 
-                let mut sub = bus.subscribe_detections();
                 let event = frankenterm_core::runtime_async::timeout(
                     std::time::Duration::from_secs(5),
                     sub.recv(),
@@ -154112,10 +154113,11 @@ A  docs/new-proof.md\n";
                     .unwrap()
                     .last_run_at
                     .unwrap();
-                storage
+                let second_match = storage
                     .append_segment(1, "error again", None)
                     .await
                     .unwrap();
+                assert_eq!(second_match.content, "error again");
                 frankenterm_core::runtime_async::timeout(
                     std::time::Duration::from_secs(8),
                     async {
