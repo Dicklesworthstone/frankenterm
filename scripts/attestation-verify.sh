@@ -17,6 +17,12 @@
 
 set -euo pipefail
 
+# Darwin pipes can fill while Bash writes a here-string before starting jq.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  BASH_COMPAT=5.0
+fi
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE=""
 JSON_OUTPUT=0

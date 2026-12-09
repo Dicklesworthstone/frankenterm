@@ -17,6 +17,12 @@
 
 set -euo pipefail
 
+# Darwin pipes can fill while Bash writes a here-document before starting its reader.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  BASH_COMPAT=5.0
+fi
+
 GENERATOR_VERSION="1.6.0"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST="${FT_ATTESTATION_MANIFEST:-$REPO_ROOT/docs/attestations/manifest.json}"
