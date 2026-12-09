@@ -42,6 +42,25 @@ final class SSHWorkspaceSourceTests: XCTestCase {
         try route.jumpRoutes.map { id in try XCTUnwrap(document.routes.first { $0.id == id }) }
     }
 
+    func testDefaultConfigurationUsesReadableFilesAndLinkedConfigs() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let config = folder.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        XCTAssertNil(SSHWorkspaceSource.defaultConfiguration(in: folder))
+        let alternate = folder.appendingPathComponent("work-config")
+        try FileManager.default.createSymbolicLink(at: config, withDestinationURL: alternate)
+        XCTAssertNil(SSHWorkspaceSource.defaultConfiguration(in: folder))
+        try Data("Host desk\n    HostName desk.example\n".utf8).write(to: alternate)
+        let found = try XCTUnwrap(SSHWorkspaceSource.defaultConfiguration(in: folder))
+        XCTAssertEqual(found, config)
+        XCTAssertEqual(try SSHWorkspaceSource.loadUserConfiguration(found, homeDirectory: folder).aliases, ["desk"])
+
+        let parent = folder.appendingPathComponent("another")
+        try FileManager.default.createDirectory(at: parent.appendingPathComponent("config"), withIntermediateDirectories: true)
+        XCTAssertNil(SSHWorkspaceSource.defaultConfiguration(in: parent))
+    }
+
     private func configurationFiles(_ files: [String: String]) throws -> URL {
         let literal = FileManager.default.temporaryDirectory.appendingPathComponent("ft-ssh-includes-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: literal.appendingPathComponent(".ssh"), withIntermediateDirectories: true)

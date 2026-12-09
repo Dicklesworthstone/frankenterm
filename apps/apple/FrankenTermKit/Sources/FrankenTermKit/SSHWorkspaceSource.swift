@@ -280,6 +280,15 @@ public struct SSHWorkspaceSource: Sendable {
         self.init(parser: parser)
     }
 
+    /// Return the normal config only when the importer can read it as a file.
+    public static func defaultConfiguration(in sshDirectory: URL) -> URL? {
+        let config = sshDirectory.appendingPathComponent("config")
+        guard config.isFileURL, FileManager.default.isReadableFile(atPath: config.path),
+              (try? config.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        else { return nil }
+        return config
+    }
+
     /// The selected file is a USER configuration, including when it lives outside
     /// ~/.ssh. OpenSSH resolves every relative Include against ~/.ssh, not against
     /// the containing file. Only already-local files are admitted. Paths with

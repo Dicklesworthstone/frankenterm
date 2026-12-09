@@ -1460,14 +1460,27 @@ private final class MacExportModel {
                     : "No complete encrypted transfer was opened. Choose another recording or the original .ftairgap file.")
         }
     }
-    func chooseSSHConfiguration() {
-        guard !busy, sourceSheet == nil else { return }
+    func chooseSSHConfiguration(useDefault: Bool = false) {
+        guard windowOpen, foreground, !busy, sourceSheet == nil else { return }
         cancelRequestScan()
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
-        panel.message = "Choose a user SSH config, then select its hosts. Local Include files, public identities, explicit CertificateFile certificates, and each host's known-hosts files are read within fixed limits. When a .pub file is missing, a supported key container can supply its public identity. Including or unlocking private keys requires a separate choice. Relative Include paths use ~/.ssh; commands and Match conditions are never executed."
-        guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else { return }
+        let files = FileManager.default
+        let folder = files.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        let url: URL
+        if useDefault, let standardConfig = SSHWorkspaceSource.defaultConfiguration(in: folder) {
+            url = standardConfig
+        } else {
+            let panel = NSOpenPanel()
+            panel.title = "Choose an SSH Config"
+            panel.prompt = "Import"
+            panel.showsHiddenFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            if (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                panel.directoryURL = folder
+            }
+            guard panel.runModal() == .OK, let selected = panel.url, windowOpen, foreground, !busy else { return }
+            url = selected
+        }
         retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
         perform { [self] operation in
             try await discardRecordingRecoveryForSourceChange(operation)
@@ -1475,6 +1488,12 @@ private final class MacExportModel {
             do { try requireCurrentWork(operation) }
             catch { await engine.cancelSSHSelection(); throw error }
             guard foreground else { await engine.cancelSSHSelection(); throw CancellationError() }
+            if aliases.count == 1 {
+                let result = try await engine.loadSSHSelection(aliases)
+                try requireCurrentWork(operation)
+                apply(result)
+                return
+            }
             sshAliases = aliases
             selectedSSHAliases = sshAliases.count <= 128 ? Set(sshAliases) : []
             let id = UUID(); sshSelectionID = id; sshSearch = ""; sourceSheet = .sshHosts(id)
@@ -2128,7 +2147,7 @@ private struct MacExportView: View {
                             Spacer()
                             Menu("Other Sources") {
                                 Button("Reload This Mac's Machines") { model.loadThisMac() }
-                                Button("Import SSH Config…") { model.chooseSSHConfiguration() }
+                                Button("Choose SSH Config File…") { model.chooseSSHConfiguration() }
                                 Button("Open Workspace…") { model.chooseWorkspace() }
                                 Button("Open Encrypted Transfer or Recording…") { model.chooseEncryptedTransfer() }
                                 Button("Open Saved Recovery…") { model.chooseRecordingCheckpoint() }
@@ -2146,10 +2165,10 @@ private struct MacExportView: View {
                             ContentUnavailableView {
                                 Label("Choose What to Send", systemImage: "rectangle.3.group")
                             } description: {
-                                Text("Import your SSH config or open a FrankenTerm workspace. You can review the machines and keys before preparing a transfer.")
+                                Text("Import machines from your SSH config or a saved FrankenTerm workspace.")
                             } actions: {
                                 HStack {
-                                    Button("Import SSH Config…") { model.chooseSSHConfiguration() }
+                                    Button("Import SSH Config") { model.chooseSSHConfiguration(useDefault: true) }
                                         .buttonStyle(.borderedProminent)
                                     Button("Open Workspace…") { model.chooseWorkspace() }
                                 }.disabled(enrollment.busy)
