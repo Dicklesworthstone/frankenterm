@@ -609,7 +609,7 @@ impl TerminalModel {
                         value.title.as_ref().ok_or(WireError::InvalidState)?,
                     )?,
                     PaneEventKind::Gap => self.require_recovery(&value.scope, ResyncReason::Gap)?,
-                    _ => {
+                    PaneEventKind::Created => {
                         self.index(&value.scope)?;
                     }
                 }
