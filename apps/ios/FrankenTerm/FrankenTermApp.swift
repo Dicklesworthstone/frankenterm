@@ -4001,10 +4001,12 @@ struct OfflineRestoreSheet: View {
         let machines = review.document.machines.count, keys = review.includedFingerprints.count
         Text("\(machines) \(machines == 1 ? "machine" : "machines") · \(keys) \(keys == 1 ? "key" : "keys")")
             .foregroundStyle(.secondary)
-        if let comparison = model.state?.comparison {
-            Text(verbatim: "Transfer \(comparison)").font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            // Decrypting proves nothing about the sender; this code does.
-            Text("This should match the code your Mac showed for this transfer.").font(.callout)
+        if let state = model.state, let comparison = state.comparison {
+            Text(verbatim: "Transfer fingerprint \(comparison)")
+                .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+            if state.source != .optical || state.encryptionMode != .code {
+                Text("Compare this fingerprint with your source Mac.").font(.callout)
+            }
         }
         ForEach(review.document.machines) { machine in
             let theme = review.document.themes.first { $0.id == machine.themeID }

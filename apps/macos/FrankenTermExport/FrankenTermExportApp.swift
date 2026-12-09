@@ -2440,7 +2440,7 @@ private struct MacExportView: View {
                         } else if prepared.protection == .recipient {
                             Text("The iPhone must still hold the matching Only This Phone request key.")
                         }
-                        Text(verbatim: "Compare on your iPhone: \(prepared.comparison)")
+                        Text(verbatim: "Transfer fingerprint \(prepared.comparison)")
                             .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                         Text("Waiting for you to finish on the phone").foregroundStyle(.secondary)
                     }.font(.caption).multilineTextAlignment(.center)
