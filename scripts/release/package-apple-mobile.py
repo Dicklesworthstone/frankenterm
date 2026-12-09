@@ -54,7 +54,7 @@ def main():
     # DSR collects bundle members and standalone downloads in a single directory.
     # Both names refer to the same signed ZIP, including its stapled ticket.
     archived_exporter = out / ARCHIVED_EXPORTER
-    archived_exporter.hardlink_to(exporter)
+    os.link(exporter, archived_exporter)
     downloads = [exporter]
     desktop_input = None
     if desktop_source := os.environ.get("FT_PAIRED_DESKTOP_ARCHIVE"):
