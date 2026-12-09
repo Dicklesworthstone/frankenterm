@@ -6,7 +6,7 @@
 # applicable. This guard fences the drift
 # class that left the verifiers silently unrun for a while: it asserts that
 #   * every manifest's referenced files actually exist on disk,
-#   * every family verifier is executable AND wired into CI (ci.yml), and
+#   * every family verifier is executable and wired into the release gates, and
 #   * every family JSON schema has a PROVENANCE.md row.
 # Pure bash + jq; no compilation, no RCH. Runs green while the remote proof lane
 # (ft-4tp7g) is down.
@@ -32,7 +32,8 @@ command -v jq >/dev/null 2>&1 || fail "missing command: jq"
 [[ -f "${PROVENANCE}" ]] || fail "missing provenance: ${PROVENANCE}"
 
 # --- A. Every family verifier is executable and wired into CI ------------
-mapfile -t verifiers < <(find tests/e2e -maxdepth 1 -name 'test_deferred_proof_*.sh' | sort)
+shopt -s nullglob
+verifiers=(tests/e2e/test_deferred_proof_*.sh)
 [[ "${#verifiers[@]}" -ge 5 ]] || fail "expected >=5 family verifiers, found ${#verifiers[@]}"
 
 for v in "${verifiers[@]}"; do
@@ -43,7 +44,16 @@ for v in "${verifiers[@]}"; do
 done
 
 # --- B. Every manifest's referenced files exist --------------------------
-mapfile -t manifests < <(find "${MANIFEST_GLOB}" -name manifest.json | sort)
+manifests=()
+scan_complete=false
+while IFS= read -r -d '' manifest; do
+  if [[ -z "$manifest" ]]; then
+    scan_complete=true
+    break
+  fi
+  manifests+=("$manifest")
+done < <(find "${MANIFEST_GLOB}" -name manifest.json -print0 && printf '\0')
+"$scan_complete" || fail "could not enumerate manifests under ${MANIFEST_GLOB}"
 [[ "${#manifests[@]}" -ge 5 ]] || fail "expected >=5 manifests, found ${#manifests[@]}"
 
 for m in "${manifests[@]}"; do
@@ -63,7 +73,7 @@ for m in "${manifests[@]}"; do
 done
 
 # --- C. Every family schema has a PROVENANCE row -------------------------
-mapfile -t schemas < <(find "${SCHEMA_GLOB}" -maxdepth 1 -name 'ft-deferred-proof-*.json' | sort)
+schemas=("${SCHEMA_GLOB}"/ft-deferred-proof-*.json)
 [[ "${#schemas[@]}" -ge 5 ]] || fail "expected >=5 family schemas, found ${#schemas[@]}"
 
 for s in "${schemas[@]}"; do

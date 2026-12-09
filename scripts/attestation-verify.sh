@@ -597,8 +597,9 @@ else
 fi
 
 # Required-category coverage: every entry in required_categories must have ≥1 artifact.
-mapfile -t required_cats < <(jq -r '.required_categories[]?' <<<"$bundle_json")
-for cat in "${required_cats[@]}"; do
+required_count="$(jq '(.required_categories // []) | length' <<<"$bundle_json")"
+for ((i=0; i<required_count; i++)); do
+  cat="$(jq -r --argjson i "$i" '.required_categories[$i]' <<<"$bundle_json")"
   count="$(jq --arg c "$cat" '[.artifacts[] | select(.category == $c)] | length' <<<"$bundle_json")"
   if [[ "$count" -ge 1 ]]; then
     record_check "category:$cat" true "$count artifact(s)"
@@ -865,7 +866,10 @@ fi
 
 if [[ $JSON_OUTPUT -eq 1 ]]; then
   checks_arr="$(printf '%s\n' "${checks[@]}" | jq -c -s '.')"
-  errors_arr="$(printf '%s\n' "${errors[@]}" | jq -R -c -s 'split("\n") | map(select(. != ""))')"
+  errors_arr='[]'
+  if [[ ${#errors[@]} -gt 0 ]]; then
+    errors_arr="$(printf '%s\n' "${errors[@]}" | jq -R -c -s 'split("\n") | map(select(. != ""))')"
+  fi
   if [[ ${#retraction_results[@]} -eq 0 ]]; then
     retractions_arr="[]"
   else
