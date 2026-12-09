@@ -131397,14 +131397,12 @@ test "${FT_INSTALL_TEST_READINESS_FAIL:-0}" != 1
     }
 
     #[cfg(unix)]
-    fn write_installer_fake_download_tools(directory: &Path) {
+    fn write_installer_fixture_curl(directory: &Path, response: &str) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        std::fs::create_dir_all(directory).expect("create fake app download tool directory");
+        std::fs::create_dir_all(directory).expect("create fixture curl directory");
         let curl = directory.join("curl");
-        std::fs::write(
-            &curl,
-            r#"#!/bin/sh
+        let curl_options = r#"#!/bin/sh
 set -eu
 if test "${1:-}" = --help; then
   printf '%s\n' '     --max-filesize <bytes>  Maximum file size to download'
@@ -131414,20 +131412,33 @@ output=""
 url=""
 while test "$#" -gt 0; do
   case "$1" in
-    -o) shift; output=$1 ;;
+    -o|--output) shift; output=$1 ;;
     http://*|https://*) url=$1 ;;
   esac
   shift
 done
+if test -n "$output" && test "$output" != -; then
+  exec > "$output"
+fi
+"#;
+        std::fs::write(&curl, [curl_options, response, "\n"].concat()).expect("write fixture curl");
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o555))
+            .expect("make fixture curl executable");
+    }
+
+    #[cfg(unix)]
+    fn write_installer_fake_download_tools(directory: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        write_installer_fixture_curl(
+            directory,
+            r#"
 case "$url" in
   *.sha256) printf '%s  FrankenTerm-darwin-arm64.app.tar.xz\n' "$FAKE_APP_CHECKSUM" ;;
   *) cat "$FAKE_APP_ARCHIVE" ;;
 esac
 "#,
-        )
-        .expect("write fake app curl");
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o555))
-            .expect("make fake app curl executable");
+        );
         let codesign = directory.join("codesign");
         std::fs::write(
             &codesign,
@@ -132020,24 +132031,7 @@ exec "$REAL_ZSTD" "$@"
 
     #[cfg(unix)]
     fn write_installer_fake_font_download_tool(directory: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        std::fs::create_dir_all(directory).expect("create fake font download directory");
-        let curl = directory.join("curl");
-        std::fs::write(
-            &curl,
-            r#"#!/bin/sh
-set -eu
-if test "${1:-}" = --help; then
-  printf '%s\n' '     --max-filesize <bytes>  Maximum file size to download'
-  exit 0
-fi
-cat "$FAKE_FONT_ARCHIVE"
-"#,
-        )
-        .expect("write fake font curl");
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o555))
-            .expect("make fake font curl executable");
+        write_installer_fixture_curl(directory, r#"cat "$FAKE_FONT_ARCHIVE""#);
     }
 
     #[cfg(unix)]
@@ -133959,22 +133953,7 @@ if grep -q 'companion release' "$errors"; then exit 98; fi
         let fixture = InstallerTestDir::new("create minisign descriptor-race fixture");
         let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
         let fake_tools = fixture.path().join("tools");
-        std::fs::create_dir(&fake_tools).expect("create minisign fake tools");
-        let fake_curl = fake_tools.join("curl");
-        std::fs::write(
-            &fake_curl,
-            r#"#!/bin/sh
-set -eu
-if test "${1:-}" = --help; then
-  printf '%s\n' '     --max-filesize <bytes>  Maximum file size to download'
-  exit 0
-fi
-printf '%s' 'signed bundle bytes'
-"#,
-        )
-        .expect("write minisign fake curl");
-        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o555))
-            .expect("make minisign fake curl executable");
+        write_installer_fixture_curl(&fake_tools, "printf '%s' 'signed bundle bytes'");
         let fake_minisign = fake_tools.join("minisign");
         std::fs::write(
             &fake_minisign,
@@ -134092,15 +134071,7 @@ printf x > "$MINISIGN_MARKER"
         let fixture = InstallerTestDir::new("create minisign timeout fixture");
         let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
         let fake_tools = fixture.path().join("tools");
-        std::fs::create_dir(&fake_tools).expect("create minisign timeout fake tools");
-        let fake_curl = fake_tools.join("curl");
-        std::fs::write(
-            &fake_curl,
-            b"#!/bin/sh\nset -eu\nif test \"${1:-}\" = --help; then printf '%s\\n' ' --max-filesize <bytes>'; exit 0; fi\nprintf '%s' 'bounded bundle'\n",
-        )
-        .expect("write timeout fake curl");
-        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o555))
-            .expect("make timeout fake curl executable");
+        write_installer_fixture_curl(&fake_tools, "printf '%s' 'bounded bundle'");
         let fake_minisign = fake_tools.join("minisign");
         std::fs::write(&fake_minisign, b"#!/bin/sh\nset -eu\nsleep 5\n")
             .expect("write blocking fake minisign");

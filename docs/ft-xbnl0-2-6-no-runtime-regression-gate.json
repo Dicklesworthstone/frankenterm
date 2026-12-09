@@ -229,6 +229,7 @@
     "docs/reality-check-bridge-plan-2026-05-12.md",
     "docs/reality-check-bridge-plan.md",
     "docs/reports/reality-check-2026-05-02.md",
+    "docs/reports/reality-check-2026-11-20.md",
     "docs/replay-test-taxonomy.md",
     "docs/review/deadlock-audit.md",
     "docs/runtime/loom-conventions.md",
@@ -320,6 +321,11 @@
     "docs/reports/reality-check-2026-05-02.md": {
       "owner": "ft-deexl",
       "reason": "Historical reality-check report cites a closed forbidden-token finding.",
+      "removal_bead": "ft-deexl"
+    },
+    "docs/reports/reality-check-2026-11-20.md": {
+      "owner": "ft-at08r",
+      "reason": "The generated November report quotes the titles of closed migration tasks ft-i2eni.2 and ft-tf6g3.7 that removed the old Tokio test attribute.",
       "removal_bead": "ft-deexl"
     },
     "docs/replay-test-taxonomy.md": {
