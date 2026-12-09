@@ -264,6 +264,16 @@ private actor MacExportEngine {
         return source.aliases
     }
     func cancelSSHSelection() { retireKeyRequest(); sshSource = nil }
+    /// A sole SSH alias can open directly on Send when this Mac has no inventory.
+    /// Reading multiple aliases at launch must not leave a pending selection.
+    func loadSoleStandardSSHHost() throws -> SelectionState? {
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        guard let url = SSHWorkspaceSource.defaultConfiguration(in: folder) else { return nil }
+        defer { sshSource = nil }
+        let aliases = try inspectSSHConfiguration(url)
+        guard aliases.count == 1 else { return nil }
+        return try loadSSHSelection(aliases)
+    }
     static func identityURL(_ reference: String) -> URL? {
         guard !reference.contains("%"), !reference.contains("$"), !reference.contains("\0") else { return nil }
         if reference.hasPrefix("~/") {
@@ -1230,9 +1240,18 @@ private final class MacExportModel {
             let result: MacExportEngine.MachineSourceResult
             do {
                 result = try await engine.loadThisMac()
-            } catch MachineSourceError.noInventory where atLaunch {
-                try requireCurrentWork(operation)
-                return
+            } catch let failure as MachineSourceError where atLaunch {
+                switch failure {
+                case .noCommand, .noInventory:
+                    // Explicit Import reports problems with the user's SSH config.
+                    // An unsuccessful automatic lookup leaves the source choices available.
+                    let host = try? await engine.loadSoleStandardSSHHost()
+                    try requireCurrentWork(operation)
+                    if let host { apply(host) }
+                    return
+                case .failed:
+                    throw failure
+                }
             }
             try requireCurrentWork(operation)
             apply(result.state)
@@ -1842,7 +1861,7 @@ private final class MacExportModel {
             // of files on disk. The user may deliberately choose Other Sources.
             loadedAtLaunch = true
             loadDesktopHandoff()
-        } else if !loadedAtLaunch, document == nil, MacExportEngine.machineSourceCommand() != nil {
+        } else if !loadedAtLaunch, document == nil {
             loadedAtLaunch = true
             loadThisMac(atLaunch: true)
         }
