@@ -2689,7 +2689,7 @@ private struct MacExportView: View {
                         Text(verbatim: finding.reason)
                     }
                     if sourceFindings.count > 3 {
-                        Text("\(sourceFindings.count - 3) more source findings are listed under Details and travel with the encrypted transfer.")
+                        Text("See Details for all \(sourceFindings.count) source notes.")
                     }
                 }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
             }
