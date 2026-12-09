@@ -1,0 +1,78 @@
+"""DSR native build of the distribution IPA and the notarizable Mac exporter."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        checksum = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def main():
+    root = Path(__file__).resolve().parents[2]
+    if root != Path.cwd().resolve() or (root / ".git").exists():
+        raise SystemExit("Run from the DSR native source export")
+    scratch = Path(sys.argv[1]).resolve()
+    if scratch.is_relative_to(root):
+        raise SystemExit("Use a build volume outside the DSR source export")
+    scratch.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="frankenterm-apple-", dir=scratch))
+    print(f"Apple build outputs: {out}", flush=True)
+    os.environ["CARGO_TARGET_DIR"] = str(out)
+    scripts = root / "scripts"
+    subprocess.run(["/bin/bash", scripts / "package-ios-appstore.sh"], check=True)
+    ios = out / f"appstore-ios-{os.environ['FT_IOS_VERSION']}-{os.environ['FT_IOS_BUILD']}"
+    # Cargo and Xcode produce the export helper and app from this same source revision.
+    helper_env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET="14.0", RCH_CARGO_WRAPPER_BYPASS="1")
+    subprocess.run(["cargo", "build", "--locked", "--release", "-j", "2", "-p", "frankenterm-machines",
+                    "--target", "aarch64-apple-darwin"], check=True, env=helper_env)
+    helper = out / "aarch64-apple-darwin/release/frankenterm-machines"
+    buyer = runpy.run_path(str(scripts / "package-mac-buyer-download.py"))
+    mac = out / "exporter"
+    mac.mkdir()
+    app = buyer["build_export"](root, mac, helper)
+    subprocess.run([sys.executable, scripts / "sign-macos-bundle.py", app, os.environ["FT_MAC_DEVELOPER_ID"]], check=True)
+    team = os.environ["FT_APPLE_TEAM_ID"]
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R",
+                    f'=anchor apple generic and certificate leaf[subject.OU] = "{team}"', app], check=True)
+    exporter = out / "FrankenTermExport.app.zip"
+    buyer["write_export_archive"](app, exporter)
+    buyer["verify_archive_layout"](exporter)
+    archive = out / "FrankenTerm.xcarchive.zip"
+    subprocess.run(["ditto", "-c", "-k", "--keepParent", ios / "FrankenTerm.xcarchive", archive], check=True)
+    sbom = out / "apple.cdx.json"
+    subprocess.run(["syft", "scan", "dir:" + str(root), "-o", "cyclonedx-json=" + str(sbom)], check=True)
+    files = [ios / "export/FrankenTerm.ipa", archive, exporter, ios / "native-library-inputs.json",
+             sbom, app / "Contents/MacOS/frankenterm-machines"]
+    provenance = out / "apple-release.json"
+    tools = {"xcode": ["xcodebuild", "-version"], "ios_sdk": ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"],
+             "mac_sdk": ["xcrun", "--sdk", "macosx", "--show-sdk-version"], "rust": ["rustc", "-vV"],
+             "swift": ["swift", "--version"]}
+    with provenance.open("x") as stream:
+        json.dump({"source_revision": os.environ["DSR_RELEASE_GIT_SHA"], "source_ref": os.environ["DSR_RELEASE_GIT_REF"],
+                   "ios_version": os.environ["FT_IOS_VERSION"], "ios_build": os.environ["FT_IOS_BUILD"],
+                   "team": team, "buyer_url": os.environ["FT_INCLUDED_MAC_DOWNLOAD_URL"],
+                   "artifacts": {path.name: {"sha256": digest(path), "bytes": path.stat().st_size} for path in files},
+                   "tools": {name: subprocess.check_output(cmd, text=True).strip() for name, cmd in tools.items()},
+                   "sbom_scope": "resolved inventories found in the release source workspace"}, stream, indent=2)
+        stream.write("\n")
+    for path in files + [provenance]:
+        target = root / path.name
+        with path.open("rb") as source, target.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+        if path.name == "frankenterm-machines":
+            target.chmod(0o755)
+
+
+if __name__ == "__main__":
+    main()

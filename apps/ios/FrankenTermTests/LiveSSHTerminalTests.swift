@@ -10,13 +10,10 @@ import FrankenTermTerminal
 // (iOS XCFramework) -> TerminalSessionPump -> TerminalModelRuntime -> the Rust
 // engine (NativeTerminalModel) -> NativeTerminalRenderView (Metal).
 //
-// Only the Keychain vault and its LocalAuthentication-gated signer are replaced
-// by an in-memory stand-in. The production AppleWorkspaceVault does store and
-// read metadata in the Simulator, but each signature needs an interactive
-// user-presence approval that an unattended test cannot give (device
-// qualification is ft-ios-native-app-v7gxu.2). Signatures still come from the
-// production SSHUserAuthenticationSigner, and the store persists through the
-// real FileWorkspacePersistence.
+// This transport fixture uses an in-memory vault and signer to isolate the SSH
+// endpoint. Signatures use the production SSHUserAuthenticationSigner, and the
+// workspace uses FileWorkspacePersistence. Physical Keychain qualification
+// covers prompt-free current keys and the one-time unlock of a legacy key.
 //
 // Live endpoint, supplied by the operator through xcodebuild's TEST_RUNNER_
 // environment prefix (disposable keys; skipped when absent):

@@ -1,6 +1,10 @@
 import Foundation
 import XCTest
 @testable import FrankenTermKit
+#if os(iOS) && !targetEnvironment(simulator)
+import LocalAuthentication
+import Security
+#endif
 
 /// The delayed boundary performs the real production signature after release.
 /// Cancellation intentionally does not settle it immediately, modeling a native
@@ -171,6 +175,80 @@ final class SSHAuthenticationBrokerTests: XCTestCase {
             routeID: "route", credentialID: "key", presentedHostKey: f.pin, transportID: transportID,
             sessionIdentifier: Data(repeating: 0xB7, count: 32), publicBlob: f.key.publicBlob)
     }
+
+    #if os(iOS) && !targetEnvironment(simulator)
+    /// On a physical iPhone, set TEST_RUNNER_FT_QUALIFY_LEGACY_FACE_ID=1.
+    /// Cancel the first legacy prompt and approve the second with Face ID.
+    func testPhysicalLegacyKeyCancellationApprovalAndPromptFreeReuse() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FT_QUALIFY_LEGACY_FACE_ID"] == "1",
+                          "Requires a person at the device for two legacy key prompts.")
+        let availability = LAContext()
+        try XCTSkipUnless(availability.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+                          && availability.biometryType == .faceID, "Requires enrolled Face ID.")
+        let f = try await fixture()
+        let vault = AppleWorkspaceVault()
+        let store = WorkspaceStore(persistence: StoreTestPersistence(), vault: vault)
+        let saved = try await store.install(f.archive, envelopeDigest: Data(repeating: 1, count: 32),
+            transferID: Data(repeating: 2, count: 16), expectedRevision: nil, sourceAndContentsConfirmed: true).workspace
+        let auth = try await store.authorizeSSHAuthentication(workspaceID: saved.id, expectedRevision: saved.revision,
+            routeID: "route", credentialID: "key", presentedHostKey: f.pin, support: support)
+        defer {
+            AppleSSHCredentialSigner.endApproval()
+            XCTAssertNoThrow(try vault.remove(account: auth.account))
+        }
+        let challenge = try SSHUserAuthenticationChallenge(sessionIdentifier: Data(0..<32),
+            user: auth.user, publicBlob: f.key.publicBlob)
+        let expected = try SSHUserAuthenticationSigner.sign(challenge, privateContainer: f.key.container)
+        let signer = AppleSSHCredentialSigner()
+        func sign() async throws -> Data {
+            try await signer.sign(requestID: UUID(), authorization: auth, challenge: challenge)
+        }
+        func query(_ generation: WorkspacePrivateKeyGeneration) -> [String: Any] {
+            [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: generation.service,
+             kSecAttrAccount as String: auth.account, kSecAttrSynchronizable as String: false]
+        }
+        func readWithoutPrompt(_ generation: WorkspacePrivateKeyGeneration) -> OSStatus {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            defer { context.invalidate() }
+            var request = query(generation)
+            request[kSecUseAuthenticationContext as String] = context
+            request[kSecReturnData as String] = true
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(request as CFDictionary, &result)
+            if status == errSecSuccess { XCTAssertEqual(result as? Data, f.key.container) }
+            return status
+        }
+        // A normal import has already created the metadata and v2 key for this unique test account.
+        XCTAssertEqual(readWithoutPrompt(.current), errSecSuccess)
+        let fresh = try await sign()
+        XCTAssertEqual(fresh, expected)
+
+        let acl = try XCTUnwrap(SecAccessControlCreateWithFlags(nil,
+            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil))
+        var legacy = query(.legacy)
+        legacy[kSecAttrAccessControl as String] = acl
+        legacy[kSecValueData as String] = f.key.container
+        try WorkspaceVaultError.check(SecItemAdd(legacy as CFDictionary, nil), "stage legacy test key")
+        try WorkspaceVaultError.check(SecItemDelete(query(.current) as CFDictionary), "retire current test key")
+        AppleSSHCredentialSigner.endApproval()
+        do {
+            _ = try await sign()
+            XCTFail("Expected cancellation of the first legacy prompt.")
+            return
+        } catch let error as WorkspaceVaultError {
+            XCTAssertEqual(error.status, errSecUserCanceled)
+        }
+        XCTAssertEqual(readWithoutPrompt(.current), errSecItemNotFound)
+        let approved = try await sign()
+        XCTAssertEqual(approved, expected)
+        AppleSSHCredentialSigner.endApproval()
+        XCTAssertEqual(readWithoutPrompt(.legacy), errSecItemNotFound)
+        XCTAssertEqual(readWithoutPrompt(.current), errSecSuccess)
+        let reopened = try await sign()
+        XCTAssertEqual(reopened, expected)
+    }
+    #endif
 
     func testCertificateBrokerOffersAndSignsOnlyTheExactReviewedCertificate() async throws {
         let certificate = try workspaceTestCertificate(serial: 1)
