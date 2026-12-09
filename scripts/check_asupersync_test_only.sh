@@ -29,23 +29,25 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 violations=()
-if ! files="$(git ls-files -- 'crates/**/*.rs' 'frankenterm/**/*.rs' 'tests/**/*.rs')"; then
+files=$(mktemp "${TMPDIR:-/tmp}/ft-asupersync-files.XXXXXXXX")
+trap 'rm -f -- "$files"' EXIT
+if ! git ls-files -z -- 'crates/**/*.rs' 'frankenterm/**/*.rs' 'tests/**/*.rs' > "$files"; then
     echo "[asupersync-test-only] supported-path file enumeration failed." >&2
     exit 2
 fi
-while IFS= read -r file; do
-    [[ -z "$file" ]] && continue
+while IFS= read -r -d '' file; do
     scan_status=0
     hits="$(grep -nE '^[[:space:]]*#\[tokio::test' "$file")" || scan_status=$?
     if [[ "$scan_status" -gt 1 ]]; then
         echo "[asupersync-test-only] failed to scan supported-path file: $file" >&2
         exit "$scan_status"
     fi
-    while IFS= read -r hit; do
-        [[ -z "$hit" ]] && continue
-        violations+=("${file}:${hit}")
-    done <<< "$hits"
-done <<< "$files"
+    if [[ "$scan_status" -eq 0 ]]; then
+        while IFS= read -r hit; do
+            violations+=("${file}:${hit}")
+        done < <(printf '%s\n' "$hits")
+    fi
+done < "$files"
 
 if [[ "${#violations[@]}" -gt 0 ]]; then
     echo "[asupersync-test-only] active #[tokio::test] attributes are forbidden in supported paths." >&2

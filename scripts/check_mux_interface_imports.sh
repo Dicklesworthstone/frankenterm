@@ -91,8 +91,7 @@ if [[ -z "${violations}" ]]; then
     exit 0
 fi
 
-cat >&2 <<EOF
-─── ft-zoxxq.4 guard: forbidden \`dyn (Mux|Wezterm)Interface\` reference detected ───
+printf '%s\n' "─── ft-zoxxq.4 guard: forbidden \`dyn (Mux|Wezterm)Interface\` reference detected ───
 
 Files outside the mux-module allowlist must not introduce trait-object
 references to the MuxInterface (or its WeztermInterface alias). The
@@ -114,6 +113,5 @@ What to do instead:
     same commit.
 
 Allowlist currently includes:
-$(printf '  - %s\n' "${ALLOWED_FILES[@]}")
-EOF
+$(printf '  - %s\n' "${ALLOWED_FILES[@]}")" >&2
 exit 1

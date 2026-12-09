@@ -86,7 +86,7 @@ while IFS=: read -r file count; do
     # Not on the allowlist → any occurrence is a violation.
     echo "ft-y378j.4 guard: VIOLATION — ${file} has ${count} \`runtime_compat\` reference(s); rename to \`runtime_async\`."
     violations=$((violations + 1))
-done <<< "${matches}"
+done < <(printf '%s\n' "${matches}")
 
 if [[ ${violations} -gt 0 ]]; then
     echo
