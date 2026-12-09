@@ -30,11 +30,13 @@ private enum ExportProtection: Sendable, Hashable {
 }
 
 private enum MachineSourceError: LocalizedError {
-    case noCommand, failed(String)
+    case noCommand, noInventory, failed(String)
     var errorDescription: String? {
         switch self {
         case .noCommand:
             return "This Mac's FrankenTerm machines need the bundled frankenterm-machines helper (scripts/build-apple-machines-helper.sh) or an ft with `ft mobile source`."
+        case .noInventory:
+            return "No saved FrankenTerm machines were found. Import an SSH config or open a workspace."
         case let .failed(detail): return detail
         }
     }
@@ -183,6 +185,8 @@ private actor MacExportEngine {
         do {
             return try LocalHelperProcess.run(executable: executable, arguments: arguments,
                                                maximumOutputBytes: limit)
+        } catch LocalHelperProcessError.failed(status: 66, diagnostic: _) where executable.lastPathComponent == "frankenterm-machines" {
+            throw MachineSourceError.noInventory
         } catch let error as LocalHelperProcessError {
             throw MachineSourceError.failed("\(executable.lastPathComponent): \(error.localizedDescription)")
         }
@@ -1218,12 +1222,18 @@ private final class MacExportModel {
 
     /// This Mac's FrankenTerm machines and the keys their routes use, as the
     /// desktop is configured now. Runs when the window first opens.
-    func loadThisMac() {
+    func loadThisMac(atLaunch: Bool = false) {
         guard !busy, sourceSheet == nil else { return }
         cancelRequestScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
         perform { [self] operation in
             try await discardRecordingRecoveryForSourceChange(operation)
-            let result = try await engine.loadThisMac()
+            let result: MacExportEngine.MachineSourceResult
+            do {
+                result = try await engine.loadThisMac()
+            } catch MachineSourceError.noInventory where atLaunch {
+                try requireCurrentWork(operation)
+                return
+            }
             try requireCurrentWork(operation)
             apply(result.state)
             let machines = result.state.selection.workspace.machines.count
@@ -1813,7 +1823,7 @@ private final class MacExportModel {
             loadDesktopHandoff()
         } else if !loadedAtLaunch, document == nil, MacExportEngine.machineSourceCommand() != nil {
             loadedAtLaunch = true
-            loadThisMac()
+            loadThisMac(atLaunch: true)
         }
     }
     func setSessionActive(_ value: Bool) {

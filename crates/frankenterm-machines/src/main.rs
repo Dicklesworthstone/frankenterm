@@ -22,8 +22,20 @@ fn main() -> anyhow::Result<()> {
             anyhow::bail!("unknown argument {}", arg.to_string_lossy());
         }
     }
+    let using_default = inventory.is_none();
     let path = inventory.unwrap_or_else(config::machines::default_path);
-    let source = config::mobile_export::load_companion_source(&path)?;
+    let source = match config::mobile_export::load_companion_source(&path) {
+        Ok(source) => source,
+        Err(_)
+            if using_default
+                && matches!(path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            // EX_NOINPUT lets the exporter's automatic lookup show its normal empty state.
+            eprintln!("No saved FrankenTerm machines were found.");
+            std::process::exit(66);
+        }
+        Err(error) => return Err(error),
+    };
     println!("{}", serde_json::to_string(&source)?);
     Ok(())
 }
