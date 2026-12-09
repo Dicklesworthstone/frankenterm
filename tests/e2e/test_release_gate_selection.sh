@@ -2,6 +2,11 @@
 # Exercise the actual selector with isolated script fixtures; no Cargo runs.
 # Fixtures and logs are retained for diagnosis, in accordance with AGENTS.md.
 set -euo pipefail
+# On Darwin, Bash can block writing the fixture here-document before Python starts.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  BASH_COMPAT=5.0
+fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ft-release-selection.XXXXXXXX")
 FIXTURE="$RUN_DIR/fixture"
