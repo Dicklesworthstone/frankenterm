@@ -174,8 +174,7 @@ pub(super) async fn spawn_storage_event_tail(
 /// access through an HTTPS reverse proxy with `FT_WEB_HTTPS_ORIGIN`.
 pub async fn start_web_server(config: WebServerConfig) -> Result<WebServerHandle> {
     let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
-    // Keep the one-time listener startup state out of every caller's future.
-    Box::pin(start_web_server_with_cx(&cx, config)).await
+    start_web_server_with_cx(&cx, config).await
 }
 
 /// ft-xbnl0.2.3 Cx-first sibling of [`start_web_server`].
@@ -256,7 +255,9 @@ pub async fn start_web_server_with_cx(
         #[cfg(all(feature = "vendored", unix))]
         native_observer,
     );
-    let (local_addr, runtime) = FrameworkWebRuntime::start_with_cx(cx, bind_addr, app).await?;
+    // Keep the one-time framework startup state out of the caller's future.
+    let (local_addr, runtime) =
+        Box::pin(FrameworkWebRuntime::start_with_cx(cx, bind_addr, app)).await?;
 
     let storage_tail = match tail_inputs {
         Some((storage, bus)) => Some(

@@ -26363,16 +26363,16 @@ mod tests {
                         .await
                     }
                 });
-                let wakes = Arc::new(WakeCount::default());
-                let waker = std::task::Waker::from(Arc::clone(&wakes));
+                let wake_count = Arc::new(WakeCount::default());
+                let waker = std::task::Waker::from(Arc::clone(&wake_count));
                 {
                     let mut task_cx = std::task::Context::from_waker(&waker);
                     assert!(publish.as_mut().poll(&mut task_cx).is_pending());
                 }
-                let before_cancel = wakes.0.load(Ordering::SeqCst);
+                let before_cancel = wake_count.0.load(Ordering::SeqCst);
                 cx.cancel_with(crate::outcome::CancelKind::User, None);
                 assert!(
-                    wakes.0.load(Ordering::SeqCst) > before_cancel,
+                    wake_count.0.load(Ordering::SeqCst) > before_cancel,
                     "cancellation must wake admission without receiver progress"
                 );
                 assert!(!publish.await);
