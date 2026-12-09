@@ -198,6 +198,9 @@
             "EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
             IPHONEOS_DEPLOYMENT_TARGET = 26.0; TARGETED_DEVICE_FAMILY = "1,2"; SUPPORTS_MACCATALYST = NO;
             GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = ../ios/FrankenTerm/Info.plist;
+            FT_MAC_DOWNLOAD_RELEASE = "https://github.com/Dicklesworthstone/frankenterm/releases/download/v0.15.22-appstore.15";
+            FT_INCLUDED_MAC_DOWNLOAD_URL = "$(FT_MAC_DOWNLOAD_RELEASE)/FrankenTerm-Exporter.dmg";
+            FT_FULL_MAC_DOWNLOAD_URL = "$(FT_MAC_DOWNLOAD_RELEASE)/FrankenTerm-darwin-arm64.app.tar.xz";
             CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 0.1.0;
             LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
         }; };
@@ -208,6 +211,9 @@
             "EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
             IPHONEOS_DEPLOYMENT_TARGET = 26.0; TARGETED_DEVICE_FAMILY = "1,2"; SUPPORTS_MACCATALYST = NO;
             GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = ../ios/FrankenTerm/Info.plist;
+            FT_MAC_DOWNLOAD_RELEASE = "https://github.com/Dicklesworthstone/frankenterm/releases/download/v0.15.22-appstore.15";
+            FT_INCLUDED_MAC_DOWNLOAD_URL = "$(FT_MAC_DOWNLOAD_RELEASE)/FrankenTerm-Exporter.dmg";
+            FT_FULL_MAC_DOWNLOAD_URL = "$(FT_MAC_DOWNLOAD_RELEASE)/FrankenTerm-darwin-arm64.app.tar.xz";
             CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 0.1.0;
             LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
         }; };

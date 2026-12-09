@@ -66,6 +66,31 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    func testBothMacDownloadsCanBeSharedFromTheFirstScreen() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Copies download links to a disposable simulator's pasteboard.")
+        #else
+        let app = launch()
+        let macApps = app.buttons["Mac Apps"]
+        XCTAssertTrue(macApps.waitForExistence(timeout: 12))
+        macApps.tap()
+        for (share, download) in [("Share Mac Exporter Link", "Download Mac Exporter"),
+                                  ("Share Mac Terminal Link", "Download FrankenTerm for Mac")] {
+            XCTAssertTrue(app.descendants(matching: .any)[download].exists)
+            let button = app.buttons[share]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            button.tap()
+            let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch
+            XCTAssertTrue(copy.waitForExistence(timeout: 10))
+            copy.tap()
+            XCTAssertTrue(button.waitForExistence(timeout: 10))
+        }
+        app.buttons["Done"].tap()
+        XCTAssertTrue(macApps.waitForExistence(timeout: 5))
+        #endif
+    }
+
+    @MainActor
     func testSavedFileReachesReviewByPastingItsCode() throws {
         let inputs = try inputs(), app = launch()
         XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))

@@ -20,9 +20,13 @@ def verify(archive_app: pathlib.Path, ipa: pathlib.Path, team: str) -> None:
             raise ValueError("unexpected IPA app payload")
         app = apps[0]
         info = plistlib.loads((app / "Info.plist").read_bytes())
-        for key in ("CFBundleIdentifier", "CFBundleVersion", "CFBundleShortVersionString",
-                    "CFBundleSupportedPlatforms", "UIDeviceFamily", "FTIncludedMacDownloadURL"):
-            if info.get(key) != archived[key]:
+        identity_keys = ["CFBundleIdentifier", "CFBundleVersion", "CFBundleShortVersionString",
+                         "CFBundleSupportedPlatforms", "UIDeviceFamily", "FTIncludedMacDownloadURL"]
+        # Earlier archives shipped only the exporter link. Preserve their verification path.
+        if "FTFullMacDownloadURL" in archived or "FTFullMacDownloadURL" in info:
+            identity_keys.append("FTFullMacDownloadURL")
+        for key in identity_keys:
+            if key not in archived or info.get(key) != archived[key]:
                 raise ValueError(f"exported {key} differs from the archive")
         bundle_id = "org.frankenterm.mobile"
         requirement = f'=anchor apple generic and identifier "{bundle_id}" and certificate leaf[subject.OU] = "{team}"'

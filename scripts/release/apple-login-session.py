@@ -20,7 +20,7 @@ log.touch(exist_ok=False)
 env_names = ("PATH", "DEVELOPER_DIR", "DSR_RELEASE_GIT_SHA", "DSR_RELEASE_GIT_REF",
              "DSR_SOURCE_REPOSITORY", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS",
              "RCH_REQUIRE_REMOTE", "FT_IOS_VERSION", "FT_IOS_BUILD", "FT_APPLE_TEAM_ID",
-             "FT_INCLUDED_MAC_DOWNLOAD_URL", "FT_MAC_DEVELOPER_ID")
+             "FT_INCLUDED_MAC_DOWNLOAD_URL", "FT_FULL_MAC_DOWNLOAD_URL", "FT_MAC_DEVELOPER_ID")
 spec = {"Label": label, "ProgramArguments": sys.argv[1:], "WorkingDirectory": os.getcwd(),
         "StandardOutPath": str(log), "StandardErrorPath": str(log), "RunAtLoad": True,
         "KeepAlive": False, "EnvironmentVariables": {k: os.environ[k] for k in env_names if k in os.environ}}

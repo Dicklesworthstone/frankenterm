@@ -1,8 +1,9 @@
-"""DSR native build of the distribution IPA and the notarizable Mac exporter."""
+"""DSR native build of the distribution IPA and the notarized Mac exporter."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import shutil
 import subprocess
@@ -42,13 +43,14 @@ def main():
     mac.mkdir()
     app = buyer["build_export"](root, mac, helper, version=os.environ["FT_IOS_VERSION"],
                                 build=os.environ["FT_IOS_BUILD"])
-    subprocess.run([sys.executable, scripts / "sign-macos-bundle.py", app, os.environ["FT_MAC_DEVELOPER_ID"]], check=True)
+    subprocess.run([sys.executable, scripts / "sign-macos-bundle.py", app,
+                    os.environ["FT_MAC_DEVELOPER_ID"], "--notarize"], check=True)
     team = os.environ["FT_APPLE_TEAM_ID"]
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R",
-                    f'=anchor apple generic and certificate leaf[subject.OU] = "{team}"', app], check=True)
     exporter = out / "FrankenTermExport.app.zip"
     buyer["write_export_archive"](app, exporter)
-    buyer["verify_archive_layout"](exporter)
+    unpacked = mac / "unpacked"
+    subprocess.run(["ditto", "-x", "-k", exporter, unpacked], check=True)
+    buyer["verify_app"](unpacked / app.name, "org.frankenterm.offline-export", team)
     archive = out / "FrankenTerm.xcarchive.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", ios / "FrankenTerm.xcarchive", archive], check=True)
     sbom = out / "apple.cdx.json"
@@ -56,13 +58,16 @@ def main():
     files = [ios / "export/FrankenTerm.ipa", archive, exporter, ios / "native-library-inputs.json",
              sbom, app / "Contents/MacOS/frankenterm-machines"]
     provenance = out / "apple-release.json"
+    with (ios / "FrankenTerm.xcarchive/Products/Applications/FrankenTerm.app/Info.plist").open("rb") as stream:
+        ios_info = plistlib.load(stream)
     tools = {"xcode": ["xcodebuild", "-version"], "ios_sdk": ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"],
              "mac_sdk": ["xcrun", "--sdk", "macosx", "--show-sdk-version"], "rust": ["rustc", "-vV"],
              "swift": ["swift", "--version"]}
     with provenance.open("x") as stream:
         json.dump({"source_revision": os.environ["DSR_RELEASE_GIT_SHA"], "source_ref": os.environ["DSR_RELEASE_GIT_REF"],
                    "ios_version": os.environ["FT_IOS_VERSION"], "ios_build": os.environ["FT_IOS_BUILD"],
-                   "team": team, "buyer_url": os.environ["FT_INCLUDED_MAC_DOWNLOAD_URL"],
+                   "team": team, "buyer_url": ios_info["FTIncludedMacDownloadURL"],
+                   "desktop_url": ios_info["FTFullMacDownloadURL"],
                    "artifacts": {path.name: {"sha256": digest(path), "bytes": path.stat().st_size} for path in files},
                    "tools": {name: subprocess.check_output(cmd, text=True).strip() for name, cmd in tools.items()},
                    "sbom_scope": "resolved inventories found in the release source workspace"}, stream, indent=2)

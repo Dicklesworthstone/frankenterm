@@ -3298,13 +3298,17 @@ struct MobileWorkspaceRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var chooseFile = false
     @State private var showIncludedMac = false
-    private var includedMacURL: URL? {
-        guard let value = Bundle.main.object(forInfoDictionaryKey: "FTIncludedMacDownloadURL") as? String,
+    private func macDownloadURL(for key: String) -> URL? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               let url = URL(string: value), url.scheme == "https", url.host == "github.com",
               url.path.hasPrefix("/Dicklesworthstone/frankenterm/releases/download/"),
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
         return url
     }
+    private var exporterURL: URL? { macDownloadURL(for: "FTIncludedMacDownloadURL") }
+    private var desktopURL: URL? { macDownloadURL(for: "FTFullMacDownloadURL") }
+    private var hasMacDownloads: Bool { exporterURL != nil || desktopURL != nil }
+
     var body: some View {
         ZStack {
             NavigationStack {
@@ -3322,8 +3326,8 @@ struct MobileWorkspaceRoot: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { showIncludedMac = true } label: {
-                            Label(includedMacURL == nil ? "App Information" : "Mac Exporter",
-                                  systemImage: includedMacURL == nil ? "info.circle" : "desktopcomputer")
+                            Label(hasMacDownloads ? "Mac Apps" : "App Information",
+                                  systemImage: hasMacDownloads ? "desktopcomputer" : "info.circle")
                         }
                     }
                     ToolbarItem(placement: .primaryAction) {
@@ -3350,20 +3354,28 @@ struct MobileWorkspaceRoot: View {
         .sheet(isPresented: $showIncludedMac) {
             NavigationStack {
                 Form {
-                    if let url = includedMacURL {
-                        Section("Get the Mac Exporter") {
-                            Text("FrankenTermExport is the small Mac utility for transferring your machines and workspaces to this app. No additional purchase or subscription is required.")
-                            Text("Requires an Apple Silicon Mac with macOS 14 or later.")
+                    if let url = exporterURL {
+                        Section {
                             ShareLink(item: url) {
-                                Label("Send Download Link to My Mac", systemImage: "square.and.arrow.up")
+                                Label("Share Mac Exporter Link", systemImage: "square.and.arrow.up")
                             }
                             Link("Download Mac Exporter", destination: url)
+                        } header: {
+                            Text("Transfer your machines")
+                        } footer: {
+                            Text("Open FrankenTermExport on your Apple Silicon Mac with macOS 14 or later. Start the transfer, then tap Scan My Mac here and keep the QR in view.")
                         }
-                        Section("Set Up on Your Mac") {
-                            Text("1. Open the download link on your Mac and unzip the downloaded file.")
-                            Text("2. Open FrankenTermExport.app. You can move it to Applications to keep it handy.")
-                            Text("3. Choose the machines and contents to transfer. If your machines are not listed, use Other Sources to import an SSH config or open a workspace.")
-                            Text("4. Start the transfer on your Mac. On this iPhone or iPad, choose Scan My Mac and scan the displayed codes. Review the imported contents before saving.")
+                    }
+                    if let url = desktopURL {
+                        Section {
+                            ShareLink(item: url) {
+                                Label("Share Mac Terminal Link", systemImage: "square.and.arrow.up")
+                            }
+                            Link("Download FrankenTerm for Mac", destination: url)
+                        } header: {
+                            Text("Full Mac terminal")
+                        } footer: {
+                            Text("Your purchase includes the full terminal for Apple Silicon Macs. Open the archive in Finder and drag FrankenTerm into Applications.")
                         }
                     }
                     Section("Support and Privacy") {
@@ -3375,7 +3387,7 @@ struct MobileWorkspaceRoot: View {
                         }
                     }
                 }
-                .navigationTitle(includedMacURL == nil ? "App Information" : "Mac Exporter")
+                .navigationTitle(hasMacDownloads ? "Mac Apps" : "App Information")
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { showIncludedMac = false }

@@ -21,6 +21,7 @@ def main():
         ("exporter-url", "pinned public buyer download for the standalone Mac exporter"),
     ):
         parser.add_argument("--" + name, required=True, help=help_text)
+    parser.add_argument("--desktop-url", help="pinned full Mac terminal download when it belongs to a different release")
     parser.add_argument("--login-session", action="store_true", help="use the signing user's existing macOS login session")
     args = parser.parse_args()
     root = Path(args.checkout).resolve(strict=True)
@@ -40,6 +41,8 @@ def main():
            "DSR_SOURCE_REPOSITORY": args.objects, "FT_APPLE_TEAM_ID": args.team,
            "FT_IOS_VERSION": args.version, "FT_IOS_BUILD": args.build,
            "FT_MAC_DEVELOPER_ID": args.developer_id, "FT_INCLUDED_MAC_DOWNLOAD_URL": args.exporter_url}
+    if args.desktop_url:
+        env["FT_FULL_MAC_DOWNLOAD_URL"] = args.desktop_url
     lines = ["set -eu"] + [f"export {name}={shlex.quote(value)}" for name, value in env.items()]
     lines += [
         'test "$(git --no-replace-objects -C "$DSR_SOURCE_REPOSITORY" rev-parse --verify "refs/tags/$DSR_RELEASE_GIT_REF^{commit}")" = "$DSR_RELEASE_GIT_SHA"',
