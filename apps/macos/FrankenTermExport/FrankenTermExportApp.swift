@@ -2631,6 +2631,7 @@ private struct MacExportView: View {
                 && $0.setting != MachineCompanionSource.desktopScopeSetting
         }
         let narrowed = !sourceFindings.isEmpty || !review.blockedRouteIDs.isEmpty
+        let canChooseMachines = selection.availableMachines.count > 1
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Send your machines to your iPhone").font(.title.bold())
@@ -2641,31 +2642,40 @@ private struct MacExportView: View {
                 Label("Captured from the running desktop", systemImage: "desktopcomputer").font(.headline)
                 Text(verbatim: scope.reason).font(.caption).foregroundStyle(.secondary)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], alignment: .leading, spacing: 10) {
+            let column = GridItem(canChooseMachines ? .adaptive(minimum: 170) : .flexible(), spacing: 10, alignment: .leading)
+            LazyVGrid(columns: [column], alignment: .leading, spacing: 10) {
                 ForEach(selection.availableMachines) { machine in
                     let theme = model.document?.themes.first { $0.id == machine.themeID }
                     let included = model.selectedMachineIDs.contains(machine.id)
-                    HStack(spacing: 8) {
-                        Toggle(isOn: Binding(get: { model.selectedMachineIDs.contains(machine.id) },
-                                             set: { model.selectMachine(machine.id, included: $0) })) {
-                            Text(verbatim: machine.name)
-                        }.labelsHidden().toggleStyle(.checkbox)
+                    let label = HStack(spacing: 8) {
+                        Circle().fill(Color(ftExportHex: theme?.accent ?? "#888888"))
+                            .frame(width: 10, height: 10).accessibilityHidden(true)
+                        Text(verbatim: machine.name)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(Color(ftExportHex: theme?.foreground ?? "#FFFFFF"))
+                    }
+                    Group {
+                        if canChooseMachines {
+                            Toggle(isOn: Binding(get: { model.selectedMachineIDs.contains(machine.id) },
+                                                 set: { model.selectMachine(machine.id, included: $0) })) { label }
+                            .toggleStyle(.checkbox)
                             .accessibilityLabel("Include \(machine.name)")
                             .disabled(model.busy || (included && model.selectedMachineIDs.count == 1))
-                        Circle().fill(Color(ftExportHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
-                        Text(verbatim: machine.name).lineLimit(1).foregroundStyle(Color(ftExportHex: theme?.foreground ?? "#FFFFFF"))
-                        Spacer(minLength: 0)
+                        } else {
+                            label
+                        }
                     }
+                    .frame(maxWidth: canChooseMachines ? .infinity : nil, alignment: .leading)
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .background(Color(ftExportHex: theme?.background ?? "#1C1C1E"), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(ftExportHex: theme?.accent ?? "#888888").opacity(0.45)))
                     .opacity(included ? 1 : 0.6)
                 }
             }
-            Text("Choose the machines to transfer. Shared jump hosts and their required keys stay included. \(selection.availableMachines.count - selection.orderedMachines.count) machines excluded.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("Selected public settings: \(ByteCountFormatter.string(fromByteCount: Int64(selection.workspace.raw.count), countStyle: .file)). The complete encrypted size and page count appear after preparation; the transfer limit is 4 MiB.")
-                .font(.caption).foregroundStyle(.secondary)
+            let excluded = selection.availableMachines.count - selection.orderedMachines.count
+            if excluded > 0 {
+                Text("\(counted(excluded, "machine")) excluded.").font(.caption).foregroundStyle(.secondary)
+            }
             if !review.canPrepare {
                 Label(review.pendingIdentityCount + review.missingApprovedKeyCount == 1
                       ? "One key needs your attention under Details."
@@ -2727,6 +2737,8 @@ private struct MacExportView: View {
                     Text("\(selected.groups.count) groups · \(selected.machines.count) machines · \(selected.routes.count) routes including jump hosts")
                         .font(.callout)
                     Text("Every selected machine’s route order, jump dependencies, host policy, palette, and connection preferences travel together.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Selected public settings use \(ByteCountFormatter.string(fromByteCount: Int64(selected.raw.count), countStyle: .file)). The encrypted transfer limit is 4 MiB.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Save Selected Public Workspace…") { model.savePublicWorkspace() }.disabled(model.busy)
                     Text("A public .ftworkspace file contains no private keys and needs no transfer code. Hostnames and public trust are visible; verify the displayed file comparison value on the phone. Required source restrictions remain enforced.")
