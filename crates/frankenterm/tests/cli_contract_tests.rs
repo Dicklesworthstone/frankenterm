@@ -1800,6 +1800,14 @@ impl TxOwnedMux {
     }
 
     fn approve_robot_run(workspace: &str, contract_path: &std::path::Path) {
+        Self::approve_robot_actions(workspace, contract_path, None);
+    }
+
+    fn approve_robot_actions(
+        workspace: &str,
+        contract_path: &std::path::Path,
+        retry_compensation_step: Option<&str>,
+    ) {
         let contract: MissionTxContract = serde_json::from_slice(
             &std::fs::read(contract_path).expect("read robot transaction contract for approvals"),
         )
@@ -1831,6 +1839,10 @@ impl TxOwnedMux {
             gated_steps.push(("compensation", compensation_step));
         }
 
+        if let Some(id) = retry_compensation_step {
+            gated_steps.retain(|(phase, step)| *phase == "compensation" && step.step_id.0 == id);
+            assert_eq!(gated_steps.len(), 1, "expected one compensation for {id}");
+        }
         for (phase, step) in &gated_steps {
             let StepAction::SendText {
                 pane_id,
@@ -5964,12 +5976,25 @@ fn contract_robot_tx_rollback_failure_and_recovery_json_envelopes() {
         "0\ttx-test-compensate:tx-step:2",
     ]);
 
-    // Approval consumption is not wired yet (ft-0rlfq.9), so the original
-    // scoped approvals remain active across this compensation retry.
+    // The first attempt spent its one-shot compensation approvals. Retrying
+    // with those spent grants must leave the durable contract untouched.
+    let failed_contract_bytes = std::fs::read(&contract_path).unwrap();
+    let blocked = owned_mux.run_json(&ws, &["robot", "--format", "json", "tx", "rollback"]);
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(
+        blocked["error_code"], "robot.tx_execution_failed",
+        "{blocked}"
+    );
+    assert_eq!(
+        std::fs::read(&contract_path).unwrap(),
+        failed_contract_bytes
+    );
+
+    TxOwnedMux::approve_robot_actions(&ws, &contract_path, Some("tx-step:1"));
     let recovery_payload =
         owned_mux.run_json(&ws, &["robot", "--format", "json", "tx", "rollback"]);
 
-    assert_eq!(recovery_payload["ok"], true);
+    assert_eq!(recovery_payload["ok"], true, "{recovery_payload}");
     assert!(recovery_payload["elapsed_ms"].as_u64().is_some());
     assert!(recovery_payload["now"].as_u64().is_some());
     assert!(recovery_payload["version"].as_str().is_some());
