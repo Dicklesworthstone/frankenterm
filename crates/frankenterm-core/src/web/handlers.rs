@@ -1652,17 +1652,20 @@ mod tests {
                 }
             }
 
-            for query in ["pane_id=oops", "pane_id=7&pane_id=8"] {
+            for (query, search_error) in [
+                ("pane_id=oops", "invalid_pane_id"),
+                ("pane_id=7&pane_id=8", "duplicate_search_parameter"),
+            ] {
                 let query = format!("q=needle&{query}");
                 let events_req = make_request("/events", Some(&query), Some(storage.clone()));
                 let search_req = make_request("/search", Some(&query), Some(storage.clone()));
-                for response in [
-                    handle_events(&events_req).await,
-                    handle_search(&search_req).await,
+                for (response, code) in [
+                    (handle_events(&events_req).await, "invalid_pane_id"),
+                    (handle_search(&search_req).await, search_error),
                 ] {
                     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                     let json = response_json(response);
-                    assert_eq!(json["error_code"], "invalid_pane_id");
+                    assert_eq!(json["error_code"], code);
                     assert!(json.get("data").is_none());
                 }
             }
