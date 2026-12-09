@@ -113,6 +113,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
             throw XCTSkip("Requires a foreground physical iPhone with camera permission.")
         }
         let sealed = try sealedWorkspace()
+        let baseline = try await rearCameraBrightness(device)
         for finishTransfer in [true, false] {
             let model = await receivingModel(), generation = model.cameraGeneration
             let controller = OpticalCamera.Coordinator(attach: { model.attachCamera($0, generation: generation) },
@@ -127,13 +128,24 @@ final class MobileOpticalRestoreTests: XCTestCase {
             await withCheckedContinuation { continuation in controller.capture.whenSettled { continuation.resume() } }
             XCTAssertFalse(controller.capture.session.isRunning)
             XCTAssertTrue(controller.capture.session.inputs.isEmpty && controller.capture.session.outputs.isEmpty)
-            // A distinct client must acquire the same hardware and receive new video.
-            let frames = expectation(description: "independent rear camera client received fresh frames")
-            let probe = CameraHandoffProbe(received: frames)
-            try await probe.start(device: device)
-            await fulfillment(of: [frames], timeout: 8)
-            await probe.stop()
+            let brightness = try await rearCameraBrightness(device)
+            let event = finishTransfer ? "transfer review" : "scene deactivation"
+            let reading = "Rear camera brightness before scanning: \(baseline)/255, after \(event): \(brightness)/255."
+            let evidence = XCTAttachment(string: reading)
+            evidence.name = "Rear camera after \(event)"; evidence.lifetime = .keepAlways
+            add(evidence)
+            if baseline >= 40 { XCTAssertGreaterThan(brightness, 18, reading) }
         }
+        try XCTSkipIf(baseline < 40, "Fresh frames arrived after both handoffs. A lit scene is required to verify picture content (baseline \(baseline)/255).")
+    }
+
+    private func rearCameraBrightness(_ device: AVCaptureDevice) async throws -> Int {
+        let frames = expectation(description: "independent rear camera client received fresh frames")
+        let probe = CameraHandoffProbe(received: frames)
+        try await probe.start(device: device)
+        await fulfillment(of: [frames], timeout: 8)
+        let reading = await probe.stop()
+        return try XCTUnwrap(reading)
     }
     func testFilesOpensMacRecordingProgressAndContinuesTheSameOfflineTransfer() async throws {
         let crypto = AppleCryptography(), persistence = StoreTestPersistence(), network = WorkspaceNetworkActivity()
@@ -560,6 +572,7 @@ private final class CameraHandoffProbe: NSObject, AVCaptureVideoDataOutputSample
     private let session = AVCaptureSession()
     private let received: XCTestExpectation
     private var firstFrame: CMTime?
+    private var brightness: Int?
     private var delivered = false
 
     init(received: XCTestExpectation) { self.received = received }
@@ -577,6 +590,7 @@ private final class CameraHandoffProbe: NSObject, AVCaptureVideoDataOutputSample
                         session.removeInput(input); session.commitConfiguration(); throw FTError.unsupported("output")
                     }
                     session.addOutput(output)
+                    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     output.alwaysDiscardsLateVideoFrames = true
                     output.setSampleBufferDelegate(self, queue: queue)
                     session.commitConfiguration(); session.startRunning()
@@ -590,18 +604,38 @@ private final class CameraHandoffProbe: NSObject, AVCaptureVideoDataOutputSample
         guard !delivered, CMSampleBufferDataIsReady(sample), let image = CMSampleBufferGetImageBuffer(sample),
               CVPixelBufferGetWidth(image) > 0, CVPixelBufferGetHeight(image) > 0 else { return }
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sample)
-        if let firstFrame, timestamp > firstFrame { delivered = true; received.fulfill() }
-        else { firstFrame = timestamp }
+        guard let firstFrame else { self.firstFrame = timestamp; return }
+        // Let automatic exposure settle before sampling. Keep only a brightness statistic.
+        let elapsed = (timestamp - firstFrame).seconds
+        guard elapsed >= 0.7,
+              CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let bytes = CVPixelBufferGetBaseAddress(image)?.assumingMemoryBound(to: UInt8.self) else { return }
+        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+        let stride = CVPixelBufferGetBytesPerRow(image)
+        var levels: [Int] = []
+        for row in 0..<12 {
+            let y = (2 * row + 1) * height / 24
+            for column in 0..<16 {
+                let x = (2 * column + 1) * width / 32
+                let pixel = bytes + y * stride + x * 4
+                levels.append((54 * Int(pixel[2]) + 183 * Int(pixel[1]) + 19 * Int(pixel[0])) / 256)
+            }
+        }
+        levels.sort()
+        brightness = max(brightness ?? 0, levels[levels.count * 9 / 10])
+        if elapsed >= 1.3 { delivered = true; received.fulfill() }
     }
 
-    func stop() async {
+    func stop() async -> Int? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 for case let output as AVCaptureVideoDataOutput in session.outputs { output.setSampleBufferDelegate(nil, queue: nil) }
                 session.stopRunning()
                 for output in session.outputs { session.removeOutput(output) }
                 for input in session.inputs { session.removeInput(input) }
-                continuation.resume()
+                continuation.resume(returning: brightness)
             }
         }
     }
