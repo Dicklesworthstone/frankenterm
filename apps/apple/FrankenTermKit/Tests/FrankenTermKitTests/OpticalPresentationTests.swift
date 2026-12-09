@@ -9,7 +9,7 @@ import XCTest
 
 final class OpticalPresentationTests: XCTestCase {
     let crypto = TestCryptography()
-    func testExportPlaybackReconstructsAndUnlocksOnlyWithTheSeparatelyRevealedCode() throws {
+    func testCiphertextFramesAndSavedRecordingsRecoverTheEncryptedEnvelope() throws {
         let archive = try AirGapArchive(workspace: WorkspaceDocument(data: sampleManifest()), keys: [], using: crypto)
         let sealed = try FTAG.seal(archive, using: crypto)
         var session = try OpticalExportSession(export: sealed, using: crypto)
@@ -49,6 +49,52 @@ final class OpticalPresentationTests: XCTestCase {
             }
         }
         try video.finish(using: crypto)
+    }
+
+    func testLivePlaybackUnlocksAtEverySpeedEvenWhenThePhoneMissesTheFirstQR() throws {
+        let archive = try AirGapArchive(workspace: WorkspaceDocument(data: sampleManifest()), keys: [], using: crypto)
+        let sealed = try FTAG.seal(archive, using: crypto)
+        for rate in [3, 5, 10] {
+            var session = try OpticalExportSession(export: sealed, using: crypto)
+            let lease = try session.beginPlayback(symbolsPerSecond: rate)
+            guard case .unlock = try session.nextLive(lease, using: crypto) else { return XCTFail("First live frame must unlock") }
+            var receiver: OpticalReceiver?
+            var elapsed = 0
+            var scannedCode: TransferCode?
+            var unlocked = false
+            for _ in 0..<(session.identity.sourcePartCount * 3 + 5 * rate + 2) {
+                let frame = try session.nextLive(lease, using: crypto)
+                switch frame {
+                case .data(let part):
+                    elapsed += frame.displayMilliseconds
+                    let symbol = try OpticalFrame(text: part.text)
+                    if receiver == nil { receiver = OpticalReceiver(selecting: symbol) }
+                    if receiver?.isComplete == false { try receiver?.receive(symbol, using: crypto) }
+                case .unlock(let text):
+                    let scanned = try XCTUnwrap(TransferCodeFrame.parse(text))
+                    XCTAssertEqual(scanned.digestPrefix, TransferCodeFrame.digestPrefix(session.identity.envelopeDigest))
+                    XCTAssertTrue((4_000..<4_400).contains(elapsed))
+                    XCTAssertGreaterThanOrEqual(frame.displayMilliseconds, 700)
+                    elapsed = 0
+                    scannedCode = try TransferCode(entered: scanned.code, using: crypto)
+                }
+                if let scannedCode, receiver?.isComplete == true {
+                    let envelope = try XCTUnwrap(receiver?.envelope(using: crypto))
+                    XCTAssertEqual(try FTAG.open(envelope, code: scannedCode, using: crypto).workspace.raw, archive.workspace.raw)
+                    unlocked = true
+                    break
+                }
+            }
+            XCTAssertTrue(unlocked, "A late-joining camera must see another unlock QR.")
+            let replacement = try session.beginPlayback()
+            XCTAssertThrowsError(try session.nextLive(lease, using: crypto))
+            guard case .unlock = try session.nextLive(replacement, using: crypto) else { return XCTFail("Resuming must repeat the code") }
+        }
+        var replay = try OpticalExportSession(envelope: sealed.envelope, using: crypto)
+        let replayLease = try replay.beginPlayback()
+        for _ in 0..<30 {
+            guard case .data = try replay.nextLive(replayLease, using: crypto) else { return XCTFail("A reopened file has no unlock key") }
+        }
     }
 
     func testCodeRevealRetiresPlaybackAndOldCleanupCannotPauseAReplacement() throws {

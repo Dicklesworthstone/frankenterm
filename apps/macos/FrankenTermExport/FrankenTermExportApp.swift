@@ -563,10 +563,10 @@ private actor MacExportEngine {
         transfer = active
         return lease
     }
-    func next(exportID: UUID, playback: OpticalExportSession.Playback, rate: Int, repairPage: Int?, repairRequest: OpticalRepairRequest?) throws -> OpticalExportSession.Frame {
+    func next(exportID: UUID, playback: OpticalExportSession.Playback, rate: Int, repairPage: Int?, repairRequest: OpticalRepairRequest?) throws -> OpticalExportSession.LiveFrame {
         guard var active = transfer, active.id == exportID else { throw FTError.stale }
         try active.updatePlayback(playback, symbolsPerSecond: rate, repairPage: repairPage, repairRequest: repairRequest)
-        let frame = try active.next(playback, using: crypto)
+        let frame = try active.nextLive(playback, using: crypto)
         transfer = active
         return frame
     }
@@ -1761,8 +1761,6 @@ private final class MacExportModel {
     func hideTransferCode() {
         codeRevealEpoch = UUID(); revealedTransferCode = nil; revealedCodeSymbol = nil
     }
-    /// Regular playback contains only encrypted FTQR1 data. A generated code
-    /// is revealed separately while this surface is paused and covered.
     func play() {
         guard !busy, !playing, let prepared, windowOpen, sessionActive, screensAwake else { return }
         let prior = playback
@@ -1783,12 +1781,16 @@ private final class MacExportModel {
                         let settings = self.playbackSettings
                         let frame = try await engine.next(exportID: exportID, playback: lease, rate: self.rate,
                             repairPage: self.repairPage < 0 ? nil : self.repairPage, repairRequest: self.repairRequest)
-                        let image = try await self.renderer.symbol(text: frame.text)
+                        let image: QRCodeSymbol
+                        switch frame {
+                        case .unlock(let text): image = try await self.renderer.codeSymbol(text: text)
+                        case .data(let part): image = try await self.renderer.symbol(text: part.text)
+                        }
                         guard !Task.isCancelled, self.playing, self.generation == token, self.windowOpen,
                               self.prepared?.id == exportID else { break }
                         guard settings == self.playbackSettings else { continue }
                         self.symbol = image; self.emitted += 1
-                        try await Task.sleep(for: .milliseconds(1000 / frame.symbolsPerSecond))
+                        try await Task.sleep(for: .milliseconds(frame.displayMilliseconds))
                     }
                 } catch {
                     if !Task.isCancelled, self.generation == token, self.windowOpen {
@@ -1837,9 +1839,8 @@ private final class MacExportModel {
     func setForeground(_ value: Bool) {
         foreground = value && windowOpen
         if !foreground {
-            // A generated code belongs to the focused window. Ciphertext may
-            // continue playing while the user looks at the phone; display sleep,
-            // session lock and window closure pause it explicitly.
+            // Hide the backup code text. A live send keeps displaying its QR
+            // sequence until paused, the display sleeps, or the session locks.
             hideTransferCode()
             cancelRequestScan()
             if isReadingRecording { work?.cancel() }
@@ -1859,7 +1860,7 @@ private final class MacExportModel {
         let recipientOnly = prepared.protection == .recipient
         panel.message = recipientOnly
             ? "Save encrypted bytes for the confirmed iPhone. This file will not open after the phone loses its active request key. Choose a new filename."
-            : "Save encrypted bytes only. Keep the separately revealed transfer code in a different place. Choose a new filename."
+            : "Save the backup code separately so you can open this encrypted file later. Choose a new filename."
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
         }
@@ -2349,7 +2350,7 @@ private struct MacExportView: View {
                         ZStack {
                             Rectangle().fill(.white)
                             if let symbol = model.symbol {
-                                PixelPerfectQRCode(symbol: symbol).padding(20)
+                                PixelPerfectQRCode(symbol: symbol).padding(20).privacySensitive()
                             } else {
                                 VStack(spacing: 12) {
                                     Image(systemName: "pause.circle").font(.system(size: 48))
@@ -2363,12 +2364,6 @@ private struct MacExportView: View {
                         Button(model.playing ? "Pause" : "Resume Playback") {
                             if model.playing { model.pause() } else { model.play() }
                         }.buttonStyle(.borderedProminent)
-                        if prepared.hasTransferCode {
-                            Button(model.revealedTransferCode == nil ? "Show Transfer Code" : "Hide Transfer Code") {
-                                if model.revealedTransferCode == nil { model.revealTransferCode() }
-                                else { model.hideTransferCode() }
-                            }
-                        }
                         Spacer()
                         Text("\(model.emitted) symbols displayed").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }.disabled(model.busy)
@@ -2401,12 +2396,10 @@ private struct MacExportView: View {
                         }
                     }.disabled(model.busy)
                     VStack(spacing: 4) {
-                        Text("In FrankenTerm on the iPhone, choose Scan My Mac. Keep scanning until the phone has the complete transfer.")
-                        if prepared.protection == .code {
-                            Text(prepared.hasTransferCode
-                                ? "Then choose Show Transfer Code and scan or enter it on the phone. The code is never part of playback or a saved recording."
-                                : "Enter the original transfer code on the phone. An encrypted file cannot recover a lost code.")
-                        } else {
+                        Text("On your iPhone, choose Scan My Mac and keep the QR in view until your workspace appears.")
+                        if prepared.protection == .code && !prepared.hasTransferCode {
+                            Text("This backup uses the original transfer code. Scan its saved QR or paste the code on your iPhone.")
+                        } else if prepared.protection == .recipient {
                             Text("The iPhone must still hold the matching Only This Phone request key.")
                         }
                         Text(verbatim: "Compare on your iPhone: \(prepared.comparison)")
@@ -2491,11 +2484,10 @@ private struct MacExportView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(verbatim: code).font(.system(.title2, design: .monospaced)).textSelection(.enabled)
                         .privacySensitive().accessibilityLabel("Private transfer code").accessibilityValue(code)
-                    Text("Scan this separate QR or enter the code on your iPhone. Keep a separate copy if you save a backup; closing this export releases the code held by this app.")
+                    Text("Keep this code with your backup recovery information. Closing this export releases the code.")
                 }.frame(maxWidth: 240)
             }
-            Text("QR playback is paused and covered. A recording of both this code and the animation can unlock the transfer.")
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("Resume Live Transfer") { model.play() }.buttonStyle(.borderedProminent)
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
     }
@@ -2503,6 +2495,9 @@ private struct MacExportView: View {
     private func backupControls(_ prepared: MacExportEngine.Prepared) -> some View {
         DisclosureGroup("Save an encrypted backup") {
             VStack(alignment: .leading, spacing: 10) {
+                if prepared.hasTransferCode {
+                    Button("View Backup Code") { model.revealTransferCode() }.disabled(model.busy)
+                }
                 Text(prepared.protection == .code
                     ? "Save the transfer code separately from these files. The same encrypted package can be restored from a file or a QR recording."
                     : "These files work only while the original iPhone request key remains available. For an independent recovery backup, prepare a new transfer using Generated Transfer Code.")

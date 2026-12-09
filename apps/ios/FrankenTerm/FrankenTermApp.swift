@@ -1,8 +1,7 @@
 import SwiftUI
 import CoreTransferable
 import Observation
-import VisionKit
-import AVFoundation
+@preconcurrency import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
 import FrankenTermKit
@@ -304,7 +303,12 @@ final class MobileWorkspaceModel {
     @ObservationIgnored private var pendingDocumentURL: URL?
     private var documentRetryURL: URL?
     private var documentInspection: (id: UUID, task: Task<Void, Never>)?
-    var state: OfflineRestoreStatus? { didSet { updateIdleTimer(); reconcileScanSaving(); reconcileOpticalScanMonitoring() } }
+    var state: OfflineRestoreStatus? {
+        didSet {
+            if cameraRequested, let state, state.isSuspended || !keepsCamera(state) { cameraRequested = false }
+            updateIdleTimer(); reconcileScanSaving(); reconcileOpticalScanMonitoring()
+        }
+    }
     var message: String?
     var showRestore = false {
         didSet {
@@ -320,12 +324,26 @@ final class MobileWorkspaceModel {
             // encrypted transfer remains selected throughout the interruption.
             if cameraRequested != oldValue {
                 cameraGeneration = UUID(); lastObservation = nil
+                if !cameraRequested {
+                    mountedCamera?.retire()
+                    mountedCamera = nil
+                    scannedCode = nil; attemptedCodeDigest = nil
+                }
                 retireOpticalScanMonitoring()
             }
             updateIdleTimer(); reconcileOpticalScanMonitoring()
         }
     }
     private(set) var cameraGeneration = UUID()
+    @ObservationIgnored private weak var mountedCamera: OpticalCamera.Coordinator?
+
+    func attachCamera(_ camera: OpticalCamera.Coordinator, generation: UUID) -> Bool {
+        guard cameraRequested, cameraGeneration == generation, active, showRestore,
+              let state, !state.isSuspended, keepsCamera(state) else { return false }
+        if let previous = mountedCamera, previous !== camera { previous.retire() }
+        mountedCamera = camera
+        return true
+    }
     var active = false { didSet { updateIdleTimer(); reconcileOpticalScanMonitoring() } }
     /// Not in the background (see setScenePhase): live connections may run.
     @ObservationIgnored private var connectionsForeground = false
@@ -341,6 +359,8 @@ final class MobileWorkspaceModel {
     private var restoreFileRead: Task<Void, Never>?
     @ObservationIgnored private var recordingRead: (id: UUID, task: Task<Void, Never>)?
     var requestingCameraAccess = false
+    private enum CameraPermission: Equatable { case waiting(UUID), granted }
+    @ObservationIgnored private var cameraPermission: CameraPermission?
     var offlineModeBlocked = false
     var savedScans: [SavedOpticalScan] = []
     var scanProgressMessage: String?
@@ -535,8 +555,8 @@ final class MobileWorkspaceModel {
                     self.state = fresh; self.lastObservation = nil
                 } catch { self.report(error); return }
             }
-            guard DataScannerViewController.isSupported else {
-                self.message = "This device does not support the native scanner. Open a local encrypted file instead."
+            guard OpticalCamera.backCamera != nil else {
+                self.message = "The rear camera is unavailable. You can also open a local encrypted file."
                 return
             }
             let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -548,18 +568,38 @@ final class MobileWorkspaceModel {
                 self.message = "Camera access is denied or restricted. Allow it in Settings or use a local encrypted file."
                 return
             }
+            let prompt = self.beginCameraPermission()
             let granted = await AVCaptureDevice.requestAccess(for: .video)
-            guard self.showRestore else { return }
-            // The permission sheet can deactivate the scene. Do not restart a
-            // camera in an inactive scene or after the restore sheet was closed.
-            if granted, self.active, self.epoch == ticket, !self.offlineModeBlocked,
-               self.state?.isSuspended == false {
-                if self.observations == nil, let restore = self.restore { self.startObservations(restore: restore) }
-                self.cameraRequested = true
-            }
-            else if granted { self.message = "Camera access is ready. Tap Open Camera or Resume Camera when you return." }
-            else { self.message = "Camera access was not granted. The local encrypted-file import is still available." }
+            self.finishCameraPermission(prompt, granted: granted)
         }
+    }
+
+    func beginCameraPermission() -> UUID {
+        let prompt = UUID()
+        cameraPermission = .waiting(prompt)
+        return prompt
+    }
+
+    func finishCameraPermission(_ prompt: UUID, granted: Bool) {
+        guard cameraPermission == .waiting(prompt), showRestore else { return }
+        cameraPermission = granted ? .granted : nil
+        if granted { openCameraAfterPermission() }
+        else { message = "Camera access was not granted. You can open a local encrypted file instead." }
+    }
+
+    func stopCamera() {
+        cameraPermission = nil
+        cameraRequested = false
+    }
+
+    // The system permission alert can temporarily deactivate this same
+    // scene. Continue the original tap after offline admission resumes.
+    private func openCameraAfterPermission() {
+        guard cameraPermission == .granted, active, showRestore, let state, !state.isSuspended else { return }
+        cameraPermission = nil
+        guard !offlineModeBlocked, keepsCamera(state), let restore else { return }
+        if observations == nil { startObservations(restore: restore) }
+        cameraRequested = true
     }
 
     /// An interrupted scanner must leave a visible way to try again. Retain
@@ -656,6 +696,7 @@ final class MobileWorkspaceModel {
     func setScenePhase(_ phase: ScenePhase) {
         connections?.setAuthenticationForeground(phase == .active)
         if phase == .background {
+            cameraPermission = nil
             closeFileSessions()
             cancelHostKeyVerification()
             AppleSSHCredentialSigner.endApproval()
@@ -920,6 +961,7 @@ final class MobileWorkspaceModel {
         }
     }
     func setRestoreVisible(_ value: Bool) {
+        stopCamera()
         if value { closeFileSessions() }
         if value { credentialImport?.cancel() }
         if value { retireEnrollmentReviews() }
@@ -930,7 +972,7 @@ final class MobileWorkspaceModel {
         // status returned by the serialized lifecycle transition.
         state = nil
         if !value {
-            cameraRequested = false; pendingImport = nil; offlineModeBlocked = false
+            pendingImport = nil; offlineModeBlocked = false
             scannedCode = nil; stopSavingScanProgress()
         }
         updateLifecycle(discardRecipientRequest: !value)
@@ -1003,6 +1045,7 @@ final class MobileWorkspaceModel {
         run { restore, state in try await restore.resumeRecipientRequest(generation: state.generation) }
     }
     func resetRestore() {
+        cameraPermission = nil
         guard active, !busy else { return }
         scannedCode = nil; stopSavingScanProgress()
         pendingImport = nil; cameraRequested = false
@@ -1073,14 +1116,14 @@ final class MobileWorkspaceModel {
             } catch {
                 let paused = await restore.suspend()
                 guard let self, self.epoch == ticket else { return }
-                self.cameraRequested = false; self.offlineModeBlocked = true
+                self.cameraPermission = nil; self.cameraRequested = false; self.offlineModeBlocked = true
                 self.state = paused; self.report(error)
                 return
             }
             guard let self, self.epoch == ticket else { return }
             self.offlineModeBlocked = false
             self.state = next
-            if visible { self.startObservations(restore: restore) }
+            if visible { self.startObservations(restore: restore); self.openCameraAfterPermission() }
             if self.active, let store = self.store {
                 self.scheduleWorkspaceRefresh(using: store, epoch: ticket)
             }
@@ -2728,7 +2771,6 @@ final class MobileWorkspaceModel {
                     if latest.generation != next.generation { self.lastObservation = nil }
                     self.state = latest
                     self.recordAcceptedOpticalObservation(observation, status: latest)
-                    if !self.keepsCamera(latest) { self.cameraRequested = false }
                     self.advanceAutomatically()
                 } catch FTError.stale { continue }
                 catch is CancellationError { break }
@@ -2749,20 +2791,18 @@ final class MobileWorkspaceModel {
                     self.state = latest
                     // A frame from a camera that has since stopped is stale advice.
                     let current = self.acceptsCameraObservation(observation)
-                    if ![.idle, .candidate, .collecting].contains(latest.phase) { self.cameraRequested = false }
                     if current { self.report(error) }
                 }
             }
         }
     }
-    /// A separately revealed code scanned deliberately from the Mac, bound to
-    /// this transfer. Saved recordings never feed this camera-only entry point.
+    /// The live display can send its unlock QR before or after the encrypted frames.
     @ObservationIgnored private var scannedCode: (digestPrefix: String, code: String)?
+    @ObservationIgnored private var attemptedCodeDigest: Data?
     /// Bounded witness for this receive generation.
     /// Resetting or resuming the same envelope must not suppress its selection.
     @ObservationIgnored private var automaticSelection: (generation: UUID, digest: Data)?
-    /// Collect the transfer in view and accept a separately scanned unlock
-    /// code. Installation always stops for the user's source/contents review.
+    /// Collect and unlock the transfer in view, then show its contents for review.
     private func advanceAutomatically() {
         guard !busy, !canRetryScanSave, active, showRestore, let state, !state.isSuspended else { return }
         switch state.phase {
@@ -2776,6 +2816,9 @@ final class MobileWorkspaceModel {
                   scanned.digestPrefix == TransferCodeFrame.digestPrefix(digest) else { return }
             scannedCode = nil
             let code = scanned.code
+            let witness = AppleCryptography().sha256(Data(TransferCodeFrame.text(envelopeDigest: digest, code: code).utf8))
+            guard attemptedCodeDigest != witness else { return }
+            attemptedCodeDigest = witness
             run { restore, state in try await restore.unlock(enteredCode: code, generation: state.generation) }
         default: break
         }
@@ -2806,14 +2849,17 @@ final class MobileWorkspaceModel {
     /// Keep the camera while a code-protected transfer still waits for its code.
     private func keepsCamera(_ status: OfflineRestoreStatus) -> Bool {
         [.idle, .candidate, .collecting].contains(status.phase)
-            || (status.phase == .locked && status.encryptionMode == .code && scannedCode == nil)
+            || (status.phase == .locked && status.encryptionMode == .code && status.recipientRequest == nil)
     }
 
     /// At most eight bounded strings wait on one consumer. No task-per-frame fanout.
     func observed(_ text: String, cameraGeneration: UUID) {
         guard self.cameraGeneration == cameraGeneration else { return }
         if text.hasPrefix("FTCODE1:") {
-            guard active, showRestore, cameraRequested, let frame = TransferCodeFrame.parse(text) else { return }
+            guard active, showRestore, cameraRequested, let state, !state.isSuspended, keepsCamera(state),
+                  let frame = TransferCodeFrame.parse(text) else { return }
+            if let digest = state.identity?.envelopeDigest,
+               frame.digestPrefix != TransferCodeFrame.digestPrefix(digest) { return }
             if scannedCode?.digestPrefix != frame.digestPrefix || scannedCode?.code != frame.code {
                 scannedCode = frame
                 advanceAutomatically()
@@ -2980,6 +3026,7 @@ final class MobileWorkspaceModel {
 
     private func importWorkspaceFile(_ url: URL, bytes: Data? = nil, additionalFiles: [URL] = []) {
         guard !busy else { return }
+        cameraPermission = nil
         scannedCode = nil
         if !OpticalRecordingLimits.accepts(url) { stopSavingScanProgress() }
         pendingImport = PendingFileImport(url: url, bytes: bytes, additionalFiles: additionalFiles)
@@ -3450,7 +3497,6 @@ private struct PortableScanFile: Transferable {
 @MainActor
 struct OfflineRestoreSheet: View {
     @Bindable var model: MobileWorkspaceModel
-    @State private var code = ""
     @State private var repairPage = 0
     @State private var showPageRepair = false
     @State private var showRepairRequest = false
@@ -3528,28 +3574,19 @@ struct OfflineRestoreSheet: View {
                                 Text("The selected file is still waiting after an interruption. Continue when you are ready; the app will not reopen it automatically.")
                                 Button("Continue Selected File") { model.retryPendingImport() }.buttonStyle(.borderedProminent)
                             }
-                            if [.idle, .candidate, .collecting, .locked].contains(state.phase), model.cameraRequested, !state.isSuspended {
-                                if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
-                                    let cameraGeneration = model.cameraGeneration
-                                    OpticalCamera(onCode: { model.observed($0, cameraGeneration: cameraGeneration) },
-                                                  onError: { model.cameraFailed($0, generation: cameraGeneration) })
-                                        .id(cameraGeneration)
-                                        .frame(maxWidth: .infinity).frame(height: 380)
-                                        .clipShape(RoundedRectangle(cornerRadius: 24))
-                                        .overlay(alignment: .bottom) {
-                                            Label(state.phase == .locked ? "Scan the separately revealed transfer code" : "Point at the animation on your Mac", systemImage: "viewfinder")
-                                                .font(.footnote.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 7)
-                                                .background(.ultraThinMaterial, in: Capsule()).padding(14)
-                                        }
-                                } else {
-                                    let cameraGeneration = model.cameraGeneration
-                                    Text("Camera scanning is unavailable. Allow Camera access in Settings or open an already-local .ftairgap file.")
-                                        .task(id: cameraGeneration) {
-                                            // No scanner was mounted to report this failure.
-                                            // Retire the request once; retry remains explicit.
-                                            model.cameraFailed(FTError.unsupported("camera.unavailable"), generation: cameraGeneration)
-                                        }
-                                }
+                            if model.active, model.cameraRequested, !state.isSuspended {
+                                let cameraGeneration = model.cameraGeneration
+                                OpticalCamera(attach: { model.attachCamera($0, generation: cameraGeneration) },
+                                              onCode: { model.observed($0, cameraGeneration: cameraGeneration) },
+                                              onError: { model.cameraFailed($0, generation: cameraGeneration) })
+                                    .id(cameraGeneration)
+                                    .frame(maxWidth: .infinity).frame(height: 380)
+                                    .clipShape(RoundedRectangle(cornerRadius: 24))
+                                    .overlay(alignment: .bottom) {
+                                        Label("Keep the QR on your Mac in view", systemImage: "viewfinder")
+                                            .font(.footnote.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 7)
+                                            .background(.ultraThinMaterial, in: Capsule()).padding(14)
+                                    }
                             }
                             switch state.phase {
                             case .idle:
@@ -3584,7 +3621,7 @@ struct OfflineRestoreSheet: View {
                             if [.candidate, .collecting, .locked, .documentReady, .review].contains(state.phase)
                                 || (state.phase == .idle && state.recipientRequest != nil) {
                                 Button("Start Over", role: .destructive) {
-                                    code = ""; model.cameraRequested = false
+                                    model.cameraRequested = false
                                     model.resetRestore()
                                 }
                             }
@@ -3639,6 +3676,8 @@ struct OfflineRestoreSheet: View {
             case .failure(let error): model.report(error)
             }
         }
+        .onChange(of: chooseFile) { _, showing in if showing { model.stopCamera() } }
+        .onChange(of: exportingProgress) { _, showing in if showing { model.stopCamera() } }
         .task(id: progressExportRequest) {
             guard let generation = progressExportRequest else { return }
             defer { if progressExportRequest == generation { progressExportRequest = nil } }
@@ -3664,13 +3703,12 @@ struct OfflineRestoreSheet: View {
         } onCancellation: { progressFile = nil }
         .onChange(of: model.active) { _, active in
             if !active {
-                code = ""
                 restoreDecision = nil
                 progressExportRequest = nil; showRepairRequest = false
             }
         }
         .onDisappear {
-            code = ""; model.cameraRequested = false
+            model.stopCamera()
             restoreDecision = nil; progressExportRequest = nil
             exportingProgress = false; progressFile = nil
         }
@@ -3757,7 +3795,6 @@ struct OfflineRestoreSheet: View {
                 Text("Resume this encrypted progress and keep saving as you scan. The camera opens only when you tap Scan or Resume Camera. A complete saved scan still needs to be unlocked.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("Resume Saved Scan") {
-                    code = ""
                     model.resumeSavedScan(saved)
                 }.buttonStyle(.borderedProminent)
             } else if state.identity != saved.identity {
@@ -3819,7 +3856,7 @@ struct OfflineRestoreSheet: View {
             Button("Scan My Mac") { model.requestCamera() }
                 .buttonStyle(.borderedProminent).disabled(model.requestingCameraAccess)
         } else {
-            Text("On your Mac, click Send to iPhone in FrankenTerm Export. Point this phone at the animation, unlock with the separately revealed code, then review your workspace.")
+            Text("On your Mac, click Send to iPhone in FrankenTerm Export. Keep the QR in view until your workspace appears.")
             if !model.cameraRequested {
                 Button("Scan My Mac") { model.requestCamera() }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.requestingCameraAccess)
@@ -3916,16 +3953,31 @@ struct OfflineRestoreSheet: View {
         } else if state.recipientRequest != nil {
             Text("This transfer was not encrypted for this phone. On your Mac, send it again after scanning this phone's request.")
         } else {
-            Text("On your Mac, choose Show Transfer Code; the animation pauses while the code is visible. Enter that code here or scan its separately revealed QR. For a saved recording, use the code you kept separately.")
-            SecureField("Transfer code", text: $code).textInputAutocapitalization(.characters).autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder).onChange(of: code) { _, value in if value.utf8.count > 128 { code = String(value.prefix(128)) } }
-            Button("Unlock") {
-                let entered = code; code = ""
-                model.run { restore, state in try await restore.unlock(enteredCode: entered, generation: state.generation) }
-            }.buttonStyle(.borderedProminent).disabled(code.isEmpty)
-            if !model.cameraRequested {
-                Button("Scan the Revealed Transfer Code") { model.requestCamera() }
-                    .disabled(model.requestingCameraAccess)
+            if model.cameraRequested {
+                ProgressView("Reading the transfer code QR…")
+            } else {
+                Button("Scan Transfer Code QR") { model.requestCamera() }
+                    .buttonStyle(.borderedProminent).disabled(model.requestingCameraAccess)
+            }
+            HStack {
+                Text("Have a saved transfer code?")
+                PasteButton(payloadType: String.self) { values in
+                    guard let value = values.first, value.utf8.count <= FTLimit.qrText,
+                          model.state?.generation == state.generation, model.state?.phase == .locked else { return }
+                    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let entered: String
+                    if text.hasPrefix("FTCODE1:") {
+                        guard let frame = TransferCodeFrame.parse(text), let identity = state.identity,
+                              frame.digestPrefix == TransferCodeFrame.digestPrefix(identity.envelopeDigest) else {
+                            model.message = "That QR code belongs to a different transfer."; return
+                        }
+                        entered = frame.code
+                    } else { entered = text }
+                    model.run { restore, current in
+                        guard current.generation == state.generation else { throw FTError.stale }
+                        return try await restore.unlock(enteredCode: entered, generation: current.generation)
+                    }
+                }.accessibilityLabel("Paste saved transfer code").accessibilityIdentifier("restore.pasteTransferCode")
             }
         }
     }
@@ -4379,58 +4431,208 @@ private struct ImportHostPolicyReview: View {
 
 @MainActor
 struct OpticalCamera: UIViewControllerRepresentable {
+    static var backCamera: AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+    let attach: (Coordinator) -> Bool
     let onCode: (String) -> Void
     let onError: (Error) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode, onError: onError) }
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced,
-            recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: false,
-            isPinchToZoomEnabled: true, isGuidanceEnabled: true, isHighlightingEnabled: false)
-        scanner.delegate = context.coordinator
-        return scanner
-    }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
-        guard !scanner.isScanning, context.coordinator.permitsStart else { return }
-        do { try scanner.startScanning() } catch { context.coordinator.failed(error) }
-    }
-    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
-        coordinator.retire()
-        scanner.stopScanning(); scanner.delegate = nil
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(attach: attach, onCode: onCode, onError: onError) }
+    func makeUIViewController(context: Context) -> Coordinator { context.coordinator }
+    func updateUIViewController(_ controller: Coordinator, context: Context) {}
+    static func dismantleUIViewController(_ controller: Coordinator, coordinator: Coordinator) { controller.retire() }
+
     @MainActor
-    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+    final class Coordinator: UIViewController, @preconcurrency AVCaptureMetadataOutputObjectsDelegate {
+        private static weak var current: Coordinator?
+        private let attach: (Coordinator) -> Bool
         private let onCode: (String) -> Void
         private let onError: (Error) -> Void
+        let capture = OpticalCapture()
+        private var preview: AVCaptureVideoPreviewLayer?
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
+        private var started = false
         private var reportedFailure = false
         private var retired = false
         private var failureDelivery: Task<Void, Never>?
         var permitsStart: Bool { !retired && !reportedFailure }
-        init(onCode: @escaping (String) -> Void, onError: @escaping (Error) -> Void) { self.onCode = onCode; self.onError = onError }
+        init(attach: @escaping (Coordinator) -> Bool = { _ in true },
+             onCode: @escaping (String) -> Void, onError: @escaping (Error) -> Void) {
+            self.attach = attach; self.onCode = onCode; self.onError = onError
+            super.init(nibName: nil, bundle: nil)
+        }
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
+        deinit { capture.stop() }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard permitsStart, !started, attach(self) else { return }
+            guard let scene = view.window?.windowScene, scene.activationState == .foregroundActive,
+                  let device = OpticalCamera.backCamera, AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+            else { interrupted(); return }
+            Self.current?.interrupted()
+            Self.current = self; started = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(appDeactivated(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(appDeactivated(_:)), name: UIScene.willDeactivateNotification, object: scene)
+            center.addObserver(self, selector: #selector(captureInterrupted(_:)), name: AVCaptureSession.wasInterruptedNotification, object: capture.session)
+            center.addObserver(self, selector: #selector(captureInterrupted(_:)), name: AVCaptureSession.runtimeErrorNotification, object: capture.session)
+            let layer = AVCaptureVideoPreviewLayer(session: capture.session)
+            layer.videoGravity = .resizeAspectFill; layer.frame = view.bounds
+            view.layer.addSublayer(layer); preview = layer
+            let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+            self.rotation = rotation
+            rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor in self?.updateRotation() }
+            }
+            view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(zoom(_:))))
+            capture.start(device: device, delegate: self) { [weak self] ready in
+                guard let self, self.permitsStart else { return }
+                guard ready else { self.interrupted(); return }
+                self.updateRotation()
+                self.view.accessibilityLabel = "Live camera"
+                self.view.accessibilityIdentifier = "restore.liveCamera"
+                self.view.accessibilityTraits = .image
+                self.view.isAccessibilityElement = true
+            }
+        }
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            preview?.frame = view.bounds
+        }
+        private func updateRotation() {
+            guard let angle = rotation?.videoRotationAngleForHorizonLevelPreview,
+                  let connection = preview?.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
+        @objc private func zoom(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .changed { capture.zoom(by: gesture.scale); gesture.scale = 1 }
+        }
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if started { interrupted() }
+        }
+        private func interrupted() { failed(FTError.unsupported("camera.unavailable")) }
+        @objc private func appDeactivated(_ notification: Notification) { interrupted() }
+        // AVFoundation can post on its capture thread. Never touch the preview
+        // or the SwiftUI model from that callback.
+        @objc nonisolated private func captureInterrupted(_ notification: Notification) {
+            capture.stop()
+            Task { @MainActor [weak self] in self?.interrupted() }
+        }
         func failed(_ error: Error) {
             guard !retired, !reportedFailure else { return }
             reportedFailure = true
-            // Defer model mutation out of a UIViewRepresentable update callback.
+            releaseCamera()
             failureDelivery = Task { @MainActor [weak self] in
                 guard let self, !self.retired, !Task.isCancelled else { return }
                 self.onError(FTError.unsupported("camera.unavailable"))
             }
         }
         func retire() {
+            guard !retired else { return }
             retired = true
             failureDelivery?.cancel(); failureDelivery = nil
+            releaseCamera()
         }
-        private func submit(_ items: [RecognizedItem]) {
-            guard !retired, !reportedFailure else { return }
-            for item in items.prefix(4) {
-                if case .barcode(let barcode) = item, let text = barcode.payloadStringValue,
-                   text.hasPrefix("FTQR1/") || text.hasPrefix("FTCODE1:"), text.utf8.count <= FTLimit.qrText { onCode(text) }
+        private func releaseCamera() {
+            if Self.current === self { Self.current = nil }
+            for name in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification,
+                         AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
+                NotificationCenter.default.removeObserver(self, name: name, object: nil)
+            }
+            rotationObservation = nil; rotation = nil
+            viewIfLoaded?.isAccessibilityElement = false
+            let layer = preview
+            layer?.removeFromSuperlayer(); preview = nil
+            capture.stop()
+            if let layer {
+                // Detach after start/stop/configuration have left the session queue.
+                capture.whenSettled { layer.session = nil }
             }
         }
-        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) { submit(items) }
-        func dataScanner(_ scanner: DataScannerViewController, didUpdate items: [RecognizedItem], allItems: [RecognizedItem]) { submit(items) }
-        func dataScanner(_ scanner: DataScannerViewController, didTapOn item: RecognizedItem) { submit([item]) }
-        func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
-            scanner.stopScanning(); failed(error)
+        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput items: [AVMetadataObject], from connection: AVCaptureConnection) {
+            guard permitsStart else { return }
+            for case let item as AVMetadataMachineReadableCodeObject in items.prefix(8) {
+                guard let text = item.stringValue, text.utf8.count <= FTLimit.qrText,
+                      text.hasPrefix("FTQR1/") || text.hasPrefix("FTCODE1:") else { continue }
+                onCode(text)
+            }
+        }
+    }
+}
+
+/// All camera owners use the same queue so a new scan waits for the previous
+/// session to release its device. A queued start can be retired before it runs.
+final class OpticalCapture: @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "org.frankenterm.optical.capture", qos: .userInitiated)
+    let session = AVCaptureSession()
+    private let retirementLock = NSLock()
+    private var retired = false
+    private var isRetired: Bool { retirementLock.withLock { retired } }
+
+    func start(device: AVCaptureDevice, delegate: OpticalCamera.Coordinator,
+               completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        Self.queue.async { [self] in
+            guard !isRetired else { return }
+            let ready: Bool
+            do {
+                try configure(device: device, delegate: delegate)
+                guard !isRetired else { return }
+                session.startRunning()
+                ready = session.isRunning
+            } catch { ready = false }
+            if !ready { stop() }
+            DispatchQueue.main.async { completion(ready) }
+        }
+    }
+
+    private func configure(device: AVCaptureDevice, delegate: OpticalCamera.Coordinator) throws {
+        let input = try AVCaptureDeviceInput(device: device)
+        let output = AVCaptureMetadataOutput()
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
+        guard session.canAddInput(input) else { throw FTError.unsupported("camera.unavailable") }
+        session.addInput(input)
+        guard session.canAddOutput(output) else { throw FTError.unsupported("camera.unavailable") }
+        session.addOutput(output)
+        guard output.availableMetadataObjectTypes.contains(.qr) else { throw FTError.unsupported("camera.unavailable") }
+        output.setMetadataObjectsDelegate(delegate, queue: .main)
+        output.metadataObjectTypes = [.qr]
+    }
+
+    func stop() {
+        let first = retirementLock.withLock {
+            guard !retired else { return false }
+            retired = true; return true
+        }
+        guard first else { return }
+        Self.queue.async { [self] in
+            guard !session.inputs.isEmpty || !session.outputs.isEmpty || session.isRunning else { return }
+            for case let output as AVCaptureMetadataOutput in session.outputs {
+                output.setMetadataObjectsDelegate(nil, queue: nil)
+            }
+            session.stopRunning()
+            session.beginConfiguration()
+            for output in session.outputs { session.removeOutput(output) }
+            for input in session.inputs { session.removeInput(input) }
+            session.commitConfiguration()
+        }
+    }
+
+    func whenSettled(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        Self.queue.async { DispatchQueue.main.async(execute: completion) }
+    }
+
+    func zoom(by factor: CGFloat) {
+        Self.queue.async { [self] in
+            guard !isRetired, let device = (session.inputs.first as? AVCaptureDeviceInput)?.device,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            device.videoZoomFactor = min(device.maxAvailableVideoZoomFactor, max(device.minAvailableVideoZoomFactor, device.videoZoomFactor * factor))
         }
     }
 }

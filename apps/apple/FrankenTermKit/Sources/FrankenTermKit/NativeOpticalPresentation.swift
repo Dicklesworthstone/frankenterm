@@ -5,9 +5,8 @@ import Darwin
 import Glibc
 #endif
 
-/// One immutable encrypted export, with separate ownership of its optional
-/// generated code. Live frames and saved media read ciphertext only. A code
-/// reveal retires the exact playback lease before returning private text.
+/// One immutable encrypted export. A new portable export can display its
+/// unlock QR during live playback. Saved media use the ciphertext sequence.
 public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
     public enum State: Equatable, Sendable { case paused, playing, revealingCode }
     public struct Playback: Equatable, Sendable {
@@ -18,6 +17,17 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         public let text: String
         public let emittedSymbolCount: Int
         public let symbolsPerSecond: Int
+    }
+    public enum LiveFrame: Sendable {
+        case unlock(String)
+        case data(Frame)
+
+        public var displayMilliseconds: Int {
+            switch self {
+            case .unlock: 800
+            case .data(let frame): 1000 / frame.symbolsPerSecond
+            }
+        }
     }
 
     public let id = UUID()
@@ -34,6 +44,7 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
     private let code: TransferCode?
     private var sender: OpticalSender
     private var playback: Playback?
+    private var millisecondsUntilUnlock = 0
     private var requestedPieces: OpticalRepairRequest?
     private var requestOffset = 0
     private var requestCycleLength = 1
@@ -67,7 +78,7 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         try Task.checkCancellation()
         try configure(rate: rate, page: page, request: request)
         let lease = Playback()
-        playback = lease; state = .playing
+        playback = lease; state = .playing; millisecondsUntilUnlock = 0
         return lease
     }
 
@@ -111,6 +122,20 @@ public struct OpticalExportSession: Sendable, CustomDebugStringConvertible {
         guard let code else { throw FTError.unsupported("export.transfer_code_unavailable") }
         playback = nil; state = .revealingCode
         return code.reveal(using: crypto)
+    }
+
+    /// The phone can join anywhere. Holding one full-size unlock QR every
+    /// four seconds of data leaves all encrypted source and repair pieces in order.
+    public mutating func nextLive<C: AirGapCryptography>(_ lease: Playback, using crypto: C) throws -> LiveFrame {
+        try Task.checkCancellation()
+        guard state == .playing, playback == lease else { throw FTError.stale }
+        if let code, millisecondsUntilUnlock <= 0 {
+            millisecondsUntilUnlock = 4_000
+            return .unlock(TransferCodeFrame.text(envelopeDigest: identity.envelopeDigest, code: code.reveal(using: crypto)))
+        }
+        let frame = LiveFrame.data(try next(lease, using: crypto))
+        if hasTransferCode { millisecondsUntilUnlock -= frame.displayMilliseconds }
+        return frame
     }
 
     public mutating func next<C: AirGapCryptography>(_ lease: Playback, using crypto: C) throws -> Frame {

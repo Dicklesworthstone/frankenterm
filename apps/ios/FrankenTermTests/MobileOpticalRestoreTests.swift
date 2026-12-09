@@ -1,13 +1,140 @@
 import XCTest
 import UIKit
 import Vision
+@preconcurrency import AVFoundation
 @testable import FrankenTermKit
 @testable import FrankenTerm
 
-/// App-owned scanner lifecycle, without camera permissions or a live camera.
-/// Physical QR capture remains part of device qualification.
 @MainActor
 final class MobileOpticalRestoreTests: XCTestCase {
+    private func sealedWorkspace() throws -> FTAG.Export {
+        let theme: [String: Any] = ["id": "t", "name": "Theme", "foreground": "#FFFFFF", "background": "#000000",
+            "accent": "#4080FF", "ansi": Array(repeating: "#808080", count: 16), "cursor_foreground": "#000000",
+            "cursor_background": "#FFFFFF", "cursor_border": "#FFFFFF", "selection_foreground": "#FFFFFF", "selection_background": "#345D91"]
+        let workspace: [String: Any] = [
+            "id": "w", "name": "Camera handoff", "groups": [["id": "g", "name": "Machines", "machine_order": ["m"]]],
+            "machines": [["id": "m", "name": "Mac", "theme_ref": "t", "route_refs": ["r"], "preferred_route_ref": "r", "auto_connect": false]],
+            "routes": [["id": "r", "mode": "direct_ssh", "host": "camera.invalid", "port": 22, "user": "tester",
+                        "credential_refs": [], "authentication_methods": ["password"], "host_trust_ref": "h", "jump_routes": [], "session_creation": "manual"]],
+            "credentials": [], "themes": [theme], "host_trust": [["id": "h", "host": "camera.invalid", "port": 22, "pins": [], "revoked_keys": []]],
+            "preferences": ["initial_group_ref": "g", "initial_machine_ref": "m", "connect_on_open": false]]
+        let data = try JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1, "bundle_id": "camera",
+            "source": ["exporter_id": "camera"], "required_capabilities": [], "workspace": workspace])
+        let crypto = AppleCryptography()
+        return try FTAG.seal(AirGapArchive(workspace: WorkspaceDocument(data: data), keys: [], using: crypto), using: crypto)
+    }
+
+    private func receivingModel() async -> MobileWorkspaceModel {
+        let restore = OfflineRestore(using: AppleCryptography(),
+            store: WorkspaceStore(persistence: StoreTestPersistence(), vault: AppleWorkspaceVault()), networkActivity: WorkspaceNetworkActivity())
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let model = MobileWorkspaceModel(restore: restore, navigationDefaults: defaults)
+        model.active = true; model.setRestoreVisible(true)
+        await model.restoreSettled()
+        model.cameraRequested = true
+        return model
+    }
+
+    private func deliverTransfer(_ sealed: FTAG.Export, to model: MobileWorkspaceModel, codeFirst: Bool) async throws {
+        let crypto = AppleCryptography(), sender = try OpticalSender(envelope: sealed.envelope, using: crypto)
+        let code = TransferCodeFrame.text(envelopeDigest: sender.identity.envelopeDigest, code: sealed.code.reveal(using: crypto))
+        let generation = model.cameraGeneration
+        let foreign = TransferCodeFrame.text(envelopeDigest: Data(repeating: 0xFF, count: 32), code: sealed.code.reveal(using: crypto))
+        model.observed(codeFirst ? code : foreign, cameraGeneration: generation)
+        for _ in 0..<3 {
+            for index in 1...(try sender.sourcePartCount(page: 0)) {
+                model.observed(try sender.frame(page: 0, sequence: UInt32(index), using: crypto), cameraGeneration: generation)
+                try await Task.sleep(for: .milliseconds(55))
+            }
+            if model.state?.phase == .locked || model.state?.phase == .review { break }
+        }
+        if !codeFirst {
+            XCTAssertEqual(model.state?.phase, .locked)
+            XCTAssertTrue(model.cameraRequested, "An unrelated code must not turn off the camera.")
+            model.observed(foreign, cameraGeneration: generation)
+            model.observed(code, cameraGeneration: generation)
+        }
+        for _ in 0..<200 where model.state?.phase != .review { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.state?.review?.document.name, "Camera handoff")
+        XCTAssertFalse(model.cameraRequested)
+        XCTAssertNotEqual(model.cameraGeneration, generation)
+        XCTAssertNil(model.state?.receipt)
+    }
+
+    func testOneScanUnlocksInEitherOrderAndRetiresTheMountedCameraBeforeReview() async throws {
+        let sealed = try sealedWorkspace()
+        for codeFirst in [true, false] {
+            let model = await receivingModel()
+            let controller = OpticalCamera.Coordinator(onCode: { _ in }, onError: { _ in XCTFail("late camera error") })
+            XCTAssertTrue(model.attachCamera(controller, generation: model.cameraGeneration))
+            try await deliverTransfer(sealed, to: model, codeFirst: codeFirst)
+            XCTAssertFalse(controller.permitsStart)
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+        }
+    }
+
+    func testFirstCameraPermissionContinuesTheTapAcrossTheSystemAlert() async throws {
+        for grantsBeforeActivation in [true, false] {
+            let model = await receivingModel()
+            model.cameraRequested = false
+            let prompt = model.beginCameraPermission()
+            model.setScenePhase(.inactive)
+            if grantsBeforeActivation { model.finishCameraPermission(prompt, granted: true) }
+            XCTAssertFalse(model.cameraRequested)
+            model.setScenePhase(.active)
+            await model.restoreSettled()
+            if !grantsBeforeActivation { model.finishCameraPermission(prompt, granted: true) }
+            XCTAssertTrue(model.cameraRequested, "Granting permission should complete the original Scan My Mac tap.")
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+        }
+    }
+
+    func testLatePermissionAfterBackgroundOrClosingRestoreCannotReopenTheCamera() async {
+        for closesRestore in [true, false] {
+            let model = await receivingModel()
+            model.cameraRequested = false
+            let prompt = model.beginCameraPermission()
+            if closesRestore { model.setRestoreVisible(false); model.setRestoreVisible(true) }
+            else { model.setScenePhase(.background); model.setScenePhase(.active) }
+            await model.restoreSettled()
+            model.finishCameraPermission(prompt, granted: true)
+            XCTAssertFalse(model.cameraRequested)
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+        }
+    }
+
+    func testPhysicalCameraDeliversFreshVideoAfterScanAndAfterLeavingTheApp() async throws {
+        guard let device = OpticalCamera.backCamera, AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) else {
+            throw XCTSkip("Requires a foreground physical iPhone with camera permission.")
+        }
+        let sealed = try sealedWorkspace()
+        for finishTransfer in [true, false] {
+            let model = await receivingModel(), generation = model.cameraGeneration
+            let controller = OpticalCamera.Coordinator(attach: { model.attachCamera($0, generation: generation) },
+                onCode: { model.observed($0, cameraGeneration: generation) }, onError: { _ in XCTFail("camera failed") })
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = controller; window.isHidden = false
+            defer { controller.retire(); window.isHidden = true; model.setRestoreVisible(false) }
+            for _ in 0..<300 where !controller.capture.session.isRunning { try await Task.sleep(for: .milliseconds(20)) }
+            guard controller.capture.session.isRunning else { return XCTFail("The live scanner never acquired the rear camera.") }
+            if finishTransfer { try await deliverTransfer(sealed, to: model, codeFirst: false) }
+            else { model.setScenePhase(.inactive) }
+            await withCheckedContinuation { continuation in controller.capture.whenSettled { continuation.resume() } }
+            XCTAssertFalse(controller.capture.session.isRunning)
+            XCTAssertTrue(controller.capture.session.inputs.isEmpty && controller.capture.session.outputs.isEmpty)
+            // A distinct client must acquire the same hardware and receive new video.
+            let frames = expectation(description: "independent rear camera client received fresh frames")
+            let probe = CameraHandoffProbe(received: frames)
+            try await probe.start(device: device)
+            await fulfillment(of: [frames], timeout: 8)
+            await probe.stop()
+        }
+    }
     func testFilesOpensMacRecordingProgressAndContinuesTheSameOfflineTransfer() async throws {
         let crypto = AppleCryptography(), persistence = StoreTestPersistence(), network = WorkspaceNetworkActivity()
         let restore = OfflineRestore(using: crypto,
@@ -424,5 +551,58 @@ final class MobileOpticalRestoreTests: XCTestCase {
         coordinator.failed(FTError.storage)
         XCTAssertFalse(coordinator.permitsStart)
         await fulfillment(of: [obsolete], timeout: 0.1)
+    }
+}
+
+/// Independent AVFoundation client, without a preview, QR decoder or file output.
+private final class CameraHandoffProbe: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.frankenterm.tests.camera-handoff")
+    private let session = AVCaptureSession()
+    private let received: XCTestExpectation
+    private var firstFrame: CMTime?
+    private var delivered = false
+
+    init(received: XCTestExpectation) { self.received = received }
+
+    func start(device: AVCaptureDevice) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                do {
+                    let input = try AVCaptureDeviceInput(device: device), output = AVCaptureVideoDataOutput()
+                    session.beginConfiguration()
+                    if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+                    guard session.canAddInput(input) else { session.commitConfiguration(); throw FTError.unsupported("input") }
+                    session.addInput(input)
+                    guard session.canAddOutput(output) else {
+                        session.removeInput(input); session.commitConfiguration(); throw FTError.unsupported("output")
+                    }
+                    session.addOutput(output)
+                    output.alwaysDiscardsLateVideoFrames = true
+                    output.setSampleBufferDelegate(self, queue: queue)
+                    session.commitConfiguration(); session.startRunning()
+                    continuation.resume()
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard !delivered, CMSampleBufferDataIsReady(sample), let image = CMSampleBufferGetImageBuffer(sample),
+              CVPixelBufferGetWidth(image) > 0, CVPixelBufferGetHeight(image) > 0 else { return }
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sample)
+        if let firstFrame, timestamp > firstFrame { delivered = true; received.fulfill() }
+        else { firstFrame = timestamp }
+    }
+
+    func stop() async {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                for case let output as AVCaptureVideoDataOutput in session.outputs { output.setSampleBufferDelegate(nil, queue: nil) }
+                session.stopRunning()
+                for output in session.outputs { session.removeOutput(output) }
+                for input in session.inputs { session.removeInput(input) }
+                continuation.resume()
+            }
+        }
     }
 }

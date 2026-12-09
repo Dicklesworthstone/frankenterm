@@ -2,7 +2,7 @@ import XCTest
 import UIKit
 
 // The M0 user journey through the real app UI: open an encrypted .ftairgap
-// workspace, enter its transfer code, review, restore into the protected
+// workspace, paste its saved transfer code, review, restore into the protected
 // Keychain, tap a machine on the receipt and type into its SSH shell.
 // Signing uses the production user-presence signer, so the operator must enroll
 // and match simulated Face ID from the host while the test runs (see the runner
@@ -55,14 +55,58 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    private func pasteSavedCode(_ value: String, in app: XCUIApplication) {
+        let paste = app.buttons["restore.pasteTransferCode"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 20))
+        UIPasteboard.general.setItems([["public.utf8-plain-text": value]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: paste)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
+        paste.tap()
+    }
+
+    @MainActor
+    func testSavedFileReachesReviewByPastingItsCode() throws {
+        let inputs = try inputs(), app = launch()
+        XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
+        XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.secureTextFields["Transfer code"].exists)
+        pasteSavedCode(inputs.code, in: app)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label IN %@", ["Restore", "Replace"])).firstMatch.waitForExistence(timeout: 20))
+        app.navigationBars["Restore"].buttons["Close"].tap()
+    }
+
+    @MainActor
+    func testPhysicalScanHandsOffToAppleCameraOnAppSwitchAndDismissal() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Requires the iPhone camera and Apple's Camera app.")
+        #else
+        let app = launch(), systemCamera = XCUIApplication(bundleIdentifier: "com.apple.camera")
+        let live = app.descendants(matching: .any).matching(identifier: "restore.liveCamera").firstMatch
+        for closeFirst in [false, true] {
+            let scan = app.buttons["Scan My Mac"]
+            if !scan.waitForExistence(timeout: 2) { app.buttons["Add machines"].tap() }
+            scan.tap()
+            XCTAssertTrue(live.waitForExistence(timeout: 12), "The visible scanner must acquire its rear camera.")
+            if closeFirst { app.navigationBars["Restore"].buttons["Close"].tap() }
+            systemCamera.activate()
+            XCTAssertTrue(systemCamera.wait(for: .runningForeground, timeout: 10))
+            let shutter = systemCamera.buttons.matching(NSPredicate(format:
+                "identifier CONTAINS[c] %@ OR label IN %@", "shutter", ["Take Picture", "Take Photo", "Record Video"])).firstMatch
+            XCTAssertTrue(shutter.waitForExistence(timeout: 10), "Apple Camera must expose its capture control.")
+            app.activate()
+            XCTAssertFalse(live.exists, "Returning to FrankenTerm must leave the old camera retired.")
+            if !closeFirst { app.navigationBars["Restore"].buttons["Close"].tap() }
+        }
+        #endif
+    }
+
+    @MainActor
     private func restore(_ app: XCUIApplication, _ inputs: Inputs) {
         XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
-        // A file carries no code frame, so the code is typed once.
-        let field = app.secureTextFields["Transfer code"]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), "the opened package must reach the unlock step")
+        XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         snapshot("1-package-collected")
-        field.tap(); field.typeText(inputs.code)
-        app.buttons["Unlock"].tap()
+        pasteSavedCode(inputs.code, in: app)
 
         // Unlocked, it asks only Restore.
         let confirm = app.buttons["Restore"]
@@ -671,8 +715,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             disconnect.tap()
         }
         disconnectForRestore()
-        var field = app.secureTextFields["Transfer code"]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), "the newer package must reach the unlock step")
+        XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         // Closing restore is not permission to reconnect a detached shell.
         app.navigationBars["Restore"].buttons["Close"].tap()
         // This launch restored its navigation from the bookmark. Ending
@@ -693,10 +736,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         _ = connect(app, inputs)
 
         disconnectForRestore()
-        field = app.secureTextFields["Transfer code"]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), "the newer package must reach the unlock step")
-        field.tap(); field.typeText(code)
-        app.buttons["Unlock"].tap()
+        pasteSavedCode(code, in: app)
 
         let replace = app.buttons["Replace"]
         XCTAssertTrue(replace.waitForExistence(timeout: 30), "a newer export of a saved workspace must reach its review")
