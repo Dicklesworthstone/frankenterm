@@ -164,6 +164,8 @@ check_space
 xcodebuild -exportArchive -archivePath "$OUT/FrankenTerm.xcarchive" \
     -exportOptionsPlist "$OUT/ExportOptions.plist" -exportPath "$OUT/export"
 [[ -f "$OUT/export/FrankenTerm.ipa" ]] || fail "export did not produce FrankenTerm.ipa"
+python3 "$ROOT/scripts/release/verify-ios-store-export.py" \
+    "$OUT/FrankenTerm.xcarchive/Products/Applications/FrankenTerm.app" "$OUT/export/FrankenTerm.ipa" "$FT_APPLE_TEAM_ID"
 stage_source verify
 (cd "$OUT" && shasum -a 256 export/FrankenTerm.ipa native-library-inputs.json > SHA256SUMS)
 echo "App Store package retained at $OUT; runtime qualification and submission remain separate."
