@@ -18451,7 +18451,7 @@ mod tests {
     /// A real guardian actor/writer for session-handler boundary regressions.
     /// Only the guardian transport is scripted; the reliable-input ledger,
     /// handler, scheduler, and writer all follow their production paths.
-    pub(crate) fn reliable_pane_write_settlement_fixture(
+    pub fn reliable_pane_write_settlement_fixture(
         first_prefix: Option<u32>,
         second_pending_input: bool,
     ) -> (
@@ -18479,7 +18479,7 @@ mod tests {
     /// disposition reached by retrying its initially accepted input. A prefix
     /// scripts the independent flush that settles the lost reply before the
     /// handler processes the original writer error.
-    pub(crate) fn reliable_pane_write_unsettled_fixture(
+    pub fn reliable_pane_write_unsettled_fixture(
         terminal_indeterminate: bool,
         recovered_prefix: Option<u32>,
     ) -> (
@@ -18514,7 +18514,7 @@ mod tests {
     /// A lost reply or setup failure recovers solely through the client's
     /// identical retry. Retained input identities let the caller distinguish
     /// a permitted NotSeen resend from a newly allocated duplicate effect.
-    pub(crate) fn reliable_pane_write_recovery_fixture(
+    pub fn reliable_pane_write_recovery_fixture(
         setup_loss: bool,
         recovered: InputEffectState,
     ) -> (

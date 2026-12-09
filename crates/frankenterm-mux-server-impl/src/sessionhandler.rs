@@ -15772,7 +15772,7 @@ mod tests {
             assert_eq!(send(0, 4), expected);
             assert_eq!(
                 pane.writer_calls(),
-                writer_calls + if terminal_indeterminate { 0 } else { 1 },
+                writer_calls + usize::from(!terminal_indeterminate),
                 "only a recoverable exact request may re-enter its writer"
             );
 
