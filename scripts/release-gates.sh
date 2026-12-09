@@ -151,7 +151,9 @@ selected() {
 
 # Validate the entire request before any gate can change generated artifacts.
 # In particular, a valid name followed by a typo must not partially execute.
-for want in "${ONLY[@]}"; do
+# Bash 3.2 permits an empty index list under nounset but rejects "${ONLY[@]}".
+for index in "${!ONLY[@]}"; do
+  want="${ONLY[$index]}"
   found=0
   for name in "${GATE_NAMES[@]}"; do
     [[ "$want" != "$name" ]] || found=1
