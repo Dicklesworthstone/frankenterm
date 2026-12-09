@@ -9,6 +9,22 @@ public struct MachineCompanionSource: Sendable {
     public static let scopeSetting = "machines_toml.source_scope"
     public static let desktopScopeSetting = "desktop_snapshot.source_scope"
 
+    /// The helper scopes desktop appearance and working-directory notes to the
+    /// retained machine. Connection notes belong to routes, and dropped routes
+    /// and machines have their own setting even when scoped to a retained machine.
+    public static func sendNotices(_ findings: [AirGapArchive.Portability],
+                                   in workspace: WorkspaceDocument) -> [AirGapArchive.Portability] {
+        let machineIDs = Set(workspace.machines.map(\.id))
+        return findings.filter { finding in
+            let setting = finding.setting
+            guard setting.hasPrefix("machines_toml.") || setting.hasPrefix("desktop_snapshot."),
+                  setting != scopeSetting, setting != desktopScopeSetting else { return false }
+            let machinePreference = finding.disposition == 0 && machineIDs.contains(finding.entityID)
+                && (setting.hasPrefix("machines_toml.source_note.") || setting.hasPrefix("desktop_snapshot.source_note."))
+            return !machinePreference
+        }
+    }
+
     /// Provenance of an immutable handoff from the running desktop. These
     /// fields describe the source; they do not authenticate imported SSH trust.
     public struct Runtime: Equatable, Sendable {

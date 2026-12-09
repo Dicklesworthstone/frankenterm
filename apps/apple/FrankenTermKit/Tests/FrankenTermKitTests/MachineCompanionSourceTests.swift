@@ -119,6 +119,18 @@ final class MachineCompanionSourceTests: XCTestCase {
         }
         let source = try MachineCompanionSource(data: raw)
         XCTAssertEqual(source.identityFiles, ["key": "/source/ssh/selected_key"])
+        let routeNotice = AirGapArchive.Portability(entityID: "route", setting: "machines_toml.source_note.identity",
+            disposition: 0, reason: "No public key is available.")
+        let required = AirGapArchive.Portability(entityID: "gpu", setting: "desktop_snapshot.source_note.required",
+            disposition: 1, reason: "Required policy.")
+        let legacy = AirGapArchive.Portability(entityID: source.workspace.id, setting: "machines_toml.legacy_note.0",
+            disposition: 0, reason: "An older helper supplied a workspace-wide note.")
+        let notices = MachineCompanionSource.sendNotices(source.findings + [routeNotice, required, legacy], in: source.workspace)
+        XCTAssertEqual(Set(notices.map(\.setting)), [
+            "machines_toml.omitted_machine.hidden", "machines_toml.omitted_route.proxy", "machines_toml.omitted_machine.entire_group",
+            routeNotice.setting, required.setting, legacy.setting
+        ])
+        XCTAssertTrue(source.findings.contains { $0.setting == "machines_toml.source_note.gradient" })
         let selection = try WorkspaceExportSelection(workspace: source.workspace,
             groupIDs: ["group"], machineIDs: ["build"], findings: source.findings)
         let review = try selection.review(decisions: [fingerprint: .includePrivateKey], loadedFingerprints: [fingerprint])

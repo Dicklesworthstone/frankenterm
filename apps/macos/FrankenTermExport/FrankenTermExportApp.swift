@@ -2625,11 +2625,7 @@ private struct MacExportView: View {
     /// The whole job at a glance: these machines, in their colors, and one button.
     @ViewBuilder
     private func sendSummary(_ selection: WorkspaceExportSelection, _ review: WorkspaceExportSelection.Review) -> some View {
-        let sourceFindings = review.findings.filter {
-            ($0.setting.hasPrefix("machines_toml.") || $0.setting.hasPrefix("desktop_snapshot."))
-                && $0.setting != MachineCompanionSource.scopeSetting
-                && $0.setting != MachineCompanionSource.desktopScopeSetting
-        }
+        let sourceFindings = MachineCompanionSource.sendNotices(review.findings, in: selection.workspace)
         let narrowed = !sourceFindings.isEmpty || !review.blockedRouteIDs.isEmpty
         let canChooseMachines = selection.availableMachines.count > 1
         VStack(alignment: .leading, spacing: 18) {
