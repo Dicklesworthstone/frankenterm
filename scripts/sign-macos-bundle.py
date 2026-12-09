@@ -2,15 +2,16 @@
 """Sign a freshly assembled Mac bundle inside-out before manifest generation.
 
 Optional notarization uses the existing ASC authentication and requires accepted,
-stapled, Gatekeeper-validated output. This does not publish, add sandbox
-restrictions, or grant new entitlements. Existing nested-code entitlements are
-preserved; full-feature hardened-runtime testing remains required before distribution.
+stapled, Gatekeeper-validated output. Preserve upstream entitlements and enable
+Apple's hardened-runtime JIT permission for the bundled Chromium renderer.
 """
 import os
 import json
 import pathlib
+import plistlib
 import subprocess
 import sys
+import tempfile
 
 
 def sign_bundle(root: pathlib.Path, identity: str) -> None:
@@ -48,11 +49,28 @@ def sign_bundle(root: pathlib.Path, identity: str) -> None:
     ordered = sorted(binaries, key=str)
     ordered += sorted(bundles, key=lambda path: (-len(path.parts), str(path)))
     ordered.append(root)
+    renderer_pattern = (
+        'Contents/Resources/browser-runtime/runtime/browsers/chromium-*/chrome-mac-arm64/'
+        'Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/'
+        'Versions/*/Helpers/Google Chrome for Testing Helper (Renderer).app'
+    )
     for path in ordered:
-        subprocess.run([
-            'codesign', '--force', '--sign', identity, '--timestamp',
-            '--options', 'runtime', '--preserve-metadata=entitlements', str(path),
-        ], check=True, timeout=120)
+        command = ['codesign', '--force', '--sign', identity, '--timestamp', '--options', 'runtime']
+        if path.relative_to(root).match(renderer_pattern):
+            info = plistlib.loads((path / 'Contents/Info.plist').read_bytes())
+            if info.get('CFBundleIdentifier') != 'com.google.chrome.for.testing.helper.renderer':
+                raise ValueError(f'unexpected Chromium renderer bundle identifier: {path}')
+            # The pinned Chrome for Testing renderer is ad-hoc signed upstream. Applying
+            # hardened runtime without allow-jit prevents V8 from opening its first page.
+            existing = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', str(path)])
+            entitlements = plistlib.loads(existing) if existing else {}
+            entitlements['com.apple.security.cs.allow-jit'] = True
+            with tempfile.NamedTemporaryFile(suffix='.plist') as temporary:
+                plistlib.dump(entitlements, temporary)
+                temporary.flush()
+                subprocess.run(command + ['--entitlements', temporary.name, str(path)], check=True, timeout=120)
+        else:
+            subprocess.run(command + ['--preserve-metadata=entitlements', str(path)], check=True, timeout=120)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(root)],
                    check=True, timeout=120)
     print(f'Developer ID signed {len(binaries)} Mach-O files and {len(bundles) + 1} bundles; notarization pending.')
