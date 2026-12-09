@@ -25991,18 +25991,29 @@ const POLICY_ADMISSION_READ_WAIT: std::time::Duration = std::time::Duration::fro
 const POLICY_ADMISSION_READ_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 fn policy_admission_read_checkpoint(cx: &crate::cx::Cx, operation: &'static str) -> Result<()> {
-    StorageHandle::checkpoint_storage_operation(cx, operation)?;
-    if cx
-        .budget()
-        .deadline
-        .is_some_and(|deadline| crate::runtime_async::timer_now_with_cx(cx) >= deadline)
-    {
-        return Err(crate::Error::RuntimeOperation {
+    use crate::outcome::CancelKind;
+
+    let checkpoint = StorageHandle::checkpoint_storage_operation(cx, operation);
+    let deadline_exceeded = match &checkpoint {
+        Ok(()) => cx
+            .budget()
+            .deadline
+            .is_some_and(|deadline| crate::runtime_async::timer_now_with_cx(cx) >= deadline),
+        // A checkpoint can itself observe the deadline and record it as the
+        // cancellation cause before we get a chance to compare clocks.
+        Err(_) => matches!(
+            cx.root_cancel_cause().map(|cause| cause.kind),
+            Some(CancelKind::Deadline | CancelKind::Timeout)
+        ),
+    };
+    if deadline_exceeded {
+        Err(crate::Error::RuntimeOperation {
             operation,
             source: crate::error::RuntimeOperationSource::DeadlineExceeded,
-        });
+        })
+    } else {
+        checkpoint
     }
-    Ok(())
 }
 
 fn policy_admission_read_wait_remaining(
