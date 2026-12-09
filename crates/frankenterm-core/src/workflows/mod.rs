@@ -7511,12 +7511,12 @@ steps:
                                 )
                                 .await
                                 .unwrap();
-                            for result in [external, same_runner] {
+                            for (result, reason) in [
+                                (external, LIVE_WORKFLOW_ABORT_UNAVAILABLE),
+                                (same_runner, LIVE_WORKFLOW_ABORT_FORCE_UNSUPPORTED),
+                            ] {
                                 assert!(!result.aborted);
-                                assert_eq!(
-                                    result.error_reason.as_deref(),
-                                    Some(LIVE_WORKFLOW_ABORT_UNAVAILABLE)
-                                );
+                                assert_eq!(result.error_reason.as_deref(), Some(reason));
                                 assert!(result.aborted_at.is_none());
                                 assert!(result.reason.is_none());
                             }

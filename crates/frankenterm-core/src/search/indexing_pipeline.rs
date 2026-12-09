@@ -1107,10 +1107,12 @@ mod tests {
             .expect("ingest failure should be visible to callers")
             .clone();
         assert_eq!(error.kind, PipelineIngestErrorKind::Io);
-        assert!(
-            error.message.contains("I/O error"),
-            "unexpected error message: {}",
-            error.message
+        assert_eq!(
+            error.message,
+            SearchIndexError::Publication(crate::lock::AtomicWriteError::NotRegularTarget {
+                phase: "parent",
+            })
+            .to_string()
         );
 
         let status = pipeline.status(3000);
