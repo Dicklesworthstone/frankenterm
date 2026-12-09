@@ -7,7 +7,7 @@ import Vision
 
 @MainActor
 final class MobileOpticalRestoreTests: XCTestCase {
-    private func workspaceArchive() throws -> AirGapArchive {
+    private func workspaceArchive(paddingBytes: Int = 0) throws -> AirGapArchive {
         let theme: [String: Any] = ["id": "t", "name": "Theme", "foreground": "#FFFFFF", "background": "#000000",
             "accent": "#4080FF", "ansi": Array(repeating: "#808080", count: 16), "cursor_foreground": "#000000",
             "cursor_background": "#FFFFFF", "cursor_border": "#FFFFFF", "selection_foreground": "#FFFFFF", "selection_background": "#345D91"]
@@ -18,8 +18,10 @@ final class MobileOpticalRestoreTests: XCTestCase {
                         "credential_refs": [], "authentication_methods": ["password"], "host_trust_ref": "h", "jump_routes": [], "session_creation": "manual"]],
             "credentials": [], "themes": [theme], "host_trust": [["id": "h", "host": "camera.invalid", "port": 22, "pins": [], "revoked_keys": []]],
             "preferences": ["initial_group_ref": "g", "initial_machine_ref": "m", "connect_on_open": false]]
-        let data = try JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1, "bundle_id": "camera",
+        var data = try JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1, "bundle_id": "camera",
             "source": ["exporter_id": "camera"], "required_capabilities": [], "workspace": workspace])
+        // JSON whitespace lets the recording tests span two optical pages.
+        data.append(Data(repeating: 0x20, count: paddingBytes))
         return try AirGapArchive(workspace: WorkspaceDocument(data: data), keys: [], using: AppleCryptography())
     }
 
@@ -28,10 +30,10 @@ final class MobileOpticalRestoreTests: XCTestCase {
     }
 
     private func receivingModel(persistence: StoreTestPersistence = StoreTestPersistence()) async -> MobileWorkspaceModel {
-        let restore = OfflineRestore(using: AppleCryptography(),
-            store: WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault()), networkActivity: WorkspaceNetworkActivity())
+        let store = WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault())
+        let restore = OfflineRestore(using: AppleCryptography(), store: store, networkActivity: WorkspaceNetworkActivity())
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
-        let model = MobileWorkspaceModel(restore: restore, navigationDefaults: defaults)
+        let model = MobileWorkspaceModel(restore: restore, store: store, navigationDefaults: defaults)
         model.active = true; model.setRestoreVisible(true)
         await model.restoreSettled()
         model.cameraRequested = true
@@ -44,7 +46,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
     }
 
     private func transferForThisPhone(_ model: MobileWorkspaceModel) async throws -> Data {
-        model.run { restore, state in try await restore.createRecipientRequest(generation: state.generation) }
+        model.requestRecipient()
         try await waitForAction(model)
         let request = try XCTUnwrap(model.state?.recipientRequest)
         return try FTAG.seal(workspaceArchive(), recipient: request,
@@ -60,10 +62,13 @@ final class MobileOpticalRestoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         model.importFile(file)
         await model.restoreSettled()
-        for _ in 0..<400 where model.hasPendingImport { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertFalse(model.hasPendingImport)
+        for _ in 0..<400 where model.state?.review == nil && model.message == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         try await waitForAction(model)
-        XCTAssertEqual(model.state?.review?.document.machines.map(\.name), ["Mac"])
+        XCTAssertFalse(model.hasPendingImport)
+        let review = try XCTUnwrap(model.state?.review, "File import stopped in \(String(describing: model.state?.phase)).")
+        XCTAssertEqual(review.document.machines.map(\.name), ["Mac"])
         XCTAssertFalse(model.cameraRequested)
 
         model.run { restore, _ in await restore.suspend() }
@@ -73,7 +78,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
         XCTAssertEqual(model.state?.requiresRecipientResume, true)
         XCTAssertNil(model.state?.review)
 
-        model.run { restore, state in try await restore.resumeRecipientRequest(generation: state.generation) }
+        model.resumeRecipientRequest()
         try await waitForAction(model)
         XCTAssertEqual(model.state?.phase, .review)
         XCTAssertNil(persistence.bytes(.catalog))
@@ -87,17 +92,19 @@ final class MobileOpticalRestoreTests: XCTestCase {
         let envelope = try await transferForThisPhone(model)
         let crypto = AppleCryptography()
         let sender = try OpticalSender(envelope: envelope, using: crypto)
+        model.cameraRequested = true
         let camera = model.cameraGeneration
         let parts = try sender.sourcePartCount(page: 0)
         for _ in 0..<3 {
             for part in 1...parts {
                 model.observed(try sender.frame(page: 0, sequence: UInt32(part), using: crypto), cameraGeneration: camera)
-                try await Task.sleep(for: .milliseconds(10))
+                try await Task.sleep(for: .milliseconds(55))
             }
             if model.state?.phase == .review { break }
         }
         for _ in 0..<400 where model.state?.phase != .review { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(model.state?.review?.document.machines.map(\.name), ["Mac"])
+        let review = try XCTUnwrap(model.state?.review, "Scan stopped in \(String(describing: model.state?.phase)).")
+        XCTAssertEqual(review.document.machines.map(\.name), ["Mac"])
         XCTAssertFalse(model.cameraRequested)
         model.setRestoreVisible(false)
         await model.restoreSettled()
@@ -377,9 +384,8 @@ final class MobileOpticalRestoreTests: XCTestCase {
             store: WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault()), networkActivity: network)
         var state = await restore.status()
         state = try await restore.createRecipientRequest(generation: state.generation)
-        // The receiver treats these synthetic encrypted bytes as opaque. This
-        // test never decrypts an archive or touches Keychain/publication.
-        let envelope = try FTAG.sealArchiveBytes(Data(repeating: 7, count: 40_000),
+        let archive = try workspaceArchive(paddingBytes: 40_000).encoded()
+        let envelope = try FTAG.sealArchiveBytes(archive,
             recipient: XCTUnwrap(state.recipientRequest), transferID: Data(repeating: 2, count: 16),
             compress: false, using: crypto)
         let sender = try OpticalSender(envelope: envelope, using: crypto)
@@ -395,7 +401,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
     }
 
     func testRecordingSelectionFinishesPartialScanAndStopsBeforeOpeningAnotherFile() async throws {
-        let (restore, partial, _, network, sender) = try await partialScan()
+        let (restore, partial, persistence, network, sender) = try await partialScan()
         let crypto = AppleCryptography()
         let count = try sender.sourcePartCount(page: 1)
         XCTAssertGreaterThan(count, 3)
@@ -450,9 +456,12 @@ final class MobileOpticalRestoreTests: XCTestCase {
         XCTAssertFalse(model.busy)
         XCTAssertFalse(model.hasPendingImport)
         XCTAssertEqual(model.state?.identity, sender.identity)
-        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertEqual(model.state?.phase, .review)
         XCTAssertEqual(model.state?.verifiedBytes, sender.identity.envelopeLength)
-        XCTAssertTrue(model.message?.contains("Encrypted transfer recovered") == true)
+        XCTAssertEqual(model.state?.review?.document.machines.map(\.name), ["Mac"])
+        XCTAssertNil(model.message)
+        XCTAssertNil(persistence.bytes(.catalog))
+        XCTAssertNil(persistence.bytes(.journal))
         XCTAssertThrowsError(try network.beginConnection())
     }
 

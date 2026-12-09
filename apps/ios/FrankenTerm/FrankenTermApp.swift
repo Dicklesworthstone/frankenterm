@@ -432,10 +432,11 @@ final class MobileWorkspaceModel {
     private let navigationDefaults: UserDefaults
     @ObservationIgnored private var visibleTerminalVisit: UUID?
 
-    init(restore: OfflineRestore<AppleCryptography>? = nil, navigationDefaults: UserDefaults = .standard,
+    init(restore: OfflineRestore<AppleCryptography>? = nil, store: WorkspaceStore? = nil,
+         navigationDefaults: UserDefaults = .standard,
          opticalScanNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.navigationDefaults = navigationDefaults
-        self.restore = restore; self.opticalScanNow = opticalScanNow
+        self.restore = restore; self.store = store; self.opticalScanNow = opticalScanNow
     }
 
     private func updateIdleTimer() {
@@ -3061,7 +3062,11 @@ final class MobileWorkspaceModel {
         restoreFileRead = Task { [weak self] in
             await pendingLifecycle?.value
             guard let self else { return }
-            defer { self.restoreFileRead = nil }
+            defer {
+                self.restoreFileRead = nil
+                // Unlock can start only after the file reader has released busy.
+                if self.epoch == ticket { self.advanceAutomatically() }
+            }
             guard self.active, self.showRestore, self.epoch == ticket, self.pendingImport?.id == selected.id else {
                 self.markPendingImportInterrupted(selected.id)
                 return
@@ -3108,7 +3113,6 @@ final class MobileWorkspaceModel {
                 if self.pendingImport?.id == selected.id { self.pendingImport = nil }
                 guard self.active, self.epoch == ticket else { return }
                 self.state = result
-                self.advanceAutomatically()
             } catch {
                 let latest = await restore.status()
                 guard self.pendingImport?.id == selected.id else { return }
@@ -3203,7 +3207,8 @@ final class MobileWorkspaceModel {
                     self.pendingImport = nil
                 }
                 if latest.phase == .locked {
-                    self.message = "Encrypted transfer recovered. Unlock it using the separately saved code or this phone's active recipient request, then review what will be restored."
+                    // The locked view handles phone requests and offers the QR scanner for code-protected recordings.
+                    self.message = nil
                 } else if self.canRetryScanSave {
                     self.message = "Reading paused because saving progress needs attention. Your recovered pieces remain available."
                 } else if latest.identity == nil {
@@ -3890,7 +3895,7 @@ struct OfflineRestoreSheet: View {
                     chooseFile = true
                 }
                 Button("Open QR Recording or Saved Progress") { chooseFile = true }
-                Text("Select recordings from one transfer, or select its saved .ftqrprogress files to combine them. Continue a partial transfer with the camera. Unlock with the original code or matching phone request.")
+                Text("Select recordings from one transfer, or select its saved .ftqrprogress files to combine them. You can scan missing pieces and the transfer code QR from your Mac.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding(.top, 8)
         }
