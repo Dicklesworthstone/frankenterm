@@ -28,7 +28,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-mapfile -t files < <(git ls-files -- 'frankenterm/lua-api-crates/**/*.rs')
+files=()
+while IFS= read -r -d '' file; do
+    files+=("$file")
+done < <(git ls-files -z -- 'frankenterm/lua-api-crates/**/*.rs')
 
 if [[ "${#files[@]}" -eq 0 ]]; then
     echo "[lua-api-block-on] no Rust files found under frankenterm/lua-api-crates/; guard path is stale." >&2
@@ -39,6 +42,11 @@ banned="promise::spawn::block_on"
 violations=()
 
 for file in "${files[@]}"; do
+    hits=$(grep -nF "${banned}" "${file}") || {
+        scan_status=$?
+        [[ $scan_status -eq 1 ]] && continue
+        exit "$scan_status"
+    }
     while IFS= read -r hit; do
         [[ -z "${hit}" ]] && continue
 
@@ -49,7 +57,7 @@ for file in "${files[@]}"; do
         if [[ "${code_before_comment}" == *"${banned}"* ]]; then
             violations+=("${file}:${line_no}:${line}")
         fi
-    done < <(grep -nF "${banned}" "${file}" || true)
+    done < <(printf '%s\n' "$hits")
 done
 
 if [[ "${#violations[@]}" -gt 0 ]]; then

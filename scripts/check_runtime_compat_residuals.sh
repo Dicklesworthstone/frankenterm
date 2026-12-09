@@ -11,17 +11,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-declare -A ALLOWLIST=()
-
-# Files that are EXEMPT from the count check entirely (the guard scripts
-# themselves, which inevitably mention the name being guarded against).
-EXEMPT_FILES=(
-    "scripts/check_runtime_compat_residuals.sh"
-    "docs/proposals/ft-7iof6-runtime-compat-canonical-surface.md"
-    ".beads/issues.jsonl"
-    "MEMORY_FORMAT.md"
-)
-
 # Scope: actual *code* surfaces (Rust source under crates/ + frankenterm/,
 # plus the workspace Cargo.toml's path-deps). NOT in scope: README/AGENTS/
 # CHANGELOG (historical docs that legitimately name the rename topic),
@@ -54,46 +43,15 @@ if [[ -z "${matches}" ]]; then
 fi
 
 violations=0
-total_occurrences=0
-
-while IFS=: read -r file count; do
-    [[ -z "${file}" ]] && continue
+while IFS= read -r match; do
+    file="${match%:*}"
     file="${file#./}"
-    total_occurrences=$((total_occurrences + count))
-
-    # Exempt?
-    skip=0
-    for exempt in "${EXEMPT_FILES[@]}"; do
-        if [[ "${file}" == "${exempt}" ]]; then
-            skip=1
-            break
-        fi
-    done
-    if [[ ${skip} -eq 1 ]]; then
-        continue
-    fi
-
-    # Allowlisted with a cap?
-    if [[ -n "${ALLOWLIST[$file]+_}" ]]; then
-        max="${ALLOWLIST[$file]}"
-        if [[ "${count}" -gt "${max}" ]]; then
-            echo "ft-y378j.4 guard: VIOLATION — ${file} has ${count} \`runtime_compat\` references but allowlist max is ${max}."
-            violations=$((violations + 1))
-        fi
-        continue
-    fi
-
-    # Not on the allowlist → any occurrence is a violation.
+    count="${match##*:}"
     echo "ft-y378j.4 guard: VIOLATION — ${file} has ${count} \`runtime_compat\` reference(s); rename to \`runtime_async\`."
     violations=$((violations + 1))
 done < <(printf '%s\n' "${matches}")
 
-if [[ ${violations} -gt 0 ]]; then
-    echo
-    echo "ft-y378j.4 guard: ${violations} file(s) still use the deprecated name."
-    echo "Rename to \`runtime_async\` to match the canonical surface."
-    exit 1
-fi
-
-echo "ft-y378j.4 guard: ${total_occurrences} \`runtime_compat\` reference(s) across allowlisted files — clean."
-exit 0
+echo
+echo "ft-y378j.4 guard: ${violations} file(s) still use the deprecated name."
+echo "Rename to \`runtime_async\` to match the canonical surface."
+exit 1
