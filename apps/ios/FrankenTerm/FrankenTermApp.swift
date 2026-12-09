@@ -1941,16 +1941,19 @@ final class MobileWorkspaceModel {
         guard !busy, fingerprintConfirmed, !routeIDs.isEmpty, enrollmentResultsAreCurrent(report),
               let core = report.review,
               routeIDs.isSubset(of: Set(core.routes.filter(\.canAssign).map(\.id))) else { return nil }
-        let accounts = core.routes.filter { routeIDs.contains($0.id) }.map { route in
+        let selectedRoutes = core.routes.filter { routeIDs.contains($0.id) }
+        let accounts = selectedRoutes.map { route -> String in
             let account = LocalHostKeyCheckReview.endpoint(host: route.account.host,
                 port: route.account.port, user: route.account.user)
-            let paths = route.paths.enumerated().map { offset, path in
+            let paths = route.paths.enumerated().map { offset, path -> String in
                 let hosts = path.plan.jumpHosts + [path.plan.destination]
-                return "Path \(offset + 1):\n" + hosts.enumerated().map { index, host in
-                    "  \(index + 1). " + LocalHostKeyCheckReview.endpoint(host: host.target.host,
+                let endpoints = hosts.enumerated().map { index, host -> String in
+                    let endpoint = LocalHostKeyCheckReview.endpoint(host: host.target.host,
                         port: host.target.port, user: host.target.user)
-                        + (host.hostKeyAlias.map { " · host-key alias " + $0 } ?? "")
-                }.joined(separator: "\n")
+                    let alias = host.hostKeyAlias.map { " · host-key alias " + $0 } ?? ""
+                    return "  \(index + 1). \(endpoint)\(alias)"
+                }
+                return "Path \(offset + 1):\n" + endpoints.joined(separator: "\n")
             }.joined(separator: "\n")
             return account + "\nRoute: " + route.id + "\n" + paths
         }
