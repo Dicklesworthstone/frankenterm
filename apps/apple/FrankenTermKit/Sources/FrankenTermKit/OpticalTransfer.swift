@@ -447,11 +447,9 @@ public struct OpticalRepairRequest: Equatable, Sendable {
     }
 }
 
-/// A deliberately revealed unlock code, displayed only while ciphertext
-/// playback is paused and covered: `FTCODE1:<first 8 bytes of the envelope
-/// digest in hex>:<revealed code>`. It must never be interleaved with FTQR1
-/// playback or included in a saved recording. Capturing this separate code
-/// together with the ciphertext still allows decryption.
+/// Binds a transfer code to an encrypted envelope using the first eight bytes
+/// of its digest. Live playback shows this QR first and repeats it among the
+/// workspace frames. Saved recordings contain only encrypted workspace frames.
 public enum TransferCodeFrame {
     public static func digestPrefix(_ envelopeDigest: Data) -> String { Data(envelopeDigest.prefix(8)).ftHex }
 

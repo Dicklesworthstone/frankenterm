@@ -1237,11 +1237,11 @@ private final class MacExportModel {
             try requireCurrentWork(operation)
             apply(result.state)
             let machines = result.state.selection.workspace.machines.count
-            var text = "Loaded \(counted(machines, "machine")) from \(result.inventory) with the \(counted(result.state.loadedFingerprints.count, "key")) this Mac uses for them."
-            if !result.unresolved.isEmpty {
-                text += " Still to decide: " + result.unresolved.map(\.reason).joined(separator: "; ") + "."
+            if result.unresolved.isEmpty {
+                message = atLaunch ? nil : "Loaded \(counted(machines, "machine")) from \(result.inventory)."
+            } else {
+                message = result.unresolved.map(\.reason).joined(separator: "\n")
             }
-            message = text + " Approve the keys below, then Prepare Encrypted Transfer."
         }
     }
     private func loadDesktopHandoff() {
@@ -1253,7 +1253,7 @@ private final class MacExportModel {
             try requireCurrentWork(operation)
             guard let runtime = result.runtime else { throw FTError.malformed("machines.runtime_witness") }
             apply(result.state)
-            message = "Captured \(result.state.selection.workspace.machines.count) machines from the running desktop's loaded inventory at configuration \(runtime.configurationGeneration). Review the source scope and selected keys before preparing the transfer."
+            message = "Loaded \(counted(result.state.selection.workspace.machines.count, "machine")) from the running desktop at configuration \(runtime.configurationGeneration)."
             if !result.unresolved.isEmpty {
                 message = (message ?? "") + " Still to decide: " + result.unresolved.map(\.reason).joined(separator: "; ") + "."
             }
@@ -2647,8 +2647,6 @@ private struct MacExportView: View {
                     if sourceFindings.count > 3 {
                         Text("\(sourceFindings.count - 3) more source findings are listed under Details and travel with the encrypted transfer.")
                     }
-                    Text("Send Available Settings accepts this narrower workspace. Review the complete report under Details before sending.")
-                        .foregroundStyle(.secondary)
                 }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 14) {
@@ -2661,8 +2659,10 @@ private struct MacExportView: View {
                     .disabled(model.busy || !review.canPrepare || !model.destinationReady)
                 if model.busy { ProgressView().controlSize(.small) }
             }
-            Text("Your keys travel inside the animation. Anyone who films this screen while it plays could read them.")
-                .font(.caption).foregroundStyle(.secondary)
+            if review.includedIdentityCount > 0 && model.protection == .code {
+                Text("Anyone who records this QR transfer can import the selected private keys.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .padding(22).frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 18))
@@ -2766,7 +2766,7 @@ private struct MacExportView: View {
                     Text("Only This iPhone").tag(ExportProtection.recipient)
                 }.pickerStyle(.segmented).disabled(model.busy)
                 if model.protection == .code {
-                    Text("Open the package with a new private transfer code. Keep that code separately from the encrypted file or recording when saving a recovery backup.")
+                    Text("Your phone gets the transfer code automatically from the live QR.")
                         .font(.callout)
                 } else {
                     Text("Scan the public request displayed by FrankenTerm on the intended iPhone. Confirm the recipient value on both screens before any private material is exported.")
