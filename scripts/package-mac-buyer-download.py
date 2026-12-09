@@ -100,7 +100,7 @@ def verify_app(app, bundle_id, team):
     run("spctl", "--assess", "--type", "execute", app)
 
 
-def build_export(source, work, helper):
+def build_export(source, work, helper, *, version, build):
     # The shared project declares iOS-only binary packages. Xcode resolves
     # those even for the Mac scheme. Project only the existing Export target
     # into private staging, preserving its build phases, entitlements and pins.
@@ -137,11 +137,15 @@ def build_export(source, work, helper):
         "-configuration", "Release", "-destination", "generic/platform=macOS",
         "-jobs", "2", "-onlyUsePackageVersionsFromResolvedFile",
         "-derivedDataPath", work / "DerivedData", "-clonedSourcePackagesDirPath", work / "Packages",
-        "ARCHS=arm64", "CODE_SIGN_IDENTITY=-", "CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO", "build")
+        "ARCHS=arm64", f"MARKETING_VERSION={version}", f"CURRENT_PROJECT_VERSION={build}",
+        "CODE_SIGN_IDENTITY=-", "CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO", "build")
     app = work / "DerivedData/Build/Products/Release/FrankenTermExport.app"
     with (app / "Contents/Info.plist").open("rb") as f:
-        if plistlib.load(f).get("CFBundleIconFile") not in ("Exporter", "Exporter.icns"):
-            raise ValueError("Built Export app is missing its icon declaration")
+        info = plistlib.load(f)
+    if (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) != (version, build):
+        raise ValueError(f"Built Export app does not identify release {version} ({build})")
+    if info.get("CFBundleIconFile") not in ("Exporter", "Exporter.icns"):
+        raise ValueError("Built Export app is missing its icon declaration")
     icon = app / "Contents/Resources/Exporter.icns"
     if not icon.is_file() or icon.read_bytes()[:4] != b"icns":
         raise ValueError("Built Export app is missing its Mac icon resource")
@@ -179,7 +183,10 @@ def main():
     verify_app(desktop, "com.dicklesworthstone.frankenterm", team)
     run("lipo", helper, "-verify_arch", "arm64")
     work = Path(tempfile.mkdtemp(prefix="ft-buyer-", dir=archive.parent))
-    export = build_export(source, work, helper)
+    with (desktop / "Contents/Info.plist").open("rb") as f:
+        desktop_info = plistlib.load(f)
+    export = build_export(source, work, helper, version=desktop_info["CFBundleShortVersionString"],
+                          build=desktop_info["CFBundleVersion"])
     run(sys.executable, source / "scripts/sign-macos-bundle.py", export, identity, "--notarize")
     staged = work / archive.name
     # The full desktop app is distributed separately. Multiple top-level items

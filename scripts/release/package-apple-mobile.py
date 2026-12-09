@@ -40,7 +40,8 @@ def main():
     buyer = runpy.run_path(str(scripts / "package-mac-buyer-download.py"))
     mac = out / "exporter"
     mac.mkdir()
-    app = buyer["build_export"](root, mac, helper)
+    app = buyer["build_export"](root, mac, helper, version=os.environ["FT_IOS_VERSION"],
+                                build=os.environ["FT_IOS_BUILD"])
     subprocess.run([sys.executable, scripts / "sign-macos-bundle.py", app, os.environ["FT_MAC_DEVELOPER_ID"]], check=True)
     team = os.environ["FT_APPLE_TEAM_ID"]
     subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R",
