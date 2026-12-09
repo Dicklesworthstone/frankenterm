@@ -707,7 +707,7 @@ fn connector_approval_input(plan: &ConnectorApprovalPlan) -> crate::policy::Poli
     // state invalidates an issued token even when the action identity matches.
     PolicyInput::new(ActionKind::ConnectorInvoke, ActorKind::Robot)
         .with_surface(PolicySurface::Connector)
-        .with_text_summary(&format!(
+        .with_text_summary(format!(
             "{} connector {}",
             plan.operation, plan.connector_id
         ))

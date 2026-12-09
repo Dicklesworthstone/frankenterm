@@ -182,7 +182,7 @@ fn context_response(
                 while !content.is_char_boundary(start) {
                     start += 1;
                 }
-                content = content[start..].to_owned();
+                content.replace_range(..start, "");
             } else {
                 let mut end = CONTEXT_RESPONSE_BYTES;
                 while !content.is_char_boundary(end) {

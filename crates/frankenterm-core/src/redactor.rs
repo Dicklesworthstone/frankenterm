@@ -2792,7 +2792,7 @@ mod tests {
         assert!(policy.bounded_replacement_spans(text, 128, 1).is_none());
         // Additional export patterns see the result of the workspace policy.
         // The literal marker contributes no source bytes to the new span.
-        let extra = [Regex::new("X z").unwrap()];
+        let extra = [Regex::new(r"X\s+z").unwrap()];
         assert_eq!(
             policy
                 .redact_bounded_with_extra(text, 128, &extra)

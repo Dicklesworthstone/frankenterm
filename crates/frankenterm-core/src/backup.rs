@@ -1147,7 +1147,7 @@ pub fn prune_backups(
                 Ok(true) => removed += 1,
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(path = %entry.path.display(), %error, "Failed to prune backup")
+                    tracing::warn!(path = %entry.path.display(), %error, "Failed to prune backup");
                 }
             }
         }

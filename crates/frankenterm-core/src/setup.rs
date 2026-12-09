@@ -123,7 +123,7 @@ impl ShellType {
     }
 
     fn rc_file_path_in(
-        &self,
+        self,
         home: Option<&Path>,
         zdotdir: Option<&Path>,
         xdg_config_home: Option<&Path>,

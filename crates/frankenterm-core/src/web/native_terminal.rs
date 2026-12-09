@@ -237,7 +237,7 @@ impl NativeTerminalObserver {
             let native = crate::runtime_async::timeout_with_cx(
                 cx,
                 CAPTURE_TIMEOUT,
-                client.pane_native_identity_with_cx(cx, pane_id),
+                Box::pin(client.pane_native_identity_with_cx(cx, pane_id)),
             )
             .await
             .map_err(|_| startup_error("native_observer_identity_unavailable"))?

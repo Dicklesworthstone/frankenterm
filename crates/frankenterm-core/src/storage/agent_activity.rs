@@ -13,10 +13,10 @@ use super::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) const MAX_ACTIVITY_TARGETS: usize = 128;
+pub const MAX_ACTIVITY_TARGETS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PaneActivityScope {
+pub struct PaneActivityScope {
     pub pane_id: u64,
     pub capture_uuid: String,
     pub first_seen_at: i64,

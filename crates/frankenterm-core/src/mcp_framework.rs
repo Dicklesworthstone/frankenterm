@@ -756,7 +756,7 @@ where
         + Send,
 {
     fn send_message(
-        &mut self,
+        &self,
         cx: &crate::cx::Cx,
         message: &FrameworkJsonRpcMessage,
         framework_commit_fence: bool,

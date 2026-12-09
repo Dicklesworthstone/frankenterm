@@ -11,20 +11,20 @@ use crate::error::{Result, StorageError};
 use crate::storage_backend_row_helpers::CellRowReader;
 use crate::storage_backend_trait::{StorageBackend, ToSqlValue};
 
-pub(crate) const CAPTURE_CONTEXT_MAX_ROWS: usize = 32;
+pub const CAPTURE_CONTEXT_MAX_ROWS: usize = 32;
 /// Bound hydration before the web adapter redacts and applies its tighter
 /// response budget. Never truncate a secret before running the redactor.
 const CAPTURE_CONTEXT_RAW_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const CAPTURE_CONTEXT_TOO_LARGE: &str = "capture context segment too large";
+pub const CAPTURE_CONTEXT_TOO_LARGE: &str = "capture context segment too large";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CaptureContextDirection {
+pub enum CaptureContextDirection {
     Earlier,
     Later,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CaptureContextQuery {
+pub struct CaptureContextQuery {
     pub cursor_epoch: String,
     pub pane_id: u64,
     pub pane_uuid: String,
@@ -37,14 +37,14 @@ pub(crate) struct CaptureContextQuery {
     pub limit: usize,
 }
 
-pub(crate) struct CaptureContextRow {
+pub struct CaptureContextRow {
     pub segment: Segment,
     /// Explicit capture loss between this row and the exclusive boundary,
     /// including gaps that did not consume a segment sequence number.
     pub gap_to_boundary: bool,
 }
 
-pub(crate) struct CaptureContextPage {
+pub struct CaptureContextPage {
     pub anchor_seq: u64,
     pub boundary_seq: u64,
     pub horizon_id: i64,

@@ -28557,8 +28557,10 @@ mod tests {
             .unwrap();
         let control = &harness.generation.live_parser_checkpoint;
 
-        for pair in receipts.chunks_exact(2) {
-            let start = harness.authorize(segment, pair[0], open);
+        let (pairs, remainder) = receipts.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for &[first, second] in pairs {
+            let start = harness.authorize(segment, first, open);
             harness.write(open).unwrap();
             harness.wait_until_parsed(start);
             let first_request = control.state.lock().next_request_id;
@@ -28576,7 +28578,7 @@ mod tests {
                             state.next_request_id > first_request && state.pending.is_none()
                         };
                         if end.is_none() && refused {
-                            end = Some(harness.authorize(segment, pair[1], close));
+                            end = Some(harness.authorize(segment, second, close));
                             harness.write(close).unwrap();
                         }
                         false
@@ -28584,7 +28586,7 @@ mod tests {
                 )
                 .expect("capture the settled receipt on the same live registration");
             assert_eq!(Some(ack.parser_stream_bytes()), end);
-            assert_eq!(ack.output_sequence(), pair[1].sequence());
+            assert_eq!(ack.output_sequence(), second.sequence());
             assert_eq!(ack.durable_pane_id(), id);
         }
     }

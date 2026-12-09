@@ -1838,8 +1838,7 @@ impl AppendLogRecorderStorage {
                 metadata.sealed_at_ms != 0
                     && sealed
                         .binary_search_by_key(&metadata.segment_id, |segment| segment.segment_id)
-                        .ok()
-                        .is_some_and(|index| metadata.matches(&sealed[index]))
+                        .is_ok_and(|index| metadata.matches(&sealed[index]))
             })
             .collect();
 

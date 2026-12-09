@@ -1902,7 +1902,7 @@ impl WorkflowRunner {
                 )),
             }
         };
-        bounded_workflow_observation(cx, timeout, label, owner, observe).await
+        bounded_workflow_observation(cx, timeout, label, owner, Box::pin(observe)).await
     }
 
     /// Use the workspace watcher for live shell and capture-continuity evidence.

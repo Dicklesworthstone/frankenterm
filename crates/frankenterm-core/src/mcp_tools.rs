@@ -13804,14 +13804,6 @@ impl WaAccountsRefreshTool {
             caut_override: None,
         }
     }
-
-    fn caut_client(&self) -> CautClient {
-        #[cfg(test)]
-        if let Some(client) = &self.caut_override {
-            return client.clone();
-        }
-        CautClient::new()
-    }
 }
 
 fn accounts_refresh_policy_input(summary: &str) -> PolicyInput {
@@ -13994,7 +13986,10 @@ impl ToolHandler for WaAccountsRefreshTool {
                 // during a network refresh; a later stop must remain able to
                 // commit while this already-admitted command settles.
                 drop(admission_fence);
-                let caut = self.caut_client();
+                #[cfg(test)]
+                let caut = self.caut_override.clone().unwrap_or_default();
+                #[cfg(not(test))]
+                let caut = CautClient::new();
                 let refresh_result = caut
                     .refresh_cx(&refresh_cx, caut_service)
                     .await

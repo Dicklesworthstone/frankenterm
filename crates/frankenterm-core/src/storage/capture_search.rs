@@ -74,7 +74,7 @@ pub struct CaptureSearchPage {
 /// all SQLite integer bits in browser clients.
 #[cfg(feature = "web")]
 #[derive(serde::Serialize)]
-pub(crate) struct DetectionCapture {
+pub struct DetectionCapture {
     event_id: String,
     event_epoch: String,
     pane_id: String,
@@ -86,7 +86,7 @@ pub(crate) struct DetectionCapture {
 }
 
 #[cfg(feature = "web")]
-pub(crate) struct CaptureDetectionRow {
+pub struct CaptureDetectionRow {
     pub event: super::StoredEvent,
     pub event_cursor: Option<String>,
     pub pane_uuid: Option<String>,
@@ -598,7 +598,7 @@ fn decode_capture_search_page(
     {
         return Err(StorageError::Database(CAPTURE_SEARCH_CURSOR_EXPIRED.to_string()).into());
     }
-    let page_cursor = cursor.cloned().unwrap_or_else(|| CaptureSearchCursor {
+    let page_cursor = cursor.cloned().unwrap_or(CaptureSearchCursor {
         cursor_epoch: epoch,
         max_segment_id: scoped_high_water,
         before: None,

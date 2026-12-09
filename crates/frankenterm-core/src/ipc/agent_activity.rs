@@ -52,7 +52,7 @@ fn valid_targets(targets: &[NativePaneActivityTarget]) -> bool {
     let mut ids = HashSet::with_capacity(targets.len().min(MAX_NATIVE_ACTIVITY_TARGETS));
     targets.len() <= MAX_NATIVE_ACTIVITY_TARGETS
         && targets.iter().all(|target| {
-            target.pane_id <= i64::MAX as u64
+            i64::try_from(target.pane_id).is_ok()
                 && MuxPaneRegistration::new(target.session_incarnation, target.pane_registration)
                     .is_some()
                 && ids.insert(target.pane_id)
