@@ -14,6 +14,41 @@ import sys
 import tempfile
 
 
+def verify_native_browser(root: pathlib.Path) -> None:
+    resources = root / 'Contents/Resources'
+    manifest = resources / 'browser-runtime.source-manifest.json'
+    if not manifest.is_file():
+        return  # The standalone Mac exporter has no browser component.
+    contracts = json.loads(manifest.read_bytes())['contracts']
+    runtime = (resources / 'browser-runtime').resolve(strict=True)
+    paths = []
+    for key in ('browser.node.path', 'browser.playwright.module-path', 'browser.chromium.executable-path'):
+        path = (runtime / contracts[key]).resolve(strict=True)
+        if not path.is_relative_to(runtime):
+            raise ValueError(f'{key} escapes the bundled browser runtime')
+        paths.append(path)
+    node, playwright, chromium = paths
+    if os.uname().machine not in subprocess.check_output(['lipo', '-archs', node], text=True).split():
+        print('Cross-compiled browser requires a runtime check on its target architecture.')
+        return
+    # A signed renderer can reach browser launch but fail when V8 creates a page.
+    script = '''
+        const [modulePath, executablePath] = process.argv.slice(1);
+        (async () => {
+            const browser = await require(modulePath).chromium.launch({executablePath, headless: true});
+            try {
+                const page = await browser.newPage();
+                await page.goto('data:text/html,<title>FrankenTerm</title>');
+                const wasm = await page.evaluate(() => WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0)));
+                if (await page.title() !== 'FrankenTerm' || !wasm) throw Error('Failed to render the offline test page');
+            } finally {
+                await browser.close();
+            }
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    '''
+    subprocess.run([node, '-e', script, playwright, chromium], check=True, timeout=90)
+
+
 def sign_bundle(root: pathlib.Path, identity: str) -> None:
     if not identity.startswith('Developer ID Application: '):
         raise ValueError('an explicit Developer ID Application identity is required')
@@ -50,7 +85,7 @@ def sign_bundle(root: pathlib.Path, identity: str) -> None:
     ordered += sorted(bundles, key=lambda path: (-len(path.parts), str(path)))
     ordered.append(root)
     renderer_pattern = (
-        'Contents/Resources/browser-runtime/runtime/browsers/chromium-*/chrome-mac-arm64/'
+        'Contents/Resources/browser-runtime/runtime/browsers/chromium-*/chrome-mac-*/'
         'Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/'
         'Versions/*/Helpers/Google Chrome for Testing Helper (Renderer).app'
     )
@@ -73,6 +108,7 @@ def sign_bundle(root: pathlib.Path, identity: str) -> None:
             subprocess.run(command + ['--preserve-metadata=entitlements', str(path)], check=True, timeout=120)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(root)],
                    check=True, timeout=120)
+    verify_native_browser(root)
     print(f'Developer ID signed {len(binaries)} Mach-O files and {len(bundles) + 1} bundles; notarization pending.')
 
 
