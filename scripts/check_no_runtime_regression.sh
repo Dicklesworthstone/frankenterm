@@ -10,6 +10,12 @@
 # This is the durable no-regression invariant for the async migration lane.
 set -euo pipefail
 
+# Bash 5.1+ can fill a Darwin pipe with the Python program before starting Python.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  BASH_COMPAT=5.0
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 POLICY_PATH="${ROOT_DIR}/docs/ft-xbnl0-2-6-no-runtime-regression-gate.json"
 OUT_PATH="${ROOT_DIR}/docs/ft-xbnl0-2-6-no-runtime-regression-validation.json"

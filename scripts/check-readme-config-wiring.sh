@@ -8,6 +8,12 @@
 #   scripts/check-readme-config-wiring.sh [--json] [--readme PATH] [--inventory PATH]
 set -euo pipefail
 
+# Bash 5.1+ can fill a Darwin pipe with the Python program before starting Python.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  BASH_COMPAT=5.0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 README_PATH="$ROOT/README.md"
 INVENTORY_PATH="$ROOT/docs/attestations/doctrine/config-key-wiring-status.json"

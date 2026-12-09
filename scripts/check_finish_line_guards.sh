@@ -12,6 +12,12 @@
 #   2  composition internal error (manifest missing, jq missing, etc.)
 set -euo pipefail
 
+# Standalone runs also start Bash validators with large Python here-documents.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   bash -c '(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) ))'; then
+  export BASH_COMPAT=5.0
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${ROOT_DIR}/docs/ft-xbnl0-5-2-finish-line-guards.json"
 DEFAULT_OUT="${ROOT_DIR}/docs/ft-xbnl0-5-2-finish-line-guards-validation.json"
