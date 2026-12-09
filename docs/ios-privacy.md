@@ -29,8 +29,8 @@ analytics service that reports your app activity to JeffCo. It does not
 require a separate FrankenTerm account.
 
 Apple processes the App Store purchase under Apple's own privacy policy.
-Opening an external link, including the included Mac app download hosted on
-GitHub, takes you to a service governed by that service's privacy policy.
+Opening an external link takes you to a service governed by that service's
+privacy policy. GitHub hosts the [Mac downloads included with the iOS app](../README.md#mac-downloads-for-iphone-and-ipad-owners).
 Apps or services you choose to use alongside FrankenTerm have their own
 data practices.
 

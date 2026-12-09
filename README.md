@@ -724,6 +724,13 @@ Good backports feel like FrankenTerm-native fixes with traceable upstream proven
 
 ## Installation
 
+### Mac downloads for iPhone and iPad owners
+
+Both downloads are included for Apple Silicon Macs. Open the link on your Mac, expand the archive in Finder, and drag the app into Applications.
+
+- To transfer your machines to iPhone or iPad, open FrankenTermExport on macOS 14 or later. Choose your machines, start the transfer, and tap **Scan My Mac** on your device. [Download the Mac exporter](https://github.com/Dicklesworthstone/frankenterm/releases/download/v0.15.22-appstore.15/FrankenTerm-darwin-arm64.app.zip)
+- To use the full desktop terminal, open FrankenTerm. It includes local shells, the multiplexer and browser helpers. [Download the full Mac terminal](https://github.com/Dicklesworthstone/frankenterm/releases/download/v0.15.22-appstore.15/FrankenTerm-darwin-arm64.app.tar.xz)
+
 ### Via install script (curl | bash)
 
 The one-liner installs a prebuilt `ft` binary (no Rust toolchain required) and, on Apple-Silicon macOS, the **FrankenTerm.app** GUI bundle:

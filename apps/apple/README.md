@@ -1,6 +1,6 @@
 # Native Apple implementation
 
-This directory contains the shared Swift 6 `FrankenTermKit` package and the native Xcode project for the first offline workspace-transfer slice. It is implementation source, not a signed or device-qualified terminal release.
+This directory contains the shared Swift 6 `FrankenTermKit` package and the Xcode project for the iOS terminal and Mac exporter. iPhone and iPad owners can download the exporter and the full desktop terminal from the [Mac downloads section](../../README.md#mac-downloads-for-iphone-and-ipad-owners).
 
 ## Imported OpenSSH host revocations
 
