@@ -21,6 +21,13 @@
 #                                         # for SECONDS per target (needs cargo-fuzz; use the
 #                                         # manifest's pull_request/release seconds)
 set -u
+# On Darwin, Bash 5.1+ can block writing a here-document to a pipe
+# before starting its reader. Use Bash's temporary-file behavior for the
+# gate subprocesses. An explicit compatibility level still takes precedence.
+if [[ $OSTYPE == darwin* && -z ${BASH_COMPAT:-} ]] &&
+   bash -c '(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) ))'; then
+  export BASH_COMPAT=5.0
+fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
