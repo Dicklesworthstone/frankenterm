@@ -84,10 +84,14 @@ EXEMPT_FILES: set[str] = {
 # a distinct covered category, not skipped or wrapper-exempt. The exact parser
 # rejects async declarations, indirect proof values, suspension syntax, and
 # any tail expression other than `std::future::ready(...)`.
-EAGER_SETTLED_FUTURE_APIS: set[tuple[str, str]] = {
-    ("restore_scrollback.rs", "inject_with_cx"),
-    ("storage.rs", "is_writable_with_cx"),
-    ("storage_telemetry.rs", "append_batch_instrumented_with_cx"),
+# None requires a unique declaration across the file. An explicit function
+# cfg selects the ready variant when other platforms expose an async sibling.
+EAGER_SETTLED_FUTURE_APIS: dict[tuple[str, str], tuple[tuple[str, ...], ...] | None] = {
+    ("native_events.rs", "bind_with_cx"): (("cfg", "(", "not", "(", "unix", ")", ")"),),
+    ("restore_scrollback.rs", "inject_with_cx"): None,
+    ("storage.rs", "is_writable_with_cx"): None,
+    ("storage_telemetry.rs", "append_batch_instrumented_with_cx"): None,
+    ("vendored.rs", "connect_with_cx"): None,
 }
 
 # Functions that are ergonomic wrappers around a `_with_cx` / `_cx` sibling.
@@ -1915,6 +1919,14 @@ def is_covered(site: FunctionSite) -> bool:
     return bool(proof_param_positions(site))
 
 
+def is_eager_settled_variant(rel: str, site: FunctionSite) -> bool:
+    key = (rel, site.name)
+    if key not in EAGER_SETTLED_FUTURE_APIS:
+        return False
+    cfg = EAGER_SETTLED_FUTURE_APIS[key]
+    return cfg is None or site.cfg_key == cfg
+
+
 def parse_eager_settled_future(site: FunctionSite) -> str | None:
     """Validate one direct-proof, call-time-work, ready-future API.
 
@@ -2348,6 +2360,28 @@ pub async fn const_generic(_: Foo<{ 1 }>, cx: &Cx) {}
         failures.append("signature comments falsely satisfy RuntimeProof coverage")
     if "const_generic" in by_name and by_name["const_generic"].body is None:
         failures.append("const-generic braces were mistaken for the function body")
+
+    platform_sites, platform_errors = discover_functions(
+        """
+#[cfg(unix)]
+pub async fn bind_with_cx(cx: &Cx) -> Result<()> { bind(cx).await }
+#[cfg(not(unix))]
+pub fn bind_with_cx(cx: &Cx) -> impl std::future::Future<Output = Result<()>> {
+    std::future::ready(Err(Unsupported))
+}
+""",
+        include_sync_names=frozenset({"bind_with_cx"}),
+    )
+    ready_variants = [
+        site for site in platform_sites if is_eager_settled_variant("native_events.rs", site)
+    ]
+    if (
+        platform_errors
+        or len(platform_sites) != 2
+        or len(ready_variants) != 1
+        or parse_eager_settled_future(ready_variants[0])
+    ):
+        failures.append("complementary platform declarations did not select the single ready future")
 
     eager_source = """
 pub fn eager(cx: &Cx) -> impl std::future::Future<Output = Result<bool>> {
@@ -3697,7 +3731,7 @@ def audit() -> dict:
                 )
                 continue
             positions = proof_param_positions(site)
-            if (rel, site.name) in EAGER_SETTLED_FUTURE_APIS:
+            if is_eager_settled_variant(rel, site):
                 results["eager_settled_future_sites"] += 1
                 local_eager_settled += 1
                 eager_settled_fn_names[site.name] += 1
@@ -3716,6 +3750,11 @@ def audit() -> dict:
                     )
                 else:
                     covered_positions[site.start] = positions
+                continue
+            if not site.is_async:
+                results["wrapper_audit_errors"].append(
+                    f"{rel}:{site.line}::{site.name} unexpected synchronous cfg variant"
+                )
                 continue
             if positions:
                 results["covered_sites"] += 1
@@ -3796,14 +3835,10 @@ def audit() -> dict:
                 results["wrapper_audit_errors"].append(
                     f"{rel}::{eager_name} eager-settled entry has no public function"
                 )
-            elif fn_names[eager_name] != 1:
-                results["wrapper_audit_errors"].append(
-                    f"{rel}::{eager_name} eager-settled entry is ambiguous across "
-                    f"{fn_names[eager_name]} occurrences"
-                )
             elif eager_settled_fn_names[eager_name] != 1:
                 results["wrapper_audit_errors"].append(
-                    f"{rel}::{eager_name} eager-settled entry was not classified exactly once"
+                    f"{rel}::{eager_name} expected exactly one matching eager-settled "
+                    f"declaration, found {eager_settled_fn_names[eager_name]}"
                 )
         for adapter_file, adapter_name in INDEPENDENT_CONTEXT_ADAPTERS:
             if adapter_file != rel:
