@@ -10,25 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ -n "${DSR_RELEASE_GIT_REF:-}" ]] || fail "DSR release ref required"
 [[ -n "${FT_INCLUDED_MAC_DOWNLOAD_URL:-}" ]] || fail "Mac exporter download URL required"
 export FT_FULL_MAC_DOWNLOAD_URL="${FT_FULL_MAC_DOWNLOAD_URL:-${FT_INCLUDED_MAC_DOWNLOAD_URL%/*}/FrankenTerm-darwin-arm64.app.tar.xz}"
-python3 - <<'PY'
-import os, urllib.parse, urllib.request
-if os.environ['FT_INCLUDED_MAC_DOWNLOAD_URL'] == os.environ['FT_FULL_MAC_DOWNLOAD_URL']:
-    raise SystemExit('error: the two Mac downloads must point to their respective apps')
-for key, extensions in [('FT_INCLUDED_MAC_DOWNLOAD_URL', ('.dmg', '.zip')),
-                        ('FT_FULL_MAC_DOWNLOAD_URL', ('.tar.xz', '.dmg', '.zip'))]:
-    value = os.environ[key]
-    url = urllib.parse.urlsplit(value)
-    parts = url.path.strip('/').split('/')
-    if (url.scheme != 'https' or url.netloc != 'github.com' or url.query or url.fragment
-            or len(parts) != 6 or parts[:4] != ['Dicklesworthstone', 'frankenterm', 'releases', 'download']
-            or parts[4] in ('', '.', '..', 'latest') or not parts[5].endswith(extensions)):
-        raise SystemExit(f'error: {key} must identify a pinned Mac release asset')
-    request = urllib.request.Request(value, method='HEAD', headers={
-        'User-Agent': 'frankenterm-agent (+https://github.com/Dicklesworthstone/frankenterm)'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        if response.status != 200:
-            raise SystemExit(f'error: {key} is unavailable')
-PY
+python3 "$ROOT/scripts/release/apple_buyer_downloads.py" "$@"
 [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" = /* ]] || fail "isolated absolute CARGO_TARGET_DIR required"
 [[ "${FT_IOS_VERSION:-}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail "FT_IOS_VERSION must be an explicit two- or three-component version"
 [[ "${FT_IOS_BUILD:-}" =~ ^[1-9][0-9]*$ ]] || fail "FT_IOS_BUILD must be explicit"

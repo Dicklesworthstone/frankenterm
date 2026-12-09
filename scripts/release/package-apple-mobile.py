@@ -31,7 +31,6 @@ def main():
     print(f"Apple build outputs: {out}", flush=True)
     os.environ["CARGO_TARGET_DIR"] = str(out)
     scripts = root / "scripts"
-    subprocess.run(["/bin/bash", scripts / "package-ios-appstore.sh"], check=True)
     ios = out / f"appstore-ios-{os.environ['FT_IOS_VERSION']}-{os.environ['FT_IOS_BUILD']}"
     # Cargo and Xcode produce the export helper and app from this same source revision.
     helper_env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET="14.0", RCH_CARGO_WRAPPER_BYPASS="1")
@@ -51,6 +50,27 @@ def main():
     unpacked = mac / "unpacked"
     subprocess.run(["ditto", "-x", "-k", exporter, unpacked], check=True)
     buyer["verify_app"](unpacked / app.name, "org.frankenterm.offline-export", team)
+    downloads = [exporter]
+    desktop_input = None
+    if desktop_source := os.environ.get("FT_PAIRED_DESKTOP_ARCHIVE"):
+        desktop = out / "FrankenTerm-full-Mac.zip"
+        shutil.copyfile(desktop_source, desktop)
+        checksum = digest(desktop)
+        if checksum != os.environ["FT_PAIRED_DESKTOP_SHA256"]:
+            raise ValueError("Full Mac download differs from the qualified ZIP")
+        desktop_dir = out / "qualified-desktop"
+        subprocess.run(["ditto", "-x", "-k", desktop, desktop_dir], check=True)
+        desktop_app = desktop_dir / "FrankenTerm.app"
+        if set(desktop_dir.iterdir()) != {desktop_app}:
+            raise ValueError("Full Mac ZIP must open as one FrankenTerm.app")
+        buyer["verify_app"](desktop_app, "com.dicklesworthstone.frankenterm", team)
+        with (desktop_app / "Contents/Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        desktop_input = {"name": desktop.name, "sha256": checksum, "bytes": desktop.stat().st_size,
+                         "bundle_id": info["CFBundleIdentifier"], "version": info["CFBundleShortVersionString"],
+                         "build": info["CFBundleVersion"]}
+        downloads.append(desktop)
+    subprocess.run(["/bin/bash", scripts / "package-ios-appstore.sh", *downloads], check=True)
     archive = out / "FrankenTerm.xcarchive.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", ios / "FrankenTerm.xcarchive", archive], check=True)
     sbom = out / "apple.cdx.json"
@@ -67,12 +87,12 @@ def main():
         json.dump({"source_revision": os.environ["DSR_RELEASE_GIT_SHA"], "source_ref": os.environ["DSR_RELEASE_GIT_REF"],
                    "ios_version": os.environ["FT_IOS_VERSION"], "ios_build": os.environ["FT_IOS_BUILD"],
                    "team": team, "buyer_url": ios_info["FTIncludedMacDownloadURL"],
-                   "desktop_url": ios_info["FTFullMacDownloadURL"],
+                   "desktop_url": ios_info["FTFullMacDownloadURL"], "independently_built_desktop": desktop_input,
                    "artifacts": {path.name: {"sha256": digest(path), "bytes": path.stat().st_size} for path in files},
                    "tools": {name: subprocess.check_output(cmd, text=True).strip() for name, cmd in tools.items()},
                    "sbom_scope": "resolved inventories found in the release source workspace"}, stream, indent=2)
         stream.write("\n")
-    for path in files + [provenance]:
+    for path in files + [provenance] + downloads[1:]:
         target = root / path.name
         with path.open("rb") as source, target.open("xb") as destination:
             shutil.copyfileobj(source, destination)

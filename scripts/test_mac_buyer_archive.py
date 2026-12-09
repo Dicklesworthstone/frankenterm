@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 import zipfile
 
@@ -15,6 +16,62 @@ spec = importlib.util.spec_from_file_location(
     "buyer_package", Path(__file__).with_name("package-mac-buyer-download.py"))
 package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
+download_spec = importlib.util.spec_from_file_location(
+    "apple_buyer_downloads", Path(__file__).parent / "release/apple_buyer_downloads.py")
+downloads = importlib.util.module_from_spec(download_spec)
+download_spec.loader.exec_module(downloads)
+
+
+class BuyerDownloadTests(unittest.TestCase):
+    ref = "v1.0.1-ios.6"
+    desktop = "https://github.com/Dicklesworthstone/frankenterm/releases/download/v1/FrankenTerm-full-Mac.zip"
+
+    def test_paired_exporter_is_the_exact_local_build(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(downloads, "urlopen") as opened:
+            opened.return_value.__enter__.return_value.status = 200
+            archive = Path(directory) / downloads.EXPORTER
+            info = {"CFBundleIdentifier": "org.frankenterm.offline-export",
+                    "CFBundleShortVersionString": "1.0.1", "CFBundleVersion": "6"}
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("FrankenTermExport.app/Contents/Info.plist", plistlib.dumps(info))
+            exporter = downloads.paired_url(self.ref)
+            downloads.verify(exporter, self.desktop, self.ref, "1.0.1", "6", archive)
+            self.assertEqual([call.args[0].full_url for call in opened.call_args_list], [self.desktop])
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                downloads.verify(exporter, self.desktop, self.ref, "1.0.1", "7", archive)
+
+    def test_standalone_and_other_tags_require_online_downloads(self):
+        with patch.object(downloads, "urlopen") as opened:
+            opened.return_value.__enter__.return_value.status = 200
+            exporter = downloads.paired_url(self.ref)
+            downloads.verify(exporter, self.desktop, self.ref, "1.0.1", "6")
+            previous = downloads.paired_url("v1.0.1-ios.5")
+            downloads.verify(previous, self.desktop, self.ref, "1.0.1", "6", Path(downloads.EXPORTER))
+            self.assertEqual([call.args[0].full_url for call in opened.call_args_list],
+                             [exporter, self.desktop, previous, self.desktop])
+
+    def test_full_terminal_can_ship_under_the_same_tag(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(downloads, "urlopen") as opened:
+            opened.return_value.__enter__.return_value.status = 200
+            archive = Path(directory) / downloads.DESKTOP
+            desktop_url = downloads.paired_url(self.ref, downloads.DESKTOP)
+            exporter_url = downloads.paired_url("v1.0.1-ios.5")
+            def save(bundle_id):
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("FrankenTerm.app/Contents/Info.plist",
+                                    plistlib.dumps({"CFBundleIdentifier": bundle_id}))
+            save("com.dicklesworthstone.frankenterm")
+            downloads.verify(exporter_url, desktop_url, self.ref, "1.0.1", "6", desktop_archive=archive)
+            self.assertEqual([call.args[0].full_url for call in opened.call_args_list], [exporter_url])
+            save("org.frankenterm.offline-export")
+            with self.assertRaisesRegex(ValueError, "full Mac terminal"):
+                downloads.verify(exporter_url, desktop_url, self.ref, "1.0.1", "6", desktop_archive=archive)
+
+    def test_duplicate_or_unpinned_destinations_fail(self):
+        with self.assertRaisesRegex(ValueError, "different apps"):
+            downloads.verify(self.desktop, self.desktop, self.ref, "1.0.1", "6")
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            downloads.verify(downloads.paired_url("latest"), self.desktop, self.ref, "1.0.1", "6")
 
 
 class BuyerArchiveTests(unittest.TestCase):
