@@ -2799,6 +2799,7 @@ final class MobileWorkspaceModel {
     /// The live display can send its unlock QR before or after the encrypted frames.
     @ObservationIgnored private var scannedCode: (digestPrefix: String, code: String)?
     @ObservationIgnored private var attemptedCodeDigest: Data?
+    @ObservationIgnored private var attemptedRecipientGeneration: UUID?
     /// Bounded witness for this receive generation.
     /// Resetting or resuming the same envelope must not suppress its selection.
     @ObservationIgnored private var automaticSelection: (generation: UUID, digest: Data)?
@@ -2811,6 +2812,11 @@ final class MobileWorkspaceModel {
                   automaticSelection?.generation != state.generation || automaticSelection?.digest != digest else { return }
             automaticSelection = (state.generation, digest)
             run { restore, state in try await restore.selectCandidate(generation: state.generation, digest: digest) }
+        case .locked where state.encryptionMode == .recipient && state.canUnlockRecipient:
+            // A failed authentication stays locked until the user retries or opens a new transfer.
+            guard attemptedRecipientGeneration != state.generation else { return }
+            attemptedRecipientGeneration = state.generation
+            run { restore, state in try await restore.unlockRecipient(generation: state.generation) }
         case .locked where state.encryptionMode == .code:
             guard let scanned = scannedCode, let digest = state.identity?.envelopeDigest,
                   scanned.digestPrefix == TransferCodeFrame.digestPrefix(digest) else { return }
@@ -3102,6 +3108,7 @@ final class MobileWorkspaceModel {
                 if self.pendingImport?.id == selected.id { self.pendingImport = nil }
                 guard self.active, self.epoch == ticket else { return }
                 self.state = result
+                self.advanceAutomatically()
             } catch {
                 let latest = await restore.status()
                 guard self.pendingImport?.id == selected.id else { return }
@@ -3956,9 +3963,13 @@ struct OfflineRestoreSheet: View {
     @ViewBuilder private func lockedContent(_ state: OfflineRestoreStatus) -> some View {
         if state.encryptionMode == .recipient {
             if state.canUnlockRecipient {
-                Button("Unlock") {
-                    model.run { restore, state in try await restore.unlockRecipient(generation: state.generation) }
-                }.buttonStyle(.borderedProminent).controlSize(.large)
+                if model.busy {
+                    ProgressView("Opening transfer…")
+                } else {
+                    Button("Retry Unlock") {
+                        model.run { restore, state in try await restore.unlockRecipient(generation: state.generation) }
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
+                }
             } else {
                 Text("This transfer was encrypted for a phone request that this session no longer holds. Start a different transfer and send it again from your Mac.")
             }

@@ -7,7 +7,7 @@ import Vision
 
 @MainActor
 final class MobileOpticalRestoreTests: XCTestCase {
-    private func sealedWorkspace() throws -> FTAG.Export {
+    private func workspaceArchive() throws -> AirGapArchive {
         let theme: [String: Any] = ["id": "t", "name": "Theme", "foreground": "#FFFFFF", "background": "#000000",
             "accent": "#4080FF", "ansi": Array(repeating: "#808080", count: 16), "cursor_foreground": "#000000",
             "cursor_background": "#FFFFFF", "cursor_border": "#FFFFFF", "selection_foreground": "#FFFFFF", "selection_background": "#345D91"]
@@ -20,19 +20,105 @@ final class MobileOpticalRestoreTests: XCTestCase {
             "preferences": ["initial_group_ref": "g", "initial_machine_ref": "m", "connect_on_open": false]]
         let data = try JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1, "bundle_id": "camera",
             "source": ["exporter_id": "camera"], "required_capabilities": [], "workspace": workspace])
-        let crypto = AppleCryptography()
-        return try FTAG.seal(AirGapArchive(workspace: WorkspaceDocument(data: data), keys: [], using: crypto), using: crypto)
+        return try AirGapArchive(workspace: WorkspaceDocument(data: data), keys: [], using: AppleCryptography())
     }
 
-    private func receivingModel() async -> MobileWorkspaceModel {
+    private func sealedWorkspace() throws -> FTAG.Export {
+        try FTAG.seal(workspaceArchive(), using: AppleCryptography())
+    }
+
+    private func receivingModel(persistence: StoreTestPersistence = StoreTestPersistence()) async -> MobileWorkspaceModel {
         let restore = OfflineRestore(using: AppleCryptography(),
-            store: WorkspaceStore(persistence: StoreTestPersistence(), vault: AppleWorkspaceVault()), networkActivity: WorkspaceNetworkActivity())
+            store: WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault()), networkActivity: WorkspaceNetworkActivity())
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let model = MobileWorkspaceModel(restore: restore, navigationDefaults: defaults)
         model.active = true; model.setRestoreVisible(true)
         await model.restoreSettled()
         model.cameraRequested = true
         return model
+    }
+
+    private func waitForAction(_ model: MobileWorkspaceModel) async throws {
+        for _ in 0..<400 where model.busy { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.busy)
+    }
+
+    private func transferForThisPhone(_ model: MobileWorkspaceModel) async throws -> Data {
+        model.run { restore, state in try await restore.createRecipientRequest(generation: state.generation) }
+        try await waitForAction(model)
+        let request = try XCTUnwrap(model.state?.recipientRequest)
+        return try FTAG.seal(workspaceArchive(), recipient: request,
+                             confirmedRequestDigest: request.digest(using: AppleCryptography()), using: AppleCryptography())
+    }
+
+    func testMatchingRecipientOpensReviewAndRequiresExplicitResumeAfterSuspension() async throws {
+        let persistence = StoreTestPersistence()
+        let model = await receivingModel(persistence: persistence)
+        let envelope = try await transferForThisPhone(model)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("ftairgap")
+        try envelope.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        model.importFile(file)
+        await model.restoreSettled()
+        for _ in 0..<400 where model.hasPendingImport { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.hasPendingImport)
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.review?.document.machines.map(\.name), ["Mac"])
+        XCTAssertFalse(model.cameraRequested)
+
+        model.run { restore, _ in await restore.suspend() }
+        try await waitForAction(model)
+        model.run { restore, _ in await restore.resume() }
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.requiresRecipientResume, true)
+        XCTAssertNil(model.state?.review)
+
+        model.run { restore, state in try await restore.resumeRecipientRequest(generation: state.generation) }
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.phase, .review)
+        XCTAssertNil(persistence.bytes(.catalog))
+        XCTAssertNil(persistence.bytes(.journal))
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testScannedRecipientOpensReviewWithoutAnUnlockTap() async throws {
+        let model = await receivingModel()
+        let envelope = try await transferForThisPhone(model)
+        let crypto = AppleCryptography()
+        let sender = try OpticalSender(envelope: envelope, using: crypto)
+        let camera = model.cameraGeneration
+        let parts = try sender.sourcePartCount(page: 0)
+        for _ in 0..<3 {
+            for part in 1...parts {
+                model.observed(try sender.frame(page: 0, sequence: UInt32(part), using: crypto), cameraGeneration: camera)
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            if model.state?.phase == .review { break }
+        }
+        for _ in 0..<400 where model.state?.phase != .review { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.state?.review?.document.machines.map(\.name), ["Mac"])
+        XCTAssertFalse(model.cameraRequested)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testDamagedRecipientTransferReportsFailureOnceUntilRetried() async throws {
+        let model = await receivingModel()
+        var bytes = try await transferForThisPhone(model)
+        bytes[bytes.count - 1] ^= 1
+        let damaged = bytes
+        model.run { restore, state in try await restore.acceptEncryptedFile(damaged, generation: state.generation) }
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertNotNil(model.message)
+        XCTAssertNil(model.state?.review)
+
+        model.run { restore, _ in await restore.status() }
+        try await waitForAction(model)
+        XCTAssertNil(model.message, "Refreshing the same transfer must not start another decryption attempt.")
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
     }
 
     private func deliverTransfer(_ sealed: FTAG.Export, to model: MobileWorkspaceModel, codeFirst: Bool) async throws {
