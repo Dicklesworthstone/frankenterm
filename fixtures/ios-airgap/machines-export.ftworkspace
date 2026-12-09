@@ -3,7 +3,7 @@
   "format": "ftworkspace",
   "required_capabilities": [],
   "source": {
-    "configuration_revision": "sha256:4b1ca6b6c22da221f0956ee064cd84c756ac08247c1f26597779fbfb37f8e8e6",
+    "configuration_revision": "sha256:239376e7e8144c1de168d505e6c2de8685eb61e40bceec594f29a29aa104a7ce",
     "exporter_id": "frankenterm.machines",
     "kind": "machines_toml"
   },
@@ -106,7 +106,7 @@
     ],
     "name": "Fleet",
     "preferences": {
-      "connect_on_open": false,
+      "connect_on_open": true,
       "initial_group_ref": "g.fleet",
       "initial_machine_ref": "m.trj"
     },

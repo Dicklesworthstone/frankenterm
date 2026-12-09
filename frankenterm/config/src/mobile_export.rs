@@ -8757,10 +8757,9 @@ ssh = "right"
         // Independently computed with Python hashlib over the fixture's
         // sorted compact public JSON, excluding bundle_id and this revision,
         // prefixed by b"frankenterm.mobile-export.public-configuration.v1\0".
-        // Only this witness changed; the cross-language workspace is intact.
         assert_eq!(
             document["source"]["configuration_revision"],
-            "sha256:4b1ca6b6c22da221f0956ee064cd84c756ac08247c1f26597779fbfb37f8e8e6"
+            "sha256:239376e7e8144c1de168d505e6c2de8685eb61e40bceec594f29a29aa104a7ce"
         );
         // The only per-run field.
         document["bundle_id"] = json!("b.fixture");
