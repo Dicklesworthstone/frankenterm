@@ -26374,7 +26374,7 @@ mod policy_admission_read_tests {
         let started = Instant::now();
         let result =
             pin_policy_admission_read(&cx, &reader, "get_trauma_history", max_wait, &mut || {
-                busy_count += 1
+                busy_count += 1;
             });
         let elapsed = started.elapsed();
         reader.execute("ROLLBACK").unwrap();

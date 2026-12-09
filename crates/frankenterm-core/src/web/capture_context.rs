@@ -603,16 +603,22 @@ mod tests {
 
     #[test]
     fn context_query_decodes_keys_once_and_rejects_ambiguous_or_unbounded_fields() {
+        fn encode_key(key: &str) -> String {
+            use std::fmt::Write as _;
+
+            let mut encoded = String::with_capacity(key.len() * 3);
+            for byte in key.bytes() {
+                write!(encoded, "%{byte:02X}").unwrap();
+            }
+            encoded
+        }
+
         let valid = query_string(&query());
         let encoded = valid
             .split('&')
             .map(|pair| {
                 let (key, value) = pair.split_once('=').unwrap();
-                let encoded_key = key
-                    .bytes()
-                    .map(|byte| format!("%{byte:02X}"))
-                    .collect::<String>();
-                format!("{encoded_key}={value}")
+                format!("{}={value}", encode_key(key))
             })
             .collect::<Vec<_>>()
             .join("&");
@@ -622,11 +628,7 @@ mod tests {
         assert_eq!(parsed.pane_uuid, CAPTURE);
         for pair in valid.split('&') {
             let (key, value) = pair.split_once('=').unwrap();
-            let encoded_key = key
-                .bytes()
-                .map(|byte| format!("%{byte:02X}"))
-                .collect::<String>();
-            for alias in [key.to_owned(), encoded_key] {
+            for alias in [key.to_owned(), encode_key(key)] {
                 let duplicate = format!("{valid}&{alias}={value}");
                 assert!(
                     parse_context_query(&QueryString::parse(&duplicate)).is_none(),

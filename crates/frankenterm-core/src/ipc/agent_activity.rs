@@ -226,7 +226,7 @@ mod tests {
             .required_scope(),
             crate::config::IpcScope::Read
         );
-        assert!(valid_targets(&[target.clone()]));
+        assert!(valid_targets(std::slice::from_ref(&target)));
         assert!(!valid_targets(&[target.clone(), target.clone()]));
         assert!(!valid_targets(&vec![
             target.clone();

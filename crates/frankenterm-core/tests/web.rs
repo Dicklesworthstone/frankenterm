@@ -1149,20 +1149,23 @@ mod web_tests {
             let addr = server.bound_addr();
             let mut observations = Vec::new();
             for endpoint in ["/events", "/search", "/stream/events", "/stream/deltas"] {
-                for query in [
-                    "pane_id=not-a-pane",
-                    "pane_id=-1",
-                    "pane_id=18446744073709551616",
-                    "pane_id=7&pane_id=8",
-                    "pane_id=7&pane%5Fid=7",
-                    "%70ane_id=%37&pane_id=%37",
+                // Search reports decoding and duplicate-field errors before
+                // reaching the pane ID parser. All endpoints reject the request.
+                for (query, search_error) in [
+                    ("pane_id=not-a-pane", "invalid_pane_id"),
+                    ("pane_id=-1", "invalid_pane_id"),
+                    ("pane_id=18446744073709551616", "invalid_search_parameters"),
+                    ("pane_id=7&pane_id=8", "duplicate_search_parameter"),
+                    ("pane_id=7&pane%5Fid=7", "duplicate_search_parameter"),
+                    ("%70ane_id=%37&pane_id=%37", "duplicate_search_parameter"),
                 ] {
                     let path = format!("{endpoint}?q=needle&{query}");
-                    observations.push((
-                        path.clone(),
-                        "invalid_pane_id",
-                        fetch_path(addr, &path).await,
-                    ));
+                    let expected = if endpoint == "/search" {
+                        search_error
+                    } else {
+                        "invalid_pane_id"
+                    };
+                    observations.push((path.clone(), expected, fetch_path(addr, &path).await));
                 }
                 let path = format!("{endpoint}?{}pane_id=7", "x=1&".repeat(256));
                 observations.push((

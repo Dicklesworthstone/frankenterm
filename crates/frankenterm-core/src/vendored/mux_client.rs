@@ -8000,8 +8000,7 @@ mod tests {
                 .await;
                 let error = DirectMuxClient::connect_with_cx(&cx, direct_mux_client_config(path))
                     .await
-                    .err()
-                    .expect("a mux below the codec floor must be refused");
+                    .expect_err("a mux below the codec floor must be refused");
                 assert!(
                     matches!(
                         error,

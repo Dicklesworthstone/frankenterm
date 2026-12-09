@@ -6615,7 +6615,13 @@ mod tests {
                 let outcome = crate::runtime_async::timeout_with_cx(
                     &cx,
                     Duration::from_secs(5),
-                    runner.run_workflow_manual_with_cx(&cx, 77, workflow, &execution_id, None),
+                    Box::pin(runner.run_workflow_manual_with_cx(
+                        &cx,
+                        77,
+                        workflow,
+                        &execution_id,
+                        None,
+                    )),
                 )
                 .await
                 .expect("observed wait must settle");
@@ -6704,7 +6710,13 @@ mod tests {
                 let outcome = crate::runtime_async::timeout_with_cx(
                     &cx,
                     Duration::from_secs(5),
-                    runner.run_workflow_manual_with_cx(&cx, 77, workflow, "failed-wait", None),
+                    Box::pin(runner.run_workflow_manual_with_cx(
+                        &cx,
+                        77,
+                        workflow,
+                        "failed-wait",
+                        None,
+                    )),
                 )
                 .await
                 .expect("a failed observation must settle");
@@ -7067,8 +7079,10 @@ mod tests {
                 probe.release();
                 sibling.release();
             };
-            let (target, sibling_result, ()) =
-                crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
+            let (target, sibling_result, ()) = crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(5),
+                Box::pin(async {
                     futures::join!(
                         child.run_workflow_manual_with_cx(
                             &target_cx,
@@ -7086,9 +7100,10 @@ mod tests {
                         ),
                         control,
                     )
-                })
-                .await
-                .expect("both live owners must enter and settle");
+                }),
+            )
+            .await
+            .expect("both live owners must enter and settle");
             assert!(matches!(
                 target,
                 ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })
@@ -7162,8 +7177,10 @@ mod tests {
                     .await
                     .unwrap()
                 };
-                let (outcome, acknowledgement) =
-                    crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
+                let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
+                    &cx,
+                    Duration::from_secs(5),
+                    Box::pin(async {
                         futures::join!(
                             runner.run_workflow_manual_with_cx(
                                 &cx,
@@ -7174,9 +7191,10 @@ mod tests {
                             ),
                             control,
                         )
-                    })
-                    .await
-                    .expect("the owner must enter its callback and settle the stop race");
+                    }),
+                )
+                .await
+                .expect("the owner must enter its callback and settle the stop race");
                 if completes {
                     assert!(matches!(
                         outcome,
@@ -7326,8 +7344,10 @@ mod tests {
                     .await
                     .unwrap()
             };
-            let (outcome, acknowledgement) =
-                crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
+            let (outcome, acknowledgement) = crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(5),
+                Box::pin(async {
                     futures::join!(
                         runner.run_workflow_manual_with_cx(
                             &cx,
@@ -7338,9 +7358,10 @@ mod tests {
                         ),
                         control,
                     )
-                })
-                .await
-                .expect("a cooperative stop must not wait for the 60-second observation delay");
+                }),
+            )
+            .await
+            .expect("a cooperative stop must not wait for the 60-second observation delay");
             assert!(matches!(
                 outcome,
                 ManualWorkflowRunOutcome::Ran(WorkflowExecutionResult::Aborted { .. })

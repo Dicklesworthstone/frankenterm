@@ -227,7 +227,7 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     );
     assert_eq!(owner.last_integrity_check, Some(first_check));
 
-    owner.last_integrity_check = Some(Instant::now() - std::time::Duration::from_secs(301));
+    owner.last_integrity_check = Instant::now().checked_sub(std::time::Duration::from_secs(301));
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
@@ -363,7 +363,7 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     assert_eq!(indexed_posting_count(&conn), 1);
     conn.execute("DELETE FROM output_segments_fts_docsize", [])
         .unwrap();
-    owner.last_integrity_check = Some(Instant::now() - std::time::Duration::from_secs(301));
+    owner.last_integrity_check = Instant::now().checked_sub(std::time::Duration::from_secs(301));
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
@@ -1049,7 +1049,9 @@ fn incremental_invocation_budget_continues_fairly_across_handle_clones() {
             .await
         {
             DurableMutationProgress::Complete(receipt) => receipt,
-            other => panic!("expected finite success, got {other:?}"),
+            interrupted @ DurableMutationProgress::Interrupted { .. } => {
+                panic!("expected finite success, got {interrupted:?}")
+            }
         };
         assert_eq!(first.writer_turns, FTS_SYNC_INVOCATION_MAX_TURNS);
         assert_eq!(first.result.segments_indexed, 64);
@@ -1165,7 +1167,9 @@ fn incremental_public_loop_yields_to_queued_interactive_write() {
         conn.execute_batch("COMMIT").unwrap();
         let receipt = match sync.await {
             DurableMutationProgress::Complete(receipt) => receipt,
-            other => panic!("expected completed catch-up, got {other:?}"),
+            interrupted @ DurableMutationProgress::Interrupted { .. } => {
+                panic!("expected completed catch-up, got {interrupted:?}")
+            }
         };
         StorageHandle::recv_writer_response_with_cx(&cx, response)
             .await

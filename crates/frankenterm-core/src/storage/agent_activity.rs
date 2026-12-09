@@ -288,7 +288,7 @@ mod tests {
             capture_uuid: current,
             first_seen_at: 100,
         };
-        let result = query_activity(&backend, &[scope.clone()]).unwrap();
+        let result = query_activity(&backend, std::slice::from_ref(&scope)).unwrap();
         assert_eq!(
             result[&1],
             PaneAgentActivity {
