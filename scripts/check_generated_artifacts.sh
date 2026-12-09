@@ -37,7 +37,7 @@ cd "$PROJECT_ROOT"
 # generated file cannot pass merely because its filename stayed the same.
 snapshot() {
     git --no-pager diff --binary HEAD -- || return $?
-    python3 - <<'PY'
+    python3 -c '
 import hashlib
 import os
 import stat
@@ -65,7 +65,7 @@ for path in sorted(filter(None, paths.split(b"\0"))):
     else:
         sys.exit(f"[ERROR] Unsupported special file in artifact snapshot: {path!r}")
     print(repr(path), oct(metadata.st_mode), digest.hexdigest())
-PY
+'
 }
 
 before=$(snapshot)
