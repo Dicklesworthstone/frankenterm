@@ -8120,7 +8120,15 @@ steps:
                     .expect("policy evidence retained"),
             )
             .unwrap();
-            assert!(!summary.is_allowed());
+            // A refused send records the policy-specific terminal action. A
+            // generic abort would lose the reason the workflow stopped.
+            let (terminal_action, terminal_result) = match summary.decision {
+                WorkflowStepPolicyDecision::Deny => ("workflow_policy_denied", "policy_denied"),
+                WorkflowStepPolicyDecision::RequireApproval => {
+                    ("workflow_requires_approval", "requires_approval")
+                }
+                other => panic!("expected a policy refusal, got {other:?}"),
+            };
             assert_eq!(summary.action, Some(crate::policy::ActionKind::SendText));
             let audit = storage
                 .get_audit_actions_with_cx(
@@ -8134,11 +8142,11 @@ steps:
                 .unwrap();
             assert!(audit.iter().any(|row| row.action_kind == "send_text"));
             assert!(audit.iter().any(|row| row.action_kind == "workflow_start"));
-            assert!(
-                audit
-                    .iter()
-                    .any(|row| row.action_kind == "workflow_aborted")
-            );
+            assert!(audit.iter().any(|row| {
+                row.action_kind == terminal_action
+                    && row.result == terminal_result
+                    && row.actor_id.as_deref() == Some(execution_id)
+            }));
             assert!(!audit.iter().any(|row| row.action_kind == "workflow_step"));
             storage.shutdown().await.unwrap();
         });
