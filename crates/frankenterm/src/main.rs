@@ -151790,7 +151790,7 @@ A  docs/new-proof.md\n";
             let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
             frame.extend_from_slice(&payload);
             source_bytes += u64::try_from(frame.len()).unwrap();
-            let name = format!("events.log.{ordinal:020}.{ordinal:020}-{:020}", ordinal + 1,);
+            let name = format!("events.log.{ordinal:020}.{ordinal:020}-{:020}", ordinal + 1);
             std::fs::write(directory.path().join(name), frame).unwrap();
         }
         std::fs::write(directory.path().join("events.log"), b"").unwrap();
