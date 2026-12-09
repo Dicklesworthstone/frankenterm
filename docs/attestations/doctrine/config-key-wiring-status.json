@@ -2,7 +2,7 @@
   "schema_version": 1,
   "kind": "config-key-wiring-status",
   "produced_by_bead": "ft-7h5da.5.7",
-  "generated_at": "2026-07-07T21:00:00Z",
+  "generated_at": "2026-12-09T18:54:12Z",
   "validated_by": "crates/frankenterm-core/tests/config_key_wiring_inventory_artifact.rs — pins these records to the in-code CONFIG_KEY_WIRING_INVENTORY on every cargo test --workspace run; ft config validate surfaces the parsed_but_unconsumed keys and Config::validate rejects customized values for them fail-closed",
   "note": "Inventory of parsed config keys audited for dead-wire honesty (W4.6). 'consumed' keys have a named production consumer; 'parsed_but_unconsumed' keys are inert at their defaults and REJECTED by validate when customized, so no parsed-but-ignored key ships silently.",
   "records": [
@@ -21,6 +21,22 @@
       "evidence": "watcher_startup_configured_retention_prunes_both_backends observes real append-log rolling and pruning at the configured threshold; rusqlite uses only the total budget",
       "tracking_bead": "ft-y7x56",
       "validation": "positive u32 MiB threshold no greater than recorder_max_total_mb; watcher restart required"
+    },
+    {
+      "key": "storage.recorder_max_age_hours",
+      "status": "consumed",
+      "consumer": "ft watch -> append-log retention -> runtime minute maintenance",
+      "evidence": "append_log_maintenance_expires_durable_prefix_after_reopen covers idle expiry using the persisted exact-segment seal clock",
+      "tracking_bead": "ft-y7x56",
+      "validation": "zero disables; positive values require append_log and a positive roll interval no longer than the age window; watcher restart required"
+    },
+    {
+      "key": "storage.recorder_roll_interval_secs",
+      "status": "consumed",
+      "consumer": "ft watch -> append-log retention -> runtime minute maintenance",
+      "evidence": "append_log_timer_rolls_without_further_output_and_preserves_empty_anchor covers elapsed duration without a second append",
+      "tracking_bead": "ft-y7x56",
+      "validation": "zero disables; positive values require append_log; watcher restart required"
     },
     {
       "key": "search.models_dir",

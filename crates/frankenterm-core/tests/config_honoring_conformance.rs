@@ -273,31 +273,40 @@ fn workspace_sync_direction_and_pack_extra_validate_their_runtime_contracts() {
 
 #[test]
 fn search_daemon_unconsumed_fields_are_not_silently_ignored() {
-    // ft-v46vj: only search.daemon.enabled is consumed (ipc flips
-    // background_job_status). The four sibling fields have no running daemon to
-    // honor them, so non-default values fail closed.
     assert_rejects("search.daemon", "search.daemon.socket_path", |c| {
         c.search.daemon.socket_path = "custom-conformance.sock".to_string();
     });
     assert_rejects("search.daemon", "search.daemon.auto_spawn", |c| {
         c.search.daemon.auto_spawn = !c.search.daemon.auto_spawn;
     });
-    assert_rejects(
-        "search.daemon",
-        "search.daemon.worker_scan_interval_secs",
-        |c| {
-            c.search.daemon.worker_scan_interval_secs =
-                c.search.daemon.worker_scan_interval_secs.wrapping_add(1);
-        },
-    );
-    assert_rejects("search.daemon", "search.daemon.worker_batch_size", |c| {
-        c.search.daemon.worker_batch_size = c.search.daemon.worker_batch_size.wrapping_add(1);
-    });
-
-    // enabled IS consumed, so it must be accepted (honored), not rejected.
     assert_accepts("search.daemon.enabled", |c| {
         c.search.daemon.enabled = true;
     });
+    for seconds in [1, 86_400] {
+        assert_accepts("search.daemon.worker_scan_interval_secs", |c| {
+            c.search.daemon.worker_scan_interval_secs = seconds;
+        });
+    }
+    for seconds in [0, 86_401] {
+        assert_rejects(
+            "search.daemon",
+            "search.daemon.worker_scan_interval_secs",
+            |c| {
+                c.search.daemon.worker_scan_interval_secs = seconds;
+            },
+        );
+    }
+    let max_batch = frankenterm_core::storage::HASH_EMBEDDING_REPAIR_BATCH_MAX;
+    for size in [1, max_batch] {
+        assert_accepts("search.daemon.worker_batch_size", |c| {
+            c.search.daemon.worker_batch_size = size;
+        });
+    }
+    for size in [0, max_batch + 1] {
+        assert_rejects("search.daemon", "search.daemon.worker_batch_size", |c| {
+            c.search.daemon.worker_batch_size = size;
+        });
+    }
 }
 
 #[test]

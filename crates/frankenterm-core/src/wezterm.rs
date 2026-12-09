@@ -4358,7 +4358,9 @@ impl WeztermClient {
             Some("WriteToPane" | "SendPaste" | "SendPasteTracedV1" | "ReliablePaneWriteV1") => {
                 MuxOperation::SendText
             }
-            Some("Resize" | "ResizePaneConditionalV1") => MuxOperation::ResizePane,
+            Some("Resize" | "ResizePaneConditionalV1" | "ResizePaneConditionalV2") => {
+                MuxOperation::ResizePane
+            }
             Some("AdjustPaneSize") => MuxOperation::AdjustPaneSize,
             Some("CreateFloatingPane") => MuxOperation::CreateFloatingPane,
             Some("MoveFloatingPane") => MuxOperation::MoveFloatingPane,
@@ -10313,32 +10315,36 @@ mod tests {
     #[cfg(all(feature = "vendored", unix))]
     #[test]
     fn conditional_resize_rejections_preserve_effect_and_retry_authority() {
-        let ident = <codec::ResizePaneConditionalV1 as codec::PduWireIdent>::IDENT;
         let pane = Some(MuxObjectIdentity {
             kind: MuxObjectKind::Pane,
             id: 77,
         });
-        let cases = [
-            (
-                codec::ErrorResponse::pane_not_found(ident, 77),
-                MuxRejection::pane_not_found(MuxOperation::ResizePane, 77),
-            ),
-            (
-                codec::ErrorResponse::indeterminate_mutation(
-                    ident,
-                    Some(codec::MuxErrorObject {
-                        kind: codec::MuxErrorObjectKind::PANE,
-                        id: 77,
-                    }),
+        for ident in [
+            <codec::ResizePaneConditionalV1 as codec::PduWireIdent>::IDENT,
+            <codec::ResizePaneConditionalV2 as codec::PduWireIdent>::IDENT,
+        ] {
+            let cases = [
+                (
+                    codec::ErrorResponse::pane_not_found(ident, 77),
+                    MuxRejection::pane_not_found(MuxOperation::ResizePane, 77),
                 ),
-                MuxRejection::indeterminate(MuxOperation::ResizePane, pane),
-            ),
-        ];
-        for (response, expected) in cases {
-            response.validate().expect("canonical resize rejection");
-            let actual = WeztermClient::mux_rejection_from_wire(&response);
-            assert_eq!(actual, expected);
-            assert!(actual.has_consistent_authority());
+                (
+                    codec::ErrorResponse::indeterminate_mutation(
+                        ident,
+                        Some(codec::MuxErrorObject {
+                            kind: codec::MuxErrorObjectKind::PANE,
+                            id: 77,
+                        }),
+                    ),
+                    MuxRejection::indeterminate(MuxOperation::ResizePane, pane),
+                ),
+            ];
+            for (response, expected) in cases {
+                response.validate().expect("canonical resize rejection");
+                let actual = WeztermClient::mux_rejection_from_wire(&response);
+                assert_eq!(actual, expected);
+                assert!(actual.has_consistent_authority());
+            }
         }
     }
 
