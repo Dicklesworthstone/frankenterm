@@ -65,7 +65,8 @@ def main():
         'export RCH_REQUIRE_REMOTE=0 CARGO_BUILD_JOBS=2',
         'python_exec=$(command -v python3)',
     ]
-    invocation = '"$python_exec" scripts/release/package-apple-mobile.py ' + shlex.quote(args.scratch)
+    # Local imports must leave the immutable native source export byte-for-byte intact.
+    invocation = '"$python_exec" -B scripts/release/package-apple-mobile.py ' + shlex.quote(args.scratch)
     if args.login_session:
         invocation = '"$python_exec" scripts/release/apple-login-session.py ' + invocation
     lines.append(invocation)

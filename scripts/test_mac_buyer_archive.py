@@ -47,6 +47,7 @@ class BuyerDownloadTests(unittest.TestCase):
         assets = profile["workspace_additional_artifacts"][target]
         collected = profile["workspace_binaries"] + members + assets
         self.assertEqual(len(collected), len(set(collected)))
+        self.assertIn('"$python_exec" -B scripts/release/package-apple-mobile.py', profile["build_cmd"])
         self.assertIn("FrankenTermExport.app.zip", members)
         self.assertEqual(assets, [downloads.EXPORTER, downloads.DESKTOP])
         for name in assets:

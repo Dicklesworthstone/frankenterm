@@ -46,7 +46,9 @@ class SourceStagingTests(unittest.TestCase):
     def test_changed_input_fails(self):
         self.prepare()
         (self.stage / 'input.swift').write_text('changed source')
-        self.assertNotEqual(self.run_stage('verify').returncode, 0)
+        result = self.run_stage('verify')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('input.swift', result.stderr)
 
     def test_new_source_fails(self):
         self.prepare()

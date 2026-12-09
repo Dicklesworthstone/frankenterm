@@ -74,8 +74,9 @@ if mode == 'prepare':
 else:
     expected = json.loads(receipt.read_text())
     actual = inventory(stage)
-    if any(actual.get(k) != v for k, v in expected.items()):
-        raise SystemExit('error: staged source inputs changed during build')
+    for path, value in expected.items():
+        if actual.get(path) != value:
+            raise SystemExit(f'error: staged source input changed during build: {path!r}')
     generated = (
         'apps/apple/FrankenTermTerminal/Artifacts',
         'apps/apple/FrankenTermSSH/Artifacts',
