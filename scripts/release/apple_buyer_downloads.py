@@ -8,7 +8,8 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
-EXPORTER = "FrankenTermExport.app.zip"
+ARCHIVED_EXPORTER = "FrankenTermExport.app.zip"
+EXPORTER = "FrankenTerm-Mac-Exporter.zip"
 DESKTOP = "FrankenTerm-full-Mac.zip"
 REPOSITORY = "Dicklesworthstone/frankenterm"
 

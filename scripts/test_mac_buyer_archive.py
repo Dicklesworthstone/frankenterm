@@ -1,6 +1,7 @@
 """Regression checks for the Finder-unlaunchable multi-root buyer archive."""
 import importlib.util
 import io
+import json
 from pathlib import Path
 import plistlib
 import stat
@@ -25,6 +26,32 @@ download_spec.loader.exec_module(downloads)
 class BuyerDownloadTests(unittest.TestCase):
     ref = "v1.0.1-ios.6"
     desktop = "https://github.com/Dicklesworthstone/frankenterm/releases/download/v1/FrankenTerm-full-Mac.zip"
+
+    def test_native_collector_can_stage_both_downloads_and_every_bundle_member(self):
+        profile_script = Path(__file__).parent / "release/apple-dsr-profile.py"
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            git = ["git", "-C", directory]
+            subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+            subprocess.run([*git, "-c", "tag.gpgSign=false", "tag", self.ref], check=True)
+            profile = json.loads(subprocess.check_output([
+                sys.executable, profile_script, "--checkout", directory, "--host", "native-mac",
+                "--objects", directory, "--scratch", directory, "--ref", self.ref,
+                "--version", "1.0.1", "--build", "6", "--team", "A123456789",
+                "--developer-id", "Developer ID Application: Test (A123456789)",
+                "--desktop-archive", "/build/FrankenTerm-full-Mac.zip", "--desktop-sha256", "a" * 64,
+            ]))
+        target = "darwin/arm64"
+        members = [item["name"] for item in profile["workspace_archive_files"][target]]
+        assets = profile["workspace_additional_artifacts"][target]
+        collected = profile["workspace_binaries"] + members + assets
+        self.assertEqual(len(collected), len(set(collected)))
+        self.assertIn("FrankenTermExport.app.zip", members)
+        self.assertEqual(assets, [downloads.EXPORTER, downloads.DESKTOP])
+        for name in assets:
+            self.assertIn(downloads.paired_url(self.ref, name), profile["build_cmd"])
+            self.assertIn(name + ".minisig", profile["release_contract"]["exact_additional_assets"])
 
     def test_paired_exporter_is_the_exact_local_build(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(downloads, "urlopen") as opened:

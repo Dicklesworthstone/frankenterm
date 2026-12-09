@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
-from apple_buyer_downloads import DESKTOP, EXPORTER, paired_url
+from apple_buyer_downloads import ARCHIVED_EXPORTER, DESKTOP, EXPORTER, paired_url
 
 
 def main():
@@ -69,7 +69,7 @@ def main():
     if args.login_session:
         invocation = '"$python_exec" scripts/release/apple-login-session.py ' + invocation
     lines.append(invocation)
-    members = ["FrankenTerm.ipa", "FrankenTerm.xcarchive.zip", EXPORTER,
+    members = ["FrankenTerm.ipa", "FrankenTerm.xcarchive.zip", ARCHIVED_EXPORTER,
                "apple-release.json", "apple.cdx.json", "native-library-inputs.json"]
     target = "darwin/arm64"
     downloads = [EXPORTER, DESKTOP] if args.desktop_archive else [EXPORTER]

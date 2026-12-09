@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from apple_buyer_downloads import ARCHIVED_EXPORTER, DESKTOP, EXPORTER
 
 
 def digest(path):
@@ -45,15 +46,19 @@ def main():
     subprocess.run([sys.executable, scripts / "sign-macos-bundle.py", app,
                     os.environ["FT_MAC_DEVELOPER_ID"], "--notarize"], check=True)
     team = os.environ["FT_APPLE_TEAM_ID"]
-    exporter = out / "FrankenTermExport.app.zip"
+    exporter = out / EXPORTER
     buyer["write_export_archive"](app, exporter)
     unpacked = mac / "unpacked"
     subprocess.run(["ditto", "-x", "-k", exporter, unpacked], check=True)
     buyer["verify_app"](unpacked / app.name, "org.frankenterm.offline-export", team)
+    # DSR collects bundle members and standalone downloads in a single directory.
+    # Both names refer to the same signed ZIP, including its stapled ticket.
+    archived_exporter = out / ARCHIVED_EXPORTER
+    archived_exporter.hardlink_to(exporter)
     downloads = [exporter]
     desktop_input = None
     if desktop_source := os.environ.get("FT_PAIRED_DESKTOP_ARCHIVE"):
-        desktop = out / "FrankenTerm-full-Mac.zip"
+        desktop = out / DESKTOP
         shutil.copyfile(desktop_source, desktop)
         checksum = digest(desktop)
         if checksum != os.environ["FT_PAIRED_DESKTOP_SHA256"]:
@@ -75,7 +80,7 @@ def main():
     subprocess.run(["ditto", "-c", "-k", "--keepParent", ios / "FrankenTerm.xcarchive", archive], check=True)
     sbom = out / "apple.cdx.json"
     subprocess.run(["syft", "scan", "dir:" + str(root), "-o", "cyclonedx-json=" + str(sbom)], check=True)
-    files = [ios / "export/FrankenTerm.ipa", archive, exporter, ios / "native-library-inputs.json",
+    files = [ios / "export/FrankenTerm.ipa", archive, archived_exporter, ios / "native-library-inputs.json",
              sbom, app / "Contents/MacOS/frankenterm-machines"]
     provenance = out / "apple-release.json"
     with (ios / "FrankenTerm.xcarchive/Products/Applications/FrankenTerm.app/Info.plist").open("rb") as stream:
@@ -92,7 +97,7 @@ def main():
                    "tools": {name: subprocess.check_output(cmd, text=True).strip() for name, cmd in tools.items()},
                    "sbom_scope": "resolved inventories found in the release source workspace"}, stream, indent=2)
         stream.write("\n")
-    for path in files + [provenance] + downloads[1:]:
+    for path in files + [provenance] + downloads:
         target = root / path.name
         with path.open("rb") as source, target.open("xb") as destination:
             shutil.copyfileobj(source, destination)
