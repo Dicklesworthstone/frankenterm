@@ -131,10 +131,12 @@ fn dsr_attestation_gates_and_authenticated_release_bindings_are_wired() {
 #[test]
 fn windows_release_inventory_requires_the_complete_application_family() {
     let verifier = read_workspace_file(RELEASE_VERIFIER_REL_PATH);
-    let marker = "if python3 - \"$ASSETS_DIR/$name\" \"$archive_kind\" \"$manifest_name\" <<'PY'\n";
     let inventory = verifier
-        .split_once(marker)
-        .expect("production archive inventory validator")
+        .split_once("\nverify_archive_inventory() {")
+        .expect("production archive inventory function")
+        .1
+        .split_once("<<'PY'\n")
+        .expect("inventory validator body")
         .1
         .split_once("\nPY\n")
         .expect("inventory validator terminator")
@@ -167,7 +169,7 @@ for name, names, accepted in cases:
                 kind = stat.S_IFLNK if name == 'symlink' else stat.S_IFIFO
                 info.external_attr = (kind | 0o777) << 16
             archive.writestr(info, b'fixture')
-    sys.argv = ['inventory', str(path), 'process-zip', manifest]
+    sys.argv = ['inventory', str(path), 'process-zip', manifest, '', '']
     try:
         exec(validator, {})
     except SystemExit as error:

@@ -238,16 +238,16 @@ proptest! {
         prop_assert_eq!(msg.timestamp, rt.timestamp);
     }
 
-    // 10. CanonicalMessage empty tool vectors not serialized
+    // 10. CASR readers require both tool arrays, including on messages without tools.
     #[test]
-    fn canonical_message_skip_empty_tool_vectors(msg in arb_canonical_message()) {
-        let json_str = serde_json::to_string(&msg).unwrap();
-        if msg.tool_calls.is_empty() {
-            prop_assert!(!json_str.contains("\"tool_calls\""));
-        }
-        if msg.tool_results.is_empty() {
-            prop_assert!(!json_str.contains("\"tool_results\""));
-        }
+    fn canonical_message_preserves_tool_arrays(mut msg in arb_canonical_message(),
+        calls in prop::collection::vec(arb_tool_call(), 0..3),
+        results in prop::collection::vec(arb_tool_result(), 0..3)) {
+        msg.tool_calls = calls;
+        msg.tool_results = results;
+        let document = serde_json::to_value(&msg).unwrap();
+        prop_assert_eq!(&document["tool_calls"], &serde_json::to_value(&msg.tool_calls).unwrap());
+        prop_assert_eq!(&document["tool_results"], &serde_json::to_value(&msg.tool_results).unwrap());
     }
 
     // 11. ToolCall serde roundtrip

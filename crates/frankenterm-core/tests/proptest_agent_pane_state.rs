@@ -198,11 +198,9 @@ proptest! {
         prop_assert!(check, "since_output={}, expected Active, got {:?}", delta, state);
     }
 
-    /// When since_output is exactly at the active threshold boundary AND input
-    /// is more recent than output, the primary Active check (strict <) fails
-    /// and the thinking/stuck path kicks in.
+    /// A later input gets its full response grace period even when recent output expires.
     #[test]
-    fn at_active_boundary_with_recent_input_not_active(
+    fn at_active_boundary_recent_input_keeps_its_grace_period(
         base in 100_000u64..500_000,
     ) {
         let config = AgentDetectionConfig::default();
@@ -210,15 +208,13 @@ proptest! {
         let out_ms = now - config.active_output_threshold_ms;
         let ts = PaneActivityTimestamps {
             last_output_ms: out_ms,
-            last_input_ms: out_ms + 1, // input after output → thinking/stuck path
+            last_input_ms: out_ms + 1,
             is_agent: true,
             flagged_stuck: false,
         };
-        let state = ts.classify(now, &config);
-        // since_output == active_threshold (5000), strict < fails
-        // input > output, since_output >= thinking_silence_ms → Thinking
-        let check = state != AgentPaneState::Active;
-        prop_assert!(check, "at boundary with input>output should not be Active, got {:?}", state);
+        prop_assert_eq!(ts.classify(now, &config), AgentPaneState::Active);
+        prop_assert_eq!(ts.classify(ts.last_input_ms + config.thinking_silence_ms, &config),
+                        AgentPaneState::Thinking);
     }
 
     /// With custom config, Active threshold is respected.
@@ -268,16 +264,10 @@ proptest! {
         stuck_extra in 0u64..50_000,
     ) {
         let now = base;
-        let since_output = config.stuck_silence_ms + stuck_extra;
-        // Place output long ago, input more recently (but still before now)
-        let out_ms = now.saturating_sub(since_output);
-        // Input must be > output but also more than idle_silence_ms ago to avoid idle
-        // Actually input just needs to be > output. Let's place input halfway.
-        let in_ms = out_ms + 1; // input more recent than output
-        let since_input = now - in_ms;
-        // If since_input >= idle_silence_ms AND since_output >= idle_silence_ms, it's Idle
-        // So we need since_input < idle_silence_ms to get Stuck
+        let since_input = config.stuck_silence_ms + stuck_extra;
         prop_assume!(since_input < config.idle_silence_ms);
+        let in_ms = now - since_input;
+        let out_ms = in_ms - 1;
         let ts = PaneActivityTimestamps {
             last_output_ms: out_ms,
             last_input_ms: in_ms,
@@ -286,24 +276,20 @@ proptest! {
         };
         let state = ts.classify(now, &config);
         let check = state == AgentPaneState::Stuck;
-        prop_assert!(check, "input>output, since_output={}>=stuck={}, expected Stuck, got {:?}",
-            since_output, config.stuck_silence_ms, state);
+        prop_assert!(check, "since_input={}>=stuck={}, expected Stuck, got {:?}",
+            since_input, config.stuck_silence_ms, state);
     }
 
-    /// Input more recent than output, output silent in [thinking, stuck) → Thinking.
+    /// Unanswered input at the start of the thinking window is Thinking.
     #[test]
     fn input_after_output_in_thinking_window(
         config in arb_config(),
         base in 1_000_000u64..2_000_000,
     ) {
         let now = base;
-        // since_output must be >= thinking_silence_ms and < stuck_silence_ms
         prop_assume!(config.thinking_silence_ms < config.stuck_silence_ms);
-        let since_output = config.thinking_silence_ms;
-        let out_ms = now - since_output;
-        let in_ms = out_ms + 1; // input more recent than output
-        let since_input = now - in_ms;
-        prop_assume!(since_input < config.idle_silence_ms);
+        let in_ms = now - config.thinking_silence_ms;
+        let out_ms = in_ms - 1;
         let ts = PaneActivityTimestamps {
             last_output_ms: out_ms,
             last_input_ms: in_ms,
@@ -312,8 +298,8 @@ proptest! {
         };
         let state = ts.classify(now, &config);
         let check = state == AgentPaneState::Thinking;
-        prop_assert!(check, "since_output={} in [thinking={}, stuck={}), expected Thinking, got {:?}",
-            since_output, config.thinking_silence_ms, config.stuck_silence_ms, state);
+        prop_assert!(check, "since_input={}ms at the thinking threshold, got {:?}",
+            config.thinking_silence_ms, state);
     }
 }
 
@@ -682,9 +668,8 @@ proptest! {
             ..AgentDetectionConfig::default()
         };
         let now = base;
-        // Place output exactly at thinking/stuck boundary with input > output
-        let out_ms = now - threshold;
-        let in_ms = out_ms + 1;
+        let in_ms = now - threshold;
+        let out_ms = in_ms - 1;
         let ts = PaneActivityTimestamps {
             last_output_ms: out_ms,
             last_input_ms: in_ms,
@@ -692,8 +677,7 @@ proptest! {
             flagged_stuck: false,
         };
         let state = ts.classify(now, &config);
-        // since_output == threshold == stuck_silence_ms, and input > output
-        // The stuck check uses >=, so it should be Stuck
+        prop_assert_eq!(ts.classify(now - 1, &config), AgentPaneState::Active);
         let check = state == AgentPaneState::Stuck;
         prop_assert!(check, "equal thinking/stuck threshold should classify as Stuck, got {:?}", state);
     }
