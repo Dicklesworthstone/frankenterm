@@ -347,6 +347,9 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     let mut conn = incremental_fixture();
     insert_test_pane(&conn, 1);
     insert_test_segment(&conn, 1, 0, "periodic corruption detection");
+    // Legitimate deferred work also has fewer docsize rows than source segments.
+    assert_eq!(indexed_posting_count(&conn), 0);
+    assert!(with_fts_backend(&mut conn, check_incremental_fts_integrity_backend).unwrap());
     let mut owner = background_owner(1);
     let mut io_gate = StorageIoWriterGate::default();
     let mut redactors = SegmentRedactionState::default();

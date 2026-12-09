@@ -34727,7 +34727,7 @@ fn sync_fts_turn_for_pane_backend(
             }
             // This remains a full-index preflight once per invocation. It is
             // deliberately not misrepresented as population-independent work.
-            if check_integrity && !check_fts_integrity_backend(backend)? {
+            if check_integrity && !check_incremental_fts_integrity_backend(backend)? {
                 mark_fts_rebuild_pending_backend(backend, now_ms())?;
                 return Ok(FtsSyncTurn {
                     rebuild_required: true,
@@ -35046,6 +35046,24 @@ fn fts_segment_from_backend_cells(row: &[SqlCell]) -> Result<Segment> {
 
 const FTS_INTEGRITY_CHECK_SQL: &str =
     "INSERT INTO output_segments_fts(output_segments_fts) VALUES('integrity-check')";
+
+fn check_incremental_fts_integrity_backend(backend: &dyn StorageBackend) -> Result<bool> {
+    if !check_fts_integrity_backend(backend)? {
+        return Ok(false);
+    }
+    // FTS5's internal check can accept a missing docsize row in an external-content
+    // index. Once deferred work is complete, every retained segment needs one row.
+    // Comparing counts avoids reading and tokenizing the terminal history again.
+    let mismatch = backend
+        .query_row_cells(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM fts_dirty_panes)
+             AND (SELECT COUNT(*) FROM output_segments_fts_docsize)
+                 <> (SELECT COUNT(*) FROM output_segments)",
+            &[],
+        )
+        .map_err(|error| storage_backend_error("check settled FTS document counts", error))?;
+    Ok(mismatch.is_none())
+}
 
 fn check_fts_integrity_backend(backend: &dyn StorageBackend) -> Result<bool> {
     match backend.execute_batch(FTS_INTEGRITY_CHECK_SQL) {
