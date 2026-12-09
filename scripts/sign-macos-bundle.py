@@ -18,6 +18,9 @@ def verify_native_browser(root: pathlib.Path) -> None:
     resources = root / 'Contents/Resources'
     manifest = resources / 'browser-runtime.source-manifest.json'
     if not manifest.is_file():
+        info = plistlib.loads((root / 'Contents/Info.plist').read_bytes())
+        if info.get('CFBundleIdentifier') == 'com.dicklesworthstone.frankenterm':
+            raise ValueError('Desktop browser source manifest is missing')
         return  # The standalone Mac exporter has no browser component.
     contracts = json.loads(manifest.read_bytes())['contracts']
     runtime = (resources / 'browser-runtime').resolve(strict=True)
@@ -39,8 +42,17 @@ def verify_native_browser(root: pathlib.Path) -> None:
             try {
                 const page = await browser.newPage();
                 await page.goto('data:text/html,<title>FrankenTerm</title>');
-                const wasm = await page.evaluate(() => WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0)));
-                if (await page.title() !== 'FrankenTerm' || !wasm) throw Error('Failed to render the offline test page');
+                if (await page.title() !== 'FrankenTerm') throw Error('Failed to render the offline test page');
+                const answer = await page.evaluate(async () => {
+                    // A module exporting answer() -> i32, whose body returns 42.
+                    const module = Uint8Array.of(
+                        0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+                        7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11
+                    );
+                    const {instance} = await WebAssembly.instantiate(module);
+                    return instance.exports.answer();
+                });
+                if (answer !== 42) throw Error('The signed renderer failed to execute WebAssembly');
             } finally {
                 await browser.close();
             }
