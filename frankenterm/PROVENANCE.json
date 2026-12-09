@@ -798,20 +798,20 @@
         "docs": 7,
         "feat": 235,
         "fix": 376,
-        "other": 89,
+        "other": 90,
         "refactor": 12,
         "rename": 2,
         "runtime-swap": 4,
         "security-fix": 7,
         "test": 124
       },
-      "fork_side_commit_count": 904,
+      "fork_side_commit_count": 905,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "other",
-        "committed_at": "2026-12-08T01:38:21-05:00",
-        "sha": "3c558e9af345463b31ea0e4428844f47f089ef8a",
-        "subject": "Format the files recent commits left unformatted"
+        "committed_at": "2026-12-09T05:21:45-05:00",
+        "sha": "c015e771c662fe4e14f5acfeca5a675919d75bdf",
+        "subject": "Reduce suspended workflow state and repair strict workspace diagnostics"
       },
       "name": "mux",
       "path": "frankenterm/mux",
@@ -1223,8 +1223,8 @@
     "subject": "Import WezTerm source at 05343b38 as FrankenTerm owned code"
   },
   "fork_repo": "frankenterm",
-  "fork_side_commit_total": 3784,
-  "generated_at": "2026-12-09T06:05:11.681436Z",
+  "fork_side_commit_total": 3785,
+  "generated_at": "2026-12-09T11:18:04.475229Z",
   "produced_by": "scripts/regen-provenance.py",
   "schema_version": "1",
   "vendored_crate_count": 55,
