@@ -891,18 +891,18 @@
         "cosmetic": 5,
         "feat": 8,
         "fix": 30,
-        "other": 5,
+        "other": 6,
         "refactor": 2,
         "runtime-swap": 1,
         "test": 17
       },
-      "fork_side_commit_count": 68,
+      "fork_side_commit_count": 69,
       "last_modified": {
         "author": "Jeff Emanuel",
-        "classification": "feat",
-        "committed_at": "2026-12-01T15:18:54-05:00",
-        "sha": "569ab75b5059e2b46a1a38b0f209e867acd70daf",
-        "subject": "feat(mux): guard native pane geometry restores at the resize worker commit"
+        "classification": "other",
+        "committed_at": "2026-12-09T01:04:28-05:00",
+        "sha": "343ddd846cc44f69ad2f93178c4c4f7a94d9be4b",
+        "subject": "Keep the PTY Unix dependency out of Windows builds"
       },
       "name": "portable-pty",
       "path": "frankenterm/pty",
@@ -1223,8 +1223,8 @@
     "subject": "Import WezTerm source at 05343b38 as FrankenTerm owned code"
   },
   "fork_repo": "frankenterm",
-  "fork_side_commit_total": 3783,
-  "generated_at": "2026-12-09T02:05:15.719632Z",
+  "fork_side_commit_total": 3784,
+  "generated_at": "2026-12-09T06:05:11.681436Z",
   "produced_by": "scripts/regen-provenance.py",
   "schema_version": "1",
   "vendored_crate_count": 55,
