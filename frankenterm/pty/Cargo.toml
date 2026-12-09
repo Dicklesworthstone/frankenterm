@@ -15,8 +15,6 @@ downcast-rs.workspace = true
 filedescriptor.workspace = true
 libc.workspace = true
 log.workspace = true
-# "feature" gates nix::unistd::fpathconf, used for _POSIX_VDISABLE in unix.rs.
-nix = {workspace=true, features=["term", "fs", "feature"]}
 serde = {workspace=true, optional=true, features=["derive", "std", "alloc"]}
 serial2.workspace = true
 shell-words.workspace = true
@@ -24,6 +22,10 @@ shell-words.workspace = true
 [features]
 default = ["serde_support"]
 serde_support = ["serde"]
+
+[target."cfg(unix)".dependencies]
+# "feature" gates nix::unistd::fpathconf, used for _POSIX_VDISABLE in unix.rs.
+nix = {workspace=true, features=["term", "fs", "feature"]}
 
 [target."cfg(windows)".dependencies]
 bitflags.workspace = true

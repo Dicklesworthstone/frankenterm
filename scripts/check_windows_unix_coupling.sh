@@ -62,13 +62,17 @@ UNIX_ONLY_DEPS='nix|signal-hook|signal-hook-registry|signal-hook-mio|signal-hook
 collect_current() {
   # --- source paths ---
   # Tracked .rs files only; never touch target/ or vendored checkouts.
-  git ls-files -- '*.rs' \
-    | grep -vE '^(target/|.*/target/)' \
-    | while IFS= read -r f; do
-        awk -v file="$f" '
+  git ls-files -z --format='./%(path)' -- '*.rs' ':(exclude,glob)**/target/**' \
+    | xargs -0 awk '
+          FNR == 1 { file=substr(FILENAME, 3); seen_item=0; skip_file=0; win_n=0 }
+          skip_file { next }
           # Track a sliding window of recent lines for gate detection.
           {
             line = $0
+            # A crate-level Unix gate applies to the whole file. Only accept it
+            # before the first item so an inner module cannot hide later code.
+            if (!seen_item && line ~ /^[ \t]*#!\[cfg\(unix\)\][ \t]*(\/\/.*)?$/) { skip_file=1; next }
+            if (line !~ /^[ \t]*(\/\/.*)?$/) seen_item = 1
             # Detect a unix-ish cfg attribute on this line.
             is_cfg = (line ~ /#\[ *cfg(_attr)? *\(/) &&
                      (line ~ /unix/ || line ~ /target_os/ || line ~ /target_family/)
@@ -104,24 +108,24 @@ collect_current() {
             if (line ~ /^[ \t]*$/) { for (i=1;i<=win_max;i++) win_cfg[i]=0; win_n=0 }
           }
           BEGIN { win_max = 8; win_n = 0 }
-        ' "$f"
-      done
+        '
 
   # --- unix-only crate deps in Cargo.toml ---
   # Flag a unix-only dep ONLY when it is declared outside a
   # `[target.'cfg(...unix...)'...]` table (i.e. unconditionally).
-  git ls-files -- '*Cargo.toml' \
-    | grep -vE '^(target/|.*/target/)' \
-    | while IFS= read -r f; do
-        awk -v file="$f" -v deps="${UNIX_ONLY_DEPS}" '
-          BEGIN { split("", d); n=split(deps, arr, "|"); for(i=1;i<=n;i++) d[arr[i]]=1; in_unix_target=0 }
+  git ls-files -z --format='./%(path)' -- '*Cargo.toml' ':(exclude,glob)**/target/**' \
+    | xargs -0 awk -v deps="${UNIX_ONLY_DEPS}" '
+          BEGIN { n=split(deps, arr, "|"); for(i=1;i<=n;i++) d[arr[i]]=1 }
+          FNR == 1 { file=substr(FILENAME, 3); in_unix_target=0; pooled=0 }
           # Section headers.
           /^[ \t]*\[/ {
             hdr=$0
-            # A target table gated on unix is allowed.
-            if (hdr ~ /\[ *target\./ && hdr ~ /cfg/ && hdr ~ /unix/) { in_unix_target=1 }
-            else if (hdr ~ /\[ *target\./) { in_unix_target=0 }   # some OTHER target table (e.g. windows) — deps there are not unconditional-unix either
-            else { in_unix_target=0 }                              # ordinary [dependencies] etc.
+            sub(/#.*/, "", hdr)
+            gsub(/[ \t]/, "", hdr)
+            # The workspace table supplies versions. Only its consumers link
+            # a dependency. A target gate must positively require Unix.
+            pooled = (hdr == "[workspace.dependencies]")
+            in_unix_target = (hdr ~ /^\[target\./ && (hdr ~ /cfg\(unix\)/ || hdr ~ /cfg\(all\(unix,/))
             next
           }
           {
@@ -131,14 +135,13 @@ collect_current() {
             if (match(line, /^[ \t]*"?[A-Za-z0-9_-]+"?[ \t]*[=.]/)) {
               name=line
               sub(/^[ \t]*"?/, "", name); sub(/"?[ \t]*[=.].*$/, "", name)
-              if ((name in d) && !in_unix_target) {
+              if ((name in d) && !pooled && !in_unix_target) {
                 t=$0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
                 printf "%s\tDEP %s\n", file, t
               }
             }
           }
-        ' "$f"
-      done
+        '
 }
 
 CURRENT="$(collect_current | LC_ALL=C sort -u)"

@@ -157,3 +157,15 @@ crates/frankenterm-pty-guardian/src/runtime.rs	std::os::unix::net::UnixStream,
 crates/frankenterm-pty-guardian/src/transport.rs	let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 crates/frankenterm-pty-guardian/src/transport.rs	let upstream = std::os::unix::net::UnixStream::connect(guardian).unwrap();
 crates/frankenterm-pty-guardian/src/transport.rs	listener: &std::os::unix::net::UnixListener,
+# ft-ios-native-app-v7gxu.4: qualified source uses beyond the eight-line lookback.
+# recorder_storage gates the alias block on Unix. runtime gates the native
+# capture test on Unix. tx_execution gates these symlinks on Unix or Linux/macOS.
+# Both ui_assets and the CLI artifact-directory test require Unix.
+crates/frankenterm-core/src/recorder_storage.rs	std::os::unix::fs::symlink(dir.path(), &parent_alias).unwrap();
+crates/frankenterm-core/src/runtime.rs	use std::os::unix::fs::PermissionsExt as _;
+crates/frankenterm-core/src/tx_execution.rs	2 => std::os::unix::fs::symlink(&foreign, &path).unwrap(),
+crates/frankenterm-core/src/tx_execution.rs	std::os::unix::fs::symlink(&foreign, &path).unwrap();
+crates/frankenterm-core/src/tx_execution.rs	std::os::unix::fs::symlink(&retained, &tx_path).unwrap();
+crates/frankenterm-core/src/tx_execution.rs	std::os::unix::fs::symlink(&root, root.join("workspace-alias")).unwrap();
+crates/frankenterm-core/src/web/ui_assets.rs	std::os::unix::fs::symlink("original-manifest.json", dir.path().join(MANIFEST_FILE))
+crates/frankenterm/src/main.rs	std::os::unix::fs::symlink(&real, &alias).expect("user-owned alias");
