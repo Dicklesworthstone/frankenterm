@@ -116,6 +116,24 @@ final class TerminalHistorySearchTests: XCTestCase {
         XCTAssertEqual(pages.completion, .limitReached); XCTAssertEqual(pages.pages, 1)
         let calls = await provider.requests; XCTAssertEqual(calls.count, 1)
     }
+    func testExactRowBoundaryDoesNotReadAnUnusableOlderPage() async throws {
+        var limits = TerminalHistorySearchLimits()
+        limits.maximumRows = 2
+        let source = UUID()
+        let provider = SearchPages(source: source, rows: try [row("old"), row("x"), row("x")], height: 2)
+        await provider.change("unavailable")
+        let result = try await TerminalHistorySearch.search(query: "x", source: source, limits: limits) {
+            try await provider.read($0)
+        }
+        let calls = await provider.requests
+        XCTAssertEqual(calls, [nil])
+        XCTAssertEqual(result.completion, .limitReached)
+        XCTAssertEqual(result.matches.map(\.row), [2, 1])
+        XCTAssertEqual(result.scannedRows, 2)
+        let (complete, _) = try await run(["x", "x"], query: "x", height: 2, limits: limits)
+        XCTAssertEqual(complete.completion, .complete)
+    }
+
     func testChangedHistoryAndGeometryPreserveOnlyExplicitlyPartialResults() async throws {
         for kind in ["unavailable", "geometry", "sequence"] {
             let source = UUID(), pages = SearchPages(source: source, rows: try [row("x"),row("x")], height: 1)

@@ -455,6 +455,69 @@ final class TerminalHistoryRuntimeTests: XCTestCase {
         try await h.runtime.close()
     }
 
+    func testEditingLiteralQueryInvalidatesPreviewAndRestoresTheOriginalViewport() async throws {
+        let h = try await harness(rows: [Row("café"), Row("middle"), Row("new"), Row("prompt")])
+        let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
+            prepare: {}, onClose: { _, _, _ in })
+        inspection.query = "caf\u{e9}"
+        inspection.search()
+        await inspection.waitUntilSettled()
+        let hit = try XCTUnwrap(inspection.result?.matches.first)
+        inspection.reveal(hit)
+        await inspection.waitUntilSettled()
+        XCTAssertNotNil(inspection.preview)
+        inspection.query = "caf\u{e9}"
+        XCTAssertEqual(inspection.selectedMatchID, hit.id)
+
+        // Swift String equality folds these together. Literal terminal bytes do not.
+        inspection.query = "cafe\u{301}"
+        XCTAssertNil(inspection.result)
+        XCTAssertNil(inspection.preview)
+        XCTAssertNil(inspection.previewID)
+        XCTAssertNil(inspection.selectedMatchID)
+        inspection.reveal(hit)
+        XCTAssertFalse(inspection.isBusy)
+        await inspection.waitUntilSettled()
+        await inspection.close(restoreViewport: false)
+        XCTAssertTrue(inspection.isPresented)
+        inspection.search()
+        await inspection.waitUntilSettled()
+        XCTAssertTrue(try XCTUnwrap(inspection.result).matches.isEmpty)
+        await inspection.close()
+        let returned = try await h.runtime.captureHistoryBookmark(source: h.source)
+        XCTAssertNil(returned.viewportTop)
+        try await h.runtime.close()
+    }
+
+    func testQueryEditWhileReadingDropsLateResultsAndErrorsWithoutStartingAnotherSearch() async throws {
+        let h = try await harness()
+        let entered = HistoryRuntimeGate(), hold = HistoryRuntimeGate()
+        var preparations = 0
+        let inspection = TerminalHistoryInspection(runtime: h.runtime, source: h.source, destination: "Machine",
+            prepare: { preparations += 1; await entered.release(); await hold.wait() }, onClose: { _, _, _ in })
+        inspection.query = "error"
+        inspection.search()
+        await entered.wait()
+        inspection.query = "middle"
+        XCTAssertTrue(inspection.isBusy)
+        await hold.release()
+        await inspection.waitUntilSettled()
+        XCTAssertNil(inspection.result)
+        XCTAssertNil(inspection.failure)
+        XCTAssertEqual(preparations, 1)
+        inspection.search()
+        await inspection.waitUntilSettled()
+        XCTAssertEqual(inspection.result?.matches.map(\.row), [101])
+        inspection.query = "\n"
+        inspection.search()
+        await inspection.waitUntilSettled()
+        XCTAssertEqual(inspection.failure, TerminalHistorySearchError.invalidQuery.errorDescription)
+        inspection.query = ""
+        XCTAssertNil(inspection.failure)
+        await inspection.close()
+        try await h.runtime.close()
+    }
+
     func testInspectionKeepsARevealedMatchAndReturnsOnlyItsOriginalBookmark() async throws {
         let h = try await harness()
         var closes: [(UUID, TerminalHistoryBookmark?, String?)] = []

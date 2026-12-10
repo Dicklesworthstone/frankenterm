@@ -23,6 +23,23 @@ final class LocalHelperProcessTests: XCTestCase {
         XCTAssertEqual(fcntl(descriptor, F_GETFL), flags)
     }
 
+    func testInheritedInputDeadlineStillAppliesAtEOF() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close() }
+        try pipe.fileHandleForWriting.close()
+        var checks = 0
+        XCTAssertThrowsError(try LocalHelperProcess.readInheritedInput(from: pipe.fileHandleForReading.fileDescriptor,
+            timeout: 0.05, isCancelled: {
+                checks += 1
+                // Suspend at the cancellation check after the empty pipe reaches EOF.
+                if checks == 3 { Thread.sleep(forTimeInterval: 0.08) }
+                return false
+            })) {
+            XCTAssertEqual($0 as? LocalHelperProcessError, .timedOut)
+        }
+        XCTAssertEqual(checks, 3)
+    }
+
     func testInheritedSourceHandlesPressureLargerThanPipeCapacity() async throws {
         let pipe = Pipe()
         defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
@@ -98,6 +115,28 @@ final class LocalHelperProcessTests: XCTestCase {
             XCTAssertEqual($0 as? LocalHelperProcessError, .timedOut)
         }
         XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+    }
+
+    func testClosedPipesCannotTurnAnOverdueExitIntoSuccess() throws {
+        let directory = try groupTestDirectory()
+        let ready = directory.appendingPathComponent("closed")
+        let finish = directory.appendingPathComponent("finish")
+        let script = "exec 1>&- 2>&-; printf ready > \"$1\"; while [ ! -f \"$2\" ]; do /bin/sleep 0.01; done"
+        var sawClosedPipes = false, released = false
+        XCTAssertThrowsError(try LocalHelperProcess.run(executable: shell,
+            arguments: ["-c", script, "helper", ready.path, finish.path],
+            maximumOutputBytes: 0, timeout: 0.5, isCancelled: {
+                guard !released, FileManager.default.fileExists(atPath: ready.path) else { return false }
+                // Allow the runner to observe both EOFs while the leader is still
+                // alive. Resume the next poll only after its deadline has elapsed.
+                guard sawClosedPipes else { sawClosedPipes = true; return false }
+                released = FileManager.default.createFile(atPath: finish.path, contents: Data())
+                Thread.sleep(forTimeInterval: 0.55)
+                return false
+            })) {
+            XCTAssertEqual($0 as? LocalHelperProcessError, .timedOut)
+        }
+        XCTAssertTrue(released)
     }
 
     func testInheritedOpenPipesCannotHoldAnExitedHelperForever() throws {
@@ -207,14 +246,26 @@ final class LocalHelperProcessTests: XCTestCase {
         let effect = directory.appendingPathComponent("effect")
         let ready = directory.appendingPathComponent("ready")
         let script = "(trap '' TERM; printf ready > \"$2\"; /bin/sleep 1; printf alive > \"$1\") & "
-            + "while [ ! -f \"$2\" ]; do :; done; exit 0"
+            + "while [ ! -f \"$2\" ]; do :; done; printf exiting > \"$3\"; exit 0"
+        let exiting = directory.appendingPathComponent("exiting")
+        var preflight = true
         let started = Date()
         XCTAssertThrowsError(try LocalHelperProcess.run(executable: shell,
-            arguments: ["-c", script, "helper", effect.path, ready.path],
-            maximumOutputBytes: 32, timeout: 0.2, ownedProcessGroup: true)) {
+            arguments: ["-c", script, "helper", effect.path, ready.path, exiting.path],
+            maximumOutputBytes: 32, timeout: 0.2, ownedProcessGroup: true, isCancelled: {
+                if preflight { preflight = false; return false }
+                // Synchronize the first post-spawn poll with the leader. Startup
+                // time still counts against the real 200 ms capture deadline.
+                while !FileManager.default.fileExists(atPath: exiting.path),
+                      Date().timeIntervalSince(started) < 2 {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                return false
+            })) {
             XCTAssertEqual($0 as? LocalHelperProcessError, .timedOut)
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exiting.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path))
         Thread.sleep(forTimeInterval: 1.2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: effect.path))

@@ -35,7 +35,7 @@ private actor KeyboardTestEncoder: TerminalKeyboardTransactions, TerminalPointer
         pointerMotionEnabled = motion; pointerReportingEnabled = reporting
     }
     func resizePointerGeometry(_ value: UInt64) { pointerGeometry = value }
-    func block() { shouldBlock = true }
+    func block() { entered = false; shouldBlock = true }
     func fail() { failNext = true }
     func isEntered() -> Bool { entered }
     func release() { shouldBlock = false; continuation?.resume(); continuation = nil }
@@ -171,6 +171,71 @@ final class TerminalKeyboardSessionTests: XCTestCase {
             if await encoder.isEntered() { return }; await Task.yield()
         }
         XCTFail("controlled encoder did not enter")
+    }
+
+    func testEarlierCompositionOrStaleClickCannotOrphanAQueuedDrag() async throws {
+        for composing in [true, false] {
+            let (coordinator, transport, source, _, session) = try await setup()
+            if composing {
+                try session.setMarkedText("漢", selectedRange: NSRange(location: 1, length: 0))
+                try session.unmarkText()
+            } else {
+                try session.pointer(pointer(source, geometry: 2))
+            }
+            let gesture = UUID()
+            try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+            await session.waitUntilSettled()
+            XCTAssertNoThrow(try session.pointer(pointer(source, action: .button(.up, .left, gesture: gesture))))
+            await session.waitUntilSettled()
+            try await drain(coordinator, source)
+            let bytes = await transport.bytes()
+            XCTAssertEqual(bytes, Data(((composing ? "漢" : "") + "<2:0:2,1><4:0:2,1>").utf8))
+            let usage = await coordinator.accounting()
+            XCTAssertEqual(usage.cleanupReservationBytes, 0)
+            session.suspend(); await session.waitUntilSuspended()
+        }
+    }
+
+    func testRetryOfFailedTextCannotReplayAnUnadmittedDragAfterButtonUp() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup()
+        await encoder.fail()
+        let gesture = UUID()
+        try session.insertText("before")
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+        try session.insertText("after")
+        await session.waitUntilSettled()
+        XCTAssertEqual(session.phase, .blocked)
+        XCTAssertThrowsError(try session.pointer(pointer(source, action: .button(.up, .left, gesture: gesture))))
+        try session.retryLocalAdmission()
+        await session.waitUntilSettled()
+        try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("beforeafter".utf8))
+        let usage = await coordinator.accounting()
+        XCTAssertEqual(usage.cleanupReservationBytes, 0)
+        XCTAssertEqual(session.accounting.discardedUnadmittedEvents, 1)
+        session.suspend(); await session.waitUntilSuspended()
+    }
+
+    func testCancellingInFlightButtonUpReusesItsSlotAndFrozenEndpoint() async throws {
+        let (coordinator, transport, source, encoder, session) = try await setup(maximumEvents: 2)
+        let gesture = UUID()
+        try session.pointer(pointer(source, action: .button(.down, .left, gesture: gesture)))
+        await session.waitUntilSettled()
+        await encoder.block()
+        try session.pointer(pointer(source, action: .button(.up, .left, gesture: gesture), column: 3))
+        await entered(encoder)
+        try session.insertText("after")
+        session.cancelPointer(gesture: gesture)
+        XCTAssertEqual(session.accounting.pendingEvents, 2)
+        await encoder.release()
+        await session.waitUntilSettled()
+        try await drain(coordinator, source)
+        let bytes = await transport.bytes()
+        XCTAssertEqual(bytes, Data("<2:0:2,1><4:0:2,1>after".utf8))
+        let usage = await coordinator.accounting()
+        XCTAssertEqual(usage.cleanupReservationBytes, 0)
+        session.suspend(); await session.waitUntilSuspended()
     }
 
     func testHardwareDragCoalescesMovementAndReservesItsFinalLocalSlot() async throws {

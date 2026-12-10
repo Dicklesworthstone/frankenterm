@@ -237,14 +237,16 @@ public actor TerminalInputCoordinator {
         let writer: any TerminalInputWriter
         let pastePayload: Range<Int>?
         let bracketed: Bool
+        let partOfGesture: Bool
         var bytes: Data, cursor = 0, acceptedOriginal = 0, acceptedCleanup = 0
         var inputCharge: Int, cleanupCharge: Int
         var cancelRequested = false, cleaning = false
         init(_ receipt: TerminalInputReceipt, _ kind: TerminalInputKind, _ bytes: Data, writer: any TerminalInputWriter,
-             pastePayload: Range<Int>?, bracketed: Bool, inputCharge: Int, cleanupCharge: Int) {
+             pastePayload: Range<Int>?, bracketed: Bool, inputCharge: Int, cleanupCharge: Int,
+             partOfGesture: Bool = false) {
             self.receipt = receipt; self.kind = kind; self.bytes = bytes; originalBytes = bytes.count
             self.writer = writer
-            self.pastePayload = pastePayload; self.bracketed = bracketed
+            self.pastePayload = pastePayload; self.bracketed = bracketed; self.partOfGesture = partOfGesture
             self.inputCharge = inputCharge; self.cleanupCharge = cleanupCharge
         }
     }
@@ -374,7 +376,8 @@ public actor TerminalInputCoordinator {
         try checkCapacity(connection, kind: .encodedInput, byteCount: encodedBytes.count)
         guard serial <= UInt64.max - 2 else { throw TerminalInputError.sequenceExhausted }
         let release = TerminalInputReceipt(owner: owner, serial: try nextSerial(), source: connection.source)
-        let receipt = try enqueue(connection, kind: .encodedInput, bytes: encodedBytes, writer: writer)
+        let receipt = try enqueue(connection, kind: .encodedInput, bytes: encodedBytes,
+                                  writer: writer, partOfGesture: true)
         connection.pointerReleases[release.serial] = PointerRelease(receipt: release, focus: focus,
                                                                     writer: writer, bytes: releaseBytes)
         return (receipt, TerminalPointerReservation(receipt: release))
@@ -391,7 +394,8 @@ public actor TerminalInputCoordinator {
               release.receipt == reservation.receipt, release.focus == focus else { throw TerminalInputError.stale }
         guard !releaseBytes.isEmpty, releaseBytes.count <= 128 else { throw TerminalInputError.capacity }
         let receipt = encodedBytes.isEmpty ? nil
-            : try enqueue(connection, kind: .encodedInput, bytes: encodedBytes, writer: release.writer)
+            : try enqueue(connection, kind: .encodedInput, bytes: encodedBytes,
+                          writer: release.writer, partOfGesture: true)
         release.bytes = releaseBytes
         connection.pointerReleases[reservation.receipt.serial] = release
         return receipt
@@ -475,14 +479,16 @@ public actor TerminalInputCoordinator {
         }
     }
     private func enqueue(_ connection: Connection, kind: TerminalInputKind, bytes: Data, writer: any TerminalInputWriter,
-                         pastePayload: Range<Int>? = nil, bracketed: Bool = false) throws -> TerminalInputReceipt {
+                         pastePayload: Range<Int>? = nil, bracketed: Bool = false,
+                         partOfGesture: Bool = false) throws -> TerminalInputReceipt {
         if kind == .cleanup { try writer.validateCleanupAdmission() }
         try checkCapacity(connection, kind: kind, byteCount: bytes.count)
         let inputCharge = kind == .cleanup ? 0 : bytes.count
         let cleanupCharge = kind == .cleanup ? bytes.count : (kind == .paste ? Self.pasteCleanupReservation : 0)
         let receipt = TerminalInputReceipt(owner: owner, serial: try nextSerial(), source: connection.source)
         connection.queue.append(Operation(receipt, kind, Data(bytes), writer: writer, pastePayload: pastePayload,
-                                          bracketed: bracketed, inputCharge: inputCharge, cleanupCharge: cleanupCharge))
+                                          bracketed: bracketed, inputCharge: inputCharge, cleanupCharge: cleanupCharge,
+                                          partOfGesture: partOfGesture))
         connection.transport.inputAvailable()
         return receipt
     }
@@ -492,6 +498,10 @@ public actor TerminalInputCoordinator {
         let connection = try connection(receipt.source, active: false)
         if connection.outcomes.contains(where: { $0.receipt == receipt }) { return .tooLate }
         guard let operation = connection.queue.first(where: { $0.receipt == receipt }) else { throw TerminalInputError.stale }
+        // A press or motion already owns a matching release. Cancelling one
+        // record in isolation can orphan the release or leave a button held.
+        // Gesture cancellation goes through finishPointer on the original writer.
+        if operation.kind == .cleanup || operation.partOfGesture { return .tooLate }
         if operation.kind != .paste && (operation.cursor > 0 || connection.inFlight == receipt.serial) { return .tooLate }
         operation.cancelRequested = true
         if connection.inFlight == receipt.serial { return .pendingWrite }

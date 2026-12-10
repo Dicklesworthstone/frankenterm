@@ -39,6 +39,24 @@ public enum LocalHelperProcessError: Error, LocalizedError, Equatable {
 /// The deadline includes waiting for EOF: an inherited pipe cannot keep an
 /// already-exited helper's request alive indefinitely.
 public enum LocalHelperProcess {
+    /// Capture and EOF share one monotonic deadline. Recheck after final
+    /// callbacks too, since an exit observed late is not an on-time result.
+    private struct CaptureDeadline {
+        private let started = DispatchTime.now().uptimeNanoseconds
+        private let budget: UInt64
+
+        init(_ timeout: TimeInterval) { budget = UInt64(timeout * 1_000_000_000) }
+
+        private var remaining: UInt64 {
+            let elapsed = DispatchTime.now().uptimeNanoseconds &- started
+            return budget - min(budget, elapsed)
+        }
+        func check() throws {
+            guard remaining > 0 else { throw LocalHelperProcessError.timedOut }
+        }
+        var pollMilliseconds: Int32 { Int32(min(20, (remaining + 999_999) / 1_000_000)) }
+    }
+
     /// Consume one explicitly requested desktop handoff. Only an inherited pipe
     /// is accepted: opening the app normally cannot read a terminal or a file.
     /// EOF is mandatory, and cancellation, timeout and overflow return no prefix.
@@ -60,20 +78,18 @@ public enum LocalHelperProcess {
             throw LocalHelperProcessError.io(errno)
         }
         defer { _ = fcntl(descriptor, F_SETFL, flags) }
-        let start = DispatchTime.now().uptimeNanoseconds
-        let budget = UInt64(timeout * 1_000_000_000)
+        let deadline = CaptureDeadline(timeout)
         var bytes = Data()
         while true {
             if isCancelled() { throw CancellationError() }
-            guard DispatchTime.now().uptimeNanoseconds &- start < budget else {
-                throw LocalHelperProcessError.timedOut
-            }
+            try deadline.check()
             if try !drain(descriptor, into: &bytes, limit: maximumBytes, overflow: .outputLimit) {
                 if isCancelled() { throw CancellationError() }
+                try deadline.check()
                 return bytes
             }
             var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&event, 1, 20)
+            let ready = poll(&event, 1, deadline.pollMilliseconds)
             if ready < 0 && errno != EINTR { throw LocalHelperProcessError.io(errno) }
             if event.revents & Int16(POLLNVAL) != 0 { throw LocalHelperProcessError.io(EBADF) }
         }
@@ -107,8 +123,7 @@ public enum LocalHelperProcess {
         let outputFD = output.fileHandleForReading.fileDescriptor
         let errorFD = errors.fileHandleForReading.fileDescriptor
         try nonblocking(outputFD); try nonblocking(errorFD)
-        let started = DispatchTime.now().uptimeNanoseconds
-        let budget = UInt64(timeout * 1_000_000_000)
+        let deadline = CaptureDeadline(timeout)
         let child = try spawn(executable: executable.path, arguments: arguments,
                               output: output, errors: errors, ownedProcessGroup: ownedProcessGroup,
                               environmentOverrides: environmentOverrides)
@@ -121,9 +136,7 @@ public enum LocalHelperProcess {
             while true {
                 if isCancelled() { throw CancellationError() }
                 let exited = try child.pollExit()
-                if !outputOpen && !errorOpen && exited { break }
-                let elapsed = DispatchTime.now().uptimeNanoseconds &- started
-                guard elapsed < budget else { throw LocalHelperProcessError.timedOut }
+                try deadline.check()
                 // One fixed-size read per pipe per turn preserves fairness even
                 // when one stream is continuously writable.
                 if outputOpen {
@@ -139,15 +152,14 @@ public enum LocalHelperProcess {
                     pollfd(fd: outputOpen ? outputFD : -1, events: Int16(POLLIN), revents: 0),
                     pollfd(fd: errorOpen ? errorFD : -1, events: Int16(POLLIN), revents: 0)
                 ]
-                let remaining = budget - min(budget, DispatchTime.now().uptimeNanoseconds &- started)
-                let wait = Int32(min(20, (remaining + 999_999) / 1_000_000))
-                let ready = poll(&descriptors, nfds_t(descriptors.count), wait)
+                let ready = poll(&descriptors, nfds_t(descriptors.count), deadline.pollMilliseconds)
                 if ready < 0 && errno != EINTR { throw LocalHelperProcessError.io(errno) }
                 if descriptors.contains(where: { $0.revents & Int16(POLLNVAL) != 0 }) {
                     throw LocalHelperProcessError.io(EBADF)
                 }
             }
             if isCancelled() { throw CancellationError() }
+            try deadline.check()
         } catch { captureError = error }
 
         // An opted-in fixed helper chain may leave a grandchild alive even
@@ -338,16 +350,18 @@ public enum LocalHelperProcess {
         init(pid: pid_t) {
             self.pid = pid
             timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-            timer.setEventHandler { [self] in
-                var status: Int32 = 0
-                let result = waitpid(pid, &status, WNOHANG)
-                if result == pid || (result < 0 && errno == ECHILD) {
-                    timer.setEventHandler(handler: nil)
-                    timer.cancel()
-                }
-            }
+            timer.setEventHandler { [self] in reapIfExited() }
             timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
             timer.resume()
+        }
+
+        private func reapIfExited() {
+            var status: Int32 = 0
+            let result = waitpid(pid, &status, WNOHANG)
+            if result == pid || (result < 0 && errno == ECHILD) {
+                timer.setEventHandler(handler: nil)
+                timer.cancel()
+            }
         }
     }
 

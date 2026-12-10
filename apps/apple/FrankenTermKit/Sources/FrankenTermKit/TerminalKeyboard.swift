@@ -401,14 +401,24 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
     /// UIKit can call this after projection/focus loss without a new live frame.
     public func cancelPointer(gesture: UUID? = nil) {
         guard let captured = pointerGesture, gesture == nil || gesture == captured, !pointerCancelled else { return }
+        pointerEnding = true; pointerCancelled = true
+        // An Up already being encoded owns the reserved slot. It will use
+        // the frozen release if cancelled while awaiting the encoder.
+        if case .releasePointer(let gesture, _)? = flight, gesture == captured { return }
+        discardQueuedPointer(captured)
+        queue.append(.releasePointer(captured, nil))
+        if phase == .active || phase == .handingOff { schedule() }
+    }
+
+    private func discardQueuedPointer(_ captured: UUID) {
+        let before = queue.count
         queue.removeAll {
             if case .pointer(let event) = $0 { return event.gestureID == captured }
             if case .releasePointer(let gesture, _) = $0 { return gesture == captured }
             return false
         }
-        pointerEnding = true; pointerCancelled = true
-        queue.append(.releasePointer(captured, nil))
-        if phase == .active || phase == .handingOff { schedule() }
+        let count = UInt64(before - queue.count)
+        discarded += min(count, UInt64.max - discarded)
     }
 
     private func finishPointer() async throws -> TerminalInputReceipt? {
@@ -454,7 +464,9 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
         var receipt: TerminalInputReceipt?
         switch event {
         case .beginComposition:
-            if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
+            // The UI may already have committed this composition and queued
+            // a later press. Only a previously admitted button belongs here.
+            if heldPointer != nil, let cleanup = try await finishPointer() { onAdmission?(cleanup) }
             let keys = held.values.sorted { $0.usage < $1.usage }
             if !keys.isEmpty {
                 let bytes = try await encode(.releaseAll(keys), maximum: 1024)
@@ -513,7 +525,7 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
                     try? await withEncodingTransaction {
                         let release = try await pointer.encodePointer(endpoint, source: source, maximumBytes: 128)
                         try self.checkLivePump()
-                        if !release.isEmpty {
+                        if !self.pointerCancelled, !release.isEmpty {
                             _ = try await self.coordinator.movePointer(heldPointer.reservation, focus: self.originalFocus,
                                 encodedBytes: Data(), releaseBytes: release)
                         }
@@ -538,13 +550,20 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             } catch TerminalModelError.stale {
                 // An obsolete motion closes its own captured button, without
                 // reinterpreting coordinates on the replacement grid.
-                if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
+                if let gesture = event.gestureID, gesture == pointerGesture {
+                    discardQueuedPointer(gesture)
+                    if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
+                }
                 flightCompleted = true
                 if discarded < UInt64.max { discarded += 1 }
                 return
             }
             try checkLivePump()
-            if event.gestureID != nil, pointerCancelled { flightCompleted = true; return }
+            if let gesture = event.gestureID, pointerCancelled || pointerGesture != gesture {
+                flightCompleted = true
+                if discarded < UInt64.max { discarded += 1 }
+                return
+            }
             guard bytes.count <= limit, release.count <= 128 else { throw TerminalKeyboardError.capacity }
             switch event.action {
             case .button(.down, _, let gesture):
@@ -572,6 +591,9 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             let event = queue.removeFirst(); flight = event; flightCompleted = false
             do { try await process(event); flight = nil }
             catch {
+                // Button-up can arrive while input is blocked. Retrying the
+                // failed head must never replay a press that has since ended.
+                if let pointerGesture { discardQueuedPointer(pointerGesture) }
                 if let cleanup = try? await finishPointer() { onAdmission?(cleanup) }
                 // A pointer gesture has ended locally; its old press must never
                 // become a retryable UI decision after the physical button is up.
@@ -633,28 +655,30 @@ public final class TerminalKeyboardSession: CustomDebugStringConvertible {
             guard phase == .handingOff else { throw TerminalKeyboardError.blocked }
             try Task.checkCancellation()
             if let cleanup = try await finishPointer() { onAdmission?(cleanup) }
-            let next = try await withEncodingTransaction { [self] in
-                let keys = held.values.sorted { $0.usage < $1.usage }
-                let cleanup = keys.isEmpty ? Data() : try await encode(.releaseAll(keys), maximum: 1024)
-                try Task.checkCancellation()
-                guard phase == .handingOff else { throw TerminalKeyboardError.unavailable }
-                return try await coordinator.changeFocus(focus, to: source, cleanup: cleanup)
-            }
-            // The actor operation may have linearized before suspension. Keep
-            // ownership of its result so shutdown can retire the actual token.
-            focus = next; held.removeAll()
-            guard phase == .handingOff, !Task.isCancelled else {
-                // Explicit suspension waits for this transition and owns its
-                // resulting token. A caller-cancelled handoff has no recipient;
-                // retire that token here rather than leak an invisible stream.
-                if phase != .suspending {
-                    _ = try? await coordinator.suspend(next)
-                    ownsFocus = false; phase = .retired; notifyStateChange()
+            do {
+                try await withEncodingTransaction { [self] in
+                    let keys = held.values.sorted { $0.usage < $1.usage }
+                    let cleanup = keys.isEmpty ? Data() : try await encode(.releaseAll(keys), maximum: 1024)
+                    try Task.checkCancellation()
+                    guard phase == .handingOff else { throw TerminalKeyboardError.unavailable }
+                    // Change ownership at the coordinator barrier. Transaction
+                    // teardown can still throw after the old keys were released.
+                    focus = try await coordinator.changeFocus(focus, to: source, cleanup: cleanup)
+                    held.removeAll()
                 }
-                throw TerminalKeyboardError.unavailable
+                guard phase == .handingOff, !Task.isCancelled else { throw TerminalKeyboardError.unavailable }
+            } catch {
+                // Before the barrier the original responder is still usable.
+                // Afterwards only shutdown or this job can retire the new token.
+                if focus != originalFocus, phase != .suspending {
+                    ownsFocus = false
+                    _ = try? await coordinator.suspend(focus)
+                    phase = .retired; notifyStateChange()
+                }
+                throw error
             }
             ownsFocus = false; handedOff = true; phase = .retired; notifyStateChange()
-            return next
+            return focus
         }
         transition = job
         do {

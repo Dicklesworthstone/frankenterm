@@ -209,6 +209,33 @@ final class TerminalKeyboardRecoveryTests: XCTestCase {
         let output = await f.transport.bytes(); XCTAssertEqual(output, Data("already".utf8))
         XCTAssertEqual(f.keyboard.accounting.discardedUnadmittedEvents, 1); await finish(f)
     }
+    func testHandoffTeardownFailureRetiresTheUnpublishedFocusAndReleasesKeysOnce() async throws {
+        let f = try await fixture()
+        let other = try RecoveryTransport("second")
+        let destination = try await f.coordinator.attach(other)
+        try f.keyboard.key(.init(usage: 80), phase: .down)
+        await f.keyboard.waitUntilSettled()
+        await f.encoder.failAfterTransaction(RecoveryTestError.unexpected)
+        do {
+            _ = try await f.keyboard.handoff(to: destination)
+            XCTFail("A failed transaction must not publish its destination")
+        } catch RecoveryTestError.unexpected {}
+
+        XCTAssertEqual(f.keyboard.phase, .retired)
+        XCTAssertFalse(f.keyboard.handedOff)
+        XCTAssertEqual(f.keyboard.accounting.heldKeys, 0)
+        XCTAssertThrowsError(try f.keyboard.insertText("late"))
+        let usage = await f.coordinator.accounting()
+        XCTAssertEqual(usage.streams, 0)
+        try await drain(f)
+        let sent = await f.transport.bytes(), otherSent = await other.bytes()
+        XCTAssertEqual(sent, Data("<D:80><U:80>".utf8))
+        XCTAssertTrue(otherSent.isEmpty)
+        try await f.coordinator.disconnect(destination)
+        try await f.coordinator.retire(destination)
+        await finish(f)
+    }
+
     func testAcceptedLastEventCanResetButCannotReplay() async throws {
         let f = try await fixture(capacity: 128)
         await f.encoder.failAfterTransaction(TerminalKeyboardError.encoding)

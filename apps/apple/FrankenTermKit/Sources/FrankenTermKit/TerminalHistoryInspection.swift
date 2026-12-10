@@ -14,7 +14,16 @@ public final class TerminalHistoryInspection: Identifiable {
     public let id = UUID()
     public let source: TerminalSource
     public let destination: String
-    public var query = ""
+    public var query = "" {
+        didSet {
+            // The search compares literal UTF-8. Canonically equivalent
+            // spellings can refer to different cells in the terminal.
+            guard !oldValue.utf8.elementsEqual(query.utf8), !isClosing, !isUnavailable else { return }
+            generation = UUID()
+            work?.cancel()
+            clearResults()
+        }
+    }
     public private(set) var result: TerminalHistorySearchResult<TerminalSource>?
     public private(set) var preview: TerminalCopyDocument?
     public private(set) var previewID: UUID?
@@ -46,12 +55,18 @@ public final class TerminalHistoryInspection: Identifiable {
         self.prepare = prepare; self.onClose = onClose
     }
 
+    // Keep the original bookmark even when an edit invalidates a preview.
+    // The previous reveal may already have moved the terminal viewport.
+    private func clearResults() {
+        failure = nil; result = nil; preview = nil; previewID = nil; selectedMatchID = nil
+    }
+
     /// Explicit submission, never one detached search per keystroke. A cancelled
     /// operation retains the only worker slot until its canonical read settles.
     public func search() {
         guard work == nil, !isClosing, !isUnavailable, !closed else { return }
         let token = generation, query = query
-        failure = nil; result = nil; preview = nil; previewID = nil; selectedMatchID = nil; isBusy = true
+        clearResults(); isBusy = true
         work = Task { [weak self] in
             guard let self else { return }
             defer { self.work = nil; self.isBusy = false }
@@ -105,7 +120,7 @@ public final class TerminalHistoryInspection: Identifiable {
         guard !isUnavailable else { return }
         isUnavailable = true; isPresented = false; generation = UUID()
         work?.cancel(); closing?.cancel()
-        query = ""; result = nil; preview = nil; previewID = nil; selectedMatchID = nil; failure = nil
+        query = ""; clearResults()
         _ = beginClose(restoreViewport: false)
     }
 
@@ -140,7 +155,7 @@ public final class TerminalHistoryInspection: Identifiable {
                 catch { if !isUnavailable { problem = Self.describe(error) } }
             }
             let returning = !isUnavailable && !restoreViewport && didReveal ? bookmark : nil
-            query = ""; result = nil; preview = nil; previewID = nil; selectedMatchID = nil; bookmark = nil
+            query = ""; clearResults(); bookmark = nil
             closed = true; isPresented = false
             onClose?(id, returning, problem); onClose = nil
             closing = nil

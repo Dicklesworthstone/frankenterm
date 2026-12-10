@@ -85,6 +85,34 @@ final class TerminalInputTests: XCTestCase, @unchecked Sendable {
         catch { XCTFail("unexpected error type", file: file, line: line) }
     }
 
+    func testReceiptCancellationCannotSplitPointerGesturesOrDropRequiredCleanup() async throws {
+        let (coordinator, transport, source, focus) = try await setup()
+        let (down, reservation) = try await coordinator.beginPointer(focus,
+            encodedBytes: Data("down".utf8), releaseBytes: Data("up".utf8))
+        let move = try await coordinator.movePointer(reservation, focus: focus,
+            encodedBytes: Data("move".utf8), releaseBytes: Data("up-here".utf8))
+        let downResult = try await coordinator.cancel(down)
+        let moveResult = try await coordinator.cancel(XCTUnwrap(move))
+        XCTAssertEqual(downResult, .tooLate)
+        XCTAssertEqual(moveResult, .tooLate)
+        try await drain(coordinator, source, bytes: 1)
+
+        let up = try await coordinator.finishPointer(reservation)
+        let keys = try await coordinator.cleanup(focus, encodedBytes: Data("keys".utf8))
+        let upResult = try await coordinator.cancel(up)
+        let keysResult = try await coordinator.cancel(XCTUnwrap(keys))
+        XCTAssertEqual(upResult, .tooLate)
+        XCTAssertEqual(keysResult, .tooLate)
+        try await drain(coordinator, source, bytes: 1)
+        let sent = await transport.bytes()
+        XCTAssertEqual(sent, Data("downmoveup-herekeys".utf8))
+        let outcomes = try await coordinator.takeOutcomes(source)
+        XCTAssertEqual(outcomes.map(\.disposition), Array(repeating: .transportAccepted, count: 4))
+        let usage = await coordinator.accounting()
+        XCTAssertEqual(usage.cleanupRecords, 0)
+        XCTAssertEqual(usage.cleanupReservationBytes, 0)
+    }
+
     func testPointerReleaseCapacityIsPrepaidAndKeepsItsCapturedWriterAcrossFocus() async throws {
         var limits = TerminalInputLimits()
         limits.bytesPerConnection = 4; limits.totalBytes = 8

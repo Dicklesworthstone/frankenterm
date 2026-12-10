@@ -177,7 +177,9 @@ public enum TerminalHistorySearch {
                 }
             }
             if current.top <= first { return result(.complete) }
-            guard pages < limits.maximumPages else { return result(.limitReached) }
+            guard scannedRows < limits.maximumRows, pages < limits.maximumPages else {
+                return result(.limitReached)
+            }
             before = current.top
             // Avoid signed subtraction overflow even for very old stable rows.
             let stepped = current.top.subtractingReportingOverflow(Int64(height))
