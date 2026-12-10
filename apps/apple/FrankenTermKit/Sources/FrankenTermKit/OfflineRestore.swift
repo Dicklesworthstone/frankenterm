@@ -84,6 +84,7 @@ public actor OfflineRestore<C: AirGapCryptography> {
     private let crypto: C
     private let store: WorkspaceStore
     private let networkActivity: WorkspaceNetworkActivity
+    private let routeSupport: WorkspaceDocument.RouteSupport
     private var offlineLease: WorkspaceNetworkLease?
     private var generation = UUID()
     private var phase = OfflineRestorePhase.idle
@@ -109,8 +110,10 @@ public actor OfflineRestore<C: AirGapCryptography> {
     }
 
     public init(using crypto: C, store: WorkspaceStore,
-                networkActivity: WorkspaceNetworkActivity = .shared) {
+                networkActivity: WorkspaceNetworkActivity = .shared,
+                routeSupport: WorkspaceDocument.RouteSupport = .offlineOnly) {
         self.crypto = crypto; self.store = store; self.networkActivity = networkActivity
+        self.routeSupport = routeSupport
     }
 
     /// Call before presenting a scanner or reading the selected local file.
@@ -463,7 +466,8 @@ public actor OfflineRestore<C: AirGapCryptography> {
         guard let digest = importDigest else { throw FTError.stale }
         phase = .preparingReview
         do {
-            let preview = try await store.previewImport(decoded, envelopeDigest: digest, transferID: identity?.transferID)
+            let preview = try await store.previewImport(decoded, envelopeDigest: digest, transferID: identity?.transferID,
+                                                        support: routeSupport)
             try check(token)
             let prior = preview.assessment
             let refs = Dictionary(uniqueKeysWithValues: decoded.workspace.credentials.map { ($0.id, $0.fingerprint) })

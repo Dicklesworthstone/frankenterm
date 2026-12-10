@@ -97,7 +97,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.secureTextFields["Transfer code"].exists)
         pasteSavedCode(inputs.code, in: app)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label IN %@", ["Restore", "Replace"])).firstMatch.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label IN %@", ["Restore", "Restore Offline", "Replace"])).firstMatch.waitForExistence(timeout: 20))
         app.navigationBars["Restore"].buttons["Close"].tap()
     }
 
@@ -127,17 +127,18 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
-    private func restore(_ app: XCUIApplication, _ inputs: Inputs) {
+    private func restore(_ app: XCUIApplication, _ inputs: Inputs, connectNow: Bool = false) {
         XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
         XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         snapshot("1-package-collected")
         pasteSavedCode(inputs.code, in: app)
 
-        // Unlocked, it asks only Restore.
-        let confirm = app.buttons["Restore"]
+        let confirm = connectNow ? app.buttons["restore.connectNow"] :
+            app.buttons.matching(NSPredicate(format: "label IN %@", ["Restore", "Restore Offline"])).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 30), "the unlocked package must reach its review")
         snapshot("2-review")
         confirm.tap()
+        if connectNow { return }
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 30), "the restore must publish")
         snapshot("3-restored")
@@ -282,8 +283,9 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     func test1RestoreEncryptedWorkspaceAndConnectToItsMachine() throws {
         let inputs = try inputs()
         let app = launch()
-        restore(app, inputs)
-        let terminal = connectFromReceipt(app, inputs)
+        let connectNow = ProcessInfo.processInfo.environment["FT_UI_RESTORE_AND_CONNECT"] == "1"
+        restore(app, inputs, connectNow: connectNow)
+        let terminal = connectNow ? waitForTerminal(app, inputs) : connectFromReceipt(app, inputs)
 
         // Keystrokes leave through SSH; only the remote shell can turn the
         // arithmetic into 42, and the result is read from the admitted frame.

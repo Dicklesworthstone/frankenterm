@@ -623,7 +623,9 @@ final class MobileWorkspaceModel {
                 return WorkspaceStore(persistence: try FileWorkspacePersistence(directory: support.appendingPathComponent("FrankenTermWorkspaces", isDirectory: true)),
                                       vault: AppleWorkspaceVault())
             }.value
-            store = created; restore = OfflineRestore(using: AppleCryptography(), store: created)
+            store = created
+            restore = OfflineRestore(using: AppleCryptography(), store: created,
+                                     routeSupport: WorkspaceNativeSSHAuthentication.routeSupport)
             if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 // A dedicated protected namespace, separate from workspace and
                 // import journals. Opening it does not opt a scan into saving.
@@ -2658,6 +2660,28 @@ final class MobileWorkspaceModel {
         return target?.routes.isEmpty == false
     }
 
+    // A fresh encrypted import can name a single destination before saving.
+    // Replacements and public files keep their separate, offline review.
+    func canRestoreAndConnect(_ review: OfflineRestoreReview) -> Bool {
+        guard let state, state.phase == .review, !state.isSuspended, state.review?.token == review.token,
+              state.encryptionMode != nil, review.expectedRevision == nil, review.firstAcceptedRevision == nil,
+              !review.document.credentials.contains(where: { unconfirmedCredentialRevocations.contains($0.fingerprint) }),
+              review.document.machines.count == 1, let machine = review.document.machines.first else { return false }
+        return review.routeReadiness.contains { $0.isLocallyReady && machine.routeIDs.contains($0.routeID) }
+    }
+
+    func commitReview(_ review: OfflineRestoreReview, connect: Bool) {
+        guard showRestore, state?.review?.token == review.token, !connect || canRestoreAndConnect(review) else { return }
+        let machineID = connect ? review.document.machines.first?.id : nil
+        let token = review.token, removal = review.removesMachines, rollback = review.isRollback
+        let association = review.requiresSourceAssociation, security = review.requiresSecurityApproval
+        run(connectAfterRestore: machineID) { restore, state in
+            try await restore.commit(reviewToken: token, generation: state.generation,
+                                     sourceAndContentsConfirmed: true, allowMachineRemoval: removal, allowRollback: rollback,
+                                     associateWithExistingWorkspace: association, securityChangesConfirmed: security)
+        }
+    }
+
     func openRestoredMachine(_ machineID: String, in workspace: InstalledWorkspace, connect: Bool) {
         guard active, showRestore, !busy, state?.phase == .complete,
               state?.receipt?.workspace.id == workspace.id, state?.receipt?.workspace.revision == workspace.revision,
@@ -2889,7 +2913,8 @@ final class MobileWorkspaceModel {
         observations?.yield(.init(text: text, generation: state.generation, epoch: epoch,
                                   cameraGeneration: cameraGeneration))
     }
-    func run(_ action: @escaping @Sendable (OfflineRestore<AppleCryptography>, OfflineRestoreStatus) async throws -> OfflineRestoreStatus) {
+    func run(connectAfterRestore machineID: String? = nil,
+             _ action: @escaping @Sendable (OfflineRestore<AppleCryptography>, OfflineRestoreStatus) async throws -> OfflineRestoreStatus) {
         guard !busy, active, let restore else { return }
         guard !canRetryScanSave else {
             scanProgressMessage = "Retry Saving or choose Continue Without Saving before changing this scan."
@@ -2901,8 +2926,15 @@ final class MobileWorkspaceModel {
             await pendingLifecycle?.value
             guard let self else { return }
             await self.scanWrite?.task.value
+            var installed: InstalledWorkspace?
             defer {
                 self.busy = false
+                // Only the tap that saved this exact receipt can open it. A newer
+                // import or scene transition consumes the intent without connecting.
+                if let machineID, let installed, self.epoch == ticket, !Task.isCancelled,
+                   self.pendingImport == nil, self.pendingDocumentURL == nil {
+                    self.openRestoredMachine(machineID, in: installed, connect: true)
+                }
                 self.openPendingFileIfReady()
                 self.advanceAutomatically()
             }
@@ -2919,7 +2951,10 @@ final class MobileWorkspaceModel {
                 self.state = result
                 await self.saveScanSnapshot(result, restore: restore, epoch: ticket, force: true)
                 guard self.active, self.epoch == ticket else { return }
-                if result.phase == .complete, let store = self.store { try await self.refreshWorkspaces(using: store, epoch: ticket) }
+                if result.phase == .complete, let store = self.store {
+                    try await self.refreshWorkspaces(using: store, epoch: ticket)
+                    installed = result.receipt?.workspace
+                }
             } catch {
                 let latest = await restore.status()
                 guard self.active, self.epoch == ticket else { return }
@@ -4041,8 +4076,7 @@ struct OfflineRestoreSheet: View {
         }
     }
 
-    /// What arrives, in its colors, and one Restore button; everything a
-    /// person might audit is one tap away under Details.
+    /// The primary action names the effect of accepting the reviewed transfer.
     @ViewBuilder private func reviewSummary(_ review: OfflineRestoreReview) -> some View {
         Text(verbatim: review.document.name).font(.headline)
         let machines = review.document.machines.count, keys = review.includedFingerprints.count
@@ -4071,15 +4105,17 @@ struct OfflineRestoreSheet: View {
         // Replace approves exactly what the line above says: this source
         // takes over the saved workspace with its changes, removals or
         // older version. Every changed value is under Details.
-        Button(review.changeReview == nil ? "Restore" : "Replace") {
-            let token = review.token, removal = review.removesMachines, rollback = review.isRollback
-            let association = review.requiresSourceAssociation, security = review.requiresSecurityApproval
-            model.run { restore, state in
-                try await restore.commit(reviewToken: token, generation: state.generation,
-                                         sourceAndContentsConfirmed: true, allowMachineRemoval: removal, allowRollback: rollback,
-                                         associateWithExistingWorkspace: association, securityChangesConfirmed: security)
-            }
-        }.buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
+        if model.canRestoreAndConnect(review) {
+            Button("Restore & Connect") { model.commitReview(review, connect: true) }
+                .buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
+                .accessibilityIdentifier("restore.connectNow")
+            Button("Restore Offline") { model.commitReview(review, connect: false) }
+                .frame(maxWidth: .infinity)
+        } else {
+            Button(review.changeReview == nil ? "Restore" : "Replace") {
+                model.commitReview(review, connect: false)
+            }.buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
+        }
         DisclosureGroup("Details") { reviewDetails(review).padding(.top, 8) }
     }
 

@@ -2,12 +2,14 @@ import XCTest
 import ImageIO
 import UIKit
 @preconcurrency import AVFoundation
+import FrankenTermSSHIntegration
 @testable import FrankenTermKit
 @testable import FrankenTerm
 
 @MainActor
 final class MobileOpticalRestoreTests: XCTestCase {
-    private func workspaceArchive(paddingBytes: Int = 0) throws -> AirGapArchive {
+    private func workspaceArchive(paddingBytes: Int = 0, pinned: Bool = false) throws -> AirGapArchive {
+        let pins = pinned ? [["algorithm": "ssh-ed25519", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]] : []
         let theme: [String: Any] = ["id": "t", "name": "Theme", "foreground": "#FFFFFF", "background": "#000000",
             "accent": "#4080FF", "ansi": Array(repeating: "#808080", count: 16), "cursor_foreground": "#000000",
             "cursor_background": "#FFFFFF", "cursor_border": "#FFFFFF", "selection_foreground": "#FFFFFF", "selection_background": "#345D91"]
@@ -16,7 +18,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
             "machines": [["id": "m", "name": "Mac", "theme_ref": "t", "route_refs": ["r"], "preferred_route_ref": "r", "auto_connect": false]],
             "routes": [["id": "r", "mode": "direct_ssh", "host": "camera.invalid", "port": 22, "user": "tester",
                         "credential_refs": [], "authentication_methods": ["password"], "host_trust_ref": "h", "jump_routes": [], "session_creation": "manual"]],
-            "credentials": [], "themes": [theme], "host_trust": [["id": "h", "host": "camera.invalid", "port": 22, "pins": [], "revoked_keys": []]],
+            "credentials": [], "themes": [theme], "host_trust": [["id": "h", "host": "camera.invalid", "port": 22, "pins": pins, "revoked_keys": []]],
             "preferences": ["initial_group_ref": "g", "initial_machine_ref": "m", "connect_on_open": false]]
         var data = try JSONSerialization.data(withJSONObject: ["format": "ftworkspace", "version": 1, "bundle_id": "camera",
             "source": ["exporter_id": "camera"], "required_capabilities": [], "workspace": workspace])
@@ -31,7 +33,8 @@ final class MobileOpticalRestoreTests: XCTestCase {
 
     private func receivingModel(persistence: StoreTestPersistence = StoreTestPersistence()) async -> MobileWorkspaceModel {
         let store = WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault())
-        let restore = OfflineRestore(using: AppleCryptography(), store: store, networkActivity: WorkspaceNetworkActivity())
+        let restore = OfflineRestore(using: AppleCryptography(), store: store, networkActivity: WorkspaceNetworkActivity(),
+                                     routeSupport: WorkspaceNativeSSHAuthentication.routeSupport)
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let model = MobileWorkspaceModel(restore: restore, store: store, navigationDefaults: defaults)
         model.active = true; model.setRestoreVisible(true)
@@ -162,9 +165,124 @@ final class MobileOpticalRestoreTests: XCTestCase {
             XCTAssertTrue(model.attachCamera(controller, generation: model.cameraGeneration))
             try await deliverTransfer(sealed, to: model, codeFirst: codeFirst)
             XCTAssertFalse(controller.permitsStart)
+            let review = try XCTUnwrap(model.state?.review)
+            XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first).issues.contains(.hostTrustMissing))
+            XCTAssertFalse(model.canRestoreAndConnect(review))
+            model.commitReview(review, connect: true)
+            XCTAssertFalse(model.busy)
+            XCTAssertNil(model.workspaceDestination)
             model.setRestoreVisible(false)
             await model.restoreSettled()
         }
+    }
+
+    func testOneTapOpensOnlyTheReviewedAndSuccessfullyInstalledMachine() async throws {
+        let sealed = try FTAG.seal(workspaceArchive(pinned: true), using: AppleCryptography())
+        let model = await receivingModel()
+        try await deliverTransfer(sealed, to: model, codeFirst: true)
+        let review = try XCTUnwrap(model.state?.review)
+        XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first).isLocallyReady)
+        XCTAssertTrue(model.canRestoreAndConnect(review))
+        XCTAssertNil(model.workspaceDestination)
+        model.commitReview(review, connect: true)
+        try await waitForAction(model)
+        for _ in 0..<400 where model.workspaceDestination == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let saved = try XCTUnwrap(model.workspaces.first)
+        let destination = try XCTUnwrap(model.workspaceDestination)
+        XCTAssertEqual(destination.workspaceID, saved.id)
+        XCTAssertEqual(destination.revision, saved.revision)
+        XCTAssertEqual(destination.machineID, "m")
+        XCTAssertEqual(destination.entry, .openTerminal)
+        XCTAssertFalse(model.showRestore)
+        XCTAssertFalse(model.requiresConnectionApproval(saved.id))
+    }
+
+    func testOfflineChoiceAndReimportDoNotInheritAConnectAction() async throws {
+        let sealed = try FTAG.seal(workspaceArchive(pinned: true), using: AppleCryptography())
+        let persistence = StoreTestPersistence()
+        let model = await receivingModel(persistence: persistence)
+        try await deliverTransfer(sealed, to: model, codeFirst: false)
+        let review = try XCTUnwrap(model.state?.review)
+        XCTAssertTrue(model.canRestoreAndConnect(review))
+        model.commitReview(review, connect: false)
+        try await waitForAction(model)
+        let saved = try XCTUnwrap(model.state?.receipt?.workspace)
+        XCTAssertTrue(model.requiresConnectionApproval(saved.id))
+        XCTAssertNil(model.workspaceDestination)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+
+        let again = await receivingModel(persistence: persistence)
+        try await deliverTransfer(sealed, to: again, codeFirst: true)
+        let replacement = try XCTUnwrap(again.state?.review)
+        XCTAssertFalse(again.canRestoreAndConnect(replacement))
+        again.commitReview(review, connect: true)
+        again.commitReview(replacement, connect: true)
+        XCTAssertFalse(again.busy)
+        XCTAssertEqual(again.state?.review?.token, replacement.token)
+        XCTAssertNil(again.workspaceDestination)
+        again.setRestoreVisible(false)
+        await again.restoreSettled()
+    }
+
+    func testInterruptedOrFailedOneTapSaveCannotApproveConnections() async throws {
+        let sealed = try FTAG.seal(workspaceArchive(pinned: true), using: AppleCryptography())
+        for interrupt in [true, false] {
+            let persistence = StoreTestPersistence()
+            let model = await receivingModel(persistence: persistence)
+            try await deliverTransfer(sealed, to: model, codeFirst: true)
+            let review = try XCTUnwrap(model.state?.review)
+            XCTAssertTrue(model.canRestoreAndConnect(review))
+            if !interrupt { persistence.configure(.before(.catalog)) }
+            model.commitReview(review, connect: true)
+            if interrupt { model.setScenePhase(.inactive) }
+            try await waitForAction(model)
+            await model.restoreSettled()
+            XCTAssertNil(model.workspaceDestination)
+            XCTAssertTrue(model.showRestore)
+            if interrupt {
+                XCTAssertNil(persistence.bytes(.catalog))
+            } else {
+                XCTAssertEqual(model.state?.phase, .recoveryRequired)
+            }
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+        }
+    }
+
+    private func workspaceWithPasswordFallback() throws -> [String: Any] {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: workspaceArchive(pinned: true).workspace.raw) as? [String: Any])
+        var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
+        let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        workspace["credentials"] = [["id": "missing", "algorithm": "ssh-ed25519", "public_fingerprint": fingerprint,
+                                     "requirement": "matching_private_key", "private_material": "not_included"]]
+        var routes = try XCTUnwrap(workspace["routes"] as? [[String: Any]])
+        routes[0]["credential_refs"] = ["missing"]
+        routes[0]["authentication_methods"] = ["publickey", "password"]
+        workspace["routes"] = routes
+        root["workspace"] = workspace
+        return root
+    }
+
+    func testOneTapRechecksLocalRestrictionsAfterSaving() async throws {
+        let crypto = AppleCryptography()
+        let document = try WorkspaceDocument(data: JSONSerialization.data(withJSONObject: workspaceWithPasswordFallback()))
+        let fingerprint = try XCTUnwrap(document.credentials.first?.fingerprint)
+        let archive = try AirGapArchive(workspace: document, keys: [], using: crypto)
+        let model = await receivingModel()
+        try await deliverTransfer(FTAG.seal(archive, using: crypto), to: model, codeFirst: true)
+        let review = try XCTUnwrap(model.state?.review)
+        XCTAssertTrue(model.canRestoreAndConnect(review))
+        model.commitReview(review, connect: true)
+        model.unconfirmedCredentialRevocations.insert(fingerprint)
+        XCTAssertFalse(model.canRestoreAndConnect(review))
+        try await waitForAction(model)
+        let saved = try XCTUnwrap(model.state?.receipt?.workspace)
+        XCTAssertTrue(model.showRestore)
+        XCTAssertTrue(model.requiresConnectionApproval(saved.id))
+        XCTAssertNil(model.workspaceDestination)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
     }
 
     private func recordingImage(_ qr: FixedQRCode) throws -> CGImage {
@@ -276,17 +394,9 @@ final class MobileOpticalRestoreTests: XCTestCase {
     }
 
     func testRestoreReceiptOpensBlockedMachineSettingsOfflineAndConnectsAPermittedAlternative() async throws {
-        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: workspaceArchive().workspace.raw) as? [String: Any])
+        var root = try workspaceWithPasswordFallback()
         var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
-        let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        workspace["credentials"] = [["id": "missing", "algorithm": "ssh-ed25519", "public_fingerprint": fingerprint,
-                                     "requirement": "matching_private_key", "private_material": "not_included"]]
-        var trusts = try XCTUnwrap(workspace["host_trust"] as? [[String: Any]])
-        trusts[0]["pins"] = [["algorithm": "ssh-ed25519", "fingerprint": fingerprint]]
-        workspace["host_trust"] = trusts
-        var routes = try XCTUnwrap(workspace["routes"] as? [[String: Any]])
-        routes[0]["credential_refs"] = ["missing"]
-        routes[0]["authentication_methods"] = ["publickey", "password"]
+        let routes = try XCTUnwrap(workspace["routes"] as? [[String: Any]])
         var keyOnly = routes[0]
         keyOnly["id"] = "key-only"; keyOnly["authentication_methods"] = ["publickey"]
         workspace["routes"] = routes + [keyOnly]
@@ -303,10 +413,11 @@ final class MobileOpticalRestoreTests: XCTestCase {
             let model = await receivingModel()
             model.run { restore, state in try await restore.acceptWorkspaceDocument(bytes, generation: state.generation) }
             try await waitForAction(model)
-            let token = try XCTUnwrap(model.state?.review?.token)
-            model.run { restore, state in
-                try await restore.commit(reviewToken: token, generation: state.generation, sourceAndContentsConfirmed: true)
-            }
+            let review = try XCTUnwrap(model.state?.review)
+            XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first { $0.routeID == "r" }).isLocallyReady)
+            XCTAssertFalse(try XCTUnwrap(review.routeReadiness.first { $0.routeID == "key-only" }).isLocallyReady)
+            XCTAssertFalse(model.canRestoreAndConnect(review))
+            model.commitReview(review, connect: false)
             try await waitForAction(model)
             let receipt = try XCTUnwrap(model.state?.receipt), saved = receipt.workspace
             XCTAssertEqual(receipt.missingCredentialIDs, ["missing"])
