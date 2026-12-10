@@ -1,12 +1,15 @@
 {
   "schema_version": "1.0.0",
   "bead_id": "ft-tf6g3.2",
-  "generated_at": "2026-05-25T00:00:53Z",
+  "generated_at": "2026-12-10T12:39:54Z",
   "generator": "scripts/stamp-readme-counts.sh --json --source=head",
   "source": {
     "script": "scripts/stamp-readme-counts.sh",
     "count_source": "head",
-    "docs": ["README.md", "AGENTS.md"]
+    "docs": [
+      "README.md",
+      "AGENTS.md"
+    ]
   },
   "check": {
     "status": "passed",
@@ -14,26 +17,26 @@
     "threshold_pct": 5
   },
   "summary": {
-    "tracked_counts": 12,
-    "placeholder_occurrences": 23,
-    "missing_placeholders": 9,
-    "matching_placeholders": 18,
-    "within_threshold_placeholders": 5,
+    "tracked_counts": 13,
+    "placeholder_occurrences": 33,
+    "missing_placeholders": 10,
+    "matching_placeholders": 33,
+    "within_threshold_placeholders": 0,
     "violation_count": 0
   },
   "counts": [
     {
-      "name": "workspace_members",
-      "command": "git show HEAD:Cargo.toml | awk '/^members = \\[/,/^]/' | grep -c '^[[:space:]]*\"'",
-      "live_value": 77,
+      "name": "storage_schema_version",
+      "command": "git show HEAD:crates/frankenterm-core/src/storage/schema_ddl.rs | awk -F ' = |;' '/^pub const SCHEMA_VERSION: i32 = / { print $2 }'",
+      "live_value": 54,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 77,
-          "live_value": 77,
+          "documented_value": 54,
+          "live_value": 54,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -41,8 +44,51 @@
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 77,
-          "live_value": 77,
+          "documented_value": 54,
+          "live_value": 54,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "AGENTS.md",
+          "occurrence": null,
+          "placeholder_present": false,
+          "documented_value": null,
+          "drift_pct": null,
+          "status": "missing_placeholder"
+        }
+      ]
+    },
+    {
+      "name": "workspace_members",
+      "command": "git show HEAD:Cargo.toml | awk '/^members = \\[/,/^]/' | grep -c '^[[:space:]]*\"'",
+      "live_value": 97,
+      "live_status": "ok",
+      "documents": [
+        {
+          "path": "README.md",
+          "occurrence": 1,
+          "placeholder_present": true,
+          "documented_value": 97,
+          "live_value": 97,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 2,
+          "placeholder_present": true,
+          "documented_value": 97,
+          "live_value": 97,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 3,
+          "placeholder_present": true,
+          "documented_value": 97,
+          "live_value": 97,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -59,15 +105,15 @@
     {
       "name": "vendored_members",
       "command": "git show HEAD:Cargo.toml | awk '/^members = \\[/,/^]/' | grep -c '^[[:space:]]*\"frankenterm/'",
-      "live_value": 47,
+      "live_value": 55,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 47,
-          "live_value": 47,
+          "documented_value": 55,
+          "live_value": 55,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -75,8 +121,8 @@
           "path": "AGENTS.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 47,
-          "live_value": 47,
+          "documented_value": 55,
+          "live_value": 55,
           "drift_pct": 0,
           "status": "matches"
         }
@@ -145,15 +191,15 @@
     {
       "name": "core_top_level_modules",
       "command": "git ls-tree --name-only HEAD:crates/frankenterm-core/src | awk '/\\.rs$/ { count++ } END { print count + 0 }'",
-      "live_value": 512,
+      "live_value": 540,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 512,
-          "live_value": 512,
+          "documented_value": 540,
+          "live_value": 540,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -161,8 +207,17 @@
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 512,
-          "live_value": 512,
+          "documented_value": 540,
+          "live_value": 540,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 3,
+          "placeholder_present": true,
+          "documented_value": 540,
+          "live_value": 540,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -170,8 +225,8 @@
           "path": "AGENTS.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 512,
-          "live_value": 512,
+          "documented_value": 540,
+          "live_value": 540,
           "drift_pct": 0,
           "status": "matches"
         }
@@ -180,26 +235,35 @@
     {
       "name": "core_loc",
       "command": "git ls-tree -r --name-only HEAD crates/frankenterm-core/src | awk '/\\.rs$/ { print }' | while IFS= read -r file_path; do git show \"HEAD:${file_path}\"; done | wc -l",
-      "live_value": 1027127,
+      "live_value": 1486629,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 1027531,
-          "live_value": 1027127,
+          "documented_value": 1486629,
+          "live_value": 1486629,
           "drift_pct": 0,
-          "status": "drift_within_threshold"
+          "status": "matches"
         },
         {
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 1027531,
-          "live_value": 1027127,
+          "documented_value": 1486629,
+          "live_value": 1486629,
           "drift_pct": 0,
-          "status": "drift_within_threshold"
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 3,
+          "placeholder_present": true,
+          "documented_value": 1486629,
+          "live_value": 1486629,
+          "drift_pct": 0,
+          "status": "matches"
         },
         {
           "path": "AGENTS.md",
@@ -214,35 +278,44 @@
     {
       "name": "test_count",
       "command": "git grep -E '^[[:space:]]*#\\[(test|tokio::test|asupersync_test::test)' HEAD -- crates | wc -l",
-      "live_value": 56457,
+      "live_value": 65621,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 56461,
-          "live_value": 56457,
+          "documented_value": 65621,
+          "live_value": 65621,
           "drift_pct": 0,
-          "status": "drift_within_threshold"
+          "status": "matches"
         },
         {
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 56461,
-          "live_value": 56457,
+          "documented_value": 65621,
+          "live_value": 65621,
           "drift_pct": 0,
-          "status": "drift_within_threshold"
+          "status": "matches"
         },
         {
           "path": "README.md",
           "occurrence": 3,
           "placeholder_present": true,
-          "documented_value": 56461,
-          "live_value": 56457,
+          "documented_value": 65621,
+          "live_value": 65621,
           "drift_pct": 0,
-          "status": "drift_within_threshold"
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 4,
+          "placeholder_present": true,
+          "documented_value": 65621,
+          "live_value": 65621,
+          "drift_pct": 0,
+          "status": "matches"
         },
         {
           "path": "AGENTS.md",
@@ -257,15 +330,15 @@
     {
       "name": "core_rust_test_files",
       "command": "git ls-tree -r --name-only HEAD crates/frankenterm-core/tests | awk '/\\.rs$/ { count++ } END { print count + 0 }'",
-      "live_value": 970,
+      "live_value": 1051,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 970,
-          "live_value": 970,
+          "documented_value": 1051,
+          "live_value": 1051,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -273,8 +346,17 @@
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 970,
-          "live_value": 970,
+          "documented_value": 1051,
+          "live_value": 1051,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 3,
+          "placeholder_present": true,
+          "documented_value": 1051,
+          "live_value": 1051,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -291,15 +373,15 @@
     {
       "name": "criterion_bench_files",
       "command": "git ls-tree -r --name-only HEAD crates/frankenterm-core/benches | awk '/\\.rs$/ { count++ } END { print count + 0 }'",
-      "live_value": 111,
+      "live_value": 119,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 111,
-          "live_value": 111,
+          "documented_value": 119,
+          "live_value": 119,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -307,8 +389,17 @@
           "path": "README.md",
           "occurrence": 2,
           "placeholder_present": true,
-          "documented_value": 111,
-          "live_value": 111,
+          "documented_value": 119,
+          "live_value": 119,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 3,
+          "placeholder_present": true,
+          "documented_value": 119,
+          "live_value": 119,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -325,15 +416,24 @@
     {
       "name": "fuzz_targets",
       "command": "git ls-tree -r --name-only HEAD fuzz | awk '/\\/fuzz_targets\\/.*\\.rs$/ { count++ } END { print count + 0 }'",
-      "live_value": 51,
+      "live_value": 53,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 51,
-          "live_value": 51,
+          "documented_value": 53,
+          "live_value": 53,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 2,
+          "placeholder_present": true,
+          "documented_value": 53,
+          "live_value": 53,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -350,15 +450,15 @@
     {
       "name": "doc_markdown_files",
       "command": "git ls-tree -r --name-only HEAD docs | awk '/\\.md$/ { count++ } END { print count + 0 }'",
-      "live_value": 455,
+      "live_value": 553,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 455,
-          "live_value": 455,
+          "documented_value": 553,
+          "live_value": 553,
           "drift_pct": 0,
           "status": "matches"
         },
@@ -375,15 +475,24 @@
     {
       "name": "e2e_scripts",
       "command": "git ls-tree -r --name-only HEAD tests/e2e | awk '/\\.sh$/ { count++ } END { print count + 0 }'",
-      "live_value": 271,
+      "live_value": 312,
       "live_status": "ok",
       "documents": [
         {
           "path": "README.md",
           "occurrence": 1,
           "placeholder_present": true,
-          "documented_value": 271,
-          "live_value": 271,
+          "documented_value": 312,
+          "live_value": 312,
+          "drift_pct": 0,
+          "status": "matches"
+        },
+        {
+          "path": "README.md",
+          "occurrence": 2,
+          "placeholder_present": true,
+          "documented_value": 312,
+          "live_value": 312,
           "drift_pct": 0,
           "status": "matches"
         },
