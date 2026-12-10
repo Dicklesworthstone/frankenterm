@@ -32,11 +32,13 @@ final class NativeMuxClientTests: XCTestCase {
     /// Complete current PDU25, including the line envelope and sequence
     /// fence required by GetPaneRenderStateV1 (114). A live PDU30 is only
     /// the legacy PDU24 reply and cannot establish this observation.
-    private func renderObservation(serial: UInt64) -> Data {
+    private func renderObservation(serial: UInt64, rows: UInt64 = 1, columns: UInt64 = 1,
+                                   sequence: UInt8 = 1) -> Data {
         var body: [UInt8] = [7, 0, 0, 0, 0, 0, 1] // pane, modes, cursor
-        body += [1, 1, 1, 0, 0, 96, 8, 16, 0] // dimensions, pixels, reverse video
+        body += leb(columns) + leb(rows) + leb(rows) + [0, 0, 96]
+        body += leb(columns * 8) + leb(rows * 16) + [0] // pixels, reverse video
         body += [0, 0] + text("") + [0] // tiering, dirty ranges, title, working directory
-        body += [0, 0, 0, 0, 1] // lines, hyperlinks, images, input serial, sequence
+        body += [0, 0, 0, 0, sequence] // lines, hyperlinks, images, input serial, sequence
         return frame(ident: 25, serial: serial, body: body)
     }
 
@@ -67,7 +69,16 @@ final class NativeMuxClientTests: XCTestCase {
         return Array(sent.dropFirst(3))
     }
 
-    private func currentClient(clock: MuxTestClock, consumeEvents: Bool = true) throws -> NativeMuxClient {
+    private var singlePaneInventory: [UInt8] {
+        var entry: [UInt8] = leb(0) + leb(3) + leb(7) + text("agent")
+        entry += leb(24) + leb(80) + leb(640) + leb(384) + leb(96)
+        entry += [0, 0, 1, 0] + text("default") // no working_dir; alt, active, zoomed
+        entry += [0, 0, 0, 1] + [0] + leb(0) + leb(0) + [0]
+        return leb(1) + leb(2) + entry + leb(1) + text("tab one") + leb(0) + leb(0)
+    }
+
+    private func currentClient(clock: MuxTestClock, consumeEvents: Bool = true,
+                               inventory: [UInt8] = [0, 0, 0, 0]) throws -> NativeMuxClient {
         let client = try NativeMuxClient(monotonicNanoseconds: { clock.read() })
         _ = try request(client, ident: 26, serial: 1)
         try client.receive(frame(ident: 27, serial: 1, body: leb(76) + text("current")))
@@ -75,9 +86,9 @@ final class NativeMuxClientTests: XCTestCase {
         try client.receive(frame(ident: 10, serial: 2, body: []))
         _ = try request(client, ident: 81, serial: 3)
         let run = [UInt8](repeating: 0x1c, count: 16), stream = [UInt8](repeating: 0x5a, count: 16)
-        // A coherent empty inventory followed by an explicitly shown pane's
+        // A coherent inventory followed by an explicitly shown pane's
         // authoritative identity, independent of display/render traffic.
-        try client.receive(frame(ident: 82, serial: 3, body: [1] + stream + [0] + run + [0, 0, 0, 0, 0]))
+        try client.receive(frame(ident: 82, serial: 3, body: [1] + stream + [0] + run + [0] + inventory))
         try client.show(pane: 7)
         _ = try request(client, ident: 117, serial: 4)
         let identity = run + [UInt8](repeating: 0xd1, count: 16) + [UInt8](repeating: 0x27, count: 16)
@@ -325,6 +336,21 @@ final class NativeMuxClientTests: XCTestCase {
         XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
     }
 
+    func testFitUsesTheOversizedRenderForTheGuardAndDesktopRecovery() throws {
+        let client = try currentClient(clock: MuxTestClock(), inventory: singlePaneInventory)
+        try client.receive(renderObservation(serial: 0, rows: 129, columns: 256, sequence: 2))
+        XCTAssertTrue(try events(client).contains(
+            .preparingOutput(paneID: 7, rows: 129, columns: 256, bytes: Data())))
+        XCTAssertTrue(try client.outgoing(limit: 4096).isEmpty)
+
+        try client.resize(pane: 7, rows: 40, columns: 54)
+        let resize = try request(client, ident: 125, serial: 7)
+        let expectedGrid = leb(129) + leb(256)
+        XCTAssertEqual(Array(resize.suffix(expectedGrid.count)), expectedGrid)
+        let desktop = TerminalMuxSize(rows: 129, cols: 256, pixelWidth: 2048, pixelHeight: 2064, dpi: 96)
+        XCTAssertEqual(try events(client), [.phoneSize(paneID: 7, desktop: desktop, rows: 40, columns: 54)])
+    }
+
     func testACurrentServerNamesItsRunBeforeItsPanesAndPushesTheirChanges() throws {
         let client = try NativeMuxClient()
         XCTAssertEqual(Array(try client.outgoing(limit: 4096)), [2, 1, 26])
@@ -336,11 +362,7 @@ final class NativeMuxClientTests: XCTestCase {
         // ListPanesCoherent(supported and required: a fenced snapshot), serial 3.
         XCTAssertEqual(Array(try client.outgoing(limit: 4096)), [4, 3, 81, 1, 1])
 
-        var entry: [UInt8] = leb(0) + leb(3) + leb(7) + text("agent")
-        entry += leb(24) + leb(80) + leb(640) + leb(384) + leb(96)
-        entry += [0, 0, 1, 0] + text("default")                  // no working_dir; alt, active, zoomed
-        entry += [0, 0, 0, 1] + [0] + leb(0) + leb(0) + [0]
-        let panes = leb(1) + leb(2) + entry + leb(1) + text("tab one") + leb(0) + leb(0)
+        let panes = singlePaneInventory
         let run = [UInt8](repeating: 0x1c, count: 16), stream = [UInt8](repeating: 0x5a, count: 16)
         // negotiated, stream id, Snapshot(incarnation, revision, panes).
         try client.receive(frame(ident: 82, serial: 3, body: leb(1) + stream + leb(0) + run + leb(0) + panes))
