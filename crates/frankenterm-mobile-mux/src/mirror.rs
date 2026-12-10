@@ -337,14 +337,18 @@ impl PaneMirror {
         self.observation
     }
 
-    /// Only the current visit's published geometry can authorize a fit.
+    /// The focused Swift view also asks to fit a drawable screen when
+    /// keeping it would crowd out part of the phone's scrollback.
     pub fn reported_oversized_dimensions(&self) -> Option<Dimensions> {
         let target = self.target.as_ref()?;
-        (self.visible
-            && !self.awaiting_observation
-            && self.resizing.is_none()
-            && self.reported_oversized == Some((target.rows(), target.dims.cols)))
-        .then_some(target.dims)
+        if !self.visible || self.awaiting_observation || self.resizing.is_some() {
+            return None;
+        }
+        let (rows, cols) = (target.rows(), target.dims.cols);
+        let reported = self.reported_oversized == Some((rows, cols));
+        let drawn =
+            self.drawn.as_ref() == Some(target) && history_rows(rows, cols) < PHONE_HISTORY_ROWS;
+        (reported || drawn).then_some(target.dims)
     }
 
     pub fn require_observation(&mut self) {

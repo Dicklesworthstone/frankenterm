@@ -301,6 +301,39 @@ fn an_oversized_fit_on_an_owned_pane_preserves_the_latest_desktop_grid() {
 }
 
 #[test]
+fn a_drawable_grid_that_crowds_out_history_is_fitted_only_at_the_owners_request() {
+    for phone_owned in [false, true] {
+        let mut harness = connected(codec::CODEC_VERSION);
+        let pane = harness.server.pane_id;
+        let large = support::size(100, 256);
+        if phone_owned {
+            harness.session.resize(pane, 100, 256);
+            harness.pump();
+            harness.session.refresh_panes();
+            harness.pump();
+        } else {
+            harness.server.term.resize(large);
+        }
+        harness.output(b"\x1b[H\x1b[2KLARGE DESKTOP");
+        assert!(screen(&mut harness).contains("LARGE DESKTOP"));
+        assert_eq!(harness.server.resizes.len(), usize::from(phone_owned));
+
+        harness.session.resize(pane, 4, 28);
+        harness.pump();
+        assert_eq!(harness.server.term.get_size(), support::size(4, 28));
+        harness.session.restore_size(pane);
+        harness.pump();
+        let desktop = if phone_owned {
+            support::size(4, 30)
+        } else {
+            large
+        };
+        assert_eq!(harness.server.term.get_size(), desktop);
+        assert!(!harness.session.restoring());
+    }
+}
+
+#[test]
 fn an_older_unanswered_row_read_cannot_hide_oversized_pane_recovery() {
     let mut harness = connected(codec::CODEC_VERSION);
     let pane = harness.server.pane_id;

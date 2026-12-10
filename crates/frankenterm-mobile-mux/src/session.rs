@@ -473,6 +473,17 @@ enum PhoneGrid {
 }
 
 impl PaneSizing {
+    /// A rotation of a large phone grid must preserve the desktop it replaced.
+    fn can_fit_desktop(&self, size: TerminalSize) -> bool {
+        match (self.phone_until, self.phone_grid) {
+            (None, _) => true,
+            (Some(u64::MAX), Some(PhoneGrid::Observed(phone))) => {
+                (phone.rows, phone.cols) != (size.rows, size.cols)
+            }
+            _ => false,
+        }
+    }
+
     /// Only reads issued after the preceding observation can establish a
     /// transition. The two PDU families may answer in either order.
     fn observe_phone_grid(&mut self, size: TerminalSize, serial: u64, issued: u64) -> bool {
@@ -1745,16 +1756,15 @@ impl Session {
         // on detach. An unsettled resize still owns its original evidence.
         let mut preceding_desktop = None;
         if guarded_resize
-            && (sizing.phone_until.is_none()
-                || (sizing.phone_until == Some(u64::MAX)
-                    && matches!(sizing.phone_grid, Some(PhoneGrid::Observed(_)))))
-            && let Some(dims) = self
+            && let Some(desktop) = self
                 .mirrors
                 .get(&pane_id)
                 .and_then(PaneMirror::reported_oversized_dimensions)
-            && wire::conditional_resize_size_is_valid(dims.terminal_size())
+                .map(wire::Dimensions::terminal_size)
+            && sizing.can_fit_desktop(desktop)
+            && wire::conditional_resize_size_is_valid(desktop)
         {
-            preceding_desktop = Some(std::mem::replace(&mut sizing.desktop, dims.terminal_size()));
+            preceding_desktop = Some(std::mem::replace(&mut sizing.desktop, desktop));
         }
         let desktop = sizing.desktop;
         let Some(pixel_width) = (desktop.pixel_width / desktop.cols.max(1)).checked_mul(cols)
