@@ -68,7 +68,13 @@ mkdir -p "$D/.ft" "$D/home" "$D/config" "$D/cache" "$D/data" "$D/state" "$D/runt
 D=$(cd "$D" && pwd -P) || exit 2
 chmod 700 "$D" "$D/.ft" "$D/runtime"
 SOCK="$D/mux.sock"
-[ "${#SOCK}" -le 90 ] || { echo "private socket path too long; choose a shorter evidence directory" >&2; exit 2; }
+RUNTIME_DIR="$D/runtime"
+# A DSR evidence directory can exceed sockaddr_un.sun_path by itself.
+# Give the mux and the watcher's IPC fallback a short, private directory.
+if [ "$(printf %s "$SOCK" | wc -c)" -gt 90 ]; then
+  RUNTIME_DIR=$(mktemp -d /tmp/ft-mux.XXXXXXXX) || exit 2
+  SOCK="$RUNTIME_DIR/mux.sock"
+fi
 KILL_SWITCH_SMOKE="${FT_SMOKE_KILL_SWITCH:-0}"
 PYTHON=$(command -v python3) || exit 2
 case "$PYTHON" in /*) ;; *) echo "python3 must resolve to an absolute path" >&2; exit 2 ;; esac
@@ -93,7 +99,7 @@ chmod 600 "$D/ft.toml"
 HERMETIC_ENV=(
   "PATH=$BIN_DIR:/usr/bin:/bin:/usr/sbin:/sbin" "LANG=C" "HOME=$D/home"
   "XDG_CONFIG_HOME=$D/config" "XDG_CACHE_HOME=$D/cache" "XDG_DATA_HOME=$D/data"
-  "XDG_STATE_HOME=$D/state" "XDG_RUNTIME_DIR=$D/runtime" "TMPDIR=$D/tmp"
+  "XDG_STATE_HOME=$D/state" "XDG_RUNTIME_DIR=$RUNTIME_DIR" "TMPDIR=$D/tmp"
   "WEZTERM_UNIX_SOCKET=$SOCK" "FRANKENTERM_UNIX_SOCKET=$SOCK"
   "FRANKENTERM_CONFIG_FILE=$D/frankenterm.toml" "FT_WORKSPACE=$D"
   "FT_WEZTERM_CLI=$D/external-cli-disabled" "FT_METRICS_ENABLED=false"
@@ -111,17 +117,18 @@ CLI_SHA=$(file_sha "$FT") || exit 2
 MUX_SHA=$(file_sha "$MUX") || exit 2
 DOCTOR_CAPTURE="${FT_SMOKE_DOCTOR_CAPTURE:-0}"
 RPC_TRACE='info,codec=debug,frankenterm_client=trace,frankenterm_core::vendored=trace,frankenterm_mux_server_impl=trace'
-MUX_DIAGNOSTIC_ENV=()
-[ "$DOCTOR_CAPTURE" = 1 ] && MUX_DIAGNOSTIC_ENV+=("RUST_LOG=$RPC_TRACE")
+# Apple Bash 3.2 treats an empty array as unbound under set -u.
+MUX_ENV=("${HERMETIC_ENV[@]}")
+[ "$DOCTOR_CAPTURE" = 1 ] && MUX_ENV+=("RUST_LOG=$RPC_TRACE")
 run_bounded() {
   # Drain both streams concurrently with finite byte/time budgets, preserving
   # actual bytes in the caller's retained files. Failure never retries an
   # ambiguous mutation; only this wrapper's own child is killed and reaped.
-  local diagnostic_env=()
+  local child_env=("${HERMETIC_ENV[@]}")
   if [ "${CAPTURE_THIS_DOCTOR:-0}" = 1 ] && [ "$DOCTOR_CAPTURE" = 1 ]; then
-    diagnostic_env=("FT_CAPTURE_ROOT=$D" "FT_CAPTURE_MUX_PID=$MUX_PID" "FT_CAPTURE_OWNER_PID=$$" "RUST_LOG=$RPC_TRACE")
+    child_env+=("FT_CAPTURE_ROOT=$D" "FT_CAPTURE_MUX_PID=$MUX_PID" "FT_CAPTURE_OWNER_PID=$$" "RUST_LOG=$RPC_TRACE")
   fi
-  env -i "${HERMETIC_ENV[@]}" "${diagnostic_env[@]}" "$PYTHON" -c '
+  env -i "${child_env[@]}" "$PYTHON" -c '
 import json, os, pathlib, selectors, signal, subprocess, sys, time
 child = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 started = time.monotonic()
@@ -268,13 +275,23 @@ stop_children() {
   local pid deadline child_status status=0
   # Settle the watcher while its mux is still available for final capture.
   for pid in ${WATCH:-} ${MUX_PID:-}; do
-    owned_running "$pid" && kill -TERM "$pid"
+    if owned_running "$pid" && ! kill -TERM "$pid" && owned_running "$pid"; then
+      log "could not stop owned child $pid"
+      status=1
+      continue
+    fi
     deadline=$((SECONDS + 5))
     while owned_running "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
     if owned_running "$pid"; then
       log "child $pid ignored SIGTERM for 5s; sending SIGKILL"
-      kill -9 "$pid"
       status=1
+      kill -9 "$pid" || continue
+      deadline=$((SECONDS + 2))
+      while owned_running "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+      if owned_running "$pid"; then
+        log "owned child $pid still running after SIGKILL"
+        continue
+      fi
     fi
     if wait "$pid"; then child_status=0; else child_status=$?; fi
     log "owned child $pid reaped with status $child_status"
@@ -368,11 +385,11 @@ while time.monotonic() < deadline:
 else:
     raise RuntimeError('owned pane fixture deadline exceeded')
 PY
-  env -i "${HERMETIC_ENV[@]}" "${MUX_DIAGNOSTIC_ENV[@]}" "$MUX" --config-file "$D/frankenterm.toml" \
+  env -i "${MUX_ENV[@]}" "$MUX" --config-file "$D/frankenterm.toml" \
     --daemonize=false --cwd "$D" -- "$PYTHON" "$D/owned-pane.py" "$D" > "$D/mux.log" 2>&1 &
 else
   # Bare zsh: nothing rewrites the pane title after we set it.
-  env -i "${HERMETIC_ENV[@]}" "${MUX_DIAGNOSTIC_ENV[@]}" "$MUX" --config-file "$D/frankenterm.toml" \
+  env -i "${MUX_ENV[@]}" "$MUX" --config-file "$D/frankenterm.toml" \
     --daemonize=false --cwd "$D" -- /bin/zsh -f > "$D/mux.log" 2>&1 &
 fi
 MUX_PID=$!
