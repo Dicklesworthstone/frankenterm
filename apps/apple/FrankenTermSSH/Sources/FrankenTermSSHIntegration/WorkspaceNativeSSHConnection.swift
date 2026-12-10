@@ -29,7 +29,29 @@ public actor WorkspaceNativeSSHConnection {
     /// the default socket of a FrankenTerm mux server.
     public static let defaultMuxCommand = "ft mobile attach --stdio --no-auto-start"
     private let transport: WorkspaceNativeSSHTransport
-    private let mux: (command: String, factory: @Sendable () throws -> any TerminalMuxClient)?
+    private struct MuxRequest: Sendable {
+        let command: String
+        let factory: @Sendable () throws -> any TerminalMuxClient
+        let optionalDiscovery: Bool
+
+        static func make(for route: WorkspaceDocument.Route, purpose: WorkspaceSSHConnectionPurpose,
+                         attachMux: Bool, requiresExistingMux: Bool,
+                         factory: (@Sendable () throws -> any TerminalMuxClient)?) throws -> Self? {
+            guard purpose == .terminal else { return nil }
+            if route.mode == "frankenterm_mux" {
+                guard let factory else { throw SSHAuthenticationError.denied }
+                return Self(command: route.remoteCommand ?? defaultMuxCommand, factory: factory,
+                            optionalDiscovery: false)
+            }
+            // Observe and Use Existing Pane must never create a direct shell.
+            guard attachMux, let factory else {
+                if requiresExistingMux { throw TerminalMuxError.unavailable }
+                return nil
+            }
+            return Self(command: defaultMuxCommand, factory: factory, optionalDiscovery: !requiresExistingMux)
+        }
+    }
+    private let mux: MuxRequest?
     private var attached: TerminalSessionPump?
     private var coordinator: TerminalInputCoordinator?
     private var opening: Task<TerminalSessionPump, Error>?
@@ -44,7 +66,7 @@ public actor WorkspaceNativeSSHConnection {
     private init(transport: WorkspaceNativeSSHTransport, peer: NativeSSHPeer, scope: TerminalSessionScope,
                  purpose: WorkspaceSSHConnectionPurpose, host: String, port: UInt16, user: String,
                  successfulConnectionSelection: WorkspaceSSHConnectionSelection,
-                 mux: (command: String, factory: @Sendable () throws -> any TerminalMuxClient)?) {
+                 mux: MuxRequest?) {
         self.transport = transport; self.peer = peer; identity = transport.identity
         self.scope = scope; workspaceRevision = scope.workspaceRevision
         self.mux = mux; muxControl = transport.muxControl
@@ -52,6 +74,30 @@ public actor WorkspaceNativeSSHConnection {
         self.successfulConnectionSelection = successfulConnectionSelection
     }
     public var isClosed: Bool { closed }
+
+    private static func validatedRoute(in document: WorkspaceDocument, localState: WorkspaceLocalState,
+                                       machineID: String, routeID: String, terminalSessionID: UUID?,
+                                       authentication: WorkspaceSSHAuthenticationChoice,
+                                       selection: WorkspaceSSHConnectionSelection?) throws -> WorkspaceDocument.Route {
+        guard let machine = document.machines.first(where: { $0.id == machineID }),
+              machine.routeIDs.contains(routeID),
+              let route = document.routes.first(where: { $0.id == routeID }),
+              (route.mode == "direct_ssh" && (route.sessionCreation == "on_select" || route.sessionCreation == "manual"))
+                || (route.mode == "frankenterm_mux" && (route.attachPolicy ?? "existing_only") == "existing_only"),
+              let ready = localState.routes.first(where: { $0.routeID == routeID }),
+              ready.isLocallyReady else { throw SSHAuthenticationError.denied }
+        if selection == nil {
+            let choices = WorkspaceSSHAuthenticationChoice.choices(for: route, usableCredentialIDs: ready.usableCredentialIDs)
+            guard choices.contains(authentication) else { throw SSHAuthenticationError.denied }
+        }
+        guard terminalSessionID == nil || route.mode == "direct_ssh" else { throw NativeSSHError.invalidInput }
+        if let selection {
+            let options = try WorkspaceSSHRouteOptions(localState: localState, machineID: machineID,
+                routeID: routeID, support: WorkspaceNativeSSHAuthentication.routeSupport)
+            try options.validate(selection)
+        }
+        return route
+    }
 
     /// The explicit confirmation is independent of imported preferences and is
     /// required on every new connection. The durable Connect Later bit remains
@@ -128,38 +174,10 @@ public actor WorkspaceNativeSSHConnection {
         guard let entry = entries.first(where: { $0.workspace.id == workspaceID }),
               entry.workspace.revision == expectedRevision else { throw SSHAuthenticationError.stale }
         let document = try entry.workspace.document()
-        guard let machine = document.machines.first(where: { $0.id == machineID }),
-              machine.routeIDs.contains(routeID),
-              let route = document.routes.first(where: { $0.id == routeID }),
-              (route.mode == "direct_ssh" && (route.sessionCreation == "on_select" || route.sessionCreation == "manual"))
-                || (route.mode == "frankenterm_mux" && (route.attachPolicy ?? "existing_only") == "existing_only"),
-              let ready = entry.routes.first(where: { $0.routeID == routeID }),
-              ready.isLocallyReady,
-              selection != nil || WorkspaceSSHAuthenticationChoice.choices(for: route,
-                usableCredentialIDs: ready.usableCredentialIDs).contains(authentication) else {
-            throw SSHAuthenticationError.denied
-        }
-        guard terminalSessionID == nil || route.mode == "direct_ssh" else { throw NativeSSHError.invalidInput }
-        if let selection {
-            let options = try WorkspaceSSHRouteOptions(localState: entry, machineID: machineID,
-                routeID: routeID, support: WorkspaceNativeSSHAuthentication.routeSupport)
-            try options.validate(selection)
-        }
-        // A mux route attaches to the machine's existing panes with the same
-        // command the desktop runs. A plain SSH route tries the default mux
-        // socket first; the caller falls back to a shell when none answers.
-        let muxCommand: String?
-        if purpose == .fileTransfer {
-            muxCommand = nil
-        } else if route.mode == "frankenterm_mux" {
-            guard muxClientFactory != nil else { throw SSHAuthenticationError.denied }
-            muxCommand = route.remoteCommand ?? defaultMuxCommand
-        } else {
-            muxCommand = attachMux && muxClientFactory != nil ? defaultMuxCommand : nil
-        }
-        // An explicit Observe/Use Existing Pane request cannot manufacture a
-        // direct shell when its mux transport is absent or disabled.
-        guard !requiresExistingMux || muxCommand != nil else { throw TerminalMuxError.unavailable }
+        let route = try validatedRoute(in: document, localState: entry, machineID: machineID,
+            routeID: routeID, terminalSessionID: terminalSessionID, authentication: authentication, selection: selection)
+        let mux = try MuxRequest.make(for: route, purpose: purpose, attachMux: attachMux,
+                                      requiresExistingMux: requiresExistingMux, factory: muxClientFactory)
         let hostAlgorithms = try await store.hostAlgorithmPolicy(workspaceID: workspaceID,
             expectedRevision: expectedRevision, routeID: routeID, support: WorkspaceNativeSSHAuthentication.routeSupport)
         let negotiation = try WorkspaceNativeSSHAuthentication.hostKeyNegotiation(for: route,
@@ -229,8 +247,7 @@ public actor WorkspaceNativeSSHConnection {
                 channelID: session.channelID, terminalSessionID: terminalSessionID)
             let transport = WorkspaceNativeSSHTransport(session: session, identity: identity, broker: broker,
                 foreground: foreground, networkLease: lease, authority: authenticated.authority, liveness: liveness,
-                muxControl: muxCommand == nil ? nil : TerminalMuxControl(accessMode: muxAccessMode))
-            let mux = muxCommand.flatMap { command in muxClientFactory.map { (command: command, factory: $0) } }
+                muxControl: mux == nil ? nil : TerminalMuxControl(accessMode: muxAccessMode))
             return WorkspaceNativeSSHConnection(transport: transport, peer: authenticated.peer, scope: scope,
                 purpose: purpose, host: route.host, port: route.port, user: route.user,
                 successfulConnectionSelection: .init(workspaceID: workspaceID, expectedRevision: expectedRevision,
@@ -556,7 +573,8 @@ public actor WorkspaceNativeSSHConnection {
         try await validateCurrent()
         if let mux, let muxControl {
             try await transport.openMux(command: mux.command, geometry: geometry,
-                                        client: try mux.factory(), control: muxControl)
+                                        client: try mux.factory(), control: muxControl,
+                                        optionalDiscovery: mux.optionalDiscovery)
         } else {
             try await transport.openShell(geometry: geometry)
         }
@@ -911,7 +929,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
     /// relay command the desktop runs, then the mux protocol over it. Fails
     /// with `TerminalMuxError.unavailable` when nothing answers there.
     func openMux(command: String, geometry: NativeSSHGeometry, client: any TerminalMuxClient,
-                 control: TerminalMuxControl) async throws {
+                 control: TerminalMuxControl, optionalDiscovery: Bool) async throws {
         do {
             try await validateForeground()
             guard driver == nil, control === muxControl else { throw NativeSSHError.busy }
@@ -926,18 +944,25 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 sizes: TerminalMuxPhoneSizes(workspace: identity.workspaceID, machine: identity.machineID),
                 shownPane: TerminalMuxShownPane(workspace: identity.workspaceID, machine: identity.machineID))
             mux = state
-            // The server's protocol check and its pane list.
-            let deadline = ContinuousClock.now + .seconds(15)
+            // An SSH server can accept exec and never answer the optional
+            // default command. Only that unanswered probe gets a short wait.
+            // Even a partial response keeps the full original handshake window.
+            let started = ContinuousClock.now
+            let deadline = started + .seconds(15)
+            var listDeadline = optionalDiscovery ? started + .seconds(2) : deadline
             while !state.listed {
-                guard ContinuousClock.now < deadline else { throw TerminalMuxError.unavailable }
                 let drained = try drainMux()
                 if state.listed { break }
+                if state.ready { listDeadline = deadline }
+                let remaining = ContinuousClock.now.duration(to: listDeadline)
+                guard remaining > .zero else { throw TerminalMuxError.unavailable }
                 if !drained {
                     await Task.yield()
                     try await validateForeground()
                     continue
                 }
-                _ = try await pumpMux(timeout: .seconds(5), driver: driver)
+                let event = try await pumpMux(timeout: min(.seconds(5), remaining), driver: driver)
+                if !event.output.isEmpty { listDeadline = deadline }
                 try await validateForeground()
             }
             // An empty mux is a useful live connection: its inventory can
@@ -952,11 +977,12 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             if let candidate, remembered == nil || remembered?.identity != nil {
                 try state.inspectIdentity(pane: candidate.paneId)
                 while state.identityQueries.contains(candidate.paneId) {
-                    guard ContinuousClock.now < deadline else { throw TerminalMuxError.unavailable }
+                    let remaining = ContinuousClock.now.duration(to: deadline)
+                    guard remaining > .zero else { throw TerminalMuxError.unavailable }
                     let drained = try drainMux()
                     if !state.identityQueries.contains(candidate.paneId) { break }
                     if !drained { await Task.yield() }
-                    else { _ = try await pumpMux(timeout: .seconds(5), driver: driver) }
+                    else { _ = try await pumpMux(timeout: min(.seconds(5), remaining), driver: driver) }
                     try await validateForeground()
                 }
             }

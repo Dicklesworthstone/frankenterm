@@ -11,6 +11,7 @@ import ctypes.util
 import errno
 import fcntl
 from functools import lru_cache
+import hmac
 import json
 from pathlib import Path
 import select
@@ -368,7 +369,7 @@ class LoopbackServer:
                     elif kind == 1 and subtype == 2:
                         user = SERVER.ssh_message_auth_user(message)
                         offered = SERVER.ssh_message_auth_password(message) or b""
-                        matched = self.password is not None and offered == self.password
+                        matched = self.password is not None and hmac.compare_digest(offered, self.password)
                         # Even synthetic credentials never enter event diagnostics.
                         self.events.append(("password-authentication", user, len(offered), matched))
                         if self.reject or not matched or user != b"operator":

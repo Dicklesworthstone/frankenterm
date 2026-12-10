@@ -15,6 +15,13 @@ import unittest
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 NATIVE_LIBRARY, TEST_BUNDLE = sys.argv[1:3]
+product = Path(TEST_BUNDLE).resolve(strict=True)
+if product.is_dir() and product.suffix == ".xctest":
+    runner = ["/usr/bin/xcrun", "xctest", "-XCTest"]
+elif product.is_file() and os.access(product, os.X_OK):
+    runner = [str(product)]
+else:
+    raise SystemExit("Pass the built XCTest bundle or executable")
 sys.argv = [sys.argv[0], NATIVE_LIBRARY]
 spec = importlib.util.spec_from_file_location(
     "native_observation_fixture", Path(__file__).resolve().parents[1] / "Native" / "test_native.py")
@@ -51,8 +58,12 @@ class MuxObservationInteropTests(unittest.TestCase):
                     env = dict(os.environ, FT_MUX_OBSERVATION_PORT=str(server.address[1]),
                         FT_MUX_OBSERVATION_HOSTKEY=base64.b64encode(server.host_blob).decode(),
                         FT_MUX_OBSERVATION_MODE=mode)
-                    command = ["xcrun", "xctest", "-XCTest", selector, TEST_BUNDLE] if os.path.isdir(TEST_BUNDLE) else [TEST_BUNDLE, selector]
-                    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
+                    # Only the operator selects the local test product. The peer
+                    # supplies neither the executable nor the test selector.
+                    command = [*runner, selector]
+                    if product.is_dir():
+                        command.append(str(product))
+                    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25, check=False)  # ubs:ignore[py.security.command-injection,python.taint.command]
                     output = result.stdout + result.stderr
                     self.assertEqual(result.returncode, 0, output[-18000:])
                     self.assertIn("Executed 1 test", output)

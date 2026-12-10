@@ -292,11 +292,28 @@ final class MuxObservationTests: XCTestCase {
         }
     }
 
-    func testOnlyUnansweredOptionalDiscoveryFallsBackEarly() async throws {
+    private func observationEndpoint() throws -> (port: UInt16, host: Data, mode: String) {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["FT_MUX_OBSERVATION_PORT"].flatMap(UInt16.init),
-              let host = env["FT_MUX_OBSERVATION_HOSTKEY"].flatMap({ Data(base64Encoded: $0) }),
-              let mode = env["FT_MUX_OBSERVATION_MODE"], mode.hasPrefix("probe-") else {
+              let encoded = env["FT_MUX_OBSERVATION_HOSTKEY"], let host = Data(base64Encoded: encoded),
+              let mode = env["FT_MUX_OBSERVATION_MODE"] else {
+            throw XCTSkip("Requires the independent mux observation SSH fixture")
+        }
+        return (port, host, mode)
+    }
+
+    private func configureObservationCommand(_ workspace: inout [String: Any]) {
+        guard var routes = workspace["routes"] as? [[String: Any]], !routes.isEmpty else {
+            XCTFail("Missing fixture route")
+            return
+        }
+        routes[0]["remote_command"] = "fixture-mux-observe"
+        workspace["routes"] = routes
+    }
+
+    func testOnlyUnansweredOptionalDiscoveryFallsBackEarly() async throws {
+        let (port, host, mode) = try observationEndpoint()
+        guard mode.hasPrefix("probe-") else {
             throw XCTSkip("Requires the delayed mux greeting in test_mux_observation.py")
         }
         let fixture = try await SSHWorkspaceTestFixture.make(hostname: "127.0.0.1", port: port,
@@ -324,18 +341,13 @@ final class MuxObservationTests: XCTestCase {
     }
 
     func testPreparingOutputAndPaletteCannotAdmitInputBeforeTheCompleteModelUpdate() async throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let port = env["FT_MUX_OBSERVATION_PORT"].flatMap(UInt16.init),
-              let host = env["FT_MUX_OBSERVATION_HOSTKEY"].flatMap({ Data(base64Encoded: $0) }),
-              env["FT_MUX_OBSERVATION_MODE"] == "preparing-output" else {
+        let (port, host, mode) = try observationEndpoint()
+        guard mode == "preparing-output" else {
             throw XCTSkip("Requires the independent preparatory mux-output SSH fixture")
         }
         let client = ObservationMuxClient(mode: "preparing-output")
         let fixture = try await SSHWorkspaceTestFixture.make(hostname: "127.0.0.1", port: port,
-            hostBlob: host, routeMode: "frankenterm_mux") { workspace in
-                var routes = workspace["routes"] as! [[String: Any]]
-                routes[0]["remote_command"] = "fixture-mux-observe"; workspace["routes"] = routes
-            }
+            hostBlob: host, routeMode: "frankenterm_mux", mutate: configureObservationCommand)
         let activity = WorkspaceNetworkActivity()
         let owner = try await WorkspaceNativeSSHConnection.connect(workspaceID: fixture.installed.id,
             expectedRevision: fixture.installed.revision, machineID: "machine", routeID: "route",
@@ -405,18 +417,13 @@ final class MuxObservationTests: XCTestCase {
     }
 
     func testReconnectPreflightRequiresExactIdentityBeforeSelectionAndGeometry() async throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let port = env["FT_MUX_OBSERVATION_PORT"].flatMap(UInt16.init),
-              let host = env["FT_MUX_OBSERVATION_HOSTKEY"].flatMap({ Data(base64Encoded: $0) }),
-              let mode = env["FT_MUX_OBSERVATION_MODE"], mode.hasPrefix("identity-") else {
+        let (port, host, mode) = try observationEndpoint()
+        guard mode.hasPrefix("identity-") else {
             throw XCTSkip("Requires the independent mux identity SSH fixture")
         }
         let client = ObservationMuxClient(mode: mode)
         let fixture = try await SSHWorkspaceTestFixture.make(hostname: "127.0.0.1", port: port,
-            hostBlob: host, routeMode: "frankenterm_mux") { workspace in
-                var routes = workspace["routes"] as! [[String: Any]]
-                routes[0]["remote_command"] = "fixture-mux-observe"; workspace["routes"] = routes
-            }
+            hostBlob: host, routeMode: "frankenterm_mux", mutate: configureObservationCommand)
         let activity = WorkspaceNetworkActivity()
         let owner = try await WorkspaceNativeSSHConnection.connect(workspaceID: fixture.installed.id,
             expectedRevision: fixture.installed.revision, machineID: "machine", routeID: "route",
@@ -492,12 +499,7 @@ final class MuxObservationTests: XCTestCase {
     }
 
     func testLiveMuxAccessModeEffectBoundary() async throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let port = env["FT_MUX_OBSERVATION_PORT"].flatMap(UInt16.init),
-              let host = env["FT_MUX_OBSERVATION_HOSTKEY"].flatMap({ Data(base64Encoded: $0) }),
-              let mode = env["FT_MUX_OBSERVATION_MODE"] else {
-            throw XCTSkip("Requires the independent mux observation SSH fixture")
-        }
+        let (port, host, mode) = try observationEndpoint()
         let controlsSize = mode == "interactive"
         // An interactive split companion that never had focus.
         let companion = mode == "companion-oversize"
@@ -506,11 +508,7 @@ final class MuxObservationTests: XCTestCase {
             : (permitsInput ? .inputOnly : .viewOnly)
         let client = ObservationMuxClient(mode: mode)
         let fixture = try await SSHWorkspaceTestFixture.make(hostname: "127.0.0.1", port: port,
-            hostBlob: host, routeMode: "frankenterm_mux") { workspace in
-                var routes = workspace["routes"] as! [[String: Any]]
-                routes[0]["remote_command"] = "fixture-mux-observe"
-                workspace["routes"] = routes
-            }
+            hostBlob: host, routeMode: "frankenterm_mux", mutate: configureObservationCommand)
         let activity = WorkspaceNetworkActivity()
         let owner = try await WorkspaceNativeSSHConnection.connect(workspaceID: fixture.installed.id,
             expectedRevision: fixture.installed.revision, machineID: "machine", routeID: "route",
