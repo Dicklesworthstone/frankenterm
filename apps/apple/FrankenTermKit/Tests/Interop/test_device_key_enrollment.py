@@ -26,7 +26,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 TEST_BUNDLE = sys.argv.pop(1)
-SELECTOR = "FrankenTermEnrollmentTests.WorkspaceKeyEnrollmentSSHTests/testLiveEnrollmentUsesTrustedSSHAndAccountsForRemoteEffects"
+# SwiftPM names the runner differently on macOS and Linux. Both use the
+# package's test target as the module. The standalone runner has its own.
+TEST_MODULE = ("FrankenTermKitTests"
+               if Path(TEST_BUNDLE).stem in ("FrankenTermKitTests", "FrankenTermKitPackageTests")
+               else "FrankenTermEnrollmentTests")
+SELECTOR = f"{TEST_MODULE}.WorkspaceKeyEnrollmentSSHTests/testLiveEnrollmentUsesTrustedSSHAndAccountsForRemoteEffects"
+TEST_COMMAND = (["xcrun", "xctest", "-XCTest", SELECTOR, TEST_BUNDLE]
+                if os.path.isdir(TEST_BUNDLE) else [TEST_BUNDLE, SELECTOR])
 P, I = C.c_void_p, C.c_int
 SERVER = C.CDLL(ctypes.util.find_library("ssh"))
 for name, result, args in [
@@ -627,18 +634,22 @@ class DeviceKeyEnrollmentInteropTests(unittest.TestCase):
             FT_ENROLLMENT_REQUEST=str(self.request), FT_ENROLLMENT_PORT=str(self.server.port),
             FT_ENROLLMENT_ACCOUNT=self.server.account, FT_ENROLLMENT_ACTION=action,
             FT_ENROLLMENT_EXPECTED=expected)
-        command = (["xcrun", "xctest", "-XCTest", SELECTOR, TEST_BUNDLE]
-                   if os.path.isdir(TEST_BUNDLE) else [TEST_BUNDLE, SELECTOR])
         # The operator selects the XCTest executable; fixture/network data never selects argv[0], and no shell is used.
-        result = subprocess.run(command, capture_output=True, text=True, timeout=35, env=environment)  # ubs:ignore[py.security.command-injection,python.taint.command]
+        result = subprocess.run(TEST_COMMAND, capture_output=True, text=True, timeout=35, env=environment)  # ubs:ignore[py.security.command-injection,python.taint.command]
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output[-16000:])
         self.assertIn("Executed 1 test", output)
         self.assertNotIn("skipped", output.lower())
         self.assertGreater(len(self.server.commands), before, "the expected result requires an actual authenticated remote exec")
 
+    def existing_ssh_directory(self):
+        # A private runner umask can otherwise turn the 0750 fixture into 0700
+        # before the first SSH command. Set the mode we expect to preserve.
+        self.authorized_keys.parent.mkdir(mode=0o700)
+        self.authorized_keys.parent.chmod(0o750)
+
     def existing(self, contents, mode=0o640):
-        self.authorized_keys.parent.mkdir(mode=0o750)
+        self.existing_ssh_directory()
         self.authorized_keys.write_bytes(contents)
         self.authorized_keys.chmod(mode)
 
@@ -761,7 +772,7 @@ class DeviceKeyEnrollmentInteropTests(unittest.TestCase):
     def test_remove_absent_key_never_creates_authorization_files(self):
         self.invoke("remove", "absent")
         self.assertFalse(self.authorized_keys.parent.exists())
-        self.authorized_keys.parent.mkdir(mode=0o750)
+        self.existing_ssh_directory()
         self.invoke("remove", "absent")
         self.assertFalse(self.authorized_keys.exists())
         self.assertEqual(stat.S_IMODE(self.authorized_keys.parent.stat().st_mode), 0o750)
@@ -976,11 +987,9 @@ class DeviceKeyEnrollmentBastionInteropTests(unittest.TestCase):
             environment["FT_ENROLLMENT_HOST_ALIAS"] = target.host_key_alias
         if cancellation_file:
             environment["FT_ENROLLMENT_CANCEL_FILE"] = str(cancellation_file)
-        command = (["xcrun", "xctest", "-XCTest", SELECTOR, TEST_BUNDLE]
-                   if os.path.isdir(TEST_BUNDLE) else [TEST_BUNDLE, SELECTOR])
         started = time.monotonic()
         # The operator selects the XCTest executable; fixture/network data never selects argv[0], and no shell is used.
-        result = subprocess.run(command, capture_output=True, text=True, timeout=35, env=environment)  # ubs:ignore[py.security.command-injection,python.taint.command]
+        result = subprocess.run(TEST_COMMAND, capture_output=True, text=True, timeout=35, env=environment)  # ubs:ignore[py.security.command-injection,python.taint.command]
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output[-16000:])
         self.assertIn("Executed 1 test", output)
