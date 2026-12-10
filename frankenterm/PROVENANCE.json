@@ -237,20 +237,20 @@
         "docs": 1,
         "feat": 78,
         "fix": 70,
-        "other": 19,
+        "other": 20,
         "refactor": 5,
         "rename": 1,
         "runtime-swap": 8,
         "security-fix": 2,
         "test": 16
       },
-      "fork_side_commit_count": 213,
+      "fork_side_commit_count": 214,
       "last_modified": {
         "author": "Jeff Emanuel",
         "classification": "other",
-        "committed_at": "2026-12-09T13:20:41-05:00",
-        "sha": "3a1584fa73dbbb1abd2edb38946f0286c97431ca",
-        "subject": "Align the mobile workspace fixture with automatic connection on open"
+        "committed_at": "2026-12-10T00:34:05-05:00",
+        "sha": "02b66acbc561648f2714b40f51152073990e18da",
+        "subject": "Keep mobile SSH aliases usable with Ubuntu\u2019s optional system GSSAPI default"
       },
       "name": "config",
       "path": "frankenterm/config",
@@ -1223,8 +1223,8 @@
     "subject": "Import WezTerm source at 05343b38 as FrankenTerm owned code"
   },
   "fork_repo": "frankenterm",
-  "fork_side_commit_total": 3786,
-  "generated_at": "2026-12-09T18:27:51.672768Z",
+  "fork_side_commit_total": 3787,
+  "generated_at": "2026-12-10T06:21:51.044217Z",
   "produced_by": "scripts/regen-provenance.py",
   "schema_version": "1",
   "vendored_crate_count": 55,
