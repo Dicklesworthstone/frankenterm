@@ -95,6 +95,14 @@ class BuyerDownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "full Mac terminal"):
                 downloads.verify(exporter_url, desktop_url, self.ref, "1.0.1", "6", desktop_archive=archive)
 
+    def test_paired_desktop_cannot_be_replaced_with_an_older_live_download(self):
+        with patch.object(downloads, "urlopen") as opened:
+            opened.return_value.__enter__.return_value.status = 200
+            with self.assertRaisesRegex(ValueError, "desktop ZIP tested with this release"):
+                downloads.verify(downloads.paired_url(self.ref), self.desktop, self.ref, "1.0.1", "6",
+                                 desktop_archive=Path(downloads.DESKTOP))
+            opened.assert_not_called()
+
     def test_duplicate_or_unpinned_destinations_fail(self):
         with self.assertRaisesRegex(ValueError, "different apps"):
             downloads.verify(self.desktop, self.desktop, self.ref, "1.0.1", "6")

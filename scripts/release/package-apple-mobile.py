@@ -20,6 +20,20 @@ def digest(path):
     return checksum.hexdigest()
 
 
+def verify_mobile_attach(ios, desktop_app):
+    # Exercise the Mac slice of the exact XCFramework built for the IPA.
+    # A successful Swift invocation can also mean the filter matched zero tests.
+    package = ios / "source/apps/apple/FrankenTermTerminal"
+    with tempfile.TemporaryDirectory(prefix="ft-pair-", dir="/private/tmp") as directory:
+        env = dict(os.environ, FT_PAIRED_DESKTOP_APP=str(desktop_app), FT_PAIRED_DESKTOP_TEST_DIR=directory)
+        subprocess.run(["swift", "test", "--package-path", package, "--scratch-path", ios / "pair-test",
+                        "--jobs", "2", "--disable-automatic-resolution",
+                        "--filter", "PairedDesktopTests/testAttachToBundledDesktop"],
+                       env=env, check=True, timeout=600)
+        if not (Path(directory) / "received").is_file():
+            raise ValueError("Missing proof that the mobile client read the packaged Mac pane")
+
+
 def main():
     root = Path(__file__).resolve().parents[2]
     if root != Path.cwd().resolve() or (root / ".git").exists():
@@ -76,6 +90,8 @@ def main():
                          "build": info["CFBundleVersion"]}
         downloads.append(desktop)
     subprocess.run(["/bin/bash", scripts / "package-ios-appstore.sh", *downloads], check=True)
+    if desktop_input is not None:
+        verify_mobile_attach(ios, desktop_app)
     archive = out / "FrankenTerm.xcarchive.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", ios / "FrankenTerm.xcarchive", archive], check=True)
     sbom = out / "apple.cdx.json"

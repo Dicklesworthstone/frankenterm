@@ -21,6 +21,8 @@ def paired_url(ref, filename=EXPORTER):
 def verify(exporter_url, desktop_url, ref, version, build, paired_archive=None, desktop_archive=None):
     if exporter_url == desktop_url:
         raise ValueError("The two Mac download links must identify different apps")
+    if desktop_archive is not None and desktop_url != paired_url(ref, DESKTOP):
+        raise ValueError("The iPhone must link to the desktop ZIP tested with this release")
     for url, suffixes in ((exporter_url, (".dmg", ".zip")), (desktop_url, (".tar.xz", ".dmg", ".zip"))):
         parts = urlsplit(url)
         path = parts.path.split("/")
@@ -38,7 +40,7 @@ def verify(exporter_url, desktop_url, ref, version, build, paired_archive=None, 
             if (info.get("CFBundleIdentifier"), info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) != (
                     "org.frankenterm.offline-export", version, build):
                 raise ValueError("Paired Mac exporter does not match the iPhone release")
-        elif desktop_archive is not None and url == desktop_url == paired_url(ref, DESKTOP):
+        elif desktop_archive is not None and url == desktop_url:
             if desktop_archive.name != DESKTOP:
                 raise ValueError("Paired desktop filename differs from its download URL")
             with zipfile.ZipFile(desktop_archive) as archive:
