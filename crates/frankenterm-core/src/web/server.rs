@@ -211,11 +211,12 @@ pub async fn start_web_server_with_cx(
                 frankenterm_terminal_wire::Sha256::new(asset.manifest_sha256()).map_err(|_| {
                     native_observer_config_error("the browser asset identity is invalid")
                 })?;
-            // Keep the optional mux identity lookup out of every listener's startup future.
-            let observer = super::native_terminal::NativeTerminalObserver::from_config_with_cx(
-                cx, &bytes, asset,
-            );
-            Some(Arc::new(Box::pin(observer).await?))
+            Some(Arc::new(
+                super::native_terminal::NativeTerminalObserver::from_config_with_cx(
+                    cx, &bytes, asset,
+                )
+                .await?,
+            ))
         }
         None => None,
     };
@@ -260,13 +261,13 @@ pub async fn start_web_server_with_cx(
 
     let storage_tail = match tail_inputs {
         Some((storage, bus)) => Some(
-            spawn_storage_event_tail(
+            Box::pin(spawn_storage_event_tail(
                 cx,
                 storage,
                 bus,
                 STORAGE_TAIL_POLL_INTERVAL,
                 STORAGE_TAIL_BATCH,
-            )
+            ))
             .await,
         ),
         None => None,
