@@ -1974,6 +1974,18 @@ impl RusqliteBackend {
         Self::open_path(Path::new(path), config)
     }
 
+    /// Open an existing database for writes without changing its journal mode.
+    /// SQLite checks existence as part of the open, even if the file was moved
+    /// between admission and a best-effort audit write.
+    pub(crate) fn open_existing_read_write(path: &Path) -> Result<Self, BackendError> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|e| BackendError::Connect(e.to_string()))?;
+        Self::new(conn)
+    }
+
     /// Open a fresh connection at filesystem `path` with the given config.
     pub fn open_path(path: &Path, config: &OpenConfig) -> Result<Self, BackendError> {
         let flags = if config.read_only {
