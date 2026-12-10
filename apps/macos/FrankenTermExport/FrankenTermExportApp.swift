@@ -1071,7 +1071,7 @@ private final class MacExportModel {
     var prepared: MacExportEngine.Prepared?
     private(set) var revealedTransferCode: String?
     private(set) var revealedCodeSymbol: QRCodeSymbol?
-    var symbol: QRCodeSymbol?
+    private(set) var liveQR: (symbol: QRCodeSymbol, unlock: UnlockDraw?)?
     var message: String?
     var busy = false
     var playing = false
@@ -1847,14 +1847,23 @@ private final class MacExportModel {
                         let frame = try await engine.next(exportID: exportID, playback: lease, rate: self.rate,
                             repairPage: self.repairPage < 0 ? nil : self.repairPage, repairRequest: self.repairRequest)
                         let image: QRCodeSymbol
+                        let unlock: UnlockDraw?
                         switch frame {
-                        case .unlock(let text): image = try await self.renderer.codeSymbol(text: text)
-                        case .data(let part): image = try await self.renderer.symbol(text: part.text)
+                        case .unlock(let text):
+                            image = try await self.renderer.codeSymbol(text: text)
+                            unlock = UnlockDraw()
+                        case .data(let part):
+                            image = try await self.renderer.symbol(text: part.text)
+                            guard settings == self.playbackSettings else { continue }
+                            unlock = nil
                         }
                         guard !Task.isCancelled, self.playing, self.generation == token, self.windowOpen,
                               self.prepared?.id == exportID else { break }
-                        guard settings == self.playbackSettings else { continue }
-                        self.symbol = image; self.emitted += 1
+                        self.liveQR = (image, unlock)
+                        // SwiftUI may still be mounting the QR view. Give the phone
+                        // the full unlock interval starting at the first real draw.
+                        if let unlock { try await unlock.waitForDraw() }
+                        self.emitted += 1
                         try await Task.sleep(for: .milliseconds(frame.displayMilliseconds))
                     }
                 } catch {
@@ -1871,7 +1880,7 @@ private final class MacExportModel {
         }
     }
     func pause() {
-        generation = UUID(); playback?.cancel(); playing = false; symbol = nil; hideTransferCode()
+        generation = UUID(); playback?.cancel(); playing = false; liveQR = nil; hideTransferCode()
         if let awake { ProcessInfo.processInfo.endActivity(awake); self.awake = nil }
     }
     /// Done sending: the window goes back to the machines.
@@ -2412,8 +2421,8 @@ private struct MacExportView: View {
                     } else {
                         ZStack {
                             Rectangle().fill(.white)
-                            if let symbol = model.symbol {
-                                PixelPerfectQRCode(symbol: symbol).padding(20).privacySensitive()
+                            if let qr = model.liveQR {
+                                PixelPerfectQRCode(symbol: qr.symbol, unlock: qr.unlock).padding(20).privacySensitive()
                             } else if model.playing {
                                 ProgressView("Starting QR transfer…")
                                     .foregroundStyle(.black).tint(.black)
@@ -3124,15 +3133,35 @@ private struct SourceKeyUnlockSheet: View {
 }
 
 @MainActor
+private final class UnlockDraw {
+    // One signal per presentation, even when resuming the same QR. Cancelling
+    // playback also ends the wait if the view disappears before it can draw.
+    private let firstDraw = AsyncStream<Void>.makeStream()
+
+    func didDraw() { firstDraw.continuation.finish() }
+    func waitForDraw() async throws {
+        var iterator = firstDraw.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
+    }
+}
+
+@MainActor
 private struct PixelPerfectQRCode: NSViewRepresentable {
     let symbol: QRCodeSymbol
+    var unlock: UnlockDraw? = nil
     func makeNSView(context: Context) -> QRView { QRView() }
-    func updateNSView(_ view: QRView, context: Context) { view.set(symbol) }
+    func updateNSView(_ view: QRView, context: Context) { view.set(symbol, unlock: unlock) }
     @MainActor
     final class QRView: NSView {
         private var image: CGImage?
         private var digest: Data?
-        func set(_ symbol: QRCodeSymbol) {
+        private var unlock: UnlockDraw?
+        func set(_ symbol: QRCodeSymbol, unlock: UnlockDraw?) {
+            if self.unlock !== unlock {
+                self.unlock = unlock
+                needsDisplay = true
+            }
             guard digest != symbol.png else { return }
             digest = symbol.png
             if let source = CGImageSourceCreateWithData(symbol.png as CFData, nil) { image = CGImageSourceCreateImageAtIndex(source, 0, nil) }
@@ -3151,6 +3180,7 @@ private struct PixelPerfectQRCode: NSViewRepresentable {
             let y = floor((bounds.height - size) * backing / 2) / backing
             context.interpolationQuality = .none; context.setShouldAntialias(false)
             context.draw(image, in: CGRect(x: x, y: y, width: size, height: size))
+            unlock?.didDraw()
         }
     }
 }
