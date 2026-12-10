@@ -4748,6 +4748,13 @@ pub struct StorageBackedPrepareTargetLookup<'a> {
 }
 
 impl<'a> StorageBackedPrepareTargetLookup<'a> {
+    /// Hard-stop planning without a registry or storage cannot verify any pane.
+    /// Every lookup returns `Ok(None)`, including panes named in the contract.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        Self::new(None, None)
+    }
+
     #[must_use]
     pub fn new(
         registry: Option<&'a crate::ingest::PaneRegistry>,
@@ -12094,6 +12101,29 @@ mod tests {
         )
         .expect("prepare report");
         assert_eq!(report.outcome, TxPrepareOutcome::Denied);
+    }
+
+    #[test]
+    fn tx_prepare_without_storage_cannot_verify_prompt_or_live_targets() {
+        let contract = sample_tx_contract(MissionTxState::Planned);
+        let inputs = mission_tx_prepare_gate_inputs(
+            &contract,
+            &MockPolicyAuthorizer::allow_all(),
+            &MockApprovalChecker::default(),
+            &StorageBackedPrepareTargetLookup::unavailable(),
+            &sample_prepare_context(),
+            1_700_000_000_000,
+        );
+
+        assert_eq!(inputs.len(), contract.plan.steps.len());
+        for input in inputs {
+            assert!(!input.target_liveness);
+            assert!(!input.preconditions_satisfied);
+            assert_eq!(
+                input.precondition_reason_code.as_deref(),
+                Some("tx.prepare.precondition.prompt_active.target_missing:1")
+            );
+        }
     }
 
     #[test]

@@ -66649,9 +66649,8 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         );
                         let approvals =
                             frankenterm_core::plan::StorageBackedPrepareApprovalChecker::new(None);
-                        let targets = frankenterm_core::plan::StorageBackedPrepareTargetLookup::new(
-                            None, None,
-                        );
+                        let targets =
+                            frankenterm_core::plan::StorageBackedPrepareTargetLookup::unavailable();
                         steer_plan_for_contract(
                             scenario,
                             &objective,

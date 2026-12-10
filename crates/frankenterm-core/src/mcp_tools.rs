@@ -2348,7 +2348,7 @@ impl ToolHandler for WaSteerPlanTool {
                         .with_tuning(&self.config.tuning),
                 );
                 let approvals = crate::plan::StorageBackedPrepareApprovalChecker::new(None);
-                let targets = crate::plan::StorageBackedPrepareTargetLookup::new(None, None);
+                let targets = crate::plan::StorageBackedPrepareTargetLookup::unavailable();
                 crate::steer_plan::steer_plan_for_contract(
                     scenario,
                     &params.objective,
