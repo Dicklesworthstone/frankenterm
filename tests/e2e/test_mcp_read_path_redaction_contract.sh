@@ -16,7 +16,7 @@
 # Bead: ft-spjcx.
 #
 # Exit codes: 0 = all invariants hold; 1 = an invariant failed; 2 = missing input.
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || { echo "FATAL: cannot cd to repo root"; exit 2; }
@@ -89,7 +89,7 @@ else
   fail "R2b swarm/scent authorize gate must reject on policy denial, not serve (ft-ps9fu/ft-cdxrr)"
 fi
 # def + at least one call site
-authz_refs="$(grep -c 'authorize_swarm_scent_panes' "$MCP_RES")"
+authz_refs="$(awk '/authorize_swarm_scent_panes/{n++} END{print n+0}' "$MCP_RES")"
 if [[ "$authz_refs" -ge 2 ]]; then
   pass "R2c swarm/scent authorize gate is invoked on the load path (refs=$authz_refs)"
 else
@@ -120,7 +120,7 @@ else
   fail "R5a read-path matrix lost the wa.state ✓ row (matrix must not under-record the landed fix)"
 fi
 # Any data row marked ✗ / LEAK must carry a tracking bead on the same line.
-leak_untracked="$(grep -nE '\| (✗|LEAK) \|' "$MATRIX" | grep -viE 'ft-[a-z0-9]' || true)"
+leak_untracked="$(awk '/\| (✗|LEAK) \|/ && tolower($0) !~ /ft-[a-z0-9]/ {print NR ":" $0}' "$MATRIX")"
 if [[ -z "$leak_untracked" ]]; then
   pass "R5b no untracked ✗/LEAK row in the read-path matrix (no silent leak)"
 else

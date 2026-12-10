@@ -40,7 +40,7 @@
 #                    author's config does this on top of auto-connect)
 #   FT_TO_RUST_LOG   RUST_LOG for the GUIs (logs land in <home>/gui.err)
 #   FT_TO_KEEP       1 = keep the scratch directory for inspection
-set -uo pipefail
+set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     printf 'tab-order-reopen: skipping (Darwin-only)\n' >&2
@@ -88,11 +88,11 @@ quit_guis() {
     [[ -z "$(gui_pids)" ]] && return 0
     echo "quit-$RANDOM" > "$E/phase"
     for _ in $(seq 40); do [[ -z "$(gui_pids)" ]] && return 0; sleep 0.25; done
-    gui_pids | xargs kill -9 2>/dev/null
+    gui_pids | xargs kill -9 2>/dev/null || true
 }
 cleanup() {
     quit_guis
-    [[ -n "$MUX_PID" ]] && kill "$MUX_PID" 2>/dev/null
+    if [[ -n "$MUX_PID" ]]; then kill "$MUX_PID" 2>/dev/null || true; fi
     if [[ "${FT_TO_KEEP:-0}" == 1 ]]; then log "kept $E"; else rm -rf -- "$E"; fi
 }
 trap cleanup EXIT
@@ -107,13 +107,15 @@ if [[ -z "${FT_TO_PROXY:-}" ]]; then
 fi
 
 echo spawn > "$E/phase"
-launch_gui "$E/gui" connect e2e
+launch_gui "$E/gui" connect e2e || exit 2
 wait_for 'spawn|A,B,C,D|D' 60 || exit 2
 echo move > "$E/phase"
 wait_for 'move|D,A,C,B|C' 30 || { log "the GUI did not apply the reorders"; exit 2; }
 sleep 4
 if [[ "${FT_TO_QUIT:-kill9}" == kill9 ]]; then
-    gui_pids | xargs kill -9
+    pids=$(gui_pids)
+    [[ -n "$pids" ]] || { log "the GUI exited before the crash test"; exit 2; }
+    xargs kill -9 <<< "$pids" || exit 2
     log "arranged D,A,C,B (C active), then SIGKILLed the GUI"
 else
     quit_guis
@@ -123,15 +125,15 @@ sleep 1
 
 echo probe > "$E/phase"
 mkdir -p "$E/probe"
-launch_gui "$E/probe" connect e2e
+launch_gui "$E/probe" connect e2e || exit 2
 wait_for 'probe|' 60 || exit 2
 sleep 2
-server=$(grep '^probe|' "$E/order.log" | tail -1)
+server=$(grep '^probe|' "$E/order.log" | tail -1) || exit 2
 quit_guis
 [[ "$server" == "probe|A,B,C,D|A" ]] || { log "unexpected server-side order: $server"; exit 2; }
 
 echo observe > "$E/phase"
-launch_gui "$E/gui" start
+launch_gui "$E/gui" start || exit 2
 wait_for 'observe|' 60 || exit 1
 sleep 5
 seen=$(grep '^observe|' "$E/order.log" | tail -1)

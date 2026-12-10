@@ -33,7 +33,7 @@
 #      to user/<uid>.
 #   6. stop-all returns only once every unit's process has exited, and
 #      leaves nothing loaded in either domain.
-set -u
+set -euo pipefail
 [ "$(uname -s)" = Darwin ] || { echo "SKIP: launchd runs only on macOS"; exit 0; }
 FAM=${1:?family dir}
 TOOL=${2:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/mux-guardian-host.sh}
@@ -46,6 +46,7 @@ export TMPDIR=$S/h/tmp FTG_INSTANCE=ld FTG_RECOVERY_INTERVAL=5 FT_GRID_ENGINE=pa
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
 chmod 700 "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
 unset WEZTERM_UNIX_SOCKET WEZTERM_PANE FRANKENTERM_UNIX_SOCKET FT_WORKSPACE RUST_LOG
+unset FTG_BASE FTG_RUN FTG_STATE FTG_CONFIG_DIR FTG_MANAGER FTG_MUX_TOML
 cd "$HOME" || exit 1
 U=$(id -u)
 LA=$HOME/Library/LaunchAgents
@@ -63,15 +64,13 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 label() { echo "com.frankenterm.$1-ld"; }
 cleanup() {
-  "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1
+  "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1 || true
   local n
   for n in login-loader $UNITS; do
-    launchctl bootout "gui/$U/$(label "$n")" 2>/dev/null
-    launchctl bootout "user/$U/$(label "$n")" 2>/dev/null
+    launchctl bootout "gui/$U/$(label "$n")" 2>/dev/null || true
+    launchctl bootout "user/$U/$(label "$n")" 2>/dev/null || true
   done
-  true
 }
-trap cleanup EXIT
 
 running_in() { launchctl print "$1/$U/$(label "$2")" 2>/dev/null | grep 'state = running' >/dev/null; }
 loaded_in() { launchctl print "$1/$U/$(label "$2")" >/dev/null 2>&1; }
@@ -89,6 +88,13 @@ wait_for() {  # <secs> <command...>
   return 1
 }
 
+for n in login-loader $UNITS; do
+  if loaded_in user "$n" || loaded_in gui "$n"; then
+    echo "FAIL: test label $(label "$n") is already in use"
+    exit 1
+  fi
+done
+trap cleanup EXIT
 echo "== 1. install --manager launchd"
 if "$TOOL" install --family "$FAM" --manager launchd > "$S/install.log" 2>&1; then pass "install"
 else fail "install"; tail -20 "$S/install.log"; fi
@@ -107,13 +113,14 @@ done
 lp=$LA/$(label login-loader).plist
 if plutil -lint "$lp" >/dev/null && [ "$(plutil -extract LimitLoadToSessionType raw "$lp")" = Aqua ]; then
   pass "login-loader plist lints and is Aqua"; else fail "login-loader plist"; fi
-mux_pid=$(pid_in user mux-server)
+mux_pid=$(pid_in user mux-server) || mux_pid=""
 if env_of "$mux_pid" FT_GRID_ENGINE=page; then
   pass "mux (pid $mux_pid) runs with FT_GRID_ENGINE=page"; else fail "mux env lacks FT_GRID_ENGINE=page"; fi
-ids=$(pane_ids)
+ids=$(pane_ids) || ids=""
 if [ -n "$ids" ]; then pass "mux reports panes [$ids]"; else fail "mux reports no panes"; fi
-broker_pid=$(pid_in user pty-broker)
-guardian_pid=$(pid_in user pty-guardian)
+broker_pid=$(pid_in user pty-broker) || broker_pid=""
+guardian_pid=$(pid_in user pty-guardian) || guardian_pid=""
+if [[ -z "$broker_pid" || -z "$guardian_pid" ]]; then fail "missing broker or guardian PID"; fi
 if env_of "$mux_pid" LANG=en_US.UTF-8; then
   pass "mux runs with LANG=en_US.UTF-8"; else fail "mux env lacks LANG=en_US.UTF-8"; fi
 for _ in $(seq 20); do [ -s "$S/pane-locale.txt" ] && break; sleep 0.5; done
@@ -132,7 +139,7 @@ if [ "$(pid_in user mux-server)" = "$mux_pid" ] && env_of "$mux_pid" FTG_RECOVER
   pass "re-install restarted nothing"; else fail "re-install restarted a unit"; fi
 if "$TOOL" upgrade --family "$FAM" --force > "$S/upgrade.log" 2>&1; then pass "upgrade"
 else fail "upgrade"; tail -20 "$S/upgrade.log"; fi
-new_mux=$(pid_in user mux-server)
+new_mux=$(pid_in user mux-server) || new_mux=""
 if [ -n "$new_mux" ] && [ "$new_mux" != "$mux_pid" ]; then pass "mux restarted ($mux_pid -> $new_mux)"
 else fail "mux pid $mux_pid -> '$new_mux'"; fi
 if env_of "$new_mux" FTG_RECOVERY_INTERVAL=6; then pass "the restarted mux runs the rewritten plist"
@@ -143,7 +150,9 @@ if [ "$(pid_in user pty-broker)" = "$broker_pid" ]; then pass "broker untouched 
 else fail "broker changed"; fi
 
 echo "== 3. units gone (as a GUI teardown takes gui/ units); launchd runs the login loader"
-for n in mux-server pty-guardian pty-broker; do launchctl bootout "user/$U/$(label "$n")" 2>/dev/null; done
+for n in mux-server pty-guardian pty-broker; do
+  launchctl bootout "user/$U/$(label "$n")" 2>/dev/null || fail "bootout $n"
+done
 # shellcheck disable=SC2086
 if wait_for 60 none_in_user $UNITS; then pass "units booted out"; else fail "units still loaded"; fi
 # launchd gives its jobs the account's HOME, which in production is the
@@ -160,24 +169,27 @@ if wait_for 90 has_panes; then pass "mux serves panes again [$(pane_ids)]"; else
 if grep -q 'could not start' "$STATE/logs/login-loader.log" 2>/dev/null; then
   fail "the loader logged: $(grep -m1 'could not start' "$STATE/logs/login-loader.log")"
 else pass "the loader logged no failed start"; fi
-launchctl bootout "gui/$U/$(label login-loader)" 2>/dev/null
+launchctl bootout "gui/$U/$(label login-loader)" 2>/dev/null || fail "bootout login loader"
 
 echo "== 4. load-units: a stopped unit in user/ restarts quietly; a missing plist is named"
-g1=$(pid_in user pty-guardian)
-kill -TERM "$g1" 2>/dev/null
+g1=$(pid_in user pty-guardian) || g1=""
+if [[ ! "$g1" =~ ^[1-9][0-9]*$ ]] || ! kill -TERM "$g1" 2>/dev/null; then
+  fail "could not stop guardian (pid '$g1')"
+fi
 if wait_for 30 guardian_stopped; then pass "guardian (pid $g1) stopped, still loaded"
 else fail "guardian did not stop while loaded"; fi
 if "$TOOL" load-units > "$S/load-units-4a.log" 2>&1; then pass "load-units exit 0"; else fail "load-units exit"; fi
-g2=$(pid_in user pty-guardian)
+g2=$(pid_in user pty-guardian) || g2=""
 if [ -n "$g2" ] && [ "$g2" != "$g1" ]; then pass "guardian restarted in user/$U ($g1 -> $g2)"
 else fail "guardian pid $g1 -> '$g2'"; fi
 if grep -q -E 'Bootstrap failed|could not start' "$S/load-units-4a.log"; then
   fail "load-units was noisy: $(tr '\n' ' ' < "$S/load-units-4a.log")"
 else pass "load-units printed no error"; fi
-launchctl bootout "user/$U/$(label pty-broker)" 2>/dev/null
+launchctl bootout "user/$U/$(label pty-broker)" 2>/dev/null || fail "bootout broker"
 wait_for 30 none_in_user pty-broker || fail "the broker label stayed loaded after bootout"
 mv "$LA/$(label pty-broker).plist" "$S/broker.plist.aside"
-"$TOOL" load-units > "$S/load-units-4b.log" 2>&1
+# The broker plist is deliberately absent. Check the diagnostic below.
+"$TOOL" load-units > "$S/load-units-4b.log" 2>&1 || true
 if grep -q "$(label pty-broker).plist is missing" "$S/load-units-4b.log"; then pass "the missing broker plist is named"
 else fail "the missing plist is not named: $(tr '\n' ' ' < "$S/load-units-4b.log")"; fi
 mv "$S/broker.plist.aside" "$LA/$(label pty-broker).plist"
@@ -195,7 +207,14 @@ if running_in user pty-broker; then pass "broker now runs in user/$U"; else fail
 if loaded_in gui pty-broker; then fail "broker still loaded in gui/$U"; else pass "broker no longer in gui/$U"; fi
 
 echo "== 6. stop-all"
-pids=""; for n in $UNITS; do pids="$pids $(pid_in user "$n")"; done
+pids=""
+for n in $UNITS; do
+  if pid=$(pid_in user "$n") && [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    pids="$pids $pid"
+  else
+    fail "missing $n PID before stop-all"
+  fi
+done
 if "$TOOL" stop-all --i-accept-pane-loss > "$S/stop-all.log" 2>&1; then pass "stop-all"; else fail "stop-all"; fi
 alive=""; for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
 if [ -z "$alive" ]; then pass "every unit process ($pids ) had exited when stop-all returned"

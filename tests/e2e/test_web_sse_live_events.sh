@@ -22,7 +22,7 @@
 # smoke's watcher has created the database. The watcher then still has to
 # list, send, capture and detect, so the subscriptions below are in place
 # before the detection is persisted, as before.
-set -u
+set -euo pipefail
 BIN_DIR="${1:-target/debug}"
 PORT="${2:-18777}"
 FT="$BIN_DIR/ft"
@@ -37,17 +37,34 @@ echo "harness: $D"
 echo "workspace: $W"
 
 # Producer: the real pipeline (mux server + watcher + send + detect).
-( "$SMOKE" "$BIN_DIR" "$W" > "$D/producer.log" 2>&1; echo $? > "$D/producer.exit" ) &
+(
+  status=0
+  "$SMOKE" "$BIN_DIR" "$W" > "$D/producer.log" 2>&1 || status=$?
+  echo "$status" > "$D/producer.exit"
+) &
 PRODUCER_JOB=$!
-for _ in $(seq 1 300); do [ -f "$W/.ft/ft.db" ] && break; sleep 0.2; done
-[ -f "$W/.ft/ft.db" ] || { echo "the producer never created its database: $(tail -3 "$D/producer.log")" >&2; wait "$PRODUCER_JOB"; exit 1; }
+WEB=""; CURL=""; CURL_DELTAS=""
+cleanup() {
+  local pid
+  for pid in ${CURL:-} ${CURL_DELTAS:-} ${WEB:-}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  if [ -n "$PRODUCER_JOB" ]; then wait "$PRODUCER_JOB" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+for _ in $(seq 1 300); do
+  if [ -f "$W/.ft/ft.db" ] || [ -f "$D/producer.exit" ]; then break; fi
+  sleep 0.2
+done
+[ -f "$W/.ft/ft.db" ] || { echo "the producer never created its database: $(tail -3 "$D/producer.log")" >&2; exit 1; }
 
 "$FT" -c "$W/ft.toml" --workspace "$W" web --port "$PORT" > "$D/web.log" 2>&1 &
 WEB=$!
 # Readiness: the server logs "ft web listening on" once bound (a debug build can
 # take several seconds to open storage first). Never probe with an unbounded curl.
 for _ in $(seq 1 150); do grep -q 'ft web listening on' "$D/web.log" 2>/dev/null && break; sleep 0.2; done
-grep -q 'ft web listening on' "$D/web.log" || { echo "ft web never listened: $(tail -3 "$D/web.log")" >&2; kill "$WEB" 2>/dev/null; wait "$PRODUCER_JOB"; exit 1; }
+grep -q 'ft web listening on' "$D/web.log" || { echo "ft web never listened: $(tail -3 "$D/web.log")" >&2; exit 1; }
 # The tail republishes rows persisted after the server started.
 curl -s -N --max-time 60 "http://127.0.0.1:$PORT/stream/events" > "$D/stream.txt" 2> "$D/curl.err" &
 CURL=$!
@@ -58,17 +75,17 @@ curl -s -N --max-time 60 "http://127.0.0.1:$PORT/stream/deltas" > "$D/deltas.txt
 CURL_DELTAS=$!
 
 wait "$PRODUCER_JOB"
+PRODUCER_JOB=""
 PRODUCER=$(cat "$D/producer.exit" 2>/dev/null || echo 2)
 
 # Give the tail one poll interval plus slack, then stop.
 sleep 3
-kill "$CURL" 2>/dev/null; wait "$CURL" 2>/dev/null
-kill "$CURL_DELTAS" 2>/dev/null; wait "$CURL_DELTAS" 2>/dev/null
-kill "$WEB" 2>/dev/null
+cleanup
+trap - EXIT
 
-FRAMES=$(grep -c '^data:' "$D/stream.txt" 2>/dev/null); FRAMES=${FRAMES:-0}
-HIT=$(grep -c 'codex.usage.reached' "$D/stream.txt" 2>/dev/null); HIT=${HIT:-0}
-DELTA_FRAMES=$(grep -c '^event: delta' "$D/deltas.txt" 2>/dev/null); DELTA_FRAMES=${DELTA_FRAMES:-0}
+FRAMES=$(awk '/^data:/{n++} END{print n+0}' "$D/stream.txt")
+HIT=$(awk '/codex\.usage\.reached/{n++} END{print n+0}' "$D/stream.txt")
+DELTA_FRAMES=$(awk '/^event: delta/{n++} END{print n+0}' "$D/deltas.txt")
 STATUS=fail
 if [ "$PRODUCER" -eq 0 ] && [ "$HIT" -ge 1 ] && [ "$DELTA_FRAMES" -ge 1 ]; then STATUS=pass; fi
 jq -n --arg schema "ft.e2e.web-sse-live-events.v2" --arg generated_at "$(date -u +%FT%TZ)" \

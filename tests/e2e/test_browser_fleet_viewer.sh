@@ -19,7 +19,7 @@
 # the macOS default path. Writes receipt.json, web.log, browser.json and
 # viewer.png into a fresh harness dir. A run is a dev signal unless DSR runs
 # it on the release binaries.
-set -u
+set -euo pipefail
 UI_DIR="${1:?usage: test_browser_fleet_viewer.sh UI_DIR [BIN_DIR] [PORT]}"
 BIN_DIR="${2:-target/debug}"
 PORT="${3:-18778}"
@@ -40,13 +40,28 @@ echo "harness: $H"
 echo "workspace: $W"
 
 # Producer: the real pipeline (mux server + watcher + send + detect).
-( "$SMOKE" "$BIN_DIR" "$W" > "$H/producer.log" 2>&1; echo $? > "$H/producer.exit" ) &
+(
+  status=0
+  "$SMOKE" "$BIN_DIR" "$W" > "$H/producer.log" 2>&1 || status=$?
+  echo "$status" > "$H/producer.exit"
+) &
 PRODUCER=$!
+WEB=""
+cleanup() {
+  if [ -n "${WEB:-}" ]; then
+    kill "$WEB" 2>/dev/null || true
+    wait "$WEB" 2>/dev/null || true
+  fi
+  wait "$PRODUCER" 2>/dev/null || true
+}
+trap cleanup EXIT
 
-for _ in $(seq 1 300); do [ -f "$W/.ft/ft.db" ] && break; sleep 0.2; done
+for _ in $(seq 1 300); do
+  if [ -f "$W/.ft/ft.db" ] || [ -f "$H/producer.exit" ]; then break; fi
+  sleep 0.2
+done
 if [ ! -f "$W/.ft/ft.db" ]; then
   echo "the producer never created its database: $(tail -3 "$H/producer.log")" >&2
-  wait "$PRODUCER"
   exit 1
 fi
 
@@ -57,8 +72,6 @@ WEB=$!
 for _ in $(seq 1 150); do grep -q 'ft web listening on' "$H/web.log" 2>/dev/null && break; sleep 0.2; done
 if ! grep -q 'ft web listening on' "$H/web.log"; then
   echo "ft web never listened: $(tail -3 "$H/web.log")" >&2
-  kill "$WEB" 2>/dev/null
-  wait "$PRODUCER"
   exit 1
 fi
 
@@ -68,20 +81,26 @@ jq -n --arg url "http://127.0.0.1:$PORT/ui/" --arg chrome "$CHROME" \
   '{url:$url, chrome:$chrome, profileDir:$profile, debugPort:$port, screenshot:$shot,
     resultPath:$result, producerExitFile:$exitfile, expectDetection:"codex.usage.reached"}' \
   > "$H/browser-config.json"
-node "$DRIVER" "$H/browser-config.json"
-BROWSER=$?
-kill "$WEB" 2>/dev/null
-wait "$WEB" 2>/dev/null
-wait "$PRODUCER" 2>/dev/null
+BROWSER=0
+node "$DRIVER" "$H/browser-config.json" || BROWSER=$?
+cleanup
+trap - EXIT
 
 STATUS=fail
-[ "$BROWSER" -eq 0 ] && STATUS=pass
+PRODUCER_EXIT=$(cat "$H/producer.exit" 2>/dev/null || echo missing)
+REPORT="$H/browser.json"
+if [ ! -s "$REPORT" ]; then
+  echo "Browser driver exited $BROWSER without a report" >&2
+  REPORT=/dev/null
+elif [ "$BROWSER" -eq 0 ] && [ "$PRODUCER_EXIT" = 0 ]; then
+  STATUS=pass
+fi
 jq -n --arg schema "ft.e2e.browser-fleet-viewer.v1" --arg generated_at "$(date -u +%FT%TZ)" \
   --arg commit "$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
   --arg cli_version "$("$FT" --version 2>/dev/null | head -1)" --arg status "$STATUS" \
   --arg package "$(shasum -a 256 "$UI_DIR/manifest.json" | awk '{ print $1 }')" \
-  --arg producer_exit "$(cat "$H/producer.exit" 2>/dev/null || echo missing)" \
-  --slurpfile browser "$H/browser.json" \
+  --arg producer_exit "$PRODUCER_EXIT" \
+  --slurpfile browser "$REPORT" \
   '{schema:$schema, generated_at:$generated_at, commit:$commit, cli_version:$cli_version,
     status:$status, ui_manifest_sha256:$package, producer_exit:$producer_exit,
     checks:$browser[0].checks}' > "$H/receipt.json"

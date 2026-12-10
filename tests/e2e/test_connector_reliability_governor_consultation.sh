@@ -10,6 +10,7 @@
 # The invariant chain (all in committed HEAD):
 #   runtime spawn_connector_outbound_task
 #     -> process_connector_outbound_runtime_event
+#       -> route_connector_outbound_runtime_event
 #       -> bridge.process_event   [reliability allow_operation + governor evaluate,
 #                                   gated by per-connector admission_enforced;
 #                                   denied-when-enforced is NOT enqueued]
@@ -23,7 +24,7 @@
 # it locks the fix in even while the dep-upgrade meta-blocker holds. Bead: ft-kms8i.
 #
 # Exit codes: 0 = all invariants hold; 1 = an invariant failed; 2 = missing input.
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || { echo "FATAL: cannot cd to repo root"; exit 2; }
@@ -119,9 +120,15 @@ if grep -q 'spawn_connector_outbound_task()' "$RUNTIME" \
 else
   fail "C6a connector-outbound task not spawned/driven by the runtime (subsystem would be inert — ft-x3211)"
 fi
-DRIVER_BODY="$(awk '/fn process_connector_outbound_runtime_event/{f=1} f{print} f&&/^}$/{exit}' "$RUNTIME")"
-if has 'bridge.process_event(' "$DRIVER_BODY" \
-  && has 'dispatch_connector_outbound_action(' "$DRIVER_BODY"; then
+DRIVER_BODY="$(awk '/^fn process_connector_outbound_runtime_event\(/{f=1} f{print} f&&/^}$/{exit}' "$RUNTIME")"
+ROUTE_BODY="$(awk '/^fn route_connector_outbound_runtime_event\(/{f=1} f{print} f&&/^}$/{exit}' "$RUNTIME")"
+if has 'route_connector_outbound_runtime_event(bridge, event, now_ms)' "$DRIVER_BODY" &&
+  awk '
+    /bridge\.process_event\(/ { admitted=1 }
+    admitted && /bridge\.drain_actions\(/ { drained=1 }
+    drained && /dispatch_connector_outbound_action\(/ { dispatched=1 }
+    END { exit !dispatched }
+  ' <<<"$ROUTE_BODY"; then
   pass "C6b runtime driver calls bridge.process_event THEN dispatch_connector_outbound_action"
 else
   fail "C6b runtime driver does not route through process_event -> dispatch (consultation bypassed)"

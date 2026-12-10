@@ -26,7 +26,7 @@
 # the concurrent robot-dispatch edits). Exit 0 IS the proof. Bead: ft-7h5da.1.6.
 #
 # Exit codes: 0 = all invariants hold; 1 = a failure; 2 = missing input.
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || { echo "FATAL: cannot cd to repo root"; exit 2; }
@@ -61,15 +61,18 @@ echo ""
 # avoid matching benign hex blobs.
 # ---------------------------------------------------------------------------
 SECRET_FAMILIES='eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|glpat-[A-Za-z0-9_-]{20,}|AC[a-fA-F0-9]{32}|SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}|(DD|DATADOG)_API_KEY[[:space:]]*[=:][[:space:]]*[a-f0-9]{32}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
-CORPUS_HITS="$(git grep -nIE "$SECRET_FAMILIES" -- \
+scan_status=0
+CORPUS_HITS="$(git grep -lIE "$SECRET_FAMILIES" -- \
   'crates/frankenterm-core/tests/corpus/**' \
   'crates/frankenterm-core/tests/fixtures/**' \
-  'crates/frankenterm-core/fixtures/**' 2>/dev/null || true)"
-if [[ -z "$CORPUS_HITS" ]]; then
+  'crates/frankenterm-core/fixtures/**')" || scan_status=$?
+if [[ "$scan_status" -eq 1 ]]; then
   pass "H1 committed corpus + fixtures carry no live secret of any catalog family"
-else
+elif [[ "$scan_status" -eq 0 ]]; then
   fail "H1 secret-shaped string(s) found in committed corpus/fixtures (corpus-hygiene leak):"
-  printf '%s\n' "$CORPUS_HITS" | sed 's/^/        /' | head
+  sed -n '1,10s/^/        /p' <<< "$CORPUS_HITS"
+else
+  fail "H1 could not scan committed corpus + fixtures (git grep exited $scan_status)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -126,8 +129,8 @@ fi
 # ---------------------------------------------------------------------------
 # ATTESTATION SLOT — declared + artifact exists + parses.
 # ---------------------------------------------------------------------------
-slot_path="$(jq -r '.slots[]? | select(.category=="security/redaction-hygiene") | .path' "$ATT_MANIFEST" 2>/dev/null)"
-if [[ "$slot_path" == "$ATT_ARTIFACT" ]] && [[ -f "$ATT_ARTIFACT" ]] && jq empty "$ATT_ARTIFACT" 2>/dev/null; then
+if slot_path="$(jq -r '.slots[]? | select(.category=="security/redaction-hygiene") | .path // ("deferred to " + .deferred_to_bead)' "$ATT_MANIFEST" 2>/dev/null)" &&
+  [[ "$slot_path" == "$ATT_ARTIFACT" ]] && [[ -f "$ATT_ARTIFACT" ]] && jq -e 'type == "object"' "$ATT_ARTIFACT" >/dev/null; then
   pass "A1 security/redaction-hygiene attestation slot is declared, its artifact exists + parses"
 else
   fail "A1 redaction-hygiene attestation slot/artifact missing or invalid (slot_path=$slot_path)"

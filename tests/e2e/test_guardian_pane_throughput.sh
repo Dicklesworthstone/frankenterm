@@ -16,7 +16,7 @@
 # guardian pane is slower than N KB/s. E2E_ROOT=DIR puts the sandboxes in DIR:
 # on a tmpfs /tmp a journal sync costs nothing, so measure on a real disk.
 # Nothing is deleted; every started process is stopped.
-set -uo pipefail
+set -euo pipefail
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
 FAMILY=${1:?family dir}
 BYTES=${2:-2000000}
@@ -25,6 +25,21 @@ TOOL=${3:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/mux-guardian-host.sh}
 case $(uname -s) in Darwin) ROOT=/private/tmp ;; *) ROOT=/tmp ;; esac
 ROOT=${E2E_ROOT:-$ROOT}
 
+stop_plain_mux() {
+  local deadline=$((SECONDS + 5))
+  if jobs -pr | grep -Fxq "$mux"; then
+    kill "$mux" 2>/dev/null || { echo "FAIL: could not stop plain mux $mux"; exit 1; }
+  fi
+  while jobs -pr | grep -Fxq "$mux"; do
+    if (( SECONDS >= deadline )); then
+      echo "FAIL: plain mux $mux did not stop"
+      exit 1
+    fi
+    sleep 0.2
+  done
+  wait "$mux" 2>/dev/null || true
+}
+
 measure() {  # <plain|guardian> -> "RESULT: <mode> <bytes> bytes in <s> s = <KB/s> KB/s"
   local mode=$1 S line=""
   S=$ROOT/ftgt-$$-$mode
@@ -32,16 +47,21 @@ measure() {  # <plain|guardian> -> "RESULT: <mode> <bytes> bytes in <s> s = <KB/
   (
     export HOME=$S/h XDG_CONFIG_HOME=$S/h/.config XDG_DATA_HOME=$S/h/.local/share XDG_RUNTIME_DIR=$S/r
     export TMPDIR=$S/h/tmp FTG_INSTANCE=gt FTG_RECOVERY_INTERVAL=600
-    mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$XDG_CONFIG_HOME/frankenterm"
-    chmod 700 "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
+    unset FTG_BASE FTG_RUN FTG_STATE FTG_CONFIG_DIR
+    export FTG_MANAGER=direct
+    # Both modes run even if one fails. Their callers collect the status, so
+    # Bash suppresses errexit inside measure and setup needs explicit checks.
+    mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$XDG_CONFIG_HOME/frankenterm" || exit 1
+    chmod 700 "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" || exit 1
     unset WEZTERM_UNIX_SOCKET WEZTERM_PANE FRANKENTERM_UNIX_SOCKET FT_WORKSPACE FT_GRID_ENGINE
     cd "$HOME" || exit 1
     STATE=$HOME/.local/state/frankenterm-guardian-gt
     RUN=$XDG_RUNTIME_DIR/frankenterm-guardian-gt
     [ "$(uname -s)" = Darwin ] && RUN=$STATE/run
-    mkdir -p "$RUN" && chmod 700 "$RUN"
+    mkdir -p "$RUN" && chmod 700 "$RUN" || exit 1
     # perl for sub-second timestamps: macOS date has none.
-    cat > "$HOME/child.sh" <<'CHILD'
+    cat > "$HOME/child.sh" <<'CHILD' || exit 1
+set -euo pipefail
 sleep 3
 s=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
 head -c "$1" /dev/zero | tr '\0' x | fold -w 100
@@ -50,7 +70,7 @@ echo "GT_DONE $s $e"
 sleep 600
 CHILD
     export FTG_MUX_TOML=$XDG_CONFIG_HOME/frankenterm/mux-server-gt.toml
-    cat > "$FTG_MUX_TOML" <<TOML
+    cat > "$FTG_MUX_TOML" <<TOML || exit 1
 default_prog = ["/bin/bash", "$HOME/child.sh", "$BYTES"]
 
 [[unix_domains]]
@@ -64,11 +84,11 @@ TOML
     else
       "$FAMILY/frankenterm-mux-server" --daemonize=false --config-file "$FTG_MUX_TOML" > "$S/mux.log" 2>&1 &
       mux=$!
-      trap 'kill "$mux" 2>/dev/null; true' EXIT
+      trap stop_plain_mux EXIT
     fi
     for _ in $(seq 1 900); do
       line=$(WEZTERM_UNIX_SOCKET=$RUN/mux.sock "$FAMILY/ft" robot get-text 0 --tail 20 2>/dev/null \
-        | grep -o 'GT_DONE [0-9.]* [0-9.]*' | head -1)
+        | grep -o 'GT_DONE [0-9.]* [0-9.]*' | sed -n '1p') || line=""
       [ -n "$line" ] && break
       sleep 1
     done

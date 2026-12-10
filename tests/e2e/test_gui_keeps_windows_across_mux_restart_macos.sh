@@ -46,7 +46,7 @@
 # Exit codes: 0 pass, 1 regression, 2 environment unusable.
 #
 # Env knob: FT_KW_RUST_LOG, RUST_LOG for the GUI and the mux (default info).
-set -uo pipefail
+set -euo pipefail
 # The guardian refuses group- or world-writable directories on its paths.
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
 
@@ -92,9 +92,19 @@ pass() { log "PASS: $*"; }
 fail() { log "FAIL: $*"; FAILS=$((FAILS + 1)); }
 gui_pids() { pgrep -f -- "--config-file $E/gui.lua" || true; }
 PLAIN=
+stop_guis() {
+    gui_pids | xargs kill -9 2>/dev/null || true
+}
+stop_plain_mux() {
+    [[ -n "$PLAIN" ]] || return 0
+    kill -KILL "$PLAIN" 2>/dev/null || return 1
+    # A child we deliberately killed returns a nonzero wait status.
+    wait "$PLAIN" 2>/dev/null || true
+    PLAIN=
+}
 cleanup() {
-    gui_pids | xargs kill -9 2>/dev/null
-    [[ -z "$PLAIN" ]] || kill -9 "$PLAIN" 2>/dev/null
+    stop_guis
+    stop_plain_mux || true
     "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1 || true
     log "sandbox left at $S"
 }
@@ -106,13 +116,15 @@ start_gui() { # <home> <runtime dir> <stderr file>
         --env FRANKENTERM_LUA_CONFIG=1 --env RUST_LOG="$RUST_LOG" --stderr "$3" \
         -a "$APP" --args --config-file "$E/gui.lua" connect e2e
 }
-lines() { grep -c "^$1|" "$E/gui.log"; }
+lines() { awk -F'|' -v phase="$1" '$1 == phase { n++ } END { print n+0 }' "$E/gui.log"; }
 last() { grep "^$1|" "$E/gui.log" | tail -1; }
 # "<window>|<gui windows>|<tab:pane:title,...>" of the newest line of a phase.
 shown() { last "$1" | cut -d'|' -f2-; }
 # The most GUI windows any line of a phase showed after its first <n> lines;
 # empty when there is no such line.
-most_windows() { grep "^$1|" "$E/gui.log" | tail -n +"$(($2 + 1))" | cut -d'|' -f3 | sort -n | tail -1; }
+most_windows() {
+    awk -F'|' -v phase="$1" -v skip="$2" '$1 == phase && ++n > skip { print $3 }' "$E/gui.log" | sort -n | tail -1
+}
 wait_for() { # <phase> <ERE for what follows "phase|"> <timeout s>
     local i=0
     until last "$1" | grep -qE "^$1\|$2"; do
@@ -140,7 +152,7 @@ for _ in $(seq 40); do [[ -S "$SOCK" ]] && break; sleep 0.25; done
 [[ -S "$SOCK" ]] || { log "the mux socket $SOCK never appeared"; exit 2; }
 
 echo spawn > "$E/phase"
-start_gui "$HOME" "$XDG_RUNTIME_DIR" "$E/gui.err"
+start_gui "$HOME" "$XDG_RUNTIME_DIR" "$E/gui.err" || exit 2
 wait_for spawn '[0-9]+\|1\|[0-9]+:[0-9]+:A,[0-9]+:[0-9]+:B,[0-9]+:[0-9]+:C$' 60 \
     || { log "the GUI never showed A,B,C"; exit 2; }
 pass "the GUI shows A,B,C: $(shown spawn)"
@@ -192,8 +204,12 @@ fi
 
 R=$(rebinds)
 N=$(lines upgraded)
-MUX=$(cat "$STATE/run.mux-server.pid")
-kill -KILL "$MUX" && log "mux $MUX killed"
+MUX=$(cat "$STATE/run.mux-server.pid") || exit 2
+if [[ ! "$MUX" =~ ^[1-9][0-9]+$ ]] || ! kill -KILL "$MUX"; then
+    log "could not kill the sandbox mux"
+    exit 2
+fi
+log "mux $MUX killed"
 for _ in $(seq 40); do kill -0 "$MUX" 2>/dev/null || break; sleep 0.25; done
 # Down for longer than the GUI's 5 s connection window delay.
 sleep 6
@@ -256,7 +272,7 @@ fi
 # A mux back as a new session cannot be rebound, so its domain detaches, and a
 # GUI with no other domain is left with an empty mux. Each round needs a new GUI:
 # the last one's window stays open for 120 s, so its mux can no longer empty.
-gui_pids | xargs kill -9 2>/dev/null
+stop_guis
 "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1 || true
 H2=$S/h2
 mkdir -p "$H2/.config/frankenterm" "$H2/.local/share" "$S/r2"
@@ -280,7 +296,7 @@ new_session_round() { # <round>
     local phase=fresh$1 gui i=0
     plain_mux
     echo "$phase" > "$E/phase"
-    start_gui "$H2" "$S/r2" "$E/$phase.err"
+    start_gui "$H2" "$S/r2" "$E/$phase.err" || exit 2
     until shows_domain "$phase" e2e; do
         i=$((i + 1))
         if ((i > 60 * 4)); then
@@ -293,8 +309,7 @@ new_session_round() { # <round>
     # Sooner, the Connecting window's pane can still keep the mux from emptying,
     # and this round proves nothing (a GUI without the fix passed 4 of 4 at 1 s).
     sleep 3
-    kill -KILL "$PLAIN"
-    wait "$PLAIN" 2>/dev/null
+    stop_plain_mux || { log "could not interrupt the plain mux"; exit 2; }
     plain_mux
     i=0
     until grep "^$phase|" "$E/windows.log" | grep -q 'mux restarted'; do
@@ -319,9 +334,8 @@ new_session_round() { # <round>
 }
 for round in 1 2 3 4 5 6; do
     new_session_round "$round"
-    gui_pids | xargs kill -9 2>/dev/null
-    kill -9 "$PLAIN" 2>/dev/null
-    wait "$PLAIN" 2>/dev/null
+    stop_guis
+    stop_plain_mux || { log "could not stop the plain mux"; exit 2; }
 done
 
 if ((FAILS == 0)); then

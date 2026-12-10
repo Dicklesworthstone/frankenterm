@@ -25,7 +25,7 @@
 # Usage: tests/e2e/test_web_sse_filters_and_redaction.sh [BIN_DIR] [PORT]
 #   BIN_DIR defaults to target/debug and needs `ft` built with the `web` feature.
 # Writes receipt.json and every stream body into a fresh workspace dir.
-set -u
+set -euo pipefail
 BIN_DIR="${1:-target/debug}"
 PORT="${2:-18993}"
 FT="$BIN_DIR/ft"
@@ -41,14 +41,22 @@ PANE=7
 OTHER=8
 SECRET='sk-livetest1234567890abcdefghij'
 
-cleanup() {
+WATCH=""; C_ALL=""; C_PANE=""; C_OTHER=""; C_SIGNALS=""; C_DELTAS=""
+stop_clients() {
+  local pid
   for pid in ${C_ALL:-} ${C_PANE:-} ${C_OTHER:-} ${C_SIGNALS:-} ${C_DELTAS:-}; do
-    kill "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   done
+  C_ALL=""; C_PANE=""; C_OTHER=""; C_SIGNALS=""; C_DELTAS=""
+}
+cleanup() {
+  stop_clients
   if [ -n "${WATCH:-}" ]; then
-    kill "$WATCH" 2>/dev/null
+    kill "$WATCH" 2>/dev/null || true
     for _ in $(seq 1 25); do kill -0 "$WATCH" 2>/dev/null || break; sleep 0.4; done
-    kill -0 "$WATCH" 2>/dev/null && kill -9 "$WATCH" 2>/dev/null
+    if kill -0 "$WATCH" 2>/dev/null; then kill -9 "$WATCH" 2>/dev/null || true; fi
+    wait "$WATCH" 2>/dev/null || true
   fi
   return 0
 }
@@ -80,16 +88,14 @@ curl -s -N --max-time 25 "http://127.0.0.1:$PORT/stream/events?channel=deltas" >
 C_DELTAS=$!
 sleep 2
 
-VALUE=$(printf '{"kind":"note","message":"a token %s trails here"}' "$SECRET" | base64)
+VALUE=$(printf '{"kind":"note","message":"a token %s trails here"}' "$SECRET" | base64 | tr -d '\n')
+INJECT=0
 FT_WORKSPACE="$D" "$FT" -c "$D/ft.toml" event --from-uservar --pane "$PANE" --name ft_event \
-  --value "$VALUE" > "$D/inject.log" 2>&1
-INJECT=$?
+  --value "$VALUE" > "$D/inject.log" 2>&1 || INJECT=$?
 sleep 3
-for pid in $C_ALL $C_PANE $C_OTHER $C_SIGNALS $C_DELTAS; do kill "$pid" 2>/dev/null; done
-C_ALL=""; C_PANE=""; C_OTHER=""; C_SIGNALS=""; C_DELTAS=""
-sleep 1
+stop_clients
 
-hits() { local n; n=$(grep -c 'user_var_received' "$1" 2>/dev/null); echo "${n:-0}"; }
+hits() { awk '/user_var_received/{n++} END{print n+0}' "$1"; }
 ALL_HITS=$(hits "$D/all.txt")
 PANE_HITS=$(hits "$D/pane.txt")
 OTHER_HITS=$(hits "$D/other.txt")
@@ -99,12 +105,10 @@ DELTA_HITS=$(hits "$D/deltas.txt")
 # Redaction has to be judged on what a client can READ, not on what a grep can
 # see: decode every base64 `value` the streams served and look for the secret
 # in the decoded text too.
-DECODED_LEAK=$(cat "$D"/*.txt 2>/dev/null | sed -n 's/^data: //p' | jq -r '
-    .. | objects | select(has("value")) | .value // empty' 2>/dev/null \
-  | while read -r encoded; do printf '%s' "$encoded" | base64 -d 2>/dev/null; echo; done \
-  | grep -c "$SECRET")
-DECODED_LEAK=${DECODED_LEAK:-0}
-RAW_LEAK=$(cat "$D"/*.txt 2>/dev/null | grep -c "$SECRET"); RAW_LEAK=${RAW_LEAK:-0}
+DECODED_LEAK=$(sed -n 's/^data: //p' "$D"/*.txt \
+  | jq -r '.. | objects | .value | strings | @base64d' 2>"$D/decode.err" \
+  | awk -v secret="$SECRET" 'index($0,secret){n++} END{print n+0}') || DECODED_LEAK=null
+RAW_LEAK=$(awk -v secret="$SECRET" 'index($0,secret){n++} END{print n+0}' "$D"/*.txt)
 
 STATUS=pass
 fail() { echo "FAIL: $1" >&2; STATUS=fail; }
@@ -115,7 +119,11 @@ fail() { echo "FAIL: $1" >&2; STATUS=fail; }
 [ "$SIGNAL_HITS" -ge 1 ] || fail "channel=signals did not carry the user-var event"
 [ "$DELTA_HITS" -eq 0 ] || fail "channel=deltas admitted a signal event"
 [ "$RAW_LEAK" -eq 0 ] || fail "the secret was served verbatim"
-[ "$DECODED_LEAK" -eq 0 ] || fail "the secret survived inside a base64 field"
+if [ "$DECODED_LEAK" = null ]; then
+  fail "could not decode the SSE payloads (see decode.err)"
+else
+  [ "$DECODED_LEAK" -eq 0 ] || fail "the secret survived inside a base64 field"
+fi
 
 jq -n --arg schema "ft.e2e.web-sse-filters-redaction.v1" \
   --arg generated_at "$(date -u +%FT%TZ)" \

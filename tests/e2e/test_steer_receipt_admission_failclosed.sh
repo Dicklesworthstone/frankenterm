@@ -17,7 +17,7 @@
 # locks the W5.x fixes in even under the dep-upgrade meta-blocker. Bead: ft-utp88.
 #
 # Exit codes: 0 = all invariants hold; 1 = an invariant failed; 2 = missing input.
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || { echo "FATAL: cannot cd to repo root"; exit 2; }

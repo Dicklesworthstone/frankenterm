@@ -19,7 +19,7 @@
 #      gone from gui/<uid> and its process exited; broker, guardian and mux
 #      running in user/<uid>, the label's plist now the host script's; the
 #      guarded mux serves a pane, whose program has the installer's LANG.
-set -u
+set -euo pipefail
 [ "$(uname -s)" = Darwin ] || { echo "SKIP: launchd runs only on macOS"; exit 0; }
 FAM=${1:?family dir}
 TOOL=${2:-$(cd "$(dirname "$0")/../.." && pwd)/scripts/mux-guardian-host.sh}
@@ -31,6 +31,7 @@ export TMPDIR=$S/h/tmp FTG_INSTANCE=cv FTG_RECOVERY_INTERVAL=5 FT_GRID_ENGINE=pa
 mkdir -p "$HOME/Library/LaunchAgents" "$XDG_RUNTIME_DIR" "$TMPDIR" "$XDG_CONFIG_HOME/frankenterm"
 chmod 700 "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
 unset WEZTERM_UNIX_SOCKET WEZTERM_PANE FRANKENTERM_UNIX_SOCKET FT_WORKSPACE RUST_LOG
+unset FTG_BASE FTG_RUN FTG_STATE FTG_CONFIG_DIR FTG_MANAGER FTG_MUX_TOML
 cd "$HOME" || exit 1
 U=$(id -u)
 LA=$HOME/Library/LaunchAgents
@@ -47,15 +48,13 @@ FAILS=0
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 cleanup() {
-  "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1
+  "$TOOL" stop-all --i-accept-pane-loss >/dev/null 2>&1 || true
   local n
   for n in login-loader pty-broker pty-guardian mux-server; do
-    launchctl bootout "gui/$U/com.frankenterm.$n-cv" 2>/dev/null
-    launchctl bootout "user/$U/com.frankenterm.$n-cv" 2>/dev/null
+    launchctl bootout "gui/$U/com.frankenterm.$n-cv" 2>/dev/null || true
+    launchctl bootout "user/$U/com.frankenterm.$n-cv" 2>/dev/null || true
   done
-  true
 }
-trap cleanup EXIT
 loaded_in() { launchctl print "$1/$U/$2" >/dev/null 2>&1; }
 running_in() { launchctl print "$1/$U/$2" 2>/dev/null | grep 'state = running' >/dev/null; }
 pid_in() { launchctl print "$1/$U/$2" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
@@ -65,6 +64,13 @@ wait_for() {  # <secs> <command...>
   return 1
 }
 
+for n in login-loader pty-broker pty-guardian mux-server; do
+  if loaded_in user "com.frankenterm.$n-cv" || loaded_in gui "com.frankenterm.$n-cv"; then
+    echo "FAIL: test label com.frankenterm.$n-cv is already in use"
+    exit 1
+  fi
+done
+trap cleanup EXIT
 echo "== the unguarded mux unit in gui/$U"
 # Its own config, without unix_domains: it listens on its HOME's default
 # socket, as the pre-guardian unit does (the install writes mux-server-cv.toml).
@@ -94,7 +100,10 @@ EOF
 cp -p "$LA/$L.plist" "$S/legacy.plist.orig"
 if launchctl bootstrap "gui/$U" "$LA/$L.plist"; then pass "unguarded unit loaded in gui/$U"; else fail "bootstrap of the unguarded unit"; fi
 if wait_for 30 running_in gui "$L"; then pass "unguarded mux runs (pid $(pid_in gui "$L"))"; else fail "unguarded mux not running"; fi
-legacy_pid=$(pid_in gui "$L")
+if ! legacy_pid=$(pid_in gui "$L") || [[ ! "$legacy_pid" =~ ^[1-9][0-9]*$ ]]; then
+  fail "missing unguarded mux PID"
+  exit 1
+fi
 if wait_for 30 test -S "$XDG_DATA_HOME/frankenterm/sock"; then pass "it listens on its default socket"
 else fail "no socket at $XDG_DATA_HOME/frankenterm/sock; see $S/legacy.log"; fi
 if wait_for 20 test -s "$S/pane-locale.txt"; then pass "it runs a pane"; else fail "it has no pane"; fi
@@ -111,13 +120,19 @@ else fail "the refusal changed the unguarded mux"; fi
 echo "== 2. install --accept-pane-loss"
 if "$TOOL" install --family "$FAM" --manager launchd --accept-pane-loss > "$S/install.log" 2>&1; then pass "install"
 else fail "install"; tail -20 "$S/install.log"; fi
-dump=$(/bin/ls "$STATE"/pre-guardian-dump-*.json 2>/dev/null | head -1)
+dump=""
+for candidate in "$STATE"/pre-guardian-dump-*.json; do
+  if [ -f "$candidate" ]; then dump=$candidate; break; fi
+done
 if [ -n "$dump" ]; then
-  shape=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["payload"]; print(d["complete"], len(d["panes"]), len(d["errors"]))' "$dump")
+  shape=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["payload"]; print(d["complete"], len(d["panes"]), len(d["errors"]))' "$dump") || shape="invalid dump"
   if [ "$shape" = "True 1 0" ]; then pass "the session dump holds the old mux's pane, complete"
   else fail "session dump (complete, panes, errors) = $shape"; fi
 else fail "no session dump: $(grep -i dump "$S/install.log" | head -1)"; fi
-kept=$(/bin/ls "$STATE/$L.plist.pre-guardian."* 2>/dev/null | head -1)
+kept=""
+for candidate in "$STATE/$L.plist.pre-guardian."*; do
+  if [ -f "$candidate" ]; then kept=$candidate; break; fi
+done
 if [ -n "$kept" ] && cmp -s "$kept" "$S/legacy.plist.orig"; then pass "the old plist is kept, byte for byte, as $kept"
 else fail "no exact copy of the old plist in $STATE (found: '${kept}')"; fi
 if loaded_in gui "$L"; then fail "the old label is still loaded in gui/$U"; else pass "the old label is gone from gui/$U"; fi
@@ -126,10 +141,16 @@ for n in pty-broker pty-guardian mux-server; do
   if running_in user "com.frankenterm.$n-cv"; then pass "$n runs in user/$U"; else fail "$n is not running in user/$U"; fi
 done
 if grep -q run-mux "$LA/$L.plist"; then pass "the label's plist is now the host script's"; else fail "the label's plist was not rewritten"; fi
-ids=$("$TOOL" status 2>/dev/null | sed -n 's/^pane ids: *\[\(.*\)\]$/\1/p')
+ids=$("$TOOL" status 2>/dev/null | sed -n 's/^pane ids: *\[\(.*\)\]$/\1/p') || ids=""
 if [ -n "$ids" ]; then pass "the guarded mux serves panes [$ids]"; else fail "the guarded mux serves no pane"; fi
-for _ in $(seq 20); do [ "$(wc -l < "$S/pane-locale.txt")" -ge 2 ] && break; sleep 0.5; done
-last=$(sed -n 2p "$S/pane-locale.txt")
+last=""
+for _ in $(seq 20); do
+  if [ -s "$S/pane-locale.txt" ]; then
+    last=$(sed -n 2p "$S/pane-locale.txt")
+    [ -n "$last" ] && break
+  fi
+  sleep 0.5
+done
 if [ "$last" = LANG=en_US.UTF-8 ]; then pass "the guarded pane's program runs with LANG=en_US.UTF-8"
 else fail "the guarded pane's program runs with '${last:-no record}'"; fi
 

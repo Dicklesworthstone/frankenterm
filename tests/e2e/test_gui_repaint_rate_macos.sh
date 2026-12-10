@@ -30,7 +30,7 @@
 #   FT_RR_X, FT_RR_Y test window position
 #   FT_RR_SECONDS    measurement window per case (default 12)
 #   FT_RR_KEEP       1 = keep the scratch directory
-set -uo pipefail
+set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     printf 'repaint-rate: skipping (Darwin-only)\n' >&2
@@ -47,13 +47,15 @@ cp "$HERE/fixtures/gui_repaint_rate.lua" "$E/gui.lua"
 SECONDS_PER_CASE="${FT_RR_SECONDS:-12}"
 
 log() { printf '[repaint-rate %s] %s\n' "$(date +%T)" "$*" >&2; }
-gui_pid() { pgrep -f -- "--config-file $E/gui.lua" | head -1; }
+gui_pid() { pgrep -f -- "--config-file $E/gui.lua" | head -1 || true; }
 stop_gui() {
     local pid
     pid="$(gui_pid)"
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
+    [[ -n "$pid" ]] || return 0
+    kill "$pid" 2>/dev/null || true
     for _ in $(seq 20); do [[ -z "$(gui_pid)" ]] && return 0; sleep 0.25; done
-    gui_pid | xargs kill -9 2>/dev/null
+    pid="$(gui_pid)"
+    if [[ -n "$pid" ]]; then kill -9 "$pid" 2>/dev/null || true; fi
 }
 cleanup() {
     stop_gui
@@ -64,7 +66,7 @@ trap cleanup EXIT
 # Default position: the bottom strip of the main screen.
 if [[ -z "${FT_RR_X:-}" || -z "${FT_RR_Y:-}" ]]; then
     read -r SW SH < <(system_profiler SPDisplaysDataType 2>/dev/null |
-        sed -n 's/.*UI Looks like: \([0-9]*\) x \([0-9]*\).*/\1 \2/p' | head -1)
+        sed -n 's/.*UI Looks like: \([0-9]*\) x \([0-9]*\).*/\1 \2/p' | head -1) || true
     FT_RR_X="${FT_RR_X:-$(( ${SW:-1440} - 480 ))}"
     FT_RR_Y="${FT_RR_Y:-$(( ${SH:-900} - 78 ))}"
 fi
@@ -73,15 +75,15 @@ counter() { # json-key-path
     plutil -extract "$1" raw -o - "$E/home/.local/share/frankenterm/frankenterm-resources-$(gui_pid).json" 2>/dev/null
 }
 launch() { # mode [unfocused_max_fps]
-    rm -rf -- "${E:?}/home"
-    mkdir -p "$E/home"
+    rm -rf -- "${E:?}/home" || return 1
+    mkdir -p "$E/home" || return 1
     # The fps check reads frames.presented_total at two publication times, so
     # pin the cadence it was written against rather than the GUI's default.
     open -g -n --env HOME="$E/home" --env FT_RR_HOME="$E/home" --env FT_RR_MODE="$1" \
         --env FT_RESOURCE_SNAPSHOT_INTERVAL_MS=2000 \
         --env FT_RR_X="$FT_RR_X" --env FT_RR_Y="$FT_RR_Y" ${2:+--env "FT_RR_UNFOCUSED=$2"} \
         --env FRANKENTERM_LUA_CONFIG=1 --stderr "$E/home/gui.err" \
-        -a "$APP" --args --config-file "$E/gui.lua" start
+        -a "$APP" --args --config-file "$E/gui.lua" start || return 1
     for _ in $(seq 40); do [[ -n "$(counter frames.presented_total)" ]] && return 0; sleep 0.25; done
     log "the GUI published no counters for mode $1"
     return 1
@@ -89,10 +91,12 @@ launch() { # mode [unfocused_max_fps]
 fps() { # frames per second over SECONDS_PER_CASE, from the GUI's own counter
     sleep 5
     local f0 t0 f1 t1
-    f0="$(counter frames.presented_total)"; t0="$(counter published_unix_ms)"
+    f0="$(counter frames.presented_total)" || { echo -1; return; }
+    t0="$(counter published_unix_ms)" || { echo -1; return; }
     sleep "$SECONDS_PER_CASE"
-    f1="$(counter frames.presented_total)"; t1="$(counter published_unix_ms)"
-    [[ -n "$f0" && -n "$f1" && "$t1" -gt "$t0" ]] || { echo -1; return; }
+    f1="$(counter frames.presented_total)" || { echo -1; return; }
+    t1="$(counter published_unix_ms)" || { echo -1; return; }
+    [[ -n "$f0" && -n "$f1" && -n "$t0" && -n "$t1" && "$t1" -gt "$t0" ]] || { echo -1; return; }
     echo $(( (f1 - f0) * 1000 / (t1 - t0) ))
 }
 
@@ -130,7 +134,8 @@ stop_gui
 
 launch gradient || exit 2
 sleep 8
-atlas_mib=$(( $(counter gpu.textures.atlas.live_bytes) / 1048576 ))
+atlas_bytes="$(counter gpu.textures.atlas.live_bytes)" || { log "the GUI published no atlas size"; exit 2; }
+atlas_mib=$(( atlas_bytes / 1048576 ))
 check "maximized gradient window's glyph atlas (MiB)" "$atlas_mib" 1 64
 stop_gui
 

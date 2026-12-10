@@ -21,7 +21,7 @@
 # Needs native `ft` and `frankenterm-mux-server` binaries: set FT_BIN_DIR (default
 # target/debug). Envelopes, doctor output and watcher/mux logs are retained under
 # tests/e2e/artifacts/prompt-evidence/<run>/.
-set -uo pipefail
+set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,13 +42,16 @@ for bin in "$FT_BIN" "$MUX_BIN"; do
 done
 mkdir -p "$OUT"
 
-check() { # name  condition-exit-status  detail
-    if [[ "$2" == 0 ]]; then
+check() { # name  JSON file  expression
+    local detail ok
+    if detail=$(json_expr "$2" "$3"); then
+        ok=true
         PASS=$((PASS + 1)); echo "PASS $1"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL $1: $3"
+        ok=false
+        FAIL=$((FAIL + 1)); echo "FAIL $1: $detail"
     fi
-    printf '{"check":"%s","ok":%s}\n' "$1" "$([[ "$2" == 0 ]] && echo true || echo false)" >> "$OUT/checks.jsonl"
+    printf '{"check":"%s","ok":%s}\n' "$1" "$ok" >> "$OUT/checks.jsonl"
 }
 
 # json_expr FILE PYTHON_EXPR — evaluate EXPR against the parsed JSON as `d`.
@@ -98,6 +101,50 @@ while True:
         break
 PY
 
+# A denial can return nonzero. Keep the status and check the actual envelope.
+probe() {
+    local prefix="$1" status=0
+    shift
+    ft "$@" > "$prefix.json" 2> "$prefix.err" || status=$?
+    echo "exit=$status" >> "$prefix.err"
+}
+
+MUXPID=""
+WATCH=""
+owned_running() {
+    local pid
+    for pid in $(jobs -pr); do [[ "$pid" == "$1" ]] && return 0; done
+    return 1
+}
+stop_children() {
+    local pid deadline
+    for pid in "$WATCH" "$MUXPID"; do
+        [[ -n "$pid" ]] || continue
+        if owned_running "$pid"; then
+            if ! kill -TERM "$pid" 2>/dev/null && owned_running "$pid"; then
+                echo "FAIL: could not stop child $pid"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+            deadline=$((SECONDS + 5))
+            while owned_running "$pid" && (( SECONDS < deadline )); do sleep 0.2; done
+            if owned_running "$pid"; then
+                echo "FAIL: child $pid did not stop within five seconds"
+                FAIL=$((FAIL + 1))
+                kill -KILL "$pid" 2>/dev/null || continue
+                deadline=$((SECONDS + 2))
+                while owned_running "$pid" && (( SECONDS < deadline )); do sleep 0.2; done
+                owned_running "$pid" && continue
+            fi
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
+    WATCH=""
+    MUXPID=""
+}
+trap stop_children EXIT
+trap 'exit 1' HUP INT TERM
+
 scenario() { # name  pane-command...
     local name="$1"; shift
     local D; D=$(mktemp -d /tmp/ftpe-XXXXXX)
@@ -114,30 +161,33 @@ scenario() { # name  pane-command...
         "FT_WEZTERM_CLI=$D/external-cli-disabled" "FT_METRICS_ENABLED=false")
     env -i "${ENVV[@]}" "$MUX_BIN" --config-file "$D/frankenterm.toml" --daemonize=false --cwd "$D" -- "$@" \
         > "$OUT/$name.mux.log" 2>&1 &
-    local MUXPID=$!
+    MUXPID=$!
     for _ in $(seq 1 150); do
         grep -q "pid=$MUXPID" "$SOCK.lock" 2>/dev/null && [[ -S "$SOCK" ]] && break
         sleep 0.2
     done
+    if [[ ! -S "$SOCK" ]] || ! grep -q "pid=$MUXPID" "$SOCK.lock" 2>/dev/null; then
+        echo "FAIL: $name mux did not become ready"
+        exit 1
+    fi
     ft() { env -i "${ENVV[@]}" "$FT_BIN" -c "$D/ft.toml" "$@"; }
     local PANE
     PANE=$(ft list --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["pane_id"])')
     sleep 2
 
-    ft robot send "$PANE" "echo ok" --no-paste > "$OUT/$name.nowatch.json" 2> "$OUT/$name.nowatch.err"
-    local detail
-    detail=$(json_expr "$OUT/$name.nowatch.json" \
-        'd.get("ok") is False and d.get("error_code") == "robot.approval_error" and "ft watch" in d.get("error","") and "FOREIGN KEY" not in d.get("error","")')
-    check "$name/no-watcher names ft watch" $? "$detail"
+    probe "$OUT/$name.nowatch" robot send "$PANE" "echo ok" --no-paste
+    check "$name/no-watcher names ft watch" "$OUT/$name.nowatch.json" \
+        'd.get("ok") is False and d.get("error_code") == "robot.approval_error" and "ft watch" in d.get("error","") and "FOREIGN KEY" not in d.get("error","")'
 
     env -i "${ENVV[@]}" "$FT_BIN" -c "$D/ft.toml" watch --foreground --poll-interval 500 \
         > "$OUT/$name.watch.log" 2>&1 &
-    local WATCH=$!
+    WATCH=$!
     sleep 8
-    ft send "$PANE" "echo warm" --no-paste > "$OUT/$name.human.txt" 2>&1
+    ft send "$PANE" "echo warm" --no-paste > "$OUT/$name.human.txt" 2>&1 \
+        || echo "warm-up exit=$?" >> "$OUT/$name.human.txt"
     sleep 4
-    ft robot send "$PANE" "echo ok" --no-paste > "$OUT/$name.watch.json" 2> "$OUT/$name.watch.err"
-    ft doctor --json > "$OUT/$name.doctor.json" 2> /dev/null
+    probe "$OUT/$name.watch" robot send "$PANE" "echo ok" --no-paste
+    probe "$OUT/$name.doctor" doctor --json
     # Contracts must live inside the workspace root.
     python3 - "$PANE" "$name" > "$D/tx-contract.json" <<'PY'
 import json, sys, time
@@ -156,37 +206,29 @@ print(json.dumps({
     "lifecycle_state": "planned", "outcome": "pending", "receipts": [],
 }))
 PY
-    ft tx run --contract-file "$D/tx-contract.json" --format json \
-        > "$OUT/$name.tx-run.json" 2> "$OUT/$name.tx-run.err"
-    echo "tx exit=$?" >> "$OUT/$name.tx-run.err"
+    probe "$OUT/$name.tx-run" tx run --contract-file "$D/tx-contract.json" --format json
     cp "$D/tx-contract.json" "$OUT/$name.tx-contract.json"
 
     if [[ "$name" == fullscreen ]]; then
-        detail=$(json_expr "$OUT/$name.watch.json" \
-            'inj.get("status") == "denied" and dec.get("rule_id") == "policy.alt_screen" and caps.get("alt_screen") is True')
-        check "$name/watcher send into the alternate screen is denied" $? "$detail"
+        check "$name/watcher send into the alternate screen is denied" "$OUT/$name.watch.json" \
+            'inj.get("status") == "denied" and dec.get("rule_id") == "policy.alt_screen" and caps.get("alt_screen") is True'
     elif [[ "$name" == integrated ]]; then
-        detail=$(json_expr "$OUT/$name.watch.json" \
-            'd.get("ok") is True and inj.get("status") == "allowed" and caps.get("prompt_active") is True')
-        check "$name/watcher send allowed on prompt evidence" $? "$detail"
-        detail=$(json_expr "$OUT/$name.doctor.json" 'doctor.get("prompt evidence", {}).get("status") == "ok"')
-        check "$name/doctor prompt evidence ok" $? "$detail"
-        detail=$(json_expr "$OUT/$name.tx-run.json" \
-            '(d.get("data") or {}).get("final_state") == "committed" and d["data"]["prepare_report"]["gate_inputs"][0]["preconditions_satisfied"] is True')
-        check "$name/tx prompt_active precondition passes and commits" $? "$detail"
+        check "$name/watcher send allowed on prompt evidence" "$OUT/$name.watch.json" \
+            'd.get("ok") is True and inj.get("status") == "allowed" and caps.get("prompt_active") is True'
+        check "$name/doctor prompt evidence ok" "$OUT/$name.doctor.json" \
+            'doctor.get("prompt evidence", {}).get("status") == "ok"'
+        check "$name/tx prompt_active precondition passes and commits" "$OUT/$name.tx-run.json" \
+            '(d.get("data") or {}).get("final_state") == "committed" and d["data"]["prepare_report"]["gate_inputs"][0]["preconditions_satisfied"] is True'
     else
-        detail=$(json_expr "$OUT/$name.watch.json" \
-            'inj.get("status") == "requires_approval" and dec.get("rule_id") == "policy.prompt_unknown" and "ft setup shell" in dec.get("reason","")')
-        check "$name/watcher send needs approval naming ft setup shell" $? "$detail"
-        detail=$(json_expr "$OUT/$name.doctor.json" 'doctor.get("prompt evidence", {}).get("status") == "warning"')
-        check "$name/doctor prompt evidence warns" $? "$detail"
-        detail=$(json_expr "$OUT/$name.tx-run.json" \
-            '(d.get("data") or {}).get("final_state") == "failed" and d["data"]["prepare_report"]["outcome"] == "denied" and d["data"]["prepare_report"]["gate_inputs"][0].get("precondition_reason_code", "").startswith("tx.prepare.precondition.prompt_active.inactive") and "commit_report" not in d["data"]')
-        check "$name/tx prompt_active precondition fails closed at prepare" $? "$detail"
+        check "$name/watcher send needs approval naming ft setup shell" "$OUT/$name.watch.json" \
+            'inj.get("status") == "requires_approval" and dec.get("rule_id") == "policy.prompt_unknown" and "ft setup shell" in dec.get("reason","")'
+        check "$name/doctor prompt evidence warns" "$OUT/$name.doctor.json" \
+            'doctor.get("prompt evidence", {}).get("status") == "warning"'
+        check "$name/tx prompt_active precondition fails closed at prepare" "$OUT/$name.tx-run.json" \
+            '(d.get("data") or {}).get("final_state") == "failed" and d["data"]["prepare_report"]["outcome"] == "denied" and d["data"]["prepare_report"]["gate_inputs"][0].get("precondition_reason_code", "").startswith("tx.prepare.precondition.prompt_active.inactive") and "commit_report" not in d["data"]'
     fi
 
-    kill "$WATCH" 2> /dev/null; wait "$WATCH" 2> /dev/null
-    kill "$MUXPID" 2> /dev/null; wait "$MUXPID" 2> /dev/null
+    stop_children
     cp -R "$D/.ft" "$OUT/$name.ft" 2> /dev/null
 }
 

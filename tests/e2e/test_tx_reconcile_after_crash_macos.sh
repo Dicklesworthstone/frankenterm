@@ -24,7 +24,7 @@
 #
 # Exit codes: 0 pass, 1 regression, 2 environment unusable. Nothing is deleted;
 # the sandbox path is printed.
-set -uo pipefail
+set -euo pipefail
 BIN=${1:-${FT_BIN_DIR:-/Applications/FrankenTerm.app/Contents/MacOS}}
 FT_BIN=$BIN/ft
 MUX_BIN=$BIN/frankenterm-mux-server
@@ -39,8 +39,16 @@ RELAY=$D/relay.sock
 OUT=$D/out
 PASS=0 FAIL=0
 log() { printf '[tx-reconcile %s] %s\n' "$(date +%T)" "$*"; }
-check() { # name status detail
-    if [[ "$2" == 0 ]]; then PASS=$((PASS + 1)); log "PASS: $1"; else FAIL=$((FAIL + 1)); log "FAIL: $1 ${3:-}"; fi
+check() { # name detail command [args...]
+    local name=$1 detail=$2
+    shift 2
+    if "$@"; then
+        PASS=$((PASS + 1))
+        log "PASS: $name"
+    else
+        FAIL=$((FAIL + 1))
+        log "FAIL: $name $detail"
+    fi
 }
 is() { [[ "$1" == "$2" ]]; }
 json_is() { # <file> <python expression over the parsed JSON d>
@@ -51,7 +59,7 @@ except Exception:
     sys.exit(1)
 sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2"
 }
-MARKER=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
+MARKER=$(/usr/bin/python3 -c 'import secrets; print(secrets.token_hex(10))')
 
 printf '[[unix_domains]]\nname = "txr"\nsocket_path = "%s"\nno_serve_automatically = true\n' "$SOCK" > "$D/frankenterm.toml"
 printf '[storage]\ndb_path = "ft.db"\n[vendored]\nmux_socket_path = "%s"\n' "$SOCK" > "$D/ft.toml"
@@ -62,6 +70,20 @@ ENVV=("PATH=$BIN:/usr/bin:/bin:/usr/sbin:/sbin" "LANG=C" "USER=e2e-operator" "HO
     "FRANKENTERM_CONFIG_FILE=$D/frankenterm.toml" "FT_WORKSPACE=$D"
     "FT_WEZTERM_CLI=$D/external-cli-disabled" "FT_METRICS_ENABLED=false")
 ft() { env -i "${ENVV[@]}" "WEZTERM_UNIX_SOCKET=$SOCK" "FRANKENTERM_UNIX_SOCKET=$SOCK" "$FT_BIN" -c "$D/ft.toml" "$@"; }
+probe_tx() { # output basename, tx subcommand and arguments
+    local name=$1
+    shift
+    # Refusing a pending step or an invalid code is an expected result.
+    RC=0
+    ft tx "$@" -f json > "$OUT/$name.json" 2> "$OUT/$name.err" || RC=$?
+}
+capture_contract() {
+    probe_tx "$1" show --contract-file "$C" --include-contract
+    if (( RC != 0 )); then
+        FAIL=$((FAIL + 1))
+        log "FAIL: ft tx show exited $RC (see $OUT/$1.err)"
+    fi
+}
 
 # The pane: an OSC 133 prompt (so policy sees prompt evidence) that appends
 # every byte it reads to pane-input.log.
@@ -126,11 +148,16 @@ async def main():
 asyncio.run(main())
 PY
 
+FTPID=""
+WATCH=""
+RELAYPID=""
+MUXPID=""
 cleanup() {
-    [[ -n "${WATCH:-}" ]] && kill "$WATCH" 2>/dev/null
-    [[ -n "${RELAYPID:-}" ]] && kill "$RELAYPID" 2>/dev/null
-    [[ -n "${MUXPID:-}" ]] && kill "$MUXPID" 2>/dev/null
-    wait 2>/dev/null
+    local pid
+    for pid in "$FTPID" "$WATCH" "$RELAYPID" "$MUXPID"; do
+        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+    done
+    wait 2>/dev/null || true
     log "sandbox left at $D"
 }
 trap cleanup EXIT
@@ -171,7 +198,11 @@ print(json.dumps({
     "lifecycle_state": "planned", "outcome": "pending", "receipts": [],
 }))
 PY
-sent() { grep -a -o "$MARKER" "$D/pane-input.log" 2>/dev/null | grep -c . ; }
+check_sent_once() {
+    local count
+    count=$(grep -a -o "$MARKER" "$D/pane-input.log" 2>/dev/null | grep -c .) || count=0
+    check "$1" "($count)" is "$count" 1
+}
 
 log "pane $PANE, marker $MARKER: ft tx run through the relay"
 env -i "${ENVV[@]}" "WEZTERM_UNIX_SOCKET=$RELAY" "FRANKENTERM_UNIX_SOCKET=$RELAY" "$FT_BIN" -c "$D/ft-relay.toml" \
@@ -183,57 +214,55 @@ if [[ ! -f "$D/relay.tripped" ]]; then
     exit 2
 fi
 sleep 1
-kill -0 "$FTPID" 2>/dev/null; check "ft is still waiting for the send's reply" $?
-kill -KILL "$FTPID" 2>/dev/null; wait "$FTPID" 2>/dev/null
-kill "$RELAYPID" 2>/dev/null; wait "$RELAYPID" 2>/dev/null; RELAYPID=
+check "ft is still waiting for the send's reply" "" kill -0 "$FTPID" 2>/dev/null
+kill -KILL "$FTPID" 2>/dev/null || { log "the crash could not be injected"; exit 1; }
+wait "$FTPID" 2>/dev/null || true
+FTPID=
+kill "$RELAYPID" 2>/dev/null || true
+wait "$RELAYPID" 2>/dev/null || true
+RELAYPID=
 sleep 1
-is "$(sent)" 1; check "after the crash the pane has the text once" $? "($(sent))"
+check_sent_once "after the crash the pane has the text once"
 
-ft tx show --contract-file "$C" --include-contract -f json > "$OUT/show1.json" 2> "$OUT/show1.err"
-ft tx run --contract-file "$C" -f json > "$OUT/run2.json" 2> "$OUT/run2.err"; RC=$?
-json_is "$OUT/run2.json" 'd.get("ok") is False and d.get("error_code") == "mission.tx.execution_failed" and "prior outcome Pending" in d.get("error", "")'
-check "ft tx run refuses the Pending step" $? "(exit $RC: $(head -c 300 "$OUT/run2.json"))"
-json_is "$OUT/run2.json" '"ft tx reconcile --step s1 " in (d.get("hint") or "")'
-check "its hint names ft tx reconcile for that step" $? "(hint: $(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hint"))' "$OUT/run2.json" 2>/dev/null))"
-ft tx rollback --contract-file "$C" -f json > "$OUT/rollback.json" 2> "$OUT/rollback.err"; RC=$?
-json_is "$OUT/rollback.json" 'd.get("ok") is False and "ft tx reconcile --step" in (d.get("hint") or "")'
-check "ft tx rollback refuses it and its hint points at ft tx reconcile" $? "(exit $RC: $(head -c 400 "$OUT/rollback.json"))"
-is "$(sent)" 1; check "the refused run and rollback sent nothing" $? "($(sent))"
+capture_contract show1
+probe_tx run2 run --contract-file "$C"
+check "ft tx run refuses the Pending step" "(exit $RC: $(head -c 300 "$OUT/run2.json"))" \
+    json_is "$OUT/run2.json" 'd.get("ok") is False and d.get("error_code") == "mission.tx.execution_failed" and "prior outcome Pending" in d.get("error", "")'
+check "its hint names ft tx reconcile for that step" "(see $OUT/run2.json)" \
+    json_is "$OUT/run2.json" '"ft tx reconcile --step s1 " in (d.get("hint") or "")'
+probe_tx rollback rollback --contract-file "$C"
+check "ft tx rollback refuses it and its hint points at ft tx reconcile" "(exit $RC: $(head -c 400 "$OUT/rollback.json"))" \
+    json_is "$OUT/rollback.json" 'd.get("ok") is False and "ft tx reconcile --step" in (d.get("hint") or "")'
+check_sent_once "the refused run and rollback sent nothing"
 
 EVID="pane-input.log shows the marker once; the send reached the pane"
-ft tx reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" -f json \
-    > "$OUT/rec1.json" 2> "$OUT/rec1.err"; RC=$?
+probe_tx rec1 reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID"
 CODE=$(/usr/bin/python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); d=d.get("data", d)
-print(d.get("allow_once_code") or "") if d.get("status") == "approval_required" else print("")' "$OUT/rec1.json" 2>/dev/null)
-is "$RC:${CODE:+code}" "0:code"
-check "ft tx reconcile without a code prints an allow-once code" $? "(exit $RC: $(head -c 300 "$OUT/rec1.json") $(tail -2 "$OUT/rec1.err"))"
+print(d.get("allow_once_code") or "") if d.get("status") == "approval_required" else print("")' "$OUT/rec1.json" 2>/dev/null) || CODE=
+check "ft tx reconcile without a code prints an allow-once code" "(exit $RC: $(head -c 300 "$OUT/rec1.json") $(tail -2 "$OUT/rec1.err"))" \
+    is "$RC:${CODE:+code}" "0:code"
 
-ft tx reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code WRONG1 -f json \
-    > "$OUT/rec-wrong.json" 2> "$OUT/rec-wrong.err"; RC=$?
-json_is "$OUT/rec-wrong.json" 'd.get("ok") is False and d.get("error_code") == "mission.tx.reconcile_not_proven"'
-check "a wrong code is refused" $? "(exit $RC: $(head -c 300 "$OUT/rec-wrong.json"))"
+probe_tx rec-wrong reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code WRONG1
+check "a wrong code is refused" "(exit $RC: $(head -c 300 "$OUT/rec-wrong.json"))" \
+    json_is "$OUT/rec-wrong.json" 'd.get("ok") is False and d.get("error_code") == "mission.tx.reconcile_not_proven"'
 
-ft tx reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code "$CODE" -f json \
-    > "$OUT/rec2.json" 2> "$OUT/rec2.err"; RC=$?
-/usr/bin/python3 -c 'import json,sys
-d=json.load(open(sys.argv[1])); d=d.get("data", d)
-sys.exit(0 if d.get("status") == "reconciled" and d.get("outcome") == "success" and d.get("receipt") else 1)' "$OUT/rec2.json" 2>/dev/null
-check "with the code it settles the step as success with a receipt" $? "(exit $RC: $(head -c 400 "$OUT/rec2.json") $(tail -2 "$OUT/rec2.err"))"
+probe_tx rec2 reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code "$CODE"
+check "with the code it settles the step as success with a receipt" "(exit $RC: $(head -c 400 "$OUT/rec2.json") $(tail -2 "$OUT/rec2.err"))" \
+    json_is "$OUT/rec2.json" 'd.get("data", d).get("status") == "reconciled" and d.get("data", d).get("outcome") == "success" and d.get("data", d).get("receipt")'
 
-ft tx reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code "$CODE" -f json \
-    > "$OUT/rec3.json" 2> "$OUT/rec3.err"; RC=$?
-json_is "$OUT/rec3.json" 'd.get("ok") is False and str(d.get("error_code", "")).startswith("mission.tx.reconcile_")'
-check "the same code a second time is refused" $? "(exit $RC: $(head -c 300 "$OUT/rec3.json"))"
+probe_tx rec3 reconcile --contract-file "$C" --step s1 --outcome success --evidence "$EVID" --approval-code "$CODE"
+check "the same code a second time is refused" "(exit $RC: $(head -c 300 "$OUT/rec3.json"))" \
+    json_is "$OUT/rec3.json" 'd.get("ok") is False and str(d.get("error_code", "")).startswith("mission.tx.reconcile_")'
 
-ft tx run --contract-file "$C" -f json > "$OUT/run3.json" 2> "$OUT/run3.err"; RC=$?
+probe_tx run3 run --contract-file "$C"
 FINAL=$(/usr/bin/python3 -c 'import json,sys
-d=json.load(open(sys.argv[1])); print((d.get("data") or {}).get("final_state", ""))' "$OUT/run3.json" 2>/dev/null)
-is "$RC:$FINAL" "0:committed"
-check "ft tx run then completes the transaction" $? "(exit $RC, final_state=$FINAL: $(head -c 400 "$OUT/run3.json") $(tail -2 "$OUT/run3.err"))"
+d=json.load(open(sys.argv[1])); print((d.get("data") or {}).get("final_state", ""))' "$OUT/run3.json" 2>/dev/null) || FINAL=
+check "ft tx run then completes the transaction" "(exit $RC, final_state=$FINAL: $(head -c 400 "$OUT/run3.json") $(tail -2 "$OUT/run3.err"))" \
+    is "$RC:$FINAL" "0:committed"
 sleep 1
-is "$(sent)" 1; check "the pane still has the text once" $? "($(sent))"
-ft tx show --contract-file "$C" --include-contract -f json > "$OUT/show2.json" 2> "$OUT/show2.err"
+check_sent_once "the pane still has the text once"
+capture_contract show2
 
 log "$PASS passed, $FAIL failed (artifacts: $OUT)"
 [[ "$FAIL" == 0 ]]

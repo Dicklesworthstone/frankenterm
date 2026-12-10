@@ -20,7 +20,7 @@
 #   BIN_DIR holds same-commit `ft` and `frankenterm-mux-server` builds.
 #   FT_E2E_SKIP_CARGO=1 skips step 4's cargo gate (the attestation check stays).
 # Exit: 0 all PASS, 1 any FAIL, 2 missing input.
-set -uo pipefail
+set -euo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -45,8 +45,12 @@ pass() { echo "[ft-test-log] PASS $1"; }
 fail() { echo "[ft-test-log] FAIL $1: $2"; FAILS=$((FAILS + 1)); }
 teardown() {
   phase TEARDOWN
-  [[ -n "$WATCHPID" ]] && kill "$WATCHPID" 2> /dev/null && wait "$WATCHPID" 2> /dev/null
-  [[ -n "$MUXPID" ]] && kill "$MUXPID" 2> /dev/null && wait "$MUXPID" 2> /dev/null
+  local pid
+  for pid in "$WATCHPID" "$MUXPID"; do
+    if [[ -n "$pid" ]] && kill "$pid" 2> /dev/null; then
+      wait "$pid" 2> /dev/null || true
+    fi
+  done
   echo "[ft-test-log] artifacts=$ARTIFACTS"
 }
 trap teardown EXIT
@@ -84,8 +88,8 @@ sleep 150
 
 phase ASSERT
 # 1. Shadow-mode contract.
-ft doctor --json > "$ARTIFACTS/doctor.json" 2> "$ARTIFACTS/doctor.err"
-if python3 - "$ARTIFACTS/doctor.json" << 'PY'
+if ft doctor --json > "$ARTIFACTS/doctor.json" 2> "$ARTIFACTS/doctor.err" &&
+  python3 - "$ARTIFACTS/doctor.json" << 'PY'
 import json, sys
 text = open(sys.argv[1]).read()
 doc = json.loads(text[text.index("{"):])

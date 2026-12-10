@@ -31,7 +31,7 @@
 #                    one (a codec 46 mux is expected to FAIL: it has the same
 #                    push rule and is deliberately not asked about every pane)
 #   FT_BG_KEEP       1 = keep the scratch directories
-set -uo pipefail
+set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     printf 'background-titles: skipping (Darwin-only)\n' >&2
@@ -51,22 +51,24 @@ log() { printf '[background-titles %s] %s\n' "$(date +%T)" "$*" >&2; }
 gui_pid() { # home
     local pid
     for pid in $(pgrep -f "Contents/MacOS/frankenterm-gui"); do
-        ps -E -p "$pid" -o command= 2>/dev/null | grep -q "HOME=$1" && { echo "$pid"; return; }
+        ps -E -p "$pid" -o command= 2>/dev/null | grep -F "FT_BG_HOME=$1" >/dev/null && { echo "$pid"; return; }
     done
+    return 0
 }
 stop_gui() { # home
     local pid
     pid="$(gui_pid "$1")"
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
+    [[ -n "$pid" ]] || return 0
+    kill "$pid" 2>/dev/null || true
     for _ in $(seq 20); do [[ -z "$(gui_pid "$1")" ]] && return 0; sleep 0.25; done
     pid="$(gui_pid "$1")"
-    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null
+    if [[ -n "$pid" ]]; then kill -9 "$pid" 2>/dev/null || true; fi
 }
 cleanup() {
     [[ -n "$E" ]] || return 0
     stop_gui "$E/g1"
     stop_gui "$E/g2"
-    [[ -n "$MUX_PID" ]] && kill "$MUX_PID" 2>/dev/null
+    if [[ -n "$MUX_PID" ]]; then kill "$MUX_PID" 2>/dev/null || true; fi
     MUX_PID=""
     sleep 1
     if [[ "${FT_BG_KEEP:-0}" == 1 ]]; then log "kept $E"; else rm -rf -- "$E"; fi
@@ -84,7 +86,7 @@ launch() { # home role
 wait_for_setup() { # home
     for _ in $(seq 80); do [[ -f "$1/setup.done" ]] && return 0; sleep 0.25; done
     log "the GUI did not create the background tabs"
-    tail -3 "$1/gui.err" >&2 2>/dev/null
+    tail -3 "$1/gui.err" >&2 2>/dev/null || true
     return 1
 }
 
@@ -103,32 +105,37 @@ run_case() { # attach|spawn|reconnect
         [[ -S "$sock" ]] || { log "the throwaway mux did not start"; return 2; }
     fi
     if [[ "$mode" == spawn ]]; then
-        launch "$E/g2" both
+        launch "$E/g2" both || return 2
         wait_for_setup "$E/g2" || return 2
         sleep "$SECONDS_PER_CASE"
     else
-        launch "$E/g1" setup
+        launch "$E/g1" setup || return 2
         wait_for_setup "$E/g1" || return 2
         sleep 1
         stop_gui "$E/g1"
         sleep 2
-        launch "$E/g2" observe
+        launch "$E/g2" observe || return 2
         if [[ "$mode" == reconnect ]]; then
             sleep 6
             cut_at="$(date +%s)"
             # The GUI's proxy is its child; killing it drops the connection.
-            for child in $(pgrep -P "$(gui_pid "$E/g2")"); do
-                ps -o command= -p "$child" | grep -qE "nc -U|/bin/sh -c" && kill "$child"
+            local observer cut=0
+            observer="$(gui_pid "$E/g2")"
+            [[ -n "$observer" ]] || { log "the observing GUI did not start"; return 2; }
+            for child in $(pgrep -P "$observer"); do
+                if ps -o command= -p "$child" | grep -qE "nc -U|/bin/sh -c" && kill "$child"; then
+                    cut=1
+                fi
             done
+            (( cut )) || { log "could not interrupt the GUI proxy"; return 2; }
             # The reconnect has happened once the last tab's title moves on from
             # its value at the cut. Wait up to 30 s for that (a loaded host can
             # take well over the old fixed 3 s), then judge a full window from
             # there. Titles that never resume still fail.
             local frozen resumed_at="" resumed
-            frozen="$(awk -v t="$cut_at" '$1 <= t' "$E/g2/titles.log" | tail -1 | awk -F'|' '{print $NF}')"
+            frozen="$(awk -F'|' -v t="$cut_at" '$1 + 0 <= t { title = $NF } END { print title }' "$E/g2/titles.log")" || return 2
             for _ in $(seq 60); do
-                resumed="$(awk -v t="$cut_at" '$1 > t' "$E/g2/titles.log" |
-                    awk -F'|' -v f="$frozen" '$NF != f { print $1; exit }')"
+                resumed="$(awk -F'|' -v t="$cut_at" -v f="$frozen" '$1 + 0 > t && $NF != f { print $1; exit }' "$E/g2/titles.log")"
                 if [[ -n "$resumed" ]]; then
                     resumed_at="${resumed%% *}"
                     break
@@ -144,8 +151,13 @@ run_case() { # attach|spawn|reconnect
         fi
     fi
     log_file="$E/g2/titles.log"
-    [[ -s "$log_file" ]] || { log "$mode: the GUI recorded no titles"; tail -3 "$E/g2/gui.err" >&2 2>/dev/null; return 2; }
+    [[ -s "$log_file" ]] || { log "$mode: the GUI recorded no titles"; tail -3 "$E/g2/gui.err" >&2 2>/dev/null || true; return 2; }
     columns="$(tail -1 "$log_file" | cut -d' ' -f2- | awk -F'|' '{print NF}')"
+    if (( columns < 3 )); then
+        log "FAIL $mode: missing background tabs"
+        FAILED=1
+        return 0
+    fi
     for column in $((columns - 1)) "$columns"; do
         distinct="$(cut -d' ' -f2- "$log_file" | cut -d'|' -f"$column" | sort -u | wc -l | tr -d ' ')"
         (( distinct >= 5 )) || ok=0
@@ -162,9 +174,7 @@ run_case() { # attach|spawn|reconnect
 
 for mode in ${FT_BG_CASES:-attach spawn reconnect}; do
     run_case "$mode"
-    rc=$?
     cleanup
-    (( rc == 2 )) && exit 2
 done
 
 if (( FAILED )); then

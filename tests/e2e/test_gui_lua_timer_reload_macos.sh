@@ -20,7 +20,7 @@
 #   FT_GUI_APP_PATH  FrankenTerm.app to test (default /Applications/FrankenTerm.app)
 #   FT_TR_X, FT_TR_Y test window position (points, main screen)
 #   FT_TR_KEEP       1 = keep the scratch directory
-set -uo pipefail
+set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     printf 'timer-reload: skipping (Darwin-only)\n' >&2
@@ -37,14 +37,14 @@ mkdir -p "$E/home"
 cp "$HERE/fixtures/gui_lua_timer_reload.lua" "$E/gui.lua"
 
 log() { printf '[timer-reload %s] %s\n' "$(date +%T)" "$*" >&2; }
-gui_pid() { pgrep -f -- "--config-file $E/gui.lua" | head -1; }
+gui_pid() { pgrep -f -- "--config-file $E/gui.lua" | head -1 || true; }
 cleanup() {
     local pid
     pid="$(gui_pid)"
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
+    if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
     for _ in $(seq 20); do [[ -z "$(gui_pid)" ]] && break; sleep 0.25; done
     pid="$(gui_pid)"
-    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null
+    if [[ -n "$pid" ]]; then kill -9 "$pid" 2>/dev/null || true; fi
     if [[ "${FT_TR_KEEP:-0}" == 1 ]]; then log "kept $E"; else rm -rf -- "$E"; fi
 }
 trap cleanup EXIT
@@ -62,11 +62,11 @@ rate() {
 open -g -n --env HOME="$E/home" --env FT_TR_HOME="$E/home" \
     --env FT_TR_X="${FT_TR_X:-40}" --env FT_TR_Y="${FT_TR_Y:-40}" \
     --env FRANKENTERM_LUA_CONFIG=1 --stderr "$E/home/gui.err" \
-    -a "$APP" --args --config-file "$E/gui.lua" start
+    -a "$APP" --args --config-file "$E/gui.lua" start || exit 2
 for _ in $(seq 60); do (( $(lines "$E/home/ticks") >= 3 )) && break; sleep 0.5; done
 if (( $(lines "$E/home/ticks") < 3 )); then
     log "the chain never started (ticks: $(lines "$E/home/ticks"))"
-    tail -5 "$E/home/gui.err" >&2 2>/dev/null
+    tail -5 "$E/home/gui.err" >&2 2>/dev/null || true
     exit 2
 fi
 

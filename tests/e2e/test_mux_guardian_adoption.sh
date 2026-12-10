@@ -31,7 +31,7 @@
 # pane holds rows 1..E2E_ROWS exactly once after each restart; no mux log line
 # names a quarantined lease or an indeterminate outcome.
 # Exit 0 pass, 1 fail, 2 usage/setup error, 3 invalid run.
-set -uo pipefail
+set -euo pipefail
 # The guardian refuses group- or world-writable directories on its paths
 # (a umask of 002 on some hosts); keep any stricter umask.
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
@@ -64,6 +64,8 @@ S=$ROOT/ftad-$$
 mkdir -m 700 "$S" || { echo "FAIL: sandbox $S exists"; exit 2; }
 export HOME=$S/h XDG_CONFIG_HOME=$S/h/.config XDG_DATA_HOME=$S/h/.local/share XDG_RUNTIME_DIR=$S/r
 export TMPDIR=$S/h/tmp FTG_INSTANCE=e2e FTG_RECOVERY_INTERVAL=$INTERVAL
+unset FTG_BASE FTG_RUN FTG_STATE FTG_CONFIG_DIR
+export FTG_MANAGER=direct
 export FRANKENTERM_LUA_CONFIG=1 RUST_LOG=${E2E_RUST_LOG:-info}
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$XDG_CONFIG_HOME/frankenterm"
 chmod 700 "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
@@ -97,7 +99,7 @@ FLOOD="{ args = { '/bin/sh', '$S/flood.sh' } }"
 
 log() { printf '[adopt %s] %s\n' "$(date +%T)" "$*"; }
 mux_log() { sed 's/\x1b\[[0-9;]*m//g' "$ML"; }
-roots() { mux_log | grep -a -c 'recovery published local generation='; }
+roots() { mux_log | awk '/recovery published local generation=/{n++} END{print n+0}'; }
 pane_ids() {
     WEZTERM_UNIX_SOCKET=$SOCK "$FAM/ft" robot state 2>/dev/null | python3 -c 'import json,sys
 for p in json.load(sys.stdin).get("data") or []: print(p["pane_id"])' 2>/dev/null
@@ -110,15 +112,17 @@ wait_panes() { # <count> <seconds>
     return 1
 }
 held() { # one line per pane: id, first, last, count of the numbered rows it holds
-    local id
-    for id in $(pane_ids); do
+    local id ids
+    ids=$(pane_ids) || return 1
+    for id in $ids; do
         WEZTERM_UNIX_SOCKET=$SOCK "$FAM/ft" robot get-text "$id" --tail 4000000 2>>"$S/get-text.err" \
             | grep -a -o '[0-9]\{9\} xxxxxxxx' | cut -c1-9 \
-            | awk -v id="$id" 'NR==1{f=$1} {l=$1; c++} END{printf "%s %d %d %d\n", id, f+0, l+0, c+0}'
+            | awk -v id="$id" 'NR==1{f=$1} {l=$1; c++} END{printf "%s %d %d %d\n", id, f+0, l+0, c+0}' \
+            || { log "could not read numbered rows from pane $id" >&2; return 1; }
     done
 }
 verify() { # <label>: every pane up, each holding rows 1..ROWS once
-    held > "$S/$1.txt"
+    held > "$S/$1.txt" || return 1
     local up full
     up=$(grep -c . "$S/$1.txt")
     full=$(awk -v r="$ROWS" '$2 == 1 && $3 == r && $4 == r {c++} END{print c+0}' "$S/$1.txt")
@@ -128,7 +132,7 @@ verify() { # <label>: every pane up, each holding rows 1..ROWS once
 }
 quarantined() { # <label>: a lease quarantined, or an outcome left indeterminate, fails the run
     local n
-    n=$(mux_log | grep -a -c 'quarantined\|outcome is indeterminate')
+    n=$(mux_log | awk '/quarantined|outcome is indeterminate/{n++} END{print n+0}') || return 1
     [ "$n" = 0 ] && return 0
     log "$1: $n mux log lines name a quarantined lease or an indeterminate outcome"
     mux_log | grep -a 'quarantined\|outcome is indeterminate' | cut -c1-200 | head -3
@@ -136,8 +140,10 @@ quarantined() { # <label>: a lease quarantined, or an outcome left indeterminate
 }
 restart() { # <label>: kill the mux, then bring it back through the host script
     local mux start
-    mux=$(cat "$STATE/run.mux-server.pid")
-    kill -KILL "$mux" && log "mux $mux killed"
+    mux=$(cat "$STATE/run.mux-server.pid") || return 1
+    [[ "$mux" =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -KILL "$mux" || { log "could not stop mux $mux"; return 1; }
+    log "mux $mux killed"
     for _ in $(seq 40); do kill -0 "$mux" 2>/dev/null || break; sleep 0.25; done
     if [ "$1" = first ]; then
         sleep "$FLOOD_S"
@@ -147,7 +153,7 @@ restart() { # <label>: kill the mux, then bring it back through the host script
     "$TOOL" install --family "$FAM" --manager direct > "$S/install-$1.log" 2>&1 \
         || { log "$1: the host script failed: $(tail -2 "$S/install-$1.log" | tr '\n' ' ')"; return 1; }
     log "$1: back in $(( $(date +%s) - start )) s: $(grep -a -o 'restoring [0-9]* guardian pane(s)\|adopting [0-9]* guardian pane(s)\|fresh mux start[^)]*)' "$S/install-$1.log" | tr '\n' ' ')"
-    wait_panes "$PANES" 60
+    wait_panes "$PANES" 60 || { log "$1: panes did not return"; return 1; }
     sleep 5
 }
 cleanup() {
@@ -172,10 +178,14 @@ if [ "$MODE" = noroot ] && [ "$(roots)" != 0 ]; then
 fi
 [ "$MODE" = noroot ] || sleep "$FLOOD_S"
 restart first || exit 1
-ADOPTED=$(mux_log | grep -a -o 'adopted [0-9]* guardian panes' | tail -1 | awk '{print $2}')
+ADOPTED=$(mux_log | awk 'match($0, /adopted [0-9]+ guardian panes/) {
+    split(substr($0, RSTART, RLENGTH), fields)
+    last=fields[2]
+} END{print last}')
 EXPECT=$PANES; [ "$MODE" = late ] && EXPECT=$LATER
 log "the mux adopted ${ADOPTED:-no} panes (expected $EXPECT)"
-mux_log | grep -a 'stays unadopted\|cannot be registered\|has no window' | cut -c1-200 | sort | uniq -c | head -5
+mux_log | awk '/stays unadopted|cannot be registered|has no window/{print substr($0,1,200)}' \
+    | sort | uniq -c | sed -n '1,5p'
 OK=1
 verify adopted || OK=0
 [ "${ADOPTED:-0}" = "$EXPECT" ] || { log "expected $EXPECT adopted panes"; OK=0; }
@@ -189,7 +199,7 @@ if [ "$AGAIN" = 1 ]; then
         verify again || OK=0
     else
         log "the adopting mux published $(( $(roots) - before )) of $ROOTS roots in 900 s"
-        quarantined adopting
+        quarantined adopting || OK=0
         OK=0
     fi
 fi
