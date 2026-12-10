@@ -4666,11 +4666,12 @@ final class OpticalCapture: @unchecked Sendable {
     }
 
     func stop() {
-        let first = retirementLock.withLock {
-            guard !retired else { return false }
-            retired = true; return true
-        }
-        guard first else { return }
+        // A competing interruption or dismissal can wait for settlement as soon as stop returns.
+        // Publish retirement and submit the release together so that waiter cannot overtake it.
+        retirementLock.lock()
+        defer { retirementLock.unlock() }
+        guard !retired else { return }
+        retired = true
         Self.queue.async { [self] in
             guard !session.inputs.isEmpty || !session.outputs.isEmpty || session.isRunning else { return }
             for case let output as AVCaptureMetadataOutput in session.outputs {

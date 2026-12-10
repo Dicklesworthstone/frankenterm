@@ -782,6 +782,33 @@ final class MobileOpticalRestoreTests: XCTestCase {
         await model.restoreSettled()
     }
 
+    func testConcurrentCameraStopsReleaseOutputsBeforeEverySettlement() async throws {
+        let capture = OpticalCapture()
+        let output = AVCaptureMetadataOutput()
+        let session = capture.session
+        XCTAssertFalse(session.isRunning)
+        XCTAssertTrue(session.inputs.isEmpty)
+        guard session.canAddOutput(output) else { return XCTFail("Cannot configure the input-free capture session") }
+        session.addOutput(output)
+        XCTAssertTrue(session.outputs.contains(output))
+
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    capture.stop()
+                    return await withCheckedContinuation { continuation in
+                        capture.whenSettled {
+                            continuation.resume(returning: capture.session.outputs.isEmpty && !capture.session.isRunning)
+                        }
+                    }
+                }
+            }
+            for await released in group {
+                XCTAssertTrue(released, "A second stop returned before the first had queued the release")
+            }
+        }
+    }
+
     func testCameraCoordinatorDefersAndDeliversOnlyOneFailure() async {
         let delivered = expectation(description: "camera failure delivered outside the view update")
         var failures = 0
