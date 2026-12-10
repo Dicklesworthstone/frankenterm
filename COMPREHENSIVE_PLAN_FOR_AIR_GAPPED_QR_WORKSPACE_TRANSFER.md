@@ -1,5 +1,7 @@
 # COMPREHENSIVE PLAN FOR AIR-GAPPED QR WORKSPACE TRANSFER
 
+The live transfer and saved-backup instructions reflect the December 9, 2026 iOS and Mac build. [Apple app guide](apps/apple/README.md#entry-points)
+
 > **Design extension, 2026-10-20.** Export a Mac FrankenTerm workspace, including its resolved settings and deliberately selected exportable SSH private keys, as an encrypted animated QR stream. Restore it through the native iOS camera without a network connection between the devices or a network service anywhere in the import path.
 >
 > **Parent plan:** [Native iOS FrankenTerm application](COMPREHENSIVE_PLAN_FOR_NATIVE_IOS_FRANKENTERM_APP.md), reviewed at `80a8b090d577e8ea33807011d0dcbea53cd1babe`. This is a new implementation track, not a claim that the native app, optical codec, or key migration already ships.
@@ -29,13 +31,13 @@
 
 ### 0.1 The default journey
 
-On the Mac, choose **Export to iPhone → Offline QR Transfer**. Select the existing machine group and choose **Include selected SSH keys**. A preview shows machine ordering, palettes, routes, available private identities, and every setting or identity that cannot be activated on iOS.
+Open FrankenTerm Export on the Mac, or choose **Export to iPhone** in FrankenTerm. Review the selected machines and any private keys to include. Click **Send to iPhone** to start the transfer.
 
 Unlock the chosen file-backed keys locally on the Mac. The app builds one immutable export, removes duplicate private-key material, compresses the package where beneficial, encrypts the whole package, and starts a large, clean QR animation. It never displays a plaintext private key as a QR symbol.
 
-On the phone, choose **Restore from Animated QR**. Use the in-app camera, not a browser or the system Camera app's URL-opening behavior. Point it at the Mac. Scanning may start in the middle, survive missed frames, pause when the phone moves away, and continue without discarding verified progress. A progress view reports recovered data rather than merely counting camera callbacks.
+On the phone, tap **Scan My Mac** and point FrankenTerm’s camera at the QR. The Mac shows a full-size unlock QR first and repeats it in the same spot between encrypted data frames. The phone reads both in a single scan, including when it joins partway through playback. Progress reflects the data recovered.
 
-In the default one-way mode, enter a generated transfer code shown separately by the Mac. The phone verifies the complete encrypted package, previews the restoration, and publishes the workspace plus Keychain mappings through the existing recoverable import transaction. The result shows familiar machines and colors, with **Restored offline — Connect later**. Preserving an auto-connect preference does not execute that preference during offline restoration.
+The phone matches the scanned code to the envelope, authenticates the complete package and releases the camera before showing Review. **Restore** saves the workspace and its Keychain mappings offline. Tap a restored machine to open its terminal or its connection settings. The same Review opens from a recording of the live display when the recording contains the unlock QR and enough data.
 
 A second mode encrypts specifically to this phone after the Mac scans a small recipient request displayed by the phone. This also remains completely optical and offline. A Mac camera is optional, never a requirement for the default journey.
 
@@ -86,12 +88,12 @@ An optical channel removes the need for a network transport; it is not a confide
 
 | Mode | Required interaction | Protects against | Important limit |
 |---|---|---|---|
-| **Code-protected one-way transfer** | Mac displays encrypted animation; user separately enters a generated code on the phone. | Recording the animation without the code. | Someone who obtains both the code and the animation can decrypt it. |
+| **Code-protected one-way transfer** | Click Send on the Mac and scan once on the phone. | The exporter’s saved encrypted backup needs the matching code. | A recording of the live display that captures the unlock QR and enough data can restore the workspace, including any selected private keys. |
 | **Recipient-bound transfer** | Phone shows a public recipient request; Mac scans it, confirms the recipient, then displays the encrypted animation. | Passive recording of both public optical exchanges without the phone's private recipient key. | Public-key encryption alone does not authenticate who constructed the archive. |
 
 Code-protected mode is mandatory for launch: it works with a Mac that has no camera and supports recoverable offline backup videos. Recipient-bound mode is preferred when the two optical directions are convenient, but is not a backup that survives loss of the recipient private key.
 
-In both modes, show an **80-bit visual comparison value**: the first 20 hexadecimal characters of SHA-256 of the complete envelope, grouped as five groups of four. On a first-time source, compare the phone's value against the value on the deliberately selected Mac before trusting imported host policy. This is a user-authenticated visual channel, not an assertion embedded in the same untrusted QR. The full 256-bit digest remains the transport identity; the shorter display value is not used as a cryptographic key or an automatic authorization token.
+In both modes, the **transfer fingerprint** displays the first 20 hexadecimal characters of the envelope’s SHA-256 in five groups of four. A person can compare the 80-bit value across devices. The default live scan proceeds directly to Review. The full digest identifies the envelope. A matching fingerprint alone cannot authenticate a sender. Source and trust decisions belong to the restore review.
 
 Never label a self-asserted exporter ID, matching checksum, successful decryption, or embedded public key as a previously trusted Mac. An established authenticated exporter namespace may be reused only through the parent plan's existing trust association; otherwise require the explicit source/trust review.
 
@@ -183,7 +185,7 @@ Represent `S` as a 26-character, zero-left-padded base-32 integer using alphabet
 SHA256(UTF8("FrankenTerm/FTAG/v1/code-check") || 0x00 || S)
 ```
 
-Display the resulting 28 characters as seven groups of four. The two final characters detect typing mistakes; they add no secret entropy and are not an authentication tag. On entry, accept ASCII lowercase, remove ASCII spaces and hyphens, and normalize `O` to `0` and `I`/`L` to `1`. Reject other characters, wrong length, noncanonical top bits, and a checksum mismatch before key derivation. Re-render the canonical form for review.
+The optional backup-code view displays the resulting 28 characters as seven groups of four. The last two characters detect transcription errors and add no entropy. The envelope’s AEAD tag authenticates the package. For a saved text code, accept ASCII lowercase, remove ASCII spaces and hyphens, and normalize `O` to `0` and `I`/`L` to `1`. Reject other characters, wrong length, noncanonical top bits, and a checksum mismatch before key derivation. The default scan reads the code directly from its QR.
 
 The code is generated, never chosen. Therefore this profile uses HKDF, not a password KDF, and makes no claim that HKDF strengthens low-entropy passwords. A later human-password mode would need a separately versioned bounded password-KDF policy and qualification; it must not be smuggled into mode `1`.
 
@@ -205,11 +207,11 @@ Use the IETF 96-bit-nonce ChaCha20-Poly1305 profile from [RFC 8439](https://www.
 
 Authenticate the entire plaintext before parsing its length fields, decompressing, interpreting JSON, or staging any key. An AEAD API that releases tentative plaintext before tag validation must keep that plaintext inaccessible to all consumers until final success.
 
-### 4.3 Separate presentation of the secret
+### 4.3 Live unlock QR and saved backups
 
-The Mac shows the transfer code in a dedicated reveal step before playback or while playback is paused behind an opaque cover. Hide it before displaying QR frames. The code is never included in the QR, video frames, audio, subtitles, thumbnail, filename, metadata, clipboard by default, diagnostic logs, or an exported sidecar.
+Each new code-protected live transfer begins with an `FTCODE1` unlock QR and repeats it after four seconds of scheduled data frames. The frame carries the first eight bytes of the envelope digest in hex and the generated code. The phone accepts either arrival order and authenticates the envelope before opening Review. A different transfer’s unlock QR leaves the selected envelope locked.
 
-Revealing the code again pauses and covers the animation. This reduces accidental combined capture; it does not defeat a camera recording the entire reveal-and-play session. Explain that limit plainly. A saved video and a saved copy of its code must be protected separately.
+The exporter writes only encrypted data symbols to its APNG and MP4 backups. Its encrypted file also needs the original code. Under **Save an encrypted backup**, **View Backup Code** pauses playback and shows a QR and selectable text. On iPhone, **Open Saved QR** reads a separately saved unlock image. Keep the code out of filenames, thumbnails, metadata, audio, subtitles, automatic clipboard writes, logs and generated sidecars.
 
 Closing the export releases owned plaintext/key buffers and the generated code according to the actual platform's memory guarantees. It does not cryptographically expire recordings. The word **one-time** describes generating a new code per export, not a promise that recorded ciphertext can be decrypted only once.
 
@@ -311,11 +313,11 @@ Choose and hold one QR version for the presentation profile based on the maximum
 
 Use a proposed default of five distinct QR symbols per second, with explicit three-symbol and ten-symbol modes. Each symbol is a static hold, followed by a hard cut. There are no crossfades, rotations, scrolling grids, or symbol interpolation. The surrounding interface can be polished; the optical channel must be visually boring and stable.
 
-Keep the source display awake only while the user has active playback open. Pause on lock or source-window teardown, hide the transfer code during playback, and avoid unsolicited screen-brightness changes. Provide size and brightness guidance without treating every failed decode as a cryptographic problem.
+Keep the source display awake during active playback. Pause and clear the QR when the session locks or the source window closes. Each unlock QR uses the same display area as the data frames. Leave screen brightness under user control.
 
 ### 7.2 Save the stream, not a screen recording of secret UI
 
-Generate exported video directly from already encrypted QR-frame images, never by capturing the application window. This prevents inclusion of the code-reveal step, key picker, authentication dialogs, another window, cursor movement, or notifications.
+Generate exported video directly from the encrypted data frames. This keeps the live unlock QR, key picker, authentication dialogs and other window contents out of the backup.
 
 An MP4 profile can use a fixed 30 fps timeline, holding each symbol for six frames at the five-symbol default. Three-symbol mode uses ten frames; ten-symbol mode uses three. Use no audio track and no secret-bearing metadata. Qualify actual codec/bitrate/keyframe and range settings through encode/decode tests; selecting H.264 or a high nominal bitrate alone does not prove sharp QR edges survive.
 
@@ -348,13 +350,13 @@ idle -> camera permission -> source selected -> collecting ciphertext
      -> workspace committed -> restored offline
 ```
 
-Code entry may occur before scanning; stages may overlap only where their dependencies permit it. **100% scanned** is not **restored**. Show recovered pages/bytes and a clearly labeled decoding estimate for a partial page. A checksum, reconstruction, wrong-code, authentication, archive-validation, or Keychain error gets its own accurate state.
+The unlock QR may arrive before the first data frame or after reconstruction. Continue the same live scan until the matching code opens the envelope or the user stops. Show recovered pages and bytes during collection and the saved workspace after commit. Distinguish checksum, reconstruction, authentication, archive-validation and Keychain failures.
 
 Store no camera frames or video by default. Resumable scan state consists only of ciphertext fragments/pages plus bounded metadata. Persisting it is opt-in, device-protected, excluded from automatic export, and never colocated with the generated code or plaintext private archive. On restoration, treat saved fragment metadata as untrusted and revalidate it. Cancellation releases all receive-owned state; late callbacks carry a retired generation and cannot publish into a new transfer.
 
-Camera interruption, backgrounding, rotation, and device lock pause collection without inventing success. On return, reacquire the camera and continue only the same selected envelope. In recipient mode, confirm the matching private request key still exists; otherwise explain that a fresh recipient request and new export are required.
+Retire capture on review, dismissal, deactivation and capture failure. Stop the session and detach its delegate, inputs, outputs and preview so Apple Camera and other clients can acquire the device. A user who resumes an interrupted scan can continue the same selected envelope. Recipient mode requires the matching private request key.
 
-Do not announce every scanned frame to VoiceOver or issue per-frame haptics. Announce meaningful progress milestones, completion, and actionable failures. The transfer code has an accessible grouped-entry control without automatically reading a private code aloud. Non-camera document import remains an alternate path to the same envelope verifier.
+Announce meaningful progress milestones, completion and actionable failures to VoiceOver. Keep the live code out of spoken progress. For saved backups, offer **Open Saved QR**, camera scanning and system Paste. Document import uses the same envelope verifier.
 
 ## 9. Safe restoration and offline operation
 
@@ -490,13 +492,13 @@ Qualify a smaller/older supported phone and a current phone against representati
 
 Use synthetic workspaces approximating twenty machines and multiple key families. Exercise different palettes and keyboard mappings, required unsupported policies, reused identities, existing local overrides, an intentionally revoked key, and a key that cannot be exported.
 
-Disable network interfaces on both endpoints for the offline collection/restore journey. Independently verify zero application network attempts, no camera/video persistence by default, no plaintext secret in video or logs, and no auto-connect after import or a crash/relaunch. After the user explicitly leaves offline mode, connection qualification is a separate SSH test.
+Disable network interfaces on both endpoints for the offline collection and restore journey. Verify zero application network attempts, no camera-frame persistence by default, no unlock code in exporter-generated backup videos or logs, and no automatic connection after import or a crash/relaunch. Exercise the subsequent machine tap in a separate SSH test.
 
 Crash at every parent import-journal boundary. Prove that the old or committed new workspace survives and that cleanup touches only transaction-owned unreferenced staging items. A successful scan with orphaned private keys or a partially published trust policy is not a pass.
 
 ### 12.3 Decisive security distinctions
 
-A test with only the ciphertext recording must not decrypt code mode without `S`. A passive recording of the recipient request and response must not decrypt HPKE mode without the recipient private key. These tests demonstrate the intended data dependencies, not a novel cryptographic security proof.
+Test both recording paths. A movie of the default live display with the matching unlock QR and enough data must reach Review without a second scan or code entry. An exporter-generated ciphertext recording must stay locked until the matching code is supplied. A recording of a recipient request and its response must require the recipient private key.
 
 Also test the counterexamples: possession of both code and recording permits decryption; HPKE Base encryption can be constructed by a third party holding the public recipient key; stale videos can still decrypt; nonexportable keys do not magically migrate; process termination may destroy an ephemeral recipient key. The UI and documentation must agree with those outcomes.
 
@@ -508,7 +510,7 @@ Do not claim a native build, camera qualification, penetration test, App Store a
 
 | Parent area | Extension supplied here |
 |---|---|
-| Sections 0 and 2: first-use experience | Offline QR Transfer and Restore from Animated QR become first-class alternatives to live pairing. |
+| Sections 0 and 2: first-use experience | **Send to iPhone** on the Mac and **Scan My Mac** on the phone provide the offline transfer path. |
 | Section 8: Mac export | Consistent complete snapshot, selected-key inclusion, completeness preview, immutable encrypted envelope, live/video output. |
 | Sections 9.1 and 10.4: previous offline deferral | Superseded for FTAG envelopes only; the raw `.ftworkspace` JSON remains private-key-free and live TLS pairing remains supported. |
 | Sections 9.3-9.4: import | Same merge and crash-safe publication, preceded by whole-envelope authentication and key-identity verification. |
