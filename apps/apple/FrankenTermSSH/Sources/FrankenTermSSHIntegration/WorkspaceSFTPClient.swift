@@ -68,15 +68,20 @@ public actor WorkspaceSFTPClient {
         guard (1...512).contains(limit) else { throw NativeSFTPError.invalidLimit }
         try begin()
         defer { busy = false }
+        let outcome: Result<NativeSFTPDirectoryListing, NativeSFTPError>
         do {
             try await check()
-            let listing = try await session.listSFTPDirectory(path: path, limit: limit, timeout: .seconds(15))
+            do {
+                outcome = .success(try await session.listSFTPDirectory(path: path, limit: limit, timeout: .seconds(15)))
+            } catch let error as NativeSFTPError where error.isDirectoryLookupRefusal {
+                outcome = .failure(error)
+            }
             try await check()
-            return listing
         } catch {
             await close()
             throw error
         }
+        return try outcome.get()
     }
 
     /// The destination must not exist. The caller owns this private local file
@@ -236,7 +241,7 @@ public actor WorkspaceSFTPClient {
 
     private static func checkPath(_ path: String, absolute: Bool) throws {
         guard !path.isEmpty, path.utf8.count <= 4_096, !path.utf8.contains(0),
-              !absolute || path.hasPrefix("/") else { throw NativeSFTPError.invalidPath }
+              !absolute || path.utf8.first == 47 else { throw NativeSFTPError.invalidPath }
     }
 
     private static func openLocal(_ url: URL, writing: Bool) throws -> (handle: FileHandle, metadata: stat) {

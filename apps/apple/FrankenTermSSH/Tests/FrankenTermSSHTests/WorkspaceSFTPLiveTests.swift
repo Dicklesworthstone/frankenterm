@@ -127,6 +127,36 @@ final class WorkspaceSFTPLiveTests: XCTestCase {
                 XCTAssertEqual(limited.entries.count, 1)
                 XCTAssertTrue(limited.isTruncated)
                 let remote = URL(fileURLWithPath: listing.path, isDirectory: true)
+                let browser = WorkspaceFilesController(client: files, scope: connection.scope,
+                    machineName: "Fixture", account: connection.user, host: connection.host, port: connection.port)
+                await browser.refresh()
+                let shown = try XCTUnwrap(browser.listing)
+                let shownID = browser.listingID
+                for name in ["does-not-exist/child", "download-source.bin"] {
+                    await browser.openPath(remote.appendingPathComponent(name).path)
+                    XCTAssertNotNil(browser.failure)
+                    XCTAssertFalse(browser.isClosed, "A directory refusal should keep this file connection")
+                    XCTAssertEqual(browser.listingID, shownID)
+                    XCTAssertEqual(browser.listing, shown)
+                }
+                await browser.openPath(remote.appendingPathComponent("directory", isDirectory: true).path)
+                XCTAssertNil(browser.failure)
+                XCTAssertEqual(browser.listing?.path, remote.appendingPathComponent("directory").path)
+                await browser.goUp(listingID: browser.listingID)
+                let combiningDirectory = "\u{301}leading"
+                await browser.openDirectory(entryID: Data(combiningDirectory.utf8), listingID: browser.listingID)
+                let combiningListing = try XCTUnwrap(browser.listing)
+                XCTAssertEqual(Data(combiningListing.path.utf8), Data((listing.path + "/" + combiningDirectory).utf8))
+                let reviewed = try browser.prepareDownload(entryID: Data("contents.txt".utf8), listingID: browser.listingID)
+                await browser.confirm(reviewID: reviewed.id)
+                let completedFile = try XCTUnwrap(browser.completion?.downloadURL)
+                await browser.openPath(combiningListing.path + "/missing")
+                XCTAssertNotNil(browser.failure)
+                XCTAssertEqual(browser.completion?.downloadURL, completedFile)
+                await browser.goUp(listingID: browser.listingID)
+                XCTAssertNil(browser.failure)
+                XCTAssertEqual(browser.listing, shown)
+                XCTAssertEqual(try Data(contentsOf: completedFile), Data("exact Unicode directory\n".utf8))
                 let progress = SFTPProgressProbe()
                 let local = root.appendingPathComponent("local/downloaded.bin")
                 let download = try await files.download(path: remote.appendingPathComponent("download-source.bin").path,

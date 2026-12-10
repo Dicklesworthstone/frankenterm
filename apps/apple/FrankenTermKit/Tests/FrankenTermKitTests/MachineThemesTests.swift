@@ -7,8 +7,14 @@ import XCTest
 final class MachineThemesTests: XCTestCase {
     private static let repository = (0..<6).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
 
-    private func catalog() throws -> ThemeCatalog {
-        try ThemeCatalog(data: Data(contentsOf: Self.repository.appendingPathComponent("apps/ios/FrankenTerm/ThemeCatalog.json")))
+    private func catalog(change: ((inout [[String: Any]]) throws -> Void)? = nil) throws -> ThemeCatalog {
+        let data = try Data(contentsOf: Self.repository.appendingPathComponent("apps/ios/FrankenTerm/ThemeCatalog.json"))
+        guard let change else { return try ThemeCatalog(data: data) }
+        var file = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var themes = try XCTUnwrap(file["themes"] as? [[String: Any]])
+        try change(&themes)
+        file["themes"] = themes
+        return try ThemeCatalog(data: JSONSerialization.data(withJSONObject: file))
     }
 
     private func export(change: (inout [[String: Any]]) -> Void = { _ in }) throws -> WorkspaceDocument {
@@ -130,6 +136,10 @@ final class MachineThemesTests: XCTestCase {
         XCTAssertThrowsError(try catalog([short]))
         var twin = theme; twin["id"] = "catalog.1"
         XCTAssertThrowsError(try catalog([theme, twin]))
+        var sharedID = theme; sharedID["name"] = "B"
+        XCTAssertThrowsError(try catalog([theme, sharedID])) {
+            XCTAssertEqual($0 as? FTError, .malformed("catalog.duplicate_id"))
+        }
     }
 
     func testTheRustExportPassesTheStrictParserWithItsThemes() throws {
@@ -223,6 +233,51 @@ final class MachineThemesTests: XCTestCase {
         XCTAssertEqual(fromWorkspace.theme(for: trj)?.id, fromWorkspace.workspaceTheme(of: css)?.id)
         let saved = try JSONEncoder().encode(MachineThemeChoice(name: "Dracula", catalog: true))
         XCTAssertEqual(try JSONDecoder().decode(MachineThemeChoice.self, from: saved), MachineThemeChoice(name: "Dracula", catalog: true))
+    }
+
+    func testSameNameDoesNotReplaceADistinctExportedPalette() throws {
+        let document = try export { themes in themes[1]["name"] = themes[0]["name"] }
+        let first = try machine(document, "m.trj")
+        let second = try machine(document, "m.css")
+        let themes = MachineThemes(document: document, catalog: try catalog(), choices: [:])
+        let firstExport = try XCTUnwrap(themes.workspaceTheme(of: first))
+        let secondExport = try XCTUnwrap(themes.workspaceTheme(of: second))
+        XCTAssertEqual(firstExport.name, secondExport.name)
+        XCTAssertNotEqual(firstExport.background, secondExport.background)
+        XCTAssertEqual(themes.distinguishingMachines(), [:])
+    }
+
+    func testSelectedSwatchFollowsExactWorkspaceIDAndSourceAfterSaving() throws {
+        let document = try export { themes in
+            themes[0]["name"] = "Dracula"
+            themes[1]["name"] = "Dracula"; themes[1]["background"] = "#123456"
+        }
+        let trj = try machine(document, "m.trj"), css = try machine(document, "m.css")
+        let catalog = try catalog { themes in
+            let index = try XCTUnwrap(themes.firstIndex { $0["name"] as? String == "Dracula" })
+            themes[index]["id"] = css.themeID
+        }
+        let workspaceChoice = MachineThemeChoice(name: "Dracula", workspaceThemeID: css.themeID)
+        let data = try JSONEncoder().encode(workspaceChoice)
+        let savedChoice = try JSONDecoder().decode(MachineThemeChoice.self, from: data)
+        let fromWorkspace = MachineThemes(document: document, catalog: catalog, choices: [trj.id: savedChoice])
+        XCTAssertEqual(fromWorkspace.theme(for: trj)?.background, "#123456")
+        XCTAssertEqual(fromWorkspace.selection(for: trj), workspaceChoice)
+
+        let catalogChoice = MachineThemeChoice(name: "Dracula", catalog: true)
+        let fromCatalog = MachineThemes(document: document, catalog: catalog, choices: [trj.id: catalogChoice])
+        XCTAssertEqual(fromCatalog.theme(for: trj)?.id, fromWorkspace.theme(for: trj)?.id)
+        XCTAssertEqual(fromCatalog.selection(for: trj), catalogChoice)
+
+        let legacy = try JSONDecoder().decode(MachineThemeChoice.self,
+            from: Data(#"{"name":"Dracula","catalog":false,"automatic":false}"#.utf8))
+        let fromLegacy = MachineThemes(document: document, catalog: catalog, choices: [trj.id: legacy])
+        XCTAssertEqual(fromLegacy.theme(for: trj)?.id, trj.themeID)
+        XCTAssertEqual(fromLegacy.selection(for: trj), .init(name: nil))
+        let missing = MachineThemeChoice(name: "Dracula", workspaceThemeID: "missing")
+        let fallback = MachineThemes(document: document, catalog: catalog, choices: [trj.id: missing])
+        XCTAssertEqual(fallback.theme(for: trj)?.id, trj.themeID)
+        XCTAssertEqual(fallback.selection(for: trj), .init(name: nil))
     }
 
     func testHueDistanceWrapsAndIgnoresGrays() {

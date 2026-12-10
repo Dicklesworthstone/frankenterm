@@ -1548,9 +1548,20 @@ static int valid_sftp_utf8(const uint8_t *bytes, size_t length) {
 static int sftp_failure(ftssh_session *s, int error) {
     if(error == LIBSSH2_ERROR_EAGAIN) return FTSSH_AGAIN;
     if(error == LIBSSH2_ERROR_SFTP_PROTOCOL && s->sftp && s->sftp->client) {
-        unsigned long status = libssh2_sftp_last_error(s->sftp->client);
+        struct sftp_owner *owner = s->sftp;
+        unsigned long status = libssh2_sftp_last_error(owner->client);
         if(status != LIBSSH2_FX_OK && status <= UINT32_MAX) {
-            s->sftp->status = (uint32_t)status;
+            owner->status = (uint32_t)status;
+            /* These replies complete the lookup before any handle opens.
+             * libssh2 has consumed the status and reset its request state. */
+            if(!owner->handle &&
+               (owner->operation == FTSSH_SFTP_REALPATH || owner->operation == FTSSH_SFTP_OPEN_DIRECTORY) &&
+               (status == LIBSSH2_FX_NO_SUCH_FILE || status == LIBSSH2_FX_PERMISSION_DENIED ||
+                status == LIBSSH2_FX_FAILURE || status == LIBSSH2_FX_NO_SUCH_PATH ||
+                status == LIBSSH2_FX_NOT_A_DIRECTORY)) {
+                owner->operation = 0;
+                return FTSSH_SFTP_LOOKUP_REFUSED;
+            }
             return fail(s, FTSSH_SFTP_ERROR);
         }
         return fail(s, FTSSH_SFTP_RESPONSE);

@@ -43,7 +43,9 @@ public struct ThemeCatalog: Sendable {
                 ansi: try record.ansi.map(color), indexed: indexed, font: nil)
         }
         var byName: [String: Int] = [:]
+        var ids = Set<String>()
         for (index, theme) in themes.enumerated() {
+            guard ids.insert(theme.id).inserted else { throw FTError.malformed("catalog.duplicate_id") }
             guard byName.updateValue(index, forKey: theme.name) == nil else { throw FTError.malformed("catalog.duplicate_name") }
         }
         self.byName = byName
@@ -53,17 +55,20 @@ public struct ThemeCatalog: Sendable {
     public func theme(named name: String) -> WorkspaceDocument.Theme? { byName[name].map { themes[$0] } }
 }
 
-/// A machine's theme on this phone: a theme of the workspace or of the
-/// catalog by name, which can be the same name with different colors; nil
-/// keeps the theme the workspace gave the machine.
+/// A machine's theme on this phone. A nil name keeps the theme the workspace
+/// gave the machine. Workspace picks also identify the exact exported theme.
 public struct MachineThemeChoice: Codable, Equatable, Sendable {
     public let name: String?
     /// The name is the catalog's theme, not the workspace's.
     public let catalog: Bool
     /// The phone chose it to tell machines apart; the user did not.
     public let automatic: Bool
-    public init(name: String?, catalog: Bool = false, automatic: Bool = false) {
+    public let workspaceThemeID: String?
+
+    public init(name: String?, catalog: Bool = false, automatic: Bool = false,
+                workspaceThemeID: String? = nil) {
         self.name = name; self.catalog = catalog; self.automatic = automatic
+        self.workspaceThemeID = workspaceThemeID
     }
 }
 
@@ -82,10 +87,22 @@ public struct MachineThemes: Sendable {
         document.themes.first { $0.id == machine.themeID }
     }
 
-    /// The theme a named choice means, or nil when its source no longer has it.
+    /// The theme a choice names, or nil when its source no longer has it.
     public func theme(chosen choice: MachineThemeChoice) -> WorkspaceDocument.Theme? {
         guard let name = choice.name else { return nil }
-        return choice.catalog ? catalog.theme(named: name) : document.themes.first { $0.name == name }
+        if choice.catalog { return catalog.theme(named: name) }
+        return document.themes.first { theme in
+            theme.name == name && (choice.workspaceThemeID == nil || choice.workspaceThemeID == theme.id)
+        }
+    }
+
+    /// The picker marks the source and row that actually supply the palette.
+    /// Older name-only picks keep resolving to their original first match.
+    public func selection(for machine: WorkspaceDocument.Machine) -> MachineThemeChoice {
+        guard let choice = choices[machine.id], let theme = theme(chosen: choice) else { return .init(name: nil) }
+        if choice.catalog { return .init(name: theme.name, catalog: true) }
+        if theme.id == machine.themeID { return .init(name: nil) }
+        return .init(name: theme.name, workspaceThemeID: theme.id)
     }
 
     /// The chosen theme; a name its source no longer has falls back.
@@ -121,7 +138,7 @@ public struct MachineThemes: Sendable {
         var result = choices
         var used: [WorkspaceDocument.Theme] = []
         func looksUsed(_ theme: WorkspaceDocument.Theme) -> Bool {
-            used.contains { $0.name == theme.name || ($0.background == theme.background && $0.accent == theme.accent) }
+            used.contains { $0.background == theme.background && $0.accent == theme.accent }
         }
         for machine in document.machines {
             let own = workspaceTheme(of: machine)

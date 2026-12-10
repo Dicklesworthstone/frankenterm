@@ -27,7 +27,8 @@ enum {
     FTSSH_CLOSED = -1009, FTSSH_UNSUPPORTED = -1010,
     FTSSH_AUTH_FAILED = -1011, FTSSH_PASSWORD_FAILED = -1012,
     FTSSH_INTERACTIVE_FAILED = -1013, FTSSH_AUTH_TIMEOUT = -1014,
-    FTSSH_SFTP_ERROR = -1015, FTSSH_SFTP_RESPONSE = -1016
+    FTSSH_SFTP_ERROR = -1015, FTSSH_SFTP_RESPONSE = -1016,
+    FTSSH_SFTP_LOOKUP_REFUSED = -1017
 };
 enum { FTSSH_READ = 1, FTSSH_WRITE = 2, FTSSH_RETRY = 4,
        FTSSH_WRITE_CAPACITY = 16384, FTSSH_COMMAND_CAPACITY = 1024,
@@ -280,7 +281,8 @@ int ftssh_sftp_start_step(ftssh_session *session);
 int ftssh_sftp_begin(ftssh_session *session, int operation,
                     const uint8_t *bytes, size_t length);
 /* OK settles the operation; EOF settles one READ/READ_DIRECTORY. AGAIN retains
- * it unchanged. A successful WRITE settles only after every byte in its chunk
+ * it unchanged. LOOKUP_REFUSED settles a refused REALPATH or OPEN_DIRECTORY
+ * without a handle and leaves the owner ready. A successful WRITE settles only after every byte in its chunk
  * is acknowledged by the SFTP server, not merely accepted into local buffers. */
 int ftssh_sftp_step(ftssh_session *session);
 /* Copies the completed operation's bytes and metadata. READ_DIRECTORY returns
@@ -289,7 +291,8 @@ int ftssh_sftp_step(ftssh_session *session);
 int ftssh_sftp_copy_result(ftssh_session *session, uint8_t *output, size_t capacity,
                           size_t *length, ftssh_sftp_attributes *attributes);
 /* Numeric status only; no server-provided message or path is exposed in errors.
- * Read before close when step/start returned FTSSH_SFTP_ERROR. */
+ * Read before begin or close when step/start returned FTSSH_SFTP_ERROR or
+ * FTSSH_SFTP_LOOKUP_REFUSED. */
 int ftssh_sftp_status(ftssh_session *session, uint32_t *status);
 
 /* Admission copies the whole bounded unit or accepts nothing. Success means

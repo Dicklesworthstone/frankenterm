@@ -12,31 +12,36 @@ struct MachineThemePicker: View {
     @State private var search = ""
 
     var body: some View {
-        let current = themes.theme(for: machine)
+        let selected = themes.selection(for: machine)
         let own = themes.workspaceTheme(of: machine)
-        let others = unique(themes.document.themes.filter { $0.id != machine.themeID && $0.name != own?.name && matches($0) })
+        let workspaceThemes = themes.document.themes
+        let countByName = Dictionary(grouping: workspaceThemes, by: \.name).mapValues(\.count)
+        let others = workspaceThemes.filter { $0.id != machine.themeID && matches($0) }
         NavigationStack {
             List {
                 if own.map(matches) == true || !others.isEmpty {
                     Section("This workspace") {
                         if let own, matches(own) {
-                            row(own, title: "\(own.name) (exported for this machine)", current: current) {
-                                choose(MachineThemeChoice(name: nil))
-                            }
+                            row(own, title: "\(own.name) (exported for this machine)",
+                                choice: .init(name: nil), selected: selected)
                         }
                         ForEach(others, id: \.id) { theme in
-                            row(theme, current: current) { choose(MachineThemeChoice(name: theme.name)) }
+                            let owner = themes.document.machines.first { $0.themeID == theme.id }
+                            let title = (countByName[theme.name] ?? 0) > 1
+                                ? "\(theme.name) · \(owner?.name ?? theme.id)" : theme.name
+                            row(theme, title: title, choice: .init(name: theme.name, workspaceThemeID: theme.id),
+                                selected: selected)
                         }
                     }
                 }
                 Section("FrankenTerm") {
                     ForEach(themes.catalog.distinct.filter(matches), id: \.id) { theme in
-                        row(theme, current: current) { choose(MachineThemeChoice(name: theme.name, catalog: true)) }
+                        row(theme, choice: .init(name: theme.name, catalog: true), selected: selected)
                     }
                 }
                 Section("Color schemes") {
                     ForEach(themes.catalog.themes.dropFirst(themes.catalog.distinctCount).filter(matches), id: \.id) { theme in
-                        row(theme, current: current) { choose(MachineThemeChoice(name: theme.name, catalog: true)) }
+                        row(theme, choice: .init(name: theme.name, catalog: true), selected: selected)
                     }
                 }
             }
@@ -51,25 +56,19 @@ struct MachineThemePicker: View {
         search.isEmpty || theme.name.localizedCaseInsensitiveContains(search)
     }
 
-    /// Exported machines often share a theme name; list each name once.
-    private func unique(_ list: [WorkspaceDocument.Theme]) -> [WorkspaceDocument.Theme] {
-        var seen = Set<String>()
-        return list.filter { seen.insert($0.name).inserted }
-    }
-
-    private func row(_ theme: WorkspaceDocument.Theme, title: String? = nil, current: WorkspaceDocument.Theme?,
-                     pick: @escaping () -> Void) -> some View {
-        let selected = current?.id == theme.id
-        return Button(action: pick) {
+    private func row(_ theme: WorkspaceDocument.Theme, title: String? = nil, choice: MachineThemeChoice,
+                     selected: MachineThemeChoice) -> some View {
+        let isSelected = choice == selected
+        return Button { choose(choice) } label: {
             HStack(spacing: 12) {
                 ThemeSwatch(theme: theme).frame(width: 64, height: 40)
                 Text(verbatim: title ?? theme.name).foregroundStyle(.primary).lineLimit(2)
                 Spacer()
-                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                if isSelected { Image(systemName: "checkmark").foregroundStyle(.tint) }
             }
         }
-        .accessibilityIdentifier("theme.\(theme.name)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("theme.\(choice.catalog ? "catalog" : "workspace").\(theme.id)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

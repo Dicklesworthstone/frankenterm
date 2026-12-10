@@ -3290,7 +3290,7 @@ final class TerminalRemoteFilesController {
     @ObservationIgnored private weak var scene: WorkspaceTerminalScene?
     @ObservationIgnored private var connection: WorkspaceSSHConnection?
     @ObservationIgnored private var client: WorkspaceSFTPClient?
-    @ObservationIgnored private var work: (id: UUID, task: Task<Void, Never>)?
+    private var work: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var cleanup: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var openingPending = false
@@ -3307,6 +3307,7 @@ final class TerminalRemoteFilesController {
     var canBrowse: Bool { visible && !retired && phase == .browsing && work == nil && uploadReview == nil }
     var canReview: Bool { visible && !retired && phase == .browsing && work == nil && uploadReview != nil }
     var canReconnect: Bool { visible && retired && settled }
+    var workID: UUID? { work?.id }
     var authenticationPrompt: MobileSSHAuthenticationSheetRequest? {
         visible ? connections.fileAuthenticationPrompt(for: id, target: target) : nil
     }
@@ -3353,9 +3354,16 @@ final class TerminalRemoteFilesController {
 
     private func receiveListing(_ client: WorkspaceSFTPClient, path: String) async throws {
         try checkCurrent(requireForeground: true)
-        let result = try await client.listDirectory(path: path, limit: 512)
-        try checkCurrent()
-        listing = result; listingID = UUID(); phase = .browsing
+        do {
+            let result = try await client.listDirectory(path: path, limit: 512)
+            try checkCurrent()
+            listing = result; listingID = UUID()
+            message = scene?.fileTransferNotice(for: target)
+        } catch let error as NativeSFTPError where error.isDirectoryLookupRefusal {
+            try checkCurrent()
+            message = error.localizedDescription
+        }
+        phase = .browsing
     }
 
     func browse(_ path: String, listingID expected: UUID? = nil) {
@@ -3471,8 +3479,8 @@ final class TerminalRemoteFilesController {
         return file
     }
 
-    func cancel() {
-        guard visible, !retired else { return }
+    func cancel(workID expected: UUID? = nil) {
+        guard visible, !retired, expected == nil || expected == workID else { return }
         message = "Cancelled. Reconnect to browse or transfer another file."
         retire()
     }
@@ -3674,7 +3682,9 @@ private struct TerminalRemoteFilesScreen: View {
             case .connecting, .listing:
                 Section {
                     ProgressView(files.phase == .connecting ? "Connecting to Remote Files…" : "Reading directory…")
-                    Button("Cancel", role: .cancel) { files.cancel() }
+                    if let workID = files.workID {
+                        Button("Cancel", role: .cancel) { files.cancel(workID: workID) }
+                    }
                 }
             case .staging, .downloading, .uploading:
                 transferProgress
@@ -3694,7 +3704,7 @@ private struct TerminalRemoteFilesScreen: View {
                 }
             case .browsing:
                 if let review = files.uploadReview { uploadReview(review) }
-                else if let listing = files.listing { directory(listing, listingID: files.listingID) }
+                else { directory(files.listing, listingID: files.listingID) }
             }
             if let file = files.completedDownload {
                 Section("Completed Download") {
@@ -3719,28 +3729,38 @@ private struct TerminalRemoteFilesScreen: View {
     }
 
     @ViewBuilder
-    private func directory(_ listing: NativeSFTPDirectoryListing, listingID: UUID) -> some View {
+    private func directory(_ listing: NativeSFTPDirectoryListing?, listingID: UUID) -> some View {
         Section("Directory") {
-            Text(listing.path).font(.body.monospaced())
+            if let listing { Text(verbatim: listing.path).font(.body.monospaced()) }
             TextField("Remote directory path", text: $path)
                 .font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .submitLabel(.go).onSubmit { files.browse(path) }
                 .accessibilityIdentifier("terminal.files.path")
             HStack {
-                Button("Up", systemImage: "arrow.up") {
-                    files.browse(TerminalRemoteFilesPath.parent(of: listing.path), listingID: listingID)
-                }.disabled(listing.path.utf8.elementsEqual("/".utf8))
+                if let listing {
+                    Button("Up", systemImage: "arrow.up") {
+                        files.browse(TerminalRemoteFilesPath.parent(of: listing.path), listingID: listingID)
+                    }.disabled(listing.path == "/")
+                }
                 Spacer()
                 Button("Go") { files.browse(path) }
-                Button("Refresh", systemImage: "arrow.clockwise") { files.browse(listing.path, listingID: listingID) }
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    files.browse(listing?.path ?? ".", listingID: listingID)
+                }
             }.buttonStyle(.borderless).disabled(!files.canBrowse)
-            Button("Upload from Files", systemImage: "square.and.arrow.up") {
-                guard let request = files.beginImport() else { return }
-                importRequestID = request
-            }.disabled(!files.canBrowse).accessibilityIdentifier("terminal.files.upload.pick")
-            Text("Regular files up to 256 MiB. Uploads create a new filename and never overwrite. Symbolic links are not opened.")
-                .font(.footnote).foregroundStyle(.secondary)
+            if listing != nil {
+                Button("Upload from Files", systemImage: "square.and.arrow.up") {
+                    guard let request = files.beginImport() else { return }
+                    importRequestID = request
+                }.disabled(!files.canBrowse).accessibilityIdentifier("terminal.files.upload.pick")
+                Text("Regular files up to 256 MiB. Uploads create a new filename and never overwrite. Symbolic links are not opened.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
+        if let listing { directoryContents(listing, listingID: listingID) }
+    }
+
+    private func directoryContents(_ listing: NativeSFTPDirectoryListing, listingID: UUID) -> some View {
         Section("Contents") {
             if listing.entries.isEmpty { Text("This directory is empty.").foregroundStyle(.secondary) }
             ForEach(listing.entries, id: \.id) { entry in
@@ -3809,8 +3829,10 @@ private struct TerminalRemoteFilesScreen: View {
             } else { ProgressView() }
             Text(progressText).monospacedDigit()
                 .accessibilityIdentifier("terminal.files.progress")
-            Button("Cancel Transfer", role: .cancel) { files.cancel() }
-                .accessibilityIdentifier("terminal.files.cancel")
+            if let workID = files.workID {
+                Button("Cancel Transfer", role: .cancel) { files.cancel(workID: workID) }
+                    .accessibilityIdentifier("terminal.files.cancel")
+            }
         }
     }
 

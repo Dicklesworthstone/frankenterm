@@ -384,6 +384,23 @@ final class TerminalSessionControllerTests: XCTestCase {
         let duringJournal = Set(try await live.connections.journal.records().map(\.id))
         XCTAssertEqual(duringJournal, beforeJournal, "opening SFTP must not create a terminal input epoch")
 
+        let original = try XCTUnwrap(files.listing)
+        let originalID = files.listingID
+        files.browse("/frankenterm-missing-\(UUID().uuidString)/child", listingID: originalID)
+        let refusedWork = try XCTUnwrap(files.workID)
+        try await waitForFileBrowser(files)
+        XCTAssertNotNil(files.message)
+        XCTAssertEqual(files.listingID, originalID)
+        XCTAssertEqual(files.listing, original)
+
+        files.browse(original.path, listingID: originalID)
+        files.cancel(workID: refusedWork)
+        try await waitForFileBrowser(files)
+        XCTAssertNil(files.message)
+        XCTAssertNotEqual(files.listingID, originalID)
+        let afterRefusal = await live.connections.manager.connections()
+        XCTAssertEqual(Set(afterRefusal.map(\.id)), Set(owners.map(\.id)))
+
         let listingID = files.listingID
         scene.setForeground(false)
         XCTAssertFalse(files.visible)

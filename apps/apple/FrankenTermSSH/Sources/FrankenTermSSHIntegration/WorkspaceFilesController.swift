@@ -166,6 +166,7 @@ public final class WorkspaceFilesController {
     public private(set) var failure: WorkspaceFilesFailure?
     public private(set) var isClosed = false
     public var isBusy: Bool { activity != nil }
+    public var activityID: UUID? { activity == nil ? nil : generation }
 
     @ObservationIgnored private let client: any WorkspaceFilesClient
     @ObservationIgnored private let downloadRoot: URL
@@ -190,7 +191,7 @@ public final class WorkspaceFilesController {
     /// validated absolute listing path, never a UI-built shell command.
     public func openPath(_ path: String) async {
         guard !isClosed, !isBusy else { return }
-        guard Self.validPath(path), path == "." || path.hasPrefix("/") else {
+        guard Self.validPath(path), path == "." || path.utf8.first == 47 else {
             failure = Self.failure(WorkspaceFilesControllerError.invalidPath); return
         }
         let token = begin(.listing)
@@ -203,6 +204,10 @@ public final class WorkspaceFilesController {
                 let checked = try Self.checkedListing(received)
                 guard let self, self.isCurrent(token) else { return }
                 self.listing = checked; self.listingID = UUID()
+                self.finish(token)
+            } catch let error as NativeSFTPError where error.isDirectoryLookupRefusal && !Task.isCancelled {
+                guard let self, self.isCurrent(token) else { return }
+                self.failure = Self.failure(error)
                 self.finish(token)
             } catch {
                 await self?.fail(error, token: token)
@@ -223,8 +228,9 @@ public final class WorkspaceFilesController {
     }
 
     public func goUp(listingID expected: UUID) async {
-        guard listingID == expected, let path = listing?.path, path != "/", let separator = path.lastIndex(of: "/") else { return }
-        let parent = separator == path.startIndex ? "/" : String(path[..<separator])
+        guard listingID == expected, let path = listing?.path.utf8, path.count > 1,
+              let separator = path.lastIndex(of: 47) else { return }
+        let parent = separator == path.startIndex ? "/" : String(decoding: path[..<separator], as: UTF8.self)
         await openPath(parent)
     }
 
@@ -329,7 +335,8 @@ public final class WorkspaceFilesController {
 
     /// An interrupted SFTP operation cannot safely be reused. Retire its
     /// connection immediately; no stale callback may publish a receipt afterward.
-    public func cancel() async {
+    public func cancel(activityID expected: UUID? = nil) async {
+        guard expected == nil || expected == activityID else { return }
         guard !isClosed else { await close(); return }
         let uploading = activity == .upload
         failure = .init(message: uploading
@@ -362,7 +369,8 @@ public final class WorkspaceFilesController {
     }
 
     private func begin(_ activity: WorkspaceFilesActivity) -> UUID {
-        generation = UUID(); review = nil; failure = nil; completion = nil; progress = nil
+        generation = UUID(); review = nil; failure = nil; progress = nil
+        if activity != .listing { completion = nil }
         activeTransferPath = nil
         self.activity = activity
         return generation
@@ -381,8 +389,7 @@ public final class WorkspaceFilesController {
         } onCancel: {
             task.cancel()
             Task { @MainActor [weak self] in
-                guard let self, self.isCurrent(token) else { return }
-                await self.cancel()
+                await self?.cancel(activityID: token)
             }
         }
     }
@@ -437,9 +444,9 @@ public final class WorkspaceFilesController {
     }
 
     private static func checkedListing(_ listing: NativeSFTPDirectoryListing) throws -> NativeSFTPDirectoryListing {
-        guard validPath(listing.path), listing.path.hasPrefix("/"), listing.entries.count <= 512,
-              listing.path == "/" || listing.path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw NativeSFTPError.malformedResponse }
+        guard NativeSFTPDirectoryListing.isCanonicalPath(listing.path), listing.entries.count <= 512 else {
+            throw NativeSFTPError.malformedResponse
+        }
         var names: Set<Data> = [], cost = listing.path.utf8.count
         for entry in listing.entries {
             guard child(entry.name, in: listing.path) != nil, names.insert(entry.id).inserted else {

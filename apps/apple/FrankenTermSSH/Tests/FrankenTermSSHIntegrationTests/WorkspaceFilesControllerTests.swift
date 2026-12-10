@@ -137,6 +137,30 @@ final class WorkspaceFilesControllerTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testDirectoryBeginningWithACombiningMarkKeepsItsActualParent() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let leadingMark = "\u{301}leading"
+        let parent = "/home/user"
+        let path = parent + "/" + leadingMark
+        let child = entry(leadingMark, size: nil, kind: 0o040700)
+        let client = FilesControllerClient(listings: [
+            directory(parent, entries: [child]), directory(path), directory(path), directory(parent),
+        ])
+        let files = try controller(client, root: root)
+        await files.refresh()
+        await files.openDirectory(entryID: child.id, listingID: files.listingID)
+        XCTAssertEqual(files.listing?.path, path)
+        XCTAssertFalse(files.isClosed)
+        await files.refresh()
+        await files.goUp(listingID: files.listingID)
+        let requests = await client.requestedDirectories
+        XCTAssertEqual(requests.map { Data($0.utf8) }, [".", path, path, parent].map { Data($0.utf8) })
+        XCTAssertEqual(files.listing?.path, parent)
+        await files.close()
+    }
+
+    @MainActor
     func testUnicodeByteDistinctNamesAndStaleDirectoryCallbacksNeverRebind() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -299,7 +323,11 @@ final class WorkspaceFilesControllerTests: XCTestCase, @unchecked Sendable {
         let files = try controller(client, root: root, counter: counter)
         let loading = Task { await files.refresh() }
         await gate.waitUntilEntered()
-        await files.cancel(); await files.close()
+        let activity = try XCTUnwrap(files.activityID)
+        await files.cancel(activityID: UUID())
+        XCTAssertEqual(files.activityID, activity)
+        XCTAssertFalse(files.isClosed)
+        await files.cancel(activityID: activity); await files.close()
         await gate.release(); await loading.value
         XCTAssertTrue(files.isClosed); XCTAssertNil(files.listing)
         XCTAssertEqual(files.failure?.wasCancelled, true)

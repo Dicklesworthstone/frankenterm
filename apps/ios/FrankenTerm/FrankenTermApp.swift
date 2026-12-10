@@ -2647,7 +2647,8 @@ final class MobileWorkspaceModel {
     /// The user's pick, which no automatic choice ever replaces.
     func chooseTheme(_ choice: MachineThemeChoice, machineID: String, workspaceID: UUID) {
         var choices = themeChoices(workspaceID)
-        choices[machineID] = MachineThemeChoice(name: choice.name, catalog: choice.catalog)
+        choices[machineID] = MachineThemeChoice(name: choice.name, catalog: choice.catalog,
+                                              workspaceThemeID: choice.workspaceThemeID)
         setThemeChoices(choices, for: workspaceID)
     }
     private func setThemeChoices(_ choices: [String: MachineThemeChoice], for workspaceID: UUID) {

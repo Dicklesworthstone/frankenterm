@@ -440,12 +440,28 @@ public struct NativeSFTPDirectoryListing: Equatable, Sendable {
     public init(path: String, entries: [NativeSFTPDirectoryEntry], isTruncated: Bool) {
         self.path = path; self.entries = entries; self.isTruncated = isTruncated
     }
+
+    public static func isCanonicalPath(_ path: String) -> Bool {
+        // A slash next to a combining mark may be part of one Swift Character.
+        // SFTP separates path components at the literal ASCII byte.
+        let bytes = path.utf8
+        guard bytes.first == 47, bytes.count <= Int(FTSSH_SFTP_PATH_CAPACITY),
+              !bytes.contains(0) else { return false }
+        return bytes.count == 1 || bytes.dropFirst().split(separator: 47, omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8) }
+    }
 }
 
 public enum NativeSFTPError: Error, Equatable, Sendable, LocalizedError,
     CustomStringConvertible, CustomDebugStringConvertible {
     case invalidPath, invalidLimit, unsupportedFile, malformedResponse
-    case server(status: UInt32)
+    case server(status: UInt32), directoryUnavailable(status: UInt32)
+
+    /// The native owner consumed a refusal before opening a directory handle.
+    public var isDirectoryLookupRefusal: Bool {
+        if case .directoryUnavailable = self { return true }
+        return false
+    }
 
     public var description: String {
         switch self {
@@ -458,6 +474,11 @@ public enum NativeSFTPError: Error, Equatable, Sendable, LocalizedError,
         case .server(status: 8): return "The file server does not support this operation."
         case .server(status: 11): return "A file already exists at the selected destination."
         case .server: return "The file server refused this operation. An existing file is never overwritten."
+        case .directoryUnavailable(status: 2), .directoryUnavailable(status: 10):
+            return "The remote directory was not found."
+        case .directoryUnavailable(status: 3): return "The file server denied access to the remote directory."
+        case .directoryUnavailable(status: 19): return "The remote path is not a directory."
+        case .directoryUnavailable: return "The file server could not open the remote directory."
         }
     }
     public var errorDescription: String? { description }
@@ -1094,9 +1115,8 @@ public actor NativeSSHSession {
             try beginSFTP(Int32(FTSSH_SFTP_REALPATH), bytes: pathBytes)
             _ = try await driveSFTP(token, deadline: deadline)
             let resolved = try sftpResult(capacity: Int(FTSSH_SFTP_PATH_CAPACITY)).bytes
-            guard let canonical = String(data: resolved, encoding: .utf8), canonical.hasPrefix("/"),
-                  canonical == "/" || canonical.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-                    .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            guard let canonical = String(data: resolved, encoding: .utf8),
+                  NativeSFTPDirectoryListing.isCanonicalPath(canonical) else {
                 throw NativeSFTPError.malformedResponse
             }
             try beginSFTP(Int32(FTSSH_SFTP_OPEN_DIRECTORY), bytes: resolved)
@@ -1218,12 +1238,17 @@ public actor NativeSSHSession {
         if starting { phase = .opening }
         let timer = expiry(deadline, operation: token)
         defer { timer.cancel(); if operation == token { operation = nil } }
+        let outcome: Result<Value, NativeSFTPError>
         do {
-            return try await withTaskCancellationHandler {
+            outcome = try await withTaskCancellationHandler {
                 try await authority.validate()
                 try await validateForwardingPath()
                 try current(token, deadline)
-                let result = try await body(token, deadline)
+                let result: Result<Value, NativeSFTPError>
+                do { result = .success(try await body(token, deadline)) }
+                catch let error as NativeSFTPError where error.isDirectoryLookupRefusal {
+                    result = .failure(error)
+                }
                 try await authority.validate()
                 try await validateForwardingPath()
                 try current(token, deadline)
@@ -1235,6 +1260,7 @@ public actor NativeSSHSession {
             if ContinuousClock.now >= deadline { throw NativeSSHError.timedOut }
             throw error
         }
+        return try outcome.get()
     }
 
     private func beginSFTP(_ operation: Int32, bytes: Data? = nil, length: Int = 0) throws {
@@ -1281,9 +1307,12 @@ public actor NativeSSHSession {
     }
 
     private func sftpError(_ code: Int32) -> any Error {
-        if code == FTSSH_SFTP_ERROR {
+        if code == FTSSH_SFTP_ERROR || code == FTSSH_SFTP_LOOKUP_REFUSED {
             var status: UInt32 = 0
-            if ftssh_sftp_status(native.pointer, &status) == FTSSH_OK { return NativeSFTPError.server(status: status) }
+            if ftssh_sftp_status(native.pointer, &status) == FTSSH_OK {
+                return code == FTSSH_SFTP_LOOKUP_REFUSED
+                    ? NativeSFTPError.directoryUnavailable(status: status) : NativeSFTPError.server(status: status)
+            }
         }
         if code == FTSSH_SFTP_RESPONSE { return NativeSFTPError.malformedResponse }
         return NativeSSHError.native(code)

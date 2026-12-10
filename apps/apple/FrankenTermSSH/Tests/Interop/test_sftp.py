@@ -210,6 +210,9 @@ class WorkspaceSFTPInteropTests(unittest.TestCase):
         (root / "existing.bin").write_bytes(EXISTING)
         (root / "résumé λ.bin").write_bytes(b"unicode name\n")
         (root / "directory").mkdir()
+        combining = root / "\u0301leading"
+        combining.mkdir()
+        (combining / "contents.txt").write_bytes(b"exact Unicode directory\n")
         (root / "local").mkdir()
         (root / "local" / "upload-source.bin").write_bytes(UPLOAD)
         key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))

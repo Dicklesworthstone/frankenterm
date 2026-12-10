@@ -93,8 +93,10 @@ struct WorkspaceFilesScreen: View {
             if let failure = controller.failure {
                 Section(failure.wasCancelled ? "Operation Cancelled" : "File Operation Stopped") {
                     Text(verbatim: failure.message)
-                    Text("Confirmed transfer: \(bytes(failure.transferredBytes)).")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if failure.transferredBytes > 0 || failure.remoteFileMayRemain {
+                        Text("Confirmed transfer: \(bytes(failure.transferredBytes)).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if failure.remoteFileMayRemain {
                         Label("A remote file may remain", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
@@ -106,19 +108,19 @@ struct WorkspaceFilesScreen: View {
                     }
                 }.accessibilityIdentifier("workspace.files.failure")
             }
-            if native.isStaging {
+            if let stagingID = native.stagingID {
                 Section("Preparing Upload Review") {
                     progress(done: native.stagedBytes, total: native.stagedTotal)
                     Text("Preparing a protected copy of the selected bytes.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Cancel Preparation", role: .cancel) { native.cancelPreparation() }
+                    Button("Cancel Preparation", role: .cancel) { native.cancelPreparation(stagingID) }
                 }
-            } else if let activity = controller.activity {
+            } else if let activity = controller.activity, let activityID = controller.activityID {
                 Section(activityTitle(activity)) {
                     if let progress = controller.progress {
                         self.progress(done: progress.transferredBytes, total: progress.totalBytes)
                     } else { ProgressView("Reading directory…") }
-                    Button("Cancel", role: .cancel) { native.cancelOperation() }
+                    Button("Cancel", role: .cancel) { native.cancelOperation(activityID) }
                         .accessibilityIdentifier("workspace.files.cancel")
                 }
             } else if controller.isClosed {
@@ -131,74 +133,84 @@ struct WorkspaceFilesScreen: View {
                 uploadReview
             } else if let review = controller.review {
                 downloadReview(review)
-            } else if let listing = controller.listing {
-                directory(listing, listingID: controller.listingID)
+            } else {
+                directory(controller.listing, listingID: controller.listingID)
             }
             if let completion = controller.completion { completed(completion) }
         }
         .accessibilityIdentifier("workspace.files.browser")
     }
 
-    private func directory(_ listing: NativeSFTPDirectoryListing, listingID: UUID) -> some View {
+    private func directory(_ listing: NativeSFTPDirectoryListing?, listingID: UUID) -> some View {
         Group {
             Section("Directory") {
-                Text(verbatim: shown(listing.path)).font(.body.monospaced()).textSelection(.enabled)
+                if let listing {
+                    Text(verbatim: shown(listing.path)).font(.body.monospaced()).textSelection(.enabled)
+                }
                 TextField("Go to an absolute directory", text: $path)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.go).onSubmit { native.openPath(path, listingID: listingID) }
                     .disabled(!native.canBrowse)
                     .accessibilityIdentifier("workspace.files.path")
                 HStack {
-                    Button("Up", systemImage: "arrow.up") { native.goUp(listingID: listingID) }
-                        .disabled(!native.canBrowse || listing.path == "/")
+                    if let listing {
+                        Button("Up", systemImage: "arrow.up") { native.goUp(listingID: listingID) }
+                            .disabled(!native.canBrowse || listing.path == "/")
+                    }
                     Spacer()
                     Button("Go") { native.openPath(path, listingID: listingID) }.disabled(!native.canBrowse)
                     Button("Refresh", systemImage: "arrow.clockwise") { native.refresh(listingID: listingID) }
                         .disabled(!native.canBrowse)
                 }.buttonStyle(.borderless)
-                Button("Upload from Files", systemImage: "square.and.arrow.up") { native.beginImport(listingID: listingID) }
-                    .disabled(!native.canBrowse).accessibilityIdentifier("workspace.files.upload.pick")
-                Text("Regular files up to 256 MiB. Uploads create a new filename. Symbolic links and special files are not opened.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if listing != nil {
+                    Button("Upload from Files", systemImage: "square.and.arrow.up") { native.beginImport(listingID: listingID) }
+                        .disabled(!native.canBrowse).accessibilityIdentifier("workspace.files.upload.pick")
+                    Text("Regular files up to 256 MiB. Uploads create a new filename. Symbolic links and special files are not opened.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
-            Section("Contents") {
-                if listing.entries.isEmpty { Text("This directory is empty.").foregroundStyle(.secondary) }
-                ForEach(listing.entries) { entry in
-                    switch entry.attributes.kind {
-                    case .directory:
-                        Button {
-                            native.openDirectory(entry.id, listingID: listingID)
-                        } label: {
-                            Label { Text(verbatim: shown(entry.name)) } icon: { Image(systemName: "folder") }
-                        }.disabled(!native.canBrowse)
-                    case .regularFile:
-                        Button {
-                            native.prepareDownload(entry.id, listingID: listingID)
-                        } label: {
-                            HStack {
-                                Label { Text(verbatim: shown(entry.name)) } icon: { Image(systemName: "doc") }
-                                Spacer()
-                                if let size = entry.attributes.size {
-                                    Text(bytes(size)).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Image(systemName: "arrow.down.circle")
+            if let listing { directoryContents(listing, listingID: listingID) }
+        }
+    }
+
+    private func directoryContents(_ listing: NativeSFTPDirectoryListing, listingID: UUID) -> some View {
+        Section("Contents") {
+            if listing.entries.isEmpty { Text("This directory is empty.").foregroundStyle(.secondary) }
+            ForEach(listing.entries) { entry in
+                switch entry.attributes.kind {
+                case .directory:
+                    Button {
+                        native.openDirectory(entry.id, listingID: listingID)
+                    } label: {
+                        Label { Text(verbatim: shown(entry.name)) } icon: { Image(systemName: "folder") }
+                    }.disabled(!native.canBrowse)
+                case .regularFile:
+                    Button {
+                        native.prepareDownload(entry.id, listingID: listingID)
+                    } label: {
+                        HStack {
+                            Label { Text(verbatim: shown(entry.name)) } icon: { Image(systemName: "doc") }
+                            Spacer()
+                            if let size = entry.attributes.size {
+                                Text(bytes(size)).font(.caption).foregroundStyle(.secondary)
                             }
-                        }.disabled(!native.canBrowse)
-                    case .symbolicLink, .other, .unknown:
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label { Text(verbatim: shown(entry.name)) } icon: {
-                                Image(systemName: entry.attributes.kind == .symbolicLink ? "link" : "doc.questionmark")
-                            }
-                            Text(entry.attributes.kind == .symbolicLink ? "Symbolic link · not opened" : "Unsupported file type")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "arrow.down.circle")
                         }
+                    }.disabled(!native.canBrowse)
+                case .symbolicLink, .other, .unknown:
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label { Text(verbatim: shown(entry.name)) } icon: {
+                            Image(systemName: entry.attributes.kind == .symbolicLink ? "link" : "doc.questionmark")
+                        }
+                        Text(entry.attributes.kind == .symbolicLink ? "Symbolic link · not opened" : "Unsupported file type")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if listing.isTruncated {
-                    Text("Showing the first \(listing.entries.count) entries. More exist on the server. Enter a known directory path to browse another location.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("workspace.files.truncated")
-                }
+            }
+            if listing.isTruncated {
+                Text("Showing the first \(listing.entries.count) entries. More exist on the server. Enter a known directory path to browse another location.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workspace.files.truncated")
             }
         }
     }
@@ -308,6 +320,7 @@ final class WorkspaceFilesNativeState {
 
     init(controller: WorkspaceFilesController) { self.controller = controller }
     var hasUpload: Bool { upload != nil }
+    var stagingID: UUID? { isStaging ? work?.id : nil }
     var canBrowse: Bool {
         active && !retired && !controller.isClosed && !controller.isBusy && !hasWork
             && upload == nil && controller.review == nil && importRequest == nil && pendingImport == nil
@@ -459,11 +472,13 @@ final class WorkspaceFilesNativeState {
         work = (id, task); hasWork = true
     }
 
-    func cancelPreparation() { if isStaging { work?.task.cancel() } }
-    func cancelOperation() {
-        guard !retired else { return }
+    func cancelPreparation(_ expected: UUID) {
+        if stagingID == expected { work?.task.cancel() }
+    }
+    func cancelOperation(_ expected: UUID) {
+        guard !retired, controller.activityID == expected else { return }
         work?.task.cancel()
-        Task { await controller.cancel() }
+        Task { await controller.cancel(activityID: expected) }
     }
     func close() {
         guard !retired else { return }

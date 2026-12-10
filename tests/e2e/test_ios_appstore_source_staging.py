@@ -1,12 +1,14 @@
 """Exercise the actual packaging staging code against retained real files."""
 import pathlib
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
 
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[2] / 'scripts/package-ios-appstore.sh'
+SIGNING_SCRIPT = SCRIPT.parent / 'release/apple-login-session.py'
 CODE = re.search(
     r"stage_source\(\) \{\npython3 .*?<<'PY'\n(.*?)\nPY\n\}",
     SCRIPT.read_text(), re.S,
@@ -87,6 +89,29 @@ class SourceStagingTests(unittest.TestCase):
         self.stage = self.source / 'nested'
         self.assertNotEqual(self.run_stage('prepare').returncode, 0)
         self.assertFalse(self.stage.exists())
+
+
+class SigningJobStatusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.read_status = staticmethod(runpy.run_path(str(SIGNING_SCRIPT))['signing_exit_status'])
+
+    def test_signaled_job_preserves_the_signal_in_its_exit_status(self):
+        report = 'service = {\n\tstate = not running\n\tlast terminating signal = Terminated: 15\n}\n'
+        self.assertEqual(self.read_status(report), (143, 15))
+
+    def test_normal_success_and_failure_keep_the_child_exit_code(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                report = f'service = {{\n\tstate = exited\n\tlast exit code = {code}\n}}\n'
+                self.assertEqual(self.read_status(report), (code, None))
+
+    def test_running_or_never_started_job_has_no_exit_result(self):
+        running = ('service = {\n\tstate = running\n\tlast exit code = 0\n'
+                   '\tresource coalition = {\n\t\tstate = exited\n\t}\n}\n')
+        waiting = 'service = {\n\tstate = not running\n\tlast exit code = (never exited)\n}\n'
+        self.assertIsNone(self.read_status(running))
+        self.assertIsNone(self.read_status(waiting))
 
 
 if __name__ == '__main__':
