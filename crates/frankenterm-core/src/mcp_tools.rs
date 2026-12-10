@@ -98,6 +98,7 @@ use crate::storage::{
     EventDeliveryReservation, EventRetentionCheck, EventRetentionStatus, EventStreamPage,
     EventStreamQuery,
 };
+use crate::tx_execution::with_tx_request_cx;
 use crate::workflows::ManualWorkflowRunOutcome;
 
 /// br-ft-pgjat: route silent `record_audit_action_redacted_with_cx`
@@ -943,16 +944,6 @@ fn mcp_tx_pattern_engine(
     // Load before dispatch so an invalid pack cannot fail after an earlier send.
     PatternEngine::from_config(&config.patterns)
         .map(|engine| Some(Arc::new(crate::runtime_async::RwLock::new(engine))))
-}
-
-/// The synchronous transaction executor captures ambient context when it
-/// dispatches. Bind the explicit MCP request for that call, including any
-/// stricter ambient restrictions, and restore the server context afterwards.
-fn with_mcp_tx_cx<T>(cx: &crate::cx::Cx, execute: impl FnOnce() -> T) -> T {
-    let mask = crate::cx::effective_cap_mask(cx);
-    let _context = crate::cx::Cx::set_current(Some(cx.clone()));
-    let _capabilities = crate::cx::Cx::push_restriction(mask);
-    execute()
 }
 
 fn mcp_tx_contract_save_failure_after_effects(
@@ -12732,7 +12723,7 @@ impl ToolHandler for WaTxRunTool {
         // per-effect fence. Retaining this admission guard would self-contend
         // and would prevent a later operator stop from fencing subsequent steps.
         drop(admission_fence);
-        let execution_result = with_mcp_tx_cx(ctx.cx(), || {
+        let execution_result = with_tx_request_cx(ctx.cx(), || {
             execution_engine.execute_with_store(&mut persisted_contract, &mut idem_store, now_ms)
         });
         let save_result = mcp_save_mission_tx_contract_to_path(
@@ -13106,7 +13097,7 @@ impl ToolHandler for WaTxRollbackTool {
         let mut persisted_contract = contract.clone();
         // Compensation uses the same independently fenced executor as commit.
         drop(admission_fence);
-        let rollback_result = match with_mcp_tx_cx(ctx.cx(), || {
+        let rollback_result = match with_tx_request_cx(ctx.cx(), || {
             execution_engine.rollback_with_store(&mut persisted_contract, &mut idem_store, now_ms)
         }) {
             Err(
@@ -16157,7 +16148,7 @@ mod tests {
         redact_mcp_pane_state_fields, redact_mcp_pane_text_with_escape_contract,
         redact_mcp_wait_pattern_for_output, resolve_mcp_rehearsal_manifest_path,
         serialize_mcp_audit_decision_context, tx_run_test_wezterm_override_slot,
-        tx_run_wezterm_handle, validate_cass_timeout_secs, with_mcp_tx_cx,
+        tx_run_wezterm_handle, validate_cass_timeout_secs, with_tx_request_cx,
     };
     use crate::mcp::mcp_types::{McpPaneState, StateParams};
     #[cfg(unix)]
@@ -26221,7 +26212,7 @@ mod tests {
         let server = crate::cx::Cx::for_testing();
         let request = crate::cx::Cx::for_testing();
         let _server_context = crate::cx::Cx::set_current(Some(server.clone()));
-        with_mcp_tx_cx(&request, || {
+        with_tx_request_cx(&request, || {
             request.set_cancel_requested(true);
             assert!(crate::cx::Cx::current().unwrap().checkpoint().is_err());
         });
@@ -26234,14 +26225,31 @@ mod tests {
     fn tx_dispatch_preserves_every_effective_mcp_capability_restriction() {
         for (mask, expected) in crate::cx::capability_mask_test_cases() {
             let request = {
-                let _context = crate::cx::Cx::set_current(Some(crate::cx::Cx::for_testing()));
+                let _context = crate::cx::Cx::set_current(Some(crate::cx::for_request()));
                 let _restriction = crate::cx::Cx::push_restriction(mask);
                 crate::cx::Cx::current().unwrap()
             };
-            with_mcp_tx_cx(&request, || {
+            with_tx_request_cx(&request, || {
                 let current = crate::cx::Cx::current().unwrap();
                 assert_eq!(crate::cx::effective_capability_bits(&current), expected);
             });
+            for (caller_mask, caller_bits) in crate::cx::capability_mask_test_cases() {
+                let caller = crate::cx::for_request();
+                assert_ne!(request.task_id(), caller.task_id());
+                let _context = crate::cx::Cx::set_current(Some(caller.clone()));
+                let _restriction = crate::cx::Cx::push_restriction(caller_mask);
+                with_tx_request_cx(&request, || {
+                    let current = crate::cx::Cx::current().unwrap();
+                    assert_eq!(current.task_id(), request.task_id());
+                    assert_eq!(
+                        crate::cx::effective_capability_bits(&current),
+                        std::array::from_fn(|i| expected[i] && caller_bits[i])
+                    );
+                });
+                let restored = crate::cx::Cx::current().unwrap();
+                assert_eq!(restored.task_id(), caller.task_id());
+                assert_eq!(crate::cx::effective_capability_bits(&restored), caller_bits);
+            }
         }
     }
 

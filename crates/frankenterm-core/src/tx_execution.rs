@@ -4149,6 +4149,19 @@ fn execute_pane_wait(
     result.unwrap_or_else(|_| tx_wait_failed("wait_for_thread_panic", "FTX_WAIT_PANIC"))
 }
 
+/// Run a synchronous transaction under its request's identity and cancellation
+/// state. Any restrictions already in force on this thread also apply.
+#[cfg(any(feature = "mcp", test))]
+pub(crate) fn with_tx_request_cx<T>(request: &crate::cx::Cx, execute: impl FnOnce() -> T) -> T {
+    use crate::cx::{Cx, effective_cap_mask};
+
+    let caller_mask = Cx::with_current(effective_cap_mask);
+    let _request = Cx::set_current(Some(request.clone()));
+    // push_restriction intersects the saved caller mask with the installed request.
+    let _restriction = caller_mask.map(Cx::push_restriction);
+    execute()
+}
+
 /// Execute a single step action against the real backend (blocking).
 ///
 /// Spawns a one-shot runtime for sends; the backend owns its send deadline.
@@ -17285,7 +17298,7 @@ mod tests {
 
     #[test]
     fn pane_send_without_ambient_cx_preserves_callers_io_restriction() {
-        use crate::cx::{CapSet, CapSetRuntimeMask};
+        use crate::cx::{CapSet, Cx};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("effects.log");
@@ -17301,11 +17314,16 @@ mod tests {
             text: "denied".to_string(),
             paste_mode: None,
         };
-        let _context = crate::cx::Cx::set_current(None);
-        let _restriction = crate::cx::Cx::push_restriction(
-            <CapSet<true, true, true, false, true> as CapSetRuntimeMask>::MASK,
-        );
-        let result = execute_step_action(&handle, &action, None, None, None, None, None);
+        let request = {
+            let restricted = Cx::for_testing().restrict::<CapSet<true, true, true, false, true>>();
+            let _request = restricted.set_current_restricted();
+            Cx::current().unwrap()
+        };
+        let executor = make_pane_executor(handle);
+        assert!(Cx::current().is_none());
+        let result =
+            with_tx_request_cx(&request, || executor.execute_admitted_action(&action, None));
+        assert!(Cx::current().is_none());
         assert!(matches!(&result, StepDispatchOutcome::Settled(_)));
         assert!(!result.input().0);
         assert_eq!(result.input().1, "send_text_capability_denied");
