@@ -1,12 +1,10 @@
 import XCTest
 import UIKit
 
-// The M0 user journey through the real app UI: open an encrypted .ftairgap
-// workspace, paste its saved transfer code, review, restore into the protected
-// Keychain, tap a machine on the receipt and type into its SSH shell.
-// Signing uses the production user-presence signer, so the operator must enroll
-// and match simulated Face ID from the host while the test runs (see the runner
-// notes in apps/apple/README.md). Inputs via xcodebuild's TEST_RUNNER_ prefix:
+// Exercise a recorded QR transfer or a saved .ftairgap through the app UI.
+// Fresh keys sign on an unlocked device. Unexpected prompts must surface.
+// Inputs via xcodebuild's TEST_RUNNER_ prefix (see apps/apple/README.md):
+//   FT_UI_RECORDING_NAME and FT_UI_MACHINE_NAME for a recording in Files, or
 //   FT_UI_AIRGAP_PATH (host path of the .ftairgap), FT_UI_AIRGAP_CODE,
 //   FT_UI_WORKSPACE_NAME, FT_UI_MACHINE_NAME. Skipped when absent.
 //
@@ -24,6 +22,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         return Inputs(path: path, code: code, workspace: workspace, machine: machine)
     }
 
+    @MainActor
     private func snapshot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name; attachment.lifetime = .keepAlways
@@ -32,10 +31,6 @@ final class OfflineRestoreConnectUITests: XCTestCase {
 
     @MainActor
     private func launch() -> XCUIApplication {
-        addUIInterruptionMonitor(withDescription: "Face ID permission") { alert in
-            for label in ["OK", "Allow"] where alert.buttons[label].exists { alert.buttons[label].tap(); return true }
-            return false
-        }
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launch()
@@ -93,7 +88,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     @MainActor
     func testSavedFileReachesReviewByPastingItsCode() throws {
         let inputs = try inputs(), app = launch()
-        XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
+        app.open(URL(fileURLWithPath: inputs.path))
         XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.secureTextFields["Transfer code"].exists)
         pasteSavedCode(inputs.code, in: app)
@@ -128,7 +123,8 @@ final class OfflineRestoreConnectUITests: XCTestCase {
 
     @MainActor
     private func restore(_ app: XCUIApplication, _ inputs: Inputs, connectNow: Bool = false) {
-        XCUIDevice.shared.system.open(URL(fileURLWithPath: inputs.path))
+        // Another installed build can own the system-wide file association.
+        app.open(URL(fileURLWithPath: inputs.path))
         XCTAssertTrue(app.buttons["Scan Transfer Code QR"].waitForExistence(timeout: 20))
         snapshot("1-package-collected")
         pasteSavedCode(inputs.code, in: app)
@@ -145,17 +141,14 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
-    private func waitForTerminal(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
-        // A first-use Face ID permission is a system alert. It is answered
-        // there: a tap on the app could land on a terminal that is already
-        // shown (a prepared connection) and put its keyboard away.
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["OK"]
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
-
+    private func waitForTerminal(_ app: XCUIApplication, machine: String) -> XCUIElement {
         let terminal = app.descendants(matching: .any)["Terminal output"].firstMatch
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal surface must appear")
-        XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 5), "the strip shows the machine live")
+        XCTAssertTrue(chip(app, machine, "connected").waitForExistence(timeout: 10), "the strip shows the machine live")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20), "the terminal must be ready to type without another tap")
+        XCTAssertFalse(app.alerts.firstMatch.exists, "a fresh connection must not require confirmation")
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        XCTAssertFalse(system.alerts.firstMatch.exists, "a fresh connection must not require system approval")
         snapshot("5-terminal")
         return terminal
     }
@@ -166,7 +159,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     private func connect(_ app: XCUIApplication, _ inputs: Inputs) -> XCUIElement {
         let saved = savedWorkspace(app, inputs)
         if saved.waitForExistence(timeout: 3) { saved.tap() }
-        return waitForTerminal(app, inputs)
+        return waitForTerminal(app, machine: inputs.machine)
     }
 
     @MainActor
@@ -174,7 +167,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let machine = app.buttons["Connect to \(inputs.machine)"]
         XCTAssertTrue(machine.waitForExistence(timeout: 20), "the restored machine opens directly from its receipt")
         machine.tap()
-        return waitForTerminal(app, inputs)
+        return waitForTerminal(app, machine: inputs.machine)
     }
 
     /// A new launch returns to the terminal the last one showed and connects
@@ -193,8 +186,6 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             }
             return connect(app, inputs)
         }
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["OK"]
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
         XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 60),
                       "the terminal a relaunch returns to connects again")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20), "the reopened terminal must take the keyboard")
@@ -217,8 +208,10 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             [stateMatch, attentionMatch])).firstMatch
     }
 
+    @MainActor
     private func screen(_ terminal: XCUIElement) -> String { terminal.value as? String ?? "" }
 
+    @MainActor
     @discardableResult
     private func waitFor(_ marker: String, in terminal: XCUIElement, timeout: TimeInterval = 15,
                        _ message: String) -> Bool {
@@ -243,6 +236,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     /// Fails if `marker` shows up within `timeout`.
+    @MainActor
     private func never(_ marker: String, in terminal: XCUIElement, timeout: TimeInterval = 2, _ message: String) {
         let shown = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", marker), object: terminal)
         let appeared = XCTWaiter().wait(for: [shown], timeout: timeout) == .completed
@@ -251,6 +245,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
 
     /// The `SZ-<tag>-<rows>x<columns>` the shell printed for `tag` (the
     /// echoed command never matches).
+    @MainActor
     private func reportedSize(_ terminal: XCUIElement, tag: Substring) -> (rows: Int, columns: Int)? {
         let text = screen(terminal)
         guard let start = text.range(of: "SZ-\(tag)-", options: .backwards)?.upperBound,
@@ -262,6 +257,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     /// Asks the shell for its size and returns its answer. Each question has
     /// its own tag, so an earlier answer still on screen never counts; while
     /// the answer is still `previous`, it asks again, three times at most.
+    @MainActor
     private func shellSize(_ app: XCUIApplication, _ terminal: XCUIElement,
                            unlike previous: (rows: Int, columns: Int)? = nil) -> (rows: Int, columns: Int)? {
         var size: (rows: Int, columns: Int)?
@@ -280,12 +276,61 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    func testRecordedSendOpensAFocusedShellInOneTap() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let name = environment["FT_UI_RECORDING_NAME"], !name.isEmpty,
+              let machine = environment["FT_UI_MACHINE_NAME"], !machine.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_FT_UI_{RECORDING_NAME,MACHINE_NAME} for a live QR recording in Files")
+        }
+        continueAfterFailure = false
+        let app = launch()
+        let addMachines = app.buttons["Add machines"]
+        XCTAssertTrue(addMachines.waitForExistence(timeout: 15))
+        addMachines.tap()
+        app.buttons["Open a Workspace or Results File"].tap()
+        let movie = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label BEGINSWITH[c] %@", name)).firstMatch
+        if !movie.waitForExistence(timeout: 2) {
+            let local = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label == %@", "On My iPhone")).firstMatch
+            if !local.exists, app.buttons["Browse"].firstMatch.waitForExistence(timeout: 3) {
+                app.buttons["Browse"].firstMatch.tap()
+            }
+            if local.waitForExistence(timeout: 4) { local.tap() }
+        }
+        XCTAssertTrue(movie.waitForExistence(timeout: 10))
+        movie.tap()
+        let connect = app.buttons["restore.connectNow"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 120), "the recording must unlock itself")
+        XCTAssertTrue(app.staticTexts[machine].firstMatch.exists)
+        connect.tap()
+        let terminal = waitForTerminal(app, machine: machine)
+        app.typeText("echo FRANKEN-$((6*7))\n")
+        waitFor("FRANKEN-42", in: terminal, timeout: 30, "the shell must accept input immediately")
+        // SSH opens at 80 by 24. Let the first keyboard resize reach the
+        // remote PTY before accepting a portrait phone's dimensions.
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        let size = try XCTUnwrap(shellSize(app, terminal, unlike: phone ? (24, 80) : nil))
+        XCTAssertGreaterThan(size.rows, 0)
+        XCTAssertGreaterThan(size.columns, 0)
+        if phone {
+            XCTAssertFalse(size == (24, 80), "the shell must resize to fit the phone")
+        }
+        let dimensions = XCTAttachment(string: "\(size.rows) rows, \(size.columns) columns")
+        dimensions.name = "Remote PTY"
+        dimensions.lifetime = .keepAlways
+        add(dimensions)
+        snapshot("recording-shell-size")
+    }
+
+    @MainActor
     func test1RestoreEncryptedWorkspaceAndConnectToItsMachine() throws {
         let inputs = try inputs()
+        continueAfterFailure = false
         let app = launch()
         let connectNow = ProcessInfo.processInfo.environment["FT_UI_RESTORE_AND_CONNECT"] == "1"
         restore(app, inputs, connectNow: connectNow)
-        let terminal = connectNow ? waitForTerminal(app, inputs) : connectFromReceipt(app, inputs)
+        let terminal = connectNow ? waitForTerminal(app, machine: inputs.machine) : connectFromReceipt(app, inputs)
 
         // Keystrokes leave through SSH; only the remote shell can turn the
         // arithmetic into 42, and the result is read from the admitted frame.
@@ -337,7 +382,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
                 restore(app, inputs)
                 app.buttons["Done"].tap()
             } else {
-                _ = waitForTerminal(app, inputs)
+                _ = waitForTerminal(app, machine: inputs.machine)
                 app.typeText("export PHONE_VISIT=alive\n")
                 returningToLiveShell = true
                 returnToList()
@@ -345,7 +390,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         }
         XCTAssertTrue(saved.waitForExistence(timeout: 10))
         saved.tap()
-        let opened = waitForTerminal(app, inputs)
+        let opened = waitForTerminal(app, machine: inputs.machine)
         app.typeText("echo LIST-$((6*7))\n")
         waitFor("LIST-42", in: opened, "one tap on the saved workspace opens a shell")
         if returningToLiveShell {
@@ -356,7 +401,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         returnToList()
         app.terminate()
         app = launch()
-        let automatic = waitForTerminal(app, inputs)
+        let automatic = waitForTerminal(app, machine: inputs.machine)
         app.typeText("echo COLD-$((6*7))\n")
         waitFor("COLD-42", in: automatic, "an opted-in workspace opens its shell at launch without a tap")
 
@@ -378,7 +423,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             app.typeText("echo RESUMED-$((7*7))\n")
             waitFor("RESUMED-49", in: resumed, "the restored terminal takes input directly")
             signedInMachine(app, inputs.machine).tap()
-            _ = waitForTerminal(app, inputs)
+            _ = waitForTerminal(app, machine: inputs.machine)
         }
     }
 
@@ -857,8 +902,6 @@ final class OfflineRestoreConnectUITests: XCTestCase {
             let open = app.buttons.matching(NSPredicate(format: "label IN %@", ["Connect", "Open Terminal"]))
             for _ in 0..<3 where onPage(open) == nil { app.swipeDown() }
             onPage(open)?.tap()
-            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["OK"]
-            if allow.waitForExistence(timeout: 3) { allow.tap() }
             XCTAssertTrue(chip(app, inputs.machine, "connected").waitForExistence(timeout: 60), "the first machine connects")
         }
 
