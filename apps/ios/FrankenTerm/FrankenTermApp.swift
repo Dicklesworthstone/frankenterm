@@ -357,7 +357,7 @@ final class MobileWorkspaceModel {
     private(set) var isReadingRecording = false
     private(set) var recordingProgress: OpticalRecordingProgress?
     private var restoreFileRead: Task<Void, Never>?
-    @ObservationIgnored private var recordingRead: (id: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var recordingRead: (id: UUID, task: Task<Void, Never>, unlockCodes: [String: String])?
     var requestingCameraAccess = false
     private enum CameraPermission: Equatable { case waiting(UUID), granted }
     @ObservationIgnored private var cameraPermission: CameraPermission?
@@ -2622,6 +2622,7 @@ final class MobileWorkspaceModel {
         let machineID: String?
         let entry: WorkspaceTerminalScene.Entry
         var groupID: String?
+        var settingsMachineID: String?
     }
     var workspaceDestination: WorkspaceDestination?
     private(set) var openingSavedWorkspace = false
@@ -2657,14 +2658,18 @@ final class MobileWorkspaceModel {
         return target?.routes.isEmpty == false
     }
 
-    func connectAfterRestore(machineID: String, workspace: InstalledWorkspace) {
+    func openRestoredMachine(_ machineID: String, in workspace: InstalledWorkspace, connect: Bool) {
         guard active, showRestore, !busy, state?.phase == .complete,
               state?.receipt?.workspace.id == workspace.id, state?.receipt?.workspace.revision == workspace.revision,
+              workspaces.contains(where: { $0.id == workspace.id && $0.revision == workspace.revision }),
               let local = localPolicies[workspace.id], local.workspace.revision == workspace.revision,
-              let document = try? workspace.document(), canOpenTerminal(machineID, in: local, document: document) else { return }
+              let document = try? workspace.document(), document.machines.contains(where: { $0.id == machineID }),
+              !connect || canOpenTerminal(machineID, in: local, document: document) else { return }
         workspaceDestination = nil
         setRestoreVisible(false)
-        openSavedWorkspace(.init(workspaceID: workspace.id, revision: workspace.revision, machineID: machineID, entry: .openTerminal))
+        openSavedWorkspace(.init(workspaceID: workspace.id, revision: workspace.revision,
+                                 machineID: connect ? machineID : nil, entry: connect ? .openTerminal : .group,
+                                 settingsMachineID: connect ? nil : machineID))
     }
 
     func openSavedWorkspace(_ destination: WorkspaceDestination) {
@@ -3157,7 +3162,7 @@ final class MobileWorkspaceModel {
         let priorObservations = observationTask
         priorObservations?.cancel(); observationTask = nil; lastObservation = nil
         let ticket = epoch, pendingLifecycle = lifecycle
-        let reader = NativeOpticalRecording()
+        let reader = NativeOpticalRecording(includesTransferCodeQR: true)
         let job = Task { [weak self] in
             await pendingLifecycle?.value
             await priorObservations?.value
@@ -3175,7 +3180,8 @@ final class MobileWorkspaceModel {
                 let current = await restore.status()
                 let ready = current.phase == .complete ? try await self.restartFinished(restore) : current
                 try self.checkRecordingOwner(selected.id, epoch: ticket)
-                guard [.idle, .candidate, .collecting].contains(ready.phase), !ready.isSuspended else {
+                guard !ready.isSuspended,
+                      [.idle, .candidate, .collecting].contains(ready.phase) || self.lockedCodePrefix(ready) != nil else {
                     throw WorkspaceStoreError.busy
                 }
                 self.state = ready
@@ -3190,7 +3196,7 @@ final class MobileWorkspaceModel {
                         guard let self else { throw CancellationError() }
                         try await self.checkRecordingOwner(selected.id, epoch: ticket)
                         let next = try await restore.observeRecordingFrame(texts, generation: ready.generation)
-                        return try await self.receivedRecordingFrame(next, progress: progress,
+                        return try await self.receivedRecordingFrame(next, texts: texts, progress: progress,
                             restore: restore, id: selected.id, epoch: ticket)
                     }
                     framesRead += result.framesRead
@@ -3198,7 +3204,7 @@ final class MobileWorkspaceModel {
                     latest = await restore.status()
                     await self.saveScanSnapshot(latest, restore: restore, epoch: ticket, force: true)
                     try self.checkRecordingOwner(selected.id, epoch: ticket)
-                    if latest.phase == .locked || self.canRetryScanSave || !result.reachedEnd { break }
+                    if self.canRetryScanSave || !result.reachedEnd { break }
                 }
                 self.state = latest
                 if self.canRetryScanSave && latest.phase != .locked {
@@ -3207,7 +3213,9 @@ final class MobileWorkspaceModel {
                     self.pendingImport = nil
                 }
                 if latest.phase == .locked {
-                    // The locked view handles phone requests and offers the QR scanner for code-protected recordings.
+                    if let prefix = self.lockedCodePrefix(latest), let code = self.recordingRead?.unlockCodes[prefix] {
+                        self.scannedCode = (prefix, code)
+                    }
                     self.message = nil
                 } else if self.canRetryScanSave {
                     self.message = "Reading paused because saving progress needs attention. Your recovered pieces remain available."
@@ -3248,7 +3256,13 @@ final class MobileWorkspaceModel {
                 }
             }
         }
-        recordingRead = (selected.id, job)
+        recordingRead = (selected.id, job, [:])
+    }
+
+    private func lockedCodePrefix(_ status: OfflineRestoreStatus) -> String? {
+        guard status.phase == .locked, status.encryptionMode == .code, status.recipientRequest == nil,
+              let identity = status.identity else { return nil }
+        return TransferCodeFrame.digestPrefix(identity.envelopeDigest)
     }
 
     private func checkRecordingOwner(_ id: UUID, epoch ticket: UUID) throws {
@@ -3257,13 +3271,28 @@ final class MobileWorkspaceModel {
               pendingImport?.id == id else { throw CancellationError() }
     }
 
-    private func receivedRecordingFrame(_ next: OfflineRestoreStatus, progress: OpticalRecordingProgress,
+    private func receivedRecordingFrame(_ next: OfflineRestoreStatus, texts: [String], progress: OpticalRecordingProgress,
         restore: OfflineRestore<AppleCryptography>, id: UUID, epoch ticket: UUID) async throws -> Bool {
         try checkRecordingOwner(id, epoch: ticket)
+        // The live display can show its unlock QR before the first data symbol.
+        // Keep a bounded set only for this file selection. Only its locked
+        // envelope's code can enter the ordinary authenticated unlock path.
+        if next.recipientRequest == nil, next.encryptionMode != .recipient {
+            let expected = next.identity.map { TransferCodeFrame.digestPrefix($0.envelopeDigest) }
+            for frame in texts.compactMap(TransferCodeFrame.parse) {
+                if let expected, frame.digestPrefix != expected { continue }
+                if expected != nil || (recordingRead?.unlockCodes.count ?? 0) < OpticalRecordingLimits.maximumCodesPerFrame {
+                    recordingRead?.unlockCodes[frame.digestPrefix] = frame.code
+                }
+            }
+        }
+        let wasLocked = state?.phase == .locked
         state = next; recordingProgress = progress
-        await saveScanSnapshot(next, restore: restore, epoch: ticket)
+        if !wasLocked { await saveScanSnapshot(next, restore: restore, epoch: ticket) }
         try checkRecordingOwner(id, epoch: ticket)
-        return [.idle, .candidate, .collecting].contains(next.phase) && !canRetryScanSave
+        guard !canRetryScanSave else { return false }
+        if let prefix = lockedCodePrefix(next) { return recordingRead?.unlockCodes[prefix] == nil }
+        return [.idle, .candidate, .collecting].contains(next.phase)
     }
 
     func stopReadingRecording() {
@@ -3484,7 +3513,8 @@ struct MobileWorkspaceRoot: View {
                                         ?? document.themes.first { $0.id == machine.themeID }
                                     Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
                                 }
-                                Text("\(document.machines.count) machines").font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
+                                Text(document.machines.count == 1 ? "1 machine" : "\(document.machines.count) machines")
+                                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
                             }
                             if let id = destination.machineID, let machine = document.machines.first(where: { $0.id == id }) {
                                 Label("Connect to \(machine.name)", systemImage: "terminal").font(.subheadline)
@@ -3620,7 +3650,7 @@ struct OfflineRestoreSheet: View {
                             case .collecting:
                                 collectingContent(state)
                             case .locked:
-                                lockedContent(state)
+                                if !model.isReadingRecording { lockedContent(state) }
                             case .documentReady:
                                 Text("The public workspace is ready for a fresh source and settings review. It contains no private keys and needs no transfer code.")
                                 Button("Review Workspace") {
@@ -3694,7 +3724,9 @@ struct OfflineRestoreSheet: View {
                 Text("Discard the saved pages and unfinished progress for transfer \(TransferCodeFrame.digestPrefix(saved.identity.envelopeDigest))? Your current scan and installed workspaces stay available. Saving further progress will stop.")
             }
         }
-        .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.json, .data, .movie, .png], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $chooseFile,
+                      allowedContentTypes: model.state?.phase == .locked ? [.png, .movie] : [.json, .data, .movie, .png],
+                      allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): model.importRestoreFiles(urls)
             case .failure(let error): model.report(error)
@@ -3832,42 +3864,41 @@ struct OfflineRestoreSheet: View {
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    /// Each usable restored machine opens directly from its receipt.
+    /// A row opens a usable terminal or the selected machine's offline settings.
     @ViewBuilder private func completeContent(_ state: OfflineRestoreStatus) -> some View {
         let document = try? state.receipt?.workspace.document()
         VStack(spacing: 18) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
                 .symbolEffect(.bounce, value: state.phase)
-            Text(document.map { "\($0.machines.count) machines added" } ?? "Machines added").font(.title2.bold())
-            Label("Restored offline", systemImage: "checkmark.shield")
-                .font(.callout).accessibilityIdentifier("restore.connect_later")
-            Text("Choose a machine to open its terminal, or finish offline.")
-                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(document.map { $0.machines.count == 1 ? "1 machine restored offline" : "\($0.machines.count) machines restored offline" }
+                 ?? "Workspace restored offline")
+                .font(.title2.bold()).accessibilityIdentifier("restore.connect_later")
             if let document, let saved = state.receipt?.workspace {
+                let local = model.localPolicies[saved.id]
+                let isCurrent = local?.workspace.revision == saved.revision
                 VStack(spacing: 8) {
                     ForEach(document.machines) { machine in
                         let theme = document.themes.first { $0.id == machine.themeID }
-                        let ready = model.localPolicies[saved.id].map {
-                            $0.workspace.revision == saved.revision && model.canOpenTerminal(machine.id, in: $0, document: document)
-                        } == true
-                        Button { model.connectAfterRestore(machineID: machine.id, workspace: saved) } label: {
+                        let ready = isCurrent && local.map { model.canOpenTerminal(machine.id, in: $0, document: document) } == true
+                        Button { model.openRestoredMachine(machine.id, in: saved, connect: ready) } label: {
                             HStack(spacing: 10) {
                                 Circle().fill(Color(ftHex: theme?.accent ?? "#888888")).frame(width: 10, height: 10)
                                 Text(verbatim: machine.name).lineLimit(1)
                                 Spacer(minLength: 0)
                                 if ready { Image(systemName: "terminal") }
+                                else if isCurrent { Label("Settings", systemImage: "gearshape").font(.subheadline) }
                             }
                             .foregroundStyle(Color(ftHex: theme?.foreground ?? "#FFFFFF"))
                             .padding(.horizontal, 14).frame(minHeight: 44)
                             .background(Color(ftHex: theme?.background ?? "#1C1C1E"), in: RoundedRectangle(cornerRadius: 12))
-                        }.buttonStyle(.plain).disabled(!ready)
-                            .accessibilityLabel(ready ? "Connect to \(machine.name)" : machine.name)
-                            .accessibilityIdentifier("restore.connect.\(machine.id)")
+                        }.buttonStyle(.plain).disabled(!isCurrent)
+                            .accessibilityLabel(ready ? "Connect to \(machine.name)" : "Connection settings for \(machine.name)")
+                            .accessibilityIdentifier(ready ? "restore.connect.\(machine.id)" : "restore.settings.\(machine.id)")
                     }
                 }
             }
             if let receipt = state.receipt, !receipt.missingCredentialIDs.isEmpty {
-                Text("\(receipt.missingCredentialIDs.count) keys were not included, so their machines cannot connect yet.")
+                Text("Open Keys in machine settings to add missing SSH keys.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
         }.frame(maxWidth: .infinity)
@@ -3988,7 +4019,7 @@ struct OfflineRestoreSheet: View {
                     .buttonStyle(.borderedProminent).disabled(model.requestingCameraAccess)
             }
             HStack {
-                Text("Have a saved transfer code?")
+                Button("Open Saved QR") { chooseFile = true }
                 PasteButton(payloadType: String.self) { values in
                     guard let value = values.first, value.utf8.count <= FTLimit.qrText,
                           model.state?.generation == state.generation, model.state?.phase == .locked else { return }
@@ -6566,7 +6597,7 @@ private struct MachineWorkspaceView: View {
             }
             .onAppear {
                 if selection.isEmpty {
-                    let id = destination.machineID ?? document.initialMachineID
+                    let id = destination.settingsMachineID ?? destination.machineID ?? document.initialMachineID
                     if let remembered = destination.groupID,
                        document.groups.contains(where: { $0.id == remembered && $0.machineOrder.contains(id) }) {
                         groupID = remembered

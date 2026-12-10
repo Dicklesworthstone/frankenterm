@@ -66,12 +66,17 @@ import Vision
 /// until native cleanup; no camera capture or decoded plaintext is saved.
 /// A selected cloud placeholder is refused without requesting it.
 public actor NativeOpticalRecording {
+    private let includesTransferCodeQR: Bool
     private var operation: UUID?
     private var expired = false
     private var activeAsset: AVURLAsset?
     private var activeReader: AVAssetReader?
 
-    public init() {}
+    /// The phone can unlock from a recording of the live display. Archive
+    /// recovery callers only receive encrypted workspace symbols by default.
+    public init(includesTransferCodeQR: Bool = false) {
+        self.includesTransferCodeQR = includesTransferCodeQR
+    }
 
     public func read(_ url: URL,
         onFrame: @escaping @Sendable ([String], OpticalRecordingProgress) async throws -> Bool
@@ -201,7 +206,7 @@ public actor NativeOpticalRecording {
             try checkpoint(deadline)
             // Native sample buffers and Vision requests die before the actor
             // awaits its consumer. At most one decoded frame is in flight.
-            guard let frame = try Self.nextVideoFrame(output) else { break }
+            guard let frame = try Self.nextVideoFrame(output, includesTransferCodeQR: includesTransferCodeQR) else { break }
             count += 1
             guard count <= OpticalRecordingLimits.maximumFrames else { throw FTError.limit("recording.frames") }
             guard frame.seconds.isFinite, frame.seconds >= 0,
@@ -226,7 +231,7 @@ public actor NativeOpticalRecording {
         return .init(framesRead: count, reachedEnd: true)
     }
 
-    private static func nextVideoFrame(_ output: AVAssetReaderTrackOutput) throws -> (texts: [String], seconds: Double)? {
+    private static func nextVideoFrame(_ output: AVAssetReaderTrackOutput, includesTransferCodeQR: Bool) throws -> (texts: [String], seconds: Double)? {
         try autoreleasepool {
             guard let sample = output.copyNextSampleBuffer() else { return nil }
             guard CMSampleBufferGetNumSamples(sample) == 1,
@@ -237,7 +242,8 @@ public actor NativeOpticalRecording {
             }
             let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
             try VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([request])
-            return (try texts(request.results ?? []), CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            return (try texts(request.results ?? [], includesTransferCodeQR: includesTransferCodeQR),
+                    CMSampleBufferGetPresentationTimeStamp(sample).seconds)
         }
     }
 
@@ -269,7 +275,7 @@ public actor NativeOpticalRecording {
         var priorTexts: [String] = []
         for index in 0..<count {
             try checkpoint(deadline)
-            let decoded = try Self.imageFrame(source, index: index)
+            let decoded = try Self.imageFrame(source, index: index, includesTransferCodeQR: includesTransferCodeQR)
             let changed = decoded != priorTexts
             priorTexts = decoded
             let progress = OpticalRecordingProgress(framesRead: index + 1, totalFrames: count,
@@ -285,7 +291,7 @@ public actor NativeOpticalRecording {
         return .init(framesRead: count, reachedEnd: true)
     }
 
-    private static func imageFrame(_ source: CGImageSource, index: Int) throws -> [String] {
+    private static func imageFrame(_ source: CGImageSource, index: Int, includesTransferCodeQR: Bool) throws -> [String] {
         try autoreleasepool {
             guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -296,16 +302,15 @@ public actor NativeOpticalRecording {
             try OpticalRecordingLimits.checkDimensions(width: image.width, height: image.height)
             let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
             try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-            return try texts(request.results ?? [])
+            return try texts(request.results ?? [], includesTransferCodeQR: includesTransferCodeQR)
         }
     }
 
-    private static func texts(_ results: [VNBarcodeObservation]) throws -> [String] {
+    private static func texts(_ results: [VNBarcodeObservation], includesTransferCodeQR: Bool) throws -> [String] {
         guard results.count <= OpticalRecordingLimits.maximumCodesPerFrame else { throw FTError.limit("recording.qr_count") }
-        // A recording can contain the visible code UI of an old screen capture.
-        // Never consume FTCODE1: unlocking still requires the separate secret.
-        return results.compactMap(\.payloadStringValue).filter {
-            $0.hasPrefix("FTQR1/") && $0.utf8.count <= FTLimit.qrText
+        return results.compactMap(\.payloadStringValue).filter { text in
+            guard text.utf8.count <= FTLimit.qrText else { return false }
+            return text.hasPrefix("FTQR1/") || (includesTransferCodeQR && TransferCodeFrame.parse(text) != nil)
         }.sorted()
     }
 }

@@ -1,4 +1,5 @@
 import XCTest
+import ImageIO
 import UIKit
 import Vision
 @preconcurrency import AVFoundation
@@ -164,6 +165,176 @@ final class MobileOpticalRestoreTests: XCTestCase {
             XCTAssertFalse(controller.permitsStart)
             model.setRestoreVisible(false)
             await model.restoreSettled()
+        }
+    }
+
+    private func recordingImage(_ qr: FixedQRCode) throws -> CGImage {
+        let raster = try qr.raster(pixelSide: 1024)
+        let provider = try XCTUnwrap(CGDataProvider(data: raster.pixels as CFData))
+        return try XCTUnwrap(CGImage(width: raster.pixelSide, height: raster.pixelSide,
+            bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: raster.pixelSide,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    }
+
+    private func writeRecording(_ frames: [String], to url: URL) throws {
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, frames.count, nil))
+        if frames.count > 1 {
+            CGImageDestinationSetProperties(writer, [kCGImagePropertyPNGDictionary as String:
+                [kCGImagePropertyAPNGLoopCount as String: 0]] as CFDictionary)
+        }
+        let options = [kCGImagePropertyPNGDictionary as String: [kCGImagePropertyAPNGDelayTime as String: 0.2]] as CFDictionary
+        for text in frames {
+            let qr = try text.hasPrefix("FTCODE1:") ? FixedQRCode(transferCodeFrame: text) : FixedQRCode(text: text)
+            let image = try recordingImage(qr)
+            #if targetEnvironment(simulator)
+            do { try VNImageRequestHandler(cgImage: image).perform([VNDetectBarcodesRequest()]) }
+            catch let error as NSError where error.domain == VNErrorDomain && error.code == VNErrorCode.internalError.rawValue {
+                throw XCTSkip("This simulator cannot run Vision barcode inference. Run on an iPhone.")
+            }
+            #endif
+            CGImageDestinationAddImage(writer, image, options)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+    }
+
+    private func readRecording(_ url: URL, on model: MobileWorkspaceModel) async throws {
+        model.importFile(url)
+        await model.restoreSettled()
+        for _ in 0..<1500 where model.hasPendingImport || model.busy {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.busy)
+        XCTAssertFalse(model.hasPendingImport)
+        XCTAssertFalse(model.cameraRequested)
+        XCTAssertNil(model.state?.receipt)
+    }
+
+    func testFilesReadsUnlockQRBeforeOrAfterDataAndKeepsMismatchedBackupsLocked() async throws {
+        let crypto = AppleCryptography(), sealed = try sealedWorkspace()
+        let sender = try OpticalSender(envelope: sealed.envelope, using: crypto)
+        let code = sealed.code.reveal(using: crypto)
+        let correct = TransferCodeFrame.text(envelopeDigest: sender.identity.envelopeDigest, code: code)
+        let foreign = TransferCodeFrame.text(envelopeDigest: Data(repeating: 0xA5, count: 32), code: code)
+        let incorrect = TransferCodeFrame.text(envelopeDigest: sender.identity.envelopeDigest,
+                                              code: try sealedWorkspace().code.reveal(using: crypto))
+        let data = try (1...sender.sourcePartCount(page: 0)).map { try sender.frame(page: 0, sequence: UInt32($0), using: crypto) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, frames, opens) in [("first", [correct] + data, true), ("last", data + [foreign, correct], true),
+                                       ("foreign", [foreign] + data, false), ("missing", data, false),
+                                       ("incorrect", [incorrect] + data, false)] {
+            let file = directory.appendingPathComponent(name + ".apng")
+            try writeRecording(frames, to: file)
+            let persistence = StoreTestPersistence(), model = await receivingModel(persistence: persistence)
+            try await readRecording(file, on: model)
+            XCTAssertEqual(model.state?.phase, opens ? .review : .locked, name)
+            XCTAssertEqual(model.state?.review?.document.name, opens ? "Camera handoff" : nil, name)
+            XCTAssertNil(persistence.bytes(.catalog))
+            XCTAssertNil(persistence.bytes(.journal))
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+        }
+    }
+
+    func testEncryptedBackupOpensFromItsSavedQRImage() async throws {
+        let crypto = AppleCryptography(), sealed = try sealedWorkspace()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let envelope = directory.appendingPathComponent("workspace.ftairgap")
+        let qr = directory.appendingPathComponent("unlock.png")
+        try sealed.envelope.write(to: envelope)
+        try writeRecording([TransferCodeFrame.text(envelopeDigest: crypto.sha256(sealed.envelope),
+            code: sealed.code.reveal(using: crypto))], to: qr)
+        let model = await receivingModel()
+        try await readRecording(envelope, on: model)
+        XCTAssertEqual(model.state?.phase, .locked)
+        try await readRecording(qr, on: model)
+        XCTAssertEqual(model.state?.review?.document.name, "Camera handoff")
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testStoppingRecordingDiscardsItsUnlockQR() async throws {
+        let crypto = AppleCryptography(), sealed = try sealedWorkspace()
+        let code = TransferCodeFrame.text(envelopeDigest: crypto.sha256(sealed.envelope), code: sealed.code.reveal(using: crypto))
+        let other = TransferCodeFrame.text(envelopeDigest: Data(repeating: 0xA5, count: 32), code: sealed.code.reveal(using: crypto))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".apng")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writeRecording(Array(repeating: [code, other], count: 8).flatMap { $0 }, to: url)
+        let model = await receivingModel()
+        model.importFile(url)
+        for _ in 0..<800 where model.isReadingRecording && model.recordingProgress == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(model.recordingProgress)
+        XCTAssertTrue(model.isReadingRecording)
+        model.stopReadingRecording()
+        try await waitForAction(model)
+        model.run { restore, state in try await restore.acceptEncryptedFile(sealed.envelope, generation: state.generation) }
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertNil(model.state?.review)
+        XCTAssertFalse(model.cameraRequested)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testRestoreReceiptOpensBlockedMachineSettingsOfflineAndConnectsAPermittedAlternative() async throws {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: workspaceArchive().workspace.raw) as? [String: Any])
+        var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
+        let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        workspace["credentials"] = [["id": "missing", "algorithm": "ssh-ed25519", "public_fingerprint": fingerprint,
+                                     "requirement": "matching_private_key", "private_material": "not_included"]]
+        var trusts = try XCTUnwrap(workspace["host_trust"] as? [[String: Any]])
+        trusts[0]["pins"] = [["algorithm": "ssh-ed25519", "fingerprint": fingerprint]]
+        workspace["host_trust"] = trusts
+        var routes = try XCTUnwrap(workspace["routes"] as? [[String: Any]])
+        routes[0]["credential_refs"] = ["missing"]
+        routes[0]["authentication_methods"] = ["publickey", "password"]
+        var keyOnly = routes[0]
+        keyOnly["id"] = "key-only"; keyOnly["authentication_methods"] = ["publickey"]
+        workspace["routes"] = routes + [keyOnly]
+        var machines = try XCTUnwrap(workspace["machines"] as? [[String: Any]])
+        var blocked = machines[0]
+        blocked["id"] = "blocked"; blocked["name"] = "Key only"
+        blocked["route_refs"] = ["key-only"]; blocked["preferred_route_ref"] = "key-only"
+        machines.append(blocked); workspace["machines"] = machines
+        var groups = try XCTUnwrap(workspace["groups"] as? [[String: Any]])
+        groups.append(["id": "other", "name": "Other", "machine_order": ["blocked"]])
+        workspace["groups"] = groups; root["workspace"] = workspace
+        let bytes = try JSONSerialization.data(withJSONObject: root)
+        for connect in [false, true] {
+            let model = await receivingModel()
+            model.run { restore, state in try await restore.acceptWorkspaceDocument(bytes, generation: state.generation) }
+            try await waitForAction(model)
+            let token = try XCTUnwrap(model.state?.review?.token)
+            model.run { restore, state in
+                try await restore.commit(reviewToken: token, generation: state.generation, sourceAndContentsConfirmed: true)
+            }
+            try await waitForAction(model)
+            let receipt = try XCTUnwrap(model.state?.receipt), saved = receipt.workspace
+            XCTAssertEqual(receipt.missingCredentialIDs, ["missing"])
+            let local = try XCTUnwrap(model.localPolicies[saved.id]), document = try saved.document()
+            XCTAssertTrue(model.canOpenTerminal("m", in: local, document: document))
+            XCTAssertFalse(model.canOpenTerminal("blocked", in: local, document: document))
+            var stale = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any])
+            stale["revision"] = UUID().uuidString
+            let old = try JSONDecoder().decode(InstalledWorkspace.self, from: JSONSerialization.data(withJSONObject: stale))
+            model.openRestoredMachine("blocked", in: old, connect: false)
+            model.openRestoredMachine("blocked", in: saved, connect: true)
+            XCTAssertTrue(model.showRestore)
+            XCTAssertNil(model.workspaceDestination)
+            model.openRestoredMachine(connect ? "m" : "blocked", in: saved, connect: connect)
+            await model.restoreSettled()
+            for _ in 0..<400 where model.workspaceDestination == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let destination = try XCTUnwrap(model.workspaceDestination)
+            XCTAssertEqual(destination.revision, saved.revision)
+            XCTAssertEqual(destination.machineID, connect ? "m" : nil)
+            XCTAssertEqual(destination.settingsMachineID, connect ? nil : "blocked")
+            XCTAssertEqual(model.requiresConnectionApproval(saved.id), !connect)
         }
     }
 
@@ -416,12 +587,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
         var files: [URL] = []
         for number in (count - 1)...count {
             let text = try sender.frame(page: 1, sequence: UInt32(number), using: crypto)
-            let raster = try FixedQRCode(text: text).raster(pixelSide: 1024)
-            let provider = try XCTUnwrap(CGDataProvider(data: raster.pixels as CFData))
-            let image = try XCTUnwrap(CGImage(width: raster.pixelSide, height: raster.pixelSide,
-                bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: raster.pixelSide,
-                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let image = try recordingImage(FixedQRCode(text: text))
             #if targetEnvironment(simulator)
             if files.isEmpty {
                 do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([VNDetectBarcodesRequest()]) }
