@@ -356,14 +356,56 @@ final class MobileOpticalRestoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let envelope = directory.appendingPathComponent("workspace.ftairgap")
         let qr = directory.appendingPathComponent("unlock.png")
+        let unrelated = directory.appendingPathComponent("other.png")
         try sealed.envelope.write(to: envelope)
         try writeRecording([TransferCodeFrame.text(envelopeDigest: crypto.sha256(sealed.envelope),
             code: sealed.code.reveal(using: crypto))], to: qr)
+        try writeRecording([TransferCodeFrame.text(envelopeDigest: Data(repeating: 0xA5, count: 32),
+            code: sealed.code.reveal(using: crypto))], to: unrelated)
         let model = await receivingModel()
         try await readRecording(envelope, on: model)
         XCTAssertEqual(model.state?.phase, .locked)
+        try await readRecording(unrelated, on: model)
+        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertEqual(model.message, "No matching QR code found. Choose the transfer code QR for this backup.")
         try await readRecording(qr, on: model)
+        XCTAssertNil(model.message)
         XCTAssertEqual(model.state?.review?.document.name, "Camera handoff")
+        let first = try XCTUnwrap(model.state?.review?.token)
+        model.setScenePhase(.inactive)
+        await model.restoreSettled()
+        model.setScenePhase(.active)
+        await model.restoreSettled()
+        XCTAssertEqual(model.state?.phase, .locked)
+        XCTAssertNil(model.state?.review)
+        try await readRecording(qr, on: model)
+        let reopened = try XCTUnwrap(model.state?.review?.token)
+        XCTAssertNotEqual(reopened, first)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testStartingOverCanUnlockTheSameRecordingAgain() async throws {
+        let crypto = AppleCryptography(), sealed = try sealedWorkspace()
+        let sender = try OpticalSender(envelope: sealed.envelope, using: crypto)
+        let frames = try (1...sender.sourcePartCount(page: 0)).map {
+            try sender.frame(page: 0, sequence: UInt32($0), using: crypto)
+        }
+        let code = TransferCodeFrame.text(envelopeDigest: sender.identity.envelopeDigest, code: sealed.code.reveal(using: crypto))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".apng")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try writeRecording([code] + frames, to: file)
+        let persistence = StoreTestPersistence(), model = await receivingModel(persistence: persistence)
+        try await readRecording(file, on: model)
+        let first = try XCTUnwrap(model.state?.review?.token)
+        model.resetRestore()
+        try await waitForAction(model)
+        XCTAssertEqual(model.state?.phase, .idle)
+        try await readRecording(file, on: model)
+        let reopened = try XCTUnwrap(model.state?.review?.token)
+        XCTAssertNotEqual(reopened, first)
+        XCTAssertNil(persistence.bytes(.catalog))
+        XCTAssertNil(persistence.bytes(.journal))
         model.setRestoreVisible(false)
         await model.restoreSettled()
     }
@@ -444,6 +486,42 @@ final class MobileOpticalRestoreTests: XCTestCase {
         XCTAssertEqual(destination.machineID, "second")
         XCTAssertEqual(destination.entry, .openTerminal)
         XCTAssertEqual(try saved.document().machines.count, 3)
+        let ready = model.savedMachines(saved, document: document, forAutomaticLaunch: false)
+        XCTAssertEqual(ready.map(\.id), ["m", "second"])
+        XCTAssertTrue(model.savedMachines(saved, document: document, forAutomaticLaunch: true).isEmpty)
+        XCTAssertEqual(ready.map { $0.connectionLabel(in: document) }, ["Mac", "Other Mac"])
+    }
+
+    func testSavedListIncludesUngroupedMachinesOnceAndDistinguishesIdenticalNames() async throws {
+        let bytes = try workspaceWithBlockedMachine(secondReady: true)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
+        var machines = try XCTUnwrap(workspace["machines"] as? [[String: Any]])
+        var ungrouped = machines[0]
+        ungrouped["id"] = "ungrouped"
+        machines.append(ungrouped)
+        var groups = try XCTUnwrap(workspace["groups"] as? [[String: Any]])
+        groups[1]["machine_order"] = ["blocked", "second", "m"]
+        workspace["groups"] = groups
+        workspace["machines"] = machines
+        root["workspace"] = workspace
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let model = await receivingModel()
+        model.run { restore, state in try await restore.acceptWorkspaceDocument(data, generation: state.generation) }
+        try await waitForAction(model)
+        let review = try XCTUnwrap(model.state?.review)
+        model.commitReview(review)
+        try await waitForAction(model)
+        let saved = try XCTUnwrap(model.state?.receipt?.workspace)
+        let document = try saved.document()
+        let ready = model.savedMachines(saved, document: document, forAutomaticLaunch: false)
+        XCTAssertEqual(ready.map(\.id), ["m", "second", "ungrouped"])
+        XCTAssertEqual(ready.map { $0.connectionLabel(in: document) }, ["Mac (m)", "Other Mac", "Mac (ungrouped)"])
+        XCTAssertTrue(model.requiresConnectionApproval(saved.id))
+        XCTAssertTrue(model.savedMachines(saved, document: document, forAutomaticLaunch: true).isEmpty)
+        XCTAssertNil(model.workspaceDestination)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
     }
 
     func testRestoreReceiptOpensBlockedMachineSettingsOfflineAndConnectsAPermittedAlternative() async throws {
@@ -468,6 +546,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
             var stale = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any])
             stale["revision"] = UUID().uuidString
             let old = try JSONDecoder().decode(InstalledWorkspace.self, from: JSONSerialization.data(withJSONObject: stale))
+            XCTAssertTrue(model.savedMachines(old, document: document, forAutomaticLaunch: false).isEmpty)
             model.openRestoredMachine("blocked", in: old, connect: false)
             model.openRestoredMachine("blocked", in: saved, connect: true)
             XCTAssertTrue(model.showRestore)
@@ -480,6 +559,64 @@ final class MobileOpticalRestoreTests: XCTestCase {
             XCTAssertEqual(destination.machineID, connect ? "m" : nil)
             XCTAssertEqual(destination.settingsMachineID, connect ? nil : "blocked")
             XCTAssertEqual(model.requiresConnectionApproval(saved.id), !connect)
+        }
+    }
+
+    func testBlockedScanNeverStartsAfterStoppingLeavingOrChoosingAFile() async throws {
+        for action in ["stop", "dismiss", "interrupt", "file"] {
+            let network = WorkspaceNetworkActivity()
+            var lease: WorkspaceNetworkLease? = try network.beginConnection()
+            let store = WorkspaceStore(persistence: StoreTestPersistence(), vault: AppleWorkspaceVault())
+            let restore = OfflineRestore(using: AppleCryptography(), store: store, networkActivity: network)
+            let model = MobileWorkspaceModel(restore: restore, store: store,
+                navigationDefaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+            model.active = true
+            model.requestCamera()
+            await model.restoreSettled()
+            XCTAssertTrue(model.offlineModeBlocked)
+            XCTAssertTrue(model.requestingCameraAccess)
+            XCTAssertFalse(model.cameraRequested)
+            XCTAssertEqual(network.accounting().connections, 1)
+            XCTAssertEqual(network.accounting().offlineRestores, 0)
+            model.retryOfflineMode()
+            await model.restoreSettled()
+            XCTAssertTrue(model.offlineModeBlocked)
+            XCTAssertFalse(model.cameraRequested)
+            switch action {
+            case "dismiss": model.setRestoreVisible(false)
+            case "interrupt": model.setScenePhase(.inactive)
+            case "file":
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ftairgap")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try sealedWorkspace().envelope.write(to: url)
+                model.importFile(url)
+                for _ in 0..<400 where !model.hasPendingImport {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                XCTAssertTrue(model.hasPendingImport)
+                await model.restoreSettled()
+                XCTAssertNotNil(lease)
+                lease = nil
+                model.retryOfflineMode()
+                await model.restoreSettled()
+                try await waitForAction(model)
+                XCTAssertEqual(model.state?.phase, .locked)
+            default: model.stopCamera()
+            }
+            XCTAssertFalse(model.requestingCameraAccess, action)
+            lease = nil
+            if !model.active { model.setScenePhase(.active) }
+            else if !model.showRestore { model.setRestoreVisible(true) }
+            else if model.offlineModeBlocked { model.retryOfflineMode() }
+            await model.restoreSettled()
+            XCTAssertFalse(model.offlineModeBlocked, action)
+            XCTAssertFalse(model.cameraRequested, action)
+            XCTAssertFalse(model.requestingCameraAccess, action)
+            XCTAssertNil(model.message, action)
+            XCTAssertEqual(network.accounting().offlineRestores, 1)
+            model.setRestoreVisible(false)
+            await model.restoreSettled()
+            XCTAssertEqual(network.accounting().offlineRestores, 0)
         }
     }
 

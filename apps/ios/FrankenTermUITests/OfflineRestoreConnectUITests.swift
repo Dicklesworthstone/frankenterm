@@ -338,6 +338,53 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         dimensions.lifetime = .keepAlways
         add(dimensions)
         snapshot("recording-shell-size")
+
+        // The saved list must get back to the chosen shell without opening
+        // the initial machine, navigating through settings or starting over.
+        app.typeText("export FT_RETURN=$((7*9)) && echo MARK-$FT_RETURN\n")
+        waitFor("MARK-63", in: terminal, "the selected shell has a private marker")
+        func returnToList() {
+            for _ in 0..<3 where !addMachines.exists {
+                app.navigationBars.buttons.element(boundBy: 0).tap()
+                _ = addMachines.waitForExistence(timeout: 3)
+            }
+            XCTAssertTrue(addMachines.waitForExistence(timeout: 5))
+        }
+        returnToList()
+        let reopen = app.buttons.matching(NSPredicate(format:
+            "(identifier BEGINSWITH %@ OR identifier BEGINSWITH %@) AND label CONTAINS %@",
+            "workspace.open.", "workspace.machine.", "Connect to \(machine)")).firstMatch
+        XCTAssertTrue(reopen.waitForExistence(timeout: 10), "the saved list must name the chosen machine")
+        snapshot("saved-machines")
+        reopen.tap()
+        let resumed = waitForTerminal(app, machine: machine)
+        app.typeText("echo SAME-$FT_RETURN\n")
+        waitFor("SAME-63", in: resumed, "one tap must return to the same live shell with keyboard focus")
+
+        #if targetEnvironment(simulator)
+        // The simulator has no rear camera. Its unavailable message proves
+        // that only explicit disconnection continued the original request.
+        func startBlockedScan() {
+            returnToList()
+            addMachines.tap()
+            app.buttons["Scan My Mac"].tap()
+            XCTAssertTrue(app.buttons["Disconnect Sessions and Scan"].waitForExistence(timeout: 15))
+        }
+        startBlockedScan()
+        app.buttons["Cancel Restore"].tap()
+        XCTAssertTrue(reopen.waitForExistence(timeout: 10))
+        reopen.tap()
+        let kept = waitForTerminal(app, machine: machine)
+        app.typeText("echo KEPT-$FT_RETURN\n")
+        waitFor("KEPT-63", in: kept, "cancelling a scan must keep the original session alive")
+        startBlockedScan()
+        app.buttons["Disconnect Sessions and Scan"].tap()
+        let unavailable = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+            "The rear camera is unavailable")).firstMatch
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 15), "there must be no second Scan My Mac tap")
+        app.navigationBars["Restore"].buttons["Close"].tap()
+        XCTAssertTrue(reopen.waitForExistence(timeout: 10))
+        #endif
     }
 
     @MainActor
