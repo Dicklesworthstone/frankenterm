@@ -1133,23 +1133,25 @@ proptest! {
         first in "[a-z]{1,24}",
         second in "[a-z]{1,24}",
     ) {
-        let mut cache = OutputCache::with_defaults();
-        let _ = cache.is_new(pane_id, &first);
-        let _ = cache.is_new(pane_id, &first);
-        let _ = cache.is_new(pane_id, &second);
+        // Always exercise three identical reads. The independently generated
+        // second string can also equal the first, especially after shrinking.
+        for last in [first.as_str(), second.as_str()] {
+            let mut cache = OutputCache::with_defaults();
+            prop_assert!(cache.is_new(pane_id, &first));
+            prop_assert!(!cache.is_new(pane_id, &first));
+            let changed = last != first;
+            prop_assert_eq!(cache.is_new(pane_id, last), changed);
 
-        let stats = cache.stats();
-        let total = stats.hits + stats.misses;
-        let expected_rate = if total == 0 {
-            0.0
-        } else {
-            stats.hits as f64 / total as f64
-        };
-
-        prop_assert_eq!(stats.hits, 1);
-        prop_assert_eq!(stats.misses, 2);
-        prop_assert!((stats.hit_rate - expected_rate).abs() < f64::EPSILON);
-        prop_assert!(stats.pane_entries <= 1);
+            let stats = cache.stats();
+            let (hits, misses, rate) = if changed {
+                (1, 2, 1.0 / 3.0)
+            } else {
+                (2, 1, 2.0 / 3.0)
+            };
+            prop_assert_eq!((stats.hits, stats.misses), (hits, misses));
+            prop_assert!((stats.hit_rate - rate).abs() < f64::EPSILON);
+            prop_assert_eq!(stats.pane_entries, 1);
+        }
     }
 
     // ── IN-64: PersistedCapture clone preserves segment/gap payloads ─────────
