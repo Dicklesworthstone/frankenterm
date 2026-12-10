@@ -3447,7 +3447,14 @@ struct MobileWorkspaceRoot: View {
                                   systemImage: hasMacDownloads ? "desktopcomputer" : "info.circle")
                         }
                     }
-                    ToolbarItem(placement: .primaryAction) {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if !model.workspaces.isEmpty {
+                            Button { model.requestCamera() } label: {
+                                Label("Scan My Mac", systemImage: "qrcode.viewfinder")
+                            }
+                            .accessibilityIdentifier("workspace.scan")
+                            .disabled(model.state == nil || model.busy || model.openingSavedWorkspace || model.requestingCameraAccess)
+                        }
                         Menu {
                             Button { model.requestCamera() } label: { Label("Scan My Mac", systemImage: "qrcode.viewfinder") }
                             Button { chooseFile = true } label: { Label("Open a Workspace or Results File", systemImage: "doc") }

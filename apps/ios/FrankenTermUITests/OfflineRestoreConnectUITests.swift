@@ -366,8 +366,11 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         // that only explicit disconnection continued the original request.
         func startBlockedScan() {
             returnToList()
-            addMachines.tap()
-            app.buttons["Scan My Mac"].tap()
+            let scan = app.buttons["workspace.scan"]
+            XCTAssertTrue(scan.waitForExistence(timeout: 5))
+            XCTAssertEqual(scan.label, "Scan My Mac")
+            XCTAssertTrue(scan.isHittable, "the saved list must expose the scanner without opening a menu")
+            scan.tap()
             XCTAssertTrue(app.buttons["Disconnect Sessions and Scan"].waitForExistence(timeout: 15))
         }
         startBlockedScan()
