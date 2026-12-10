@@ -7,6 +7,7 @@ import UIKit
 //   FT_UI_RECORDING_NAME and FT_UI_MACHINE_NAME for a recording in Files, or
 //   FT_UI_AIRGAP_PATH (host path of the .ftairgap), FT_UI_AIRGAP_CODE,
 //   FT_UI_WORKSPACE_NAME, FT_UI_MACHINE_NAME. Skipped when absent.
+//   Set FT_UI_RESTORE_MACHINE_ID to choose a machine from a multi-machine review.
 //
 // Every check reads text the remote shell produced: each command computes its
 // marker, so the echoed command line itself can never satisfy the wait.
@@ -122,6 +123,14 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    private func restoreAndConnectButton(_ app: XCUIApplication) -> XCUIElement {
+        if let id = ProcessInfo.processInfo.environment["FT_UI_RESTORE_MACHINE_ID"], !id.isEmpty {
+            return app.buttons["restore.connectNow.\(id)"]
+        }
+        return app.buttons["restore.connectNow"]
+    }
+
+    @MainActor
     private func restore(_ app: XCUIApplication, _ inputs: Inputs, connectNow: Bool = false) {
         // Another installed build can own the system-wide file association.
         app.open(URL(fileURLWithPath: inputs.path))
@@ -129,7 +138,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         snapshot("1-package-collected")
         pasteSavedCode(inputs.code, in: app)
 
-        let confirm = connectNow ? app.buttons["restore.connectNow"] :
+        let confirm = connectNow ? restoreAndConnectButton(app) :
             app.buttons.matching(NSPredicate(format: "label IN %@", ["Restore", "Restore Offline"])).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 30), "the unlocked package must reach its review")
         snapshot("2-review")
@@ -300,9 +309,17 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         }
         XCTAssertTrue(movie.waitForExistence(timeout: 10))
         movie.tap()
-        let connect = app.buttons["restore.connectNow"]
+        let connect = restoreAndConnectButton(app)
         XCTAssertTrue(connect.waitForExistence(timeout: 120), "the recording must unlock itself")
-        XCTAssertTrue(app.staticTexts[machine].firstMatch.exists)
+        if connect.identifier == "restore.connectNow" {
+            XCTAssertTrue(app.staticTexts[machine].firstMatch.exists)
+        } else {
+            XCTAssertEqual(connect.label, "Restore and connect to \(machine)")
+            XCTAssertFalse(app.buttons["restore.connectNow"].exists)
+            XCTAssertFalse(app.buttons["Save Scan Progress"].exists)
+            XCTAssertFalse(app.buttons["Export QR Progress to Files…"].exists)
+            snapshot("choose-machine")
+        }
         connect.tap()
         let terminal = waitForTerminal(app, machine: machine)
         app.typeText("echo FRANKEN-$((6*7))\n")

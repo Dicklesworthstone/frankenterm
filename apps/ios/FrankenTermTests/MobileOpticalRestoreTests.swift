@@ -167,8 +167,8 @@ final class MobileOpticalRestoreTests: XCTestCase {
             XCTAssertFalse(controller.permitsStart)
             let review = try XCTUnwrap(model.state?.review)
             XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first).issues.contains(.hostTrustMissing))
-            XCTAssertFalse(model.canRestoreAndConnect(review))
-            model.commitReview(review, connect: true)
+            XCTAssertTrue(model.restoreConnectionIDs(review).isEmpty)
+            model.commitReview(review, connectingTo: "m")
             XCTAssertFalse(model.busy)
             XCTAssertNil(model.workspaceDestination)
             model.setRestoreVisible(false)
@@ -182,9 +182,9 @@ final class MobileOpticalRestoreTests: XCTestCase {
         try await deliverTransfer(sealed, to: model, codeFirst: true)
         let review = try XCTUnwrap(model.state?.review)
         XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first).isLocallyReady)
-        XCTAssertTrue(model.canRestoreAndConnect(review))
+        XCTAssertEqual(model.restoreConnectionIDs(review), ["m"])
         XCTAssertNil(model.workspaceDestination)
-        model.commitReview(review, connect: true)
+        model.commitReview(review, connectingTo: "m")
         try await waitForAction(model)
         for _ in 0..<400 where model.workspaceDestination == nil { try await Task.sleep(for: .milliseconds(5)) }
         let saved = try XCTUnwrap(model.workspaces.first)
@@ -203,8 +203,8 @@ final class MobileOpticalRestoreTests: XCTestCase {
         let model = await receivingModel(persistence: persistence)
         try await deliverTransfer(sealed, to: model, codeFirst: false)
         let review = try XCTUnwrap(model.state?.review)
-        XCTAssertTrue(model.canRestoreAndConnect(review))
-        model.commitReview(review, connect: false)
+        XCTAssertEqual(model.restoreConnectionIDs(review), ["m"])
+        model.commitReview(review)
         try await waitForAction(model)
         let saved = try XCTUnwrap(model.state?.receipt?.workspace)
         XCTAssertTrue(model.requiresConnectionApproval(saved.id))
@@ -215,9 +215,9 @@ final class MobileOpticalRestoreTests: XCTestCase {
         let again = await receivingModel(persistence: persistence)
         try await deliverTransfer(sealed, to: again, codeFirst: true)
         let replacement = try XCTUnwrap(again.state?.review)
-        XCTAssertFalse(again.canRestoreAndConnect(replacement))
-        again.commitReview(review, connect: true)
-        again.commitReview(replacement, connect: true)
+        XCTAssertTrue(again.restoreConnectionIDs(replacement).isEmpty)
+        again.commitReview(review, connectingTo: "m")
+        again.commitReview(replacement, connectingTo: "m")
         XCTAssertFalse(again.busy)
         XCTAssertEqual(again.state?.review?.token, replacement.token)
         XCTAssertNil(again.workspaceDestination)
@@ -232,9 +232,9 @@ final class MobileOpticalRestoreTests: XCTestCase {
             let model = await receivingModel(persistence: persistence)
             try await deliverTransfer(sealed, to: model, codeFirst: true)
             let review = try XCTUnwrap(model.state?.review)
-            XCTAssertTrue(model.canRestoreAndConnect(review))
+            XCTAssertEqual(model.restoreConnectionIDs(review), ["m"])
             if !interrupt { persistence.configure(.before(.catalog)) }
-            model.commitReview(review, connect: true)
+            model.commitReview(review, connectingTo: "m")
             if interrupt { model.setScenePhase(.inactive) }
             try await waitForAction(model)
             await model.restoreSettled()
@@ -272,10 +272,10 @@ final class MobileOpticalRestoreTests: XCTestCase {
         let model = await receivingModel()
         try await deliverTransfer(FTAG.seal(archive, using: crypto), to: model, codeFirst: true)
         let review = try XCTUnwrap(model.state?.review)
-        XCTAssertTrue(model.canRestoreAndConnect(review))
-        model.commitReview(review, connect: true)
+        XCTAssertEqual(model.restoreConnectionIDs(review), ["m"])
+        model.commitReview(review, connectingTo: "m")
         model.unconfirmedCredentialRevocations.insert(fingerprint)
-        XCTAssertFalse(model.canRestoreAndConnect(review))
+        XCTAssertTrue(model.restoreConnectionIDs(review).isEmpty)
         try await waitForAction(model)
         let saved = try XCTUnwrap(model.state?.receipt?.workspace)
         XCTAssertTrue(model.showRestore)
@@ -393,7 +393,7 @@ final class MobileOpticalRestoreTests: XCTestCase {
         await model.restoreSettled()
     }
 
-    func testRestoreReceiptOpensBlockedMachineSettingsOfflineAndConnectsAPermittedAlternative() async throws {
+    private func workspaceWithBlockedMachine(secondReady: Bool = false) throws -> Data {
         var root = try workspaceWithPasswordFallback()
         var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
         let routes = try XCTUnwrap(workspace["routes"] as? [[String: Any]])
@@ -404,11 +404,50 @@ final class MobileOpticalRestoreTests: XCTestCase {
         var blocked = machines[0]
         blocked["id"] = "blocked"; blocked["name"] = "Key only"
         blocked["route_refs"] = ["key-only"]; blocked["preferred_route_ref"] = "key-only"
-        machines.append(blocked); workspace["machines"] = machines
+        machines.append(blocked)
+        var otherMachines = ["blocked"]
+        if secondReady {
+            var second = machines[0]
+            second["id"] = "second"; second["name"] = "Other Mac"
+            machines.append(second)
+            otherMachines.append("second")
+        }
+        workspace["machines"] = machines
         var groups = try XCTUnwrap(workspace["groups"] as? [[String: Any]])
-        groups.append(["id": "other", "name": "Other", "machine_order": ["blocked"]])
+        groups.append(["id": "other", "name": "Other", "machine_order": otherMachines])
         workspace["groups"] = groups; root["workspace"] = workspace
-        let bytes = try JSONSerialization.data(withJSONObject: root)
+        return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    func testOneTapOpensTheChosenMachineAndRejectsMissingOrUnreadyTargets() async throws {
+        let crypto = AppleCryptography()
+        let document = try WorkspaceDocument(data: workspaceWithBlockedMachine(secondReady: true))
+        let archive = try AirGapArchive(workspace: document, keys: [], using: crypto)
+        let model = await receivingModel()
+        try await deliverTransfer(FTAG.seal(archive, using: crypto), to: model, codeFirst: true)
+        let review = try XCTUnwrap(model.state?.review)
+        XCTAssertEqual(model.restoreConnectionIDs(review), ["m", "second"])
+        for invalid in ["missing", "blocked"] {
+            model.commitReview(review, connectingTo: invalid)
+            XCTAssertFalse(model.busy)
+            XCTAssertEqual(model.state?.review?.token, review.token)
+            XCTAssertTrue(model.workspaces.isEmpty)
+        }
+        model.commitReview(review, connectingTo: "second")
+        model.commitReview(review, connectingTo: "m")
+        try await waitForAction(model)
+        for _ in 0..<400 where model.workspaceDestination == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let saved = try XCTUnwrap(model.workspaces.first)
+        let destination = try XCTUnwrap(model.workspaceDestination)
+        XCTAssertEqual(destination.workspaceID, saved.id)
+        XCTAssertEqual(destination.revision, saved.revision)
+        XCTAssertEqual(destination.machineID, "second")
+        XCTAssertEqual(destination.entry, .openTerminal)
+        XCTAssertEqual(try saved.document().machines.count, 3)
+    }
+
+    func testRestoreReceiptOpensBlockedMachineSettingsOfflineAndConnectsAPermittedAlternative() async throws {
+        let bytes = try workspaceWithBlockedMachine()
         for connect in [false, true] {
             let model = await receivingModel()
             model.run { restore, state in try await restore.acceptWorkspaceDocument(bytes, generation: state.generation) }
@@ -416,8 +455,10 @@ final class MobileOpticalRestoreTests: XCTestCase {
             let review = try XCTUnwrap(model.state?.review)
             XCTAssertTrue(try XCTUnwrap(review.routeReadiness.first { $0.routeID == "r" }).isLocallyReady)
             XCTAssertFalse(try XCTUnwrap(review.routeReadiness.first { $0.routeID == "key-only" }).isLocallyReady)
-            XCTAssertFalse(model.canRestoreAndConnect(review))
-            model.commitReview(review, connect: false)
+            XCTAssertTrue(model.restoreConnectionIDs(review).isEmpty)
+            model.commitReview(review, connectingTo: "m")
+            XCTAssertFalse(model.busy)
+            model.commitReview(review)
             try await waitForAction(model)
             let receipt = try XCTUnwrap(model.state?.receipt), saved = receipt.workspace
             XCTAssertEqual(receipt.missingCredentialIDs, ["missing"])

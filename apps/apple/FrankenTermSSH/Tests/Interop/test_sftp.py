@@ -11,7 +11,6 @@ import ctypes as C
 import importlib.util
 import json
 import os
-from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -20,9 +19,9 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
-
 
 NATIVE_LIBRARY, TEST_PRODUCT = sys.argv[1:3]
 NATIVE_SOURCE = (Path(sys.argv[3]) if len(sys.argv) > 3 else
@@ -33,6 +32,9 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 fixture.bind(fixture.DRIVER, "ftssh_supports_sftp", fixture.I)
 
+DEFAULT_SFTP_SERVER = "/usr/libexec/sftp-server" if sys.platform == "darwin" else "/usr/lib/openssh/sftp-server"
+# Launch the file we checked, even for a bare filename that also exists on PATH.
+SFTP_SERVER = Path(os.environ.get("FT_OPENSSH_SFTP_SERVER", DEFAULT_SFTP_SERVER)).resolve()
 LIVE_TEST = "FrankenTermSSHTests.WorkspaceSFTPLiveTests/testLiveSFTPTransfersStayBoundToWorkspaceAuthority"
 PROMPT_TEST = "FrankenTermSSHTests.WorkspaceAuthenticationPrompterTests/testLivePromptDelegatesRemainBoundToOneFileConnectionAttempt"
 MODES = ("direct", "jump", "cancel-stall", "cancel-init", "cancel-upload", "timeout-stall",
@@ -113,19 +115,20 @@ class OpenSSHSFTPBridge:
         return pending, packets
 
     def __call__(self, server, session, channel):
-        executable = os.environ.get("FT_OPENSSH_SFTP_SERVER", "/usr/lib/openssh/sftp-server")
-        if not Path(executable).is_file():
-            raise AssertionError("Install OpenSSH sftp-server or set FT_OPENSSH_SFTP_SERVER")
         bridge, child = socket.socketpair()
-        process = subprocess.Popen([executable, "-d", str(self.root)], stdin=child, stdout=child,
-                                   stderr=subprocess.DEVNULL, close_fds=True)
-        child.close()
-        bridge.setblocking(False)
-        fixture.SERVER.ssh_set_blocking(session, 0)
-        incoming, outgoing, to_server, to_channel = b"", b"", b"", b""
-        buffer = C.create_string_buffer(32768)
-        deadline = time.monotonic() + 30
         try:
+            with child:
+                process = subprocess.Popen([SFTP_SERVER, "-d", str(self.root)], stdin=child, stdout=child,
+                                           stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError:
+            bridge.close()
+            raise
+        try:
+            bridge.setblocking(False)
+            fixture.SERVER.ssh_set_blocking(session, 0)
+            incoming, outgoing, to_server, to_channel = b"", b"", b"", b""
+            buffer = C.create_string_buffer(32768)
+            deadline = time.monotonic() + 30
             while not server.stop.is_set():
                 if time.monotonic() >= deadline:
                     raise AssertionError("SFTP fixture did not settle within its deadline")
@@ -193,6 +196,8 @@ class WorkspaceSFTPInteropTests(unittest.TestCase):
     def test_workspace_files_use_real_sftp(self):
         self.assertEqual(fixture.DRIVER.ftssh_supports_sftp(), 1,
                          "The product must use its patched SFTP-capable libssh2")
+        self.assertTrue(SFTP_SERVER.is_file() and os.access(SFTP_SERVER, os.X_OK),
+                        "Install OpenSSH sftp-server or set FT_OPENSSH_SFTP_SERVER to an executable file")
         selected = os.environ.get("FT_SFTP_MODES", ",".join(MODES)).split(",")
         self.assertTrue(selected and all(mode in MODES for mode in selected))
         for mode in selected:
@@ -241,7 +246,8 @@ class WorkspaceSFTPInteropTests(unittest.TestCase):
         try:
             environment = dict(os.environ, FT_SFTP_TEST_MODE=mode, FT_SFTP_TEST_ROOT=str(root),
                                FT_SFTP_TEST_PEERS=json.dumps(peers))
-            result = subprocess.run(xctest_command(mode), env=environment, capture_output=True, text=True, timeout=35)
+            result = subprocess.run(xctest_command(mode), env=environment, capture_output=True,
+                                    text=True, timeout=35, check=False)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output[-20000:])
             self.assertIn("Executed 1 test", output)

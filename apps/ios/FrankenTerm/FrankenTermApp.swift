@@ -2660,19 +2660,21 @@ final class MobileWorkspaceModel {
         return target?.routes.isEmpty == false
     }
 
-    // A fresh encrypted import can name a single destination before saving.
-    // Replacements and public files keep their separate, offline review.
-    func canRestoreAndConnect(_ review: OfflineRestoreReview) -> Bool {
+    // Only a new, encrypted workspace can open a terminal directly from review.
+    func restoreConnectionIDs(_ review: OfflineRestoreReview) -> Set<String> {
         guard let state, state.phase == .review, !state.isSuspended, state.review?.token == review.token,
               state.encryptionMode != nil, review.expectedRevision == nil, review.firstAcceptedRevision == nil,
-              !review.document.credentials.contains(where: { unconfirmedCredentialRevocations.contains($0.fingerprint) }),
-              review.document.machines.count == 1, let machine = review.document.machines.first else { return false }
-        return review.routeReadiness.contains { $0.isLocallyReady && machine.routeIDs.contains($0.routeID) }
+              !review.document.credentials.contains(where: { unconfirmedCredentialRevocations.contains($0.fingerprint) })
+        else { return [] }
+        let readyRoutes = Set(review.routeReadiness.filter(\.isLocallyReady).map(\.routeID))
+        return Set(review.document.machines.compactMap { machine in
+            readyRoutes.isDisjoint(with: machine.routeIDs) ? nil : machine.id
+        })
     }
 
-    func commitReview(_ review: OfflineRestoreReview, connect: Bool) {
-        guard showRestore, state?.review?.token == review.token, !connect || canRestoreAndConnect(review) else { return }
-        let machineID = connect ? review.document.machines.first?.id : nil
+    func commitReview(_ review: OfflineRestoreReview, connectingTo machineID: String? = nil) {
+        guard showRestore, state?.review?.token == review.token else { return }
+        if let machineID, !restoreConnectionIDs(review).contains(machineID) { return }
         let token = review.token, removal = review.removesMachines, rollback = review.isRollback
         let association = review.requiresSourceAssociation, security = review.requiresSecurityApproval
         run(connectAfterRestore: machineID) { restore, state in
@@ -3705,8 +3707,7 @@ struct OfflineRestoreSheet: View {
                                 }.buttonStyle(.borderedProminent)
                             }
                             }
-                            scanProgressContent(state)
-                            ForEach(model.savedScans) { saved in savedScanContent(saved, state: state) }
+                            if !scanToolsInDetails { scanProgressContent(state) }
                             if [.candidate, .collecting, .locked, .documentReady, .review].contains(state.phase)
                                 || (state.phase == .idle && state.recipientRequest != nil) {
                                 Button("Start Over", role: .destructive) {
@@ -3715,7 +3716,6 @@ struct OfflineRestoreSheet: View {
                                 }
                             }
                         }.padding(24).disabled(model.busy)
-                            .animation(.smooth, value: state.phase)
                             .sensoryFeedback(.success, trigger: state.phase == .complete)
                     }
                 } else { ProgressView("Opening protected workspace…") }
@@ -3826,6 +3826,11 @@ struct OfflineRestoreSheet: View {
         }
     }
 
+    private var scanToolsInDetails: Bool {
+        guard let state = model.state, state.phase == .review, state.review != nil, state.source == .optical else { return false }
+        return !model.canRetryScanSave && !model.isSavingScanProgress && state.rejectedRecordingSymbols == 0
+    }
+
     @ViewBuilder private func scanProgressContent(_ state: OfflineRestoreStatus) -> some View {
         if state.source == .optical, [.collecting, .locked, .review].contains(state.phase),
            !state.isSuspended, !state.requiresRecipientResume, let identity = state.identity {
@@ -3837,7 +3842,7 @@ struct OfflineRestoreSheet: View {
                 if state.receivedParts > 0 {
                     Button("Export QR Progress to Files…") { progressExportRequest = state.generation }
                         .disabled(progressExportRequest != nil || exportingProgress)
-                    Text("Choose a destination for the current encrypted pieces. Open the file on a Mac or iPhone to continue recovery. Unlocking still needs the original code or matching phone request.")
+                    Text("Resume on a Mac or iPhone using the same transfer QR or phone request.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if model.canRetryScanSave {
@@ -3868,6 +3873,7 @@ struct OfflineRestoreSheet: View {
                 }
             }
         }
+        ForEach(model.savedScans) { saved in savedScanContent(saved, state: state) }
     }
 
     private func savedScanContent(_ saved: SavedOpticalScan, state: OfflineRestoreStatus) -> some View {
@@ -4082,20 +4088,42 @@ struct OfflineRestoreSheet: View {
         let machines = review.document.machines.count, keys = review.includedFingerprints.count
         Text("\(machines) \(machines == 1 ? "machine" : "machines") · \(keys) \(keys == 1 ? "key" : "keys")")
             .foregroundStyle(.secondary)
-        if let state = model.state, let comparison = state.comparison {
-            Text(verbatim: "Transfer fingerprint \(comparison)")
-                .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            if state.source != .optical || state.encryptionMode != .code {
-                Text("Compare this fingerprint with your source Mac.").font(.callout)
-            }
+        if let state = model.state, let comparison = state.comparison,
+           state.source != .optical || state.encryptionMode != .code {
+            transferFingerprint(comparison)
+            Text("Compare this fingerprint with your source Mac.").font(.callout)
         }
-        ForEach(review.document.machines) { machine in
-            let theme = review.document.themes.first { $0.id == machine.themeID }
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 6).fill(Color(ftHex: theme?.background ?? "#000000"))
-                    .overlay(Circle().fill(Color(ftHex: theme?.accent ?? "#777777")).padding(7))
-                    .frame(width: 34, height: 26)
-                Text(verbatim: machine.name).lineLimit(1)
+        let destinations = model.restoreConnectionIDs(review)
+        let chooseMachine = machines > 1 && !destinations.isEmpty
+        if chooseMachine { Text("Restore & Connect").font(.headline) }
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(review.document.machines) { machine in
+                let theme = review.document.themes.first { $0.id == machine.themeID }
+                let label = HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 6).fill(Color(ftHex: theme?.background ?? "#000000"))
+                        .overlay(Circle().fill(Color(ftHex: theme?.accent ?? "#777777")).padding(7))
+                        .frame(width: 34, height: 26)
+                    Text(verbatim: machine.name).lineLimit(2)
+                }
+                if chooseMachine && destinations.contains(machine.id) {
+                    Button { model.commitReview(review, connectingTo: machine.id) } label: {
+                        HStack {
+                            label
+                            Spacer()
+                            Image(systemName: "terminal")
+                        }.frame(minHeight: 36)
+                    }.buttonStyle(.bordered)
+                        .accessibilityLabel("Restore and connect to \(machine.name)")
+                        .accessibilityIdentifier("restore.connectNow.\(machine.id)")
+                } else {
+                    HStack {
+                        label
+                        if chooseMachine {
+                            Spacer()
+                            Text("Setup needed").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
         }
         if let changes = review.changeReview { Text(verbatim: replacementSummary(review, changes)).font(.callout) }
@@ -4105,18 +4133,33 @@ struct OfflineRestoreSheet: View {
         // Replace approves exactly what the line above says: this source
         // takes over the saved workspace with its changes, removals or
         // older version. Every changed value is under Details.
-        if model.canRestoreAndConnect(review) {
-            Button("Restore & Connect") { model.commitReview(review, connect: true) }
-                .buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
-                .accessibilityIdentifier("restore.connectNow")
-            Button("Restore Offline") { model.commitReview(review, connect: false) }
+        if !destinations.isEmpty {
+            if machines == 1, let machine = review.document.machines.first {
+                Button("Restore & Connect") { model.commitReview(review, connectingTo: machine.id) }
+                    .buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("restore.connectNow")
+            }
+            Button("Restore Offline") { model.commitReview(review) }
                 .frame(maxWidth: .infinity)
         } else {
             Button(review.changeReview == nil ? "Restore" : "Replace") {
-                model.commitReview(review, connect: false)
+                model.commitReview(review)
             }.buttonStyle(.borderedProminent).controlSize(.large).frame(maxWidth: .infinity)
         }
-        DisclosureGroup("Details") { reviewDetails(review).padding(.top, 8) }
+        DisclosureGroup("Details") {
+            if let state = model.state {
+                if state.source == .optical, state.encryptionMode == .code, let comparison = state.comparison {
+                    transferFingerprint(comparison)
+                }
+                if scanToolsInDetails { scanProgressContent(state) }
+            }
+            reviewDetails(review).padding(.top, 8)
+        }
+    }
+
+    private func transferFingerprint(_ comparison: String) -> some View {
+        Text(verbatim: "Transfer fingerprint \(comparison)")
+            .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
     }
 
     @ViewBuilder private func reviewDetails(_ review: OfflineRestoreReview) -> some View {
