@@ -792,6 +792,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         var showing = false
         var oversizedPane: Int?
         var refusedFitPane: Int?
+        /// A rejected reset can still have a palette and cells in the native
+        /// queue, even after show() has requested a fresh screen.
+        var discardedReset: (pane: Int, rows: Int, columns: Int)?
 
         func exceedsDisplayLimit(rows: Int, columns: Int) -> Bool {
             guard rows > 0, columns > 0 else { return false }
@@ -1098,9 +1101,15 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 state.control.publish(panes: panes, shown: state.shown)
             case .output(let pane, let rows, let columns, let bytes),
                  .preparingOutput(let pane, let rows, let columns, let bytes):
-                guard pane == state.shown, state.showing else { continue }
                 let preparing: Bool
                 if case .preparingOutput = event { preparing = true } else { preparing = false }
+                if let reset = state.discardedReset, reset.pane == pane {
+                    state.discardedReset = nil
+                    if !preparing, reset.rows == rows, reset.columns == columns {
+                        continue
+                    }
+                }
+                guard pane == state.shown, state.showing else { continue }
                 // The phone draws its own size (at most maximumShownCells), and
                 // a size someone else gave the pane while 256 history rows
                 // still fit beside both screens. A pane someone else made
@@ -1120,6 +1129,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                         try state.suspendOversizedPane(pane)
                         continue
                     }
+                    // Empty preparations announce geometry only. A real reset
+                    // is followed by the rest of this same rejected screen.
+                    if preparing, !bytes.isEmpty { state.discardedReset = (pane, rows, columns) }
                     // The mirror counts this output as drawn; draw the pane
                     // again from scratch once it is back at the phone's size.
                     try state.client.resize(pane: pane, rows: Int(state.geometry.rows),
@@ -1147,7 +1159,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                     destination: preparing ? nil : state.control.inputRouting.capture(), preparing: preparing)
                 return false
             case .palette(let pane, let rgba):
-                guard pane == state.shown, state.showing else { continue }
+                guard pane == state.shown, state.showing, state.discardedReset?.pane != pane else { continue }
                 try state.output.appendPalette(rgba)
                 return false
             case .paneTitle(let pane, let title):
@@ -1232,6 +1244,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             }
             state.shown = pane; state.showing = false; state.controllingSize = false
             state.oversizedPane = nil; state.refusedFitPane = nil
+            state.discardedReset = nil
             state.shownPane.set(state.panes.first { $0.paneId == pane }, incarnation: state.incarnation,
                                 identity: state.identities[pane])
             try state.control.inputRouting.select(pane: pane)

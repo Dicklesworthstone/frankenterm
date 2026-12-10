@@ -50,7 +50,7 @@ private final class ObservationMuxClient: TerminalMuxClient, @unchecked Sendable
                 workspace: "default", workingDir: nil, size: .init(rows: 100, cols: 256),
                 isActive: id == 1, isZoomed: false)
         }
-        sizes = [1: dimensions, 2: dimensions]
+        sizes = [1: dimensions, 2: (100, 256)]
         events = [.ready(serverVersion: "fixture"), .incarnation(Self.incarnation),
                   .panes(mode == "no-panes" ? [] : panes)]
     }
@@ -86,12 +86,28 @@ private final class ObservationMuxClient: TerminalMuxClient, @unchecked Sendable
     func show(pane: Int) throws {
         lock.withLock {
             calls.append(.init(name: "show", pane: pane))
-            if !timerStarted {
+            let firstShow = !timerStarted
+            if firstShow {
                 timerStarted = true
                 inputTimer = .now + .milliseconds(100)
             }
             let size = sizes[pane]!
             events.append(.mouseGrab(paneID: pane, grabbed: true))
+            if size.rows == 100, size.columns == 512 {
+                // Beyond both screen buffers, the mirror sends geometry alone.
+                events.append(.preparingOutput(paneID: pane, rows: size.rows, columns: size.columns, bytes: Data()))
+                return
+            }
+            if mode == "interactive", firstShow {
+                // A desktop render overtook the initial fit. The native mirror
+                // publishes one screen in three separately drained pieces.
+                events.append(.preparingOutput(paneID: pane, rows: 100, columns: 256,
+                    bytes: Self.preparatoryBytes))
+                events.append(.palette(paneID: pane, rgba: Self.palette))
+                events.append(.output(paneID: pane, rows: 100, columns: 256,
+                    bytes: Data("oversized desktop".utf8)))
+                return
+            }
             if mode == "preparing-output" {
                 events.append(.preparingOutput(paneID: pane, rows: size.rows, columns: size.columns,
                     bytes: Self.preparatoryBytes))
@@ -164,6 +180,7 @@ private actor ObservationConsumer: TerminalSessionConsumer {
     private var prepared = false
     private var geometry: TerminalSessionGeometry
     private var received = Data()
+    private(set) var paletteCount = 0
     init(identity: TerminalConnectionIdentity) throws {
         self.identity = identity
         geometry = try .init(columns: 80, rows: 24)
@@ -177,6 +194,7 @@ private actor ObservationConsumer: TerminalSessionConsumer {
             throw ObservationFixtureError.unexpectedSource
         }
         if let geometry = update.resized { self.geometry = geometry }
+        if update.muxPalette != nil { paletteCount += 1 }
         received += update.output
     }
     func receive(_ outcomes: [TerminalInputOutcome], source: TerminalSource) throws {
@@ -516,11 +534,25 @@ final class MuxObservationTests: XCTestCase {
                     "an unfocused companion neither adopts an earlier phone size nor restores one")
                 pump.requestStop()
                 _ = try await run.value
-            } else if mode == "oversize" || mode == "input-only-oversize" || mode == "invalid-grid" {
+            } else if mode == "oversize" || mode == "input-only-oversize" {
+                try await waitUntil { control.current.paneTooLargeToView }
+                XCTAssertNil(control.current.failure)
+                XCTAssertFalse(control.inputRouting.current.ready)
+                let blocked = await consumer.summary()
+                XCTAssertEqual(blocked.bytes, 0)
+                control.request(pane: 2)
+                try await waitUntil { control.current.shown == 2 && control.inputRouting.current.ready }
+                let recovered = await consumer.summary()
+                XCTAssertEqual(recovered.bytes, "pane-2\r\n".utf8.count)
+                XCTAssertFalse(control.current.paneTooLargeToView)
+                XCTAssertNil(control.current.failure)
+                XCTAssertTrue(client.effects.isEmpty, "A viewer can switch tabs without changing either pane")
+                pump.requestStop()
+                _ = try await run.value
+            } else if mode == "invalid-grid" {
                 _ = try await run.value
                 XCTAssertNotNil(control.current.failure)
-                XCTAssertEqual(control.current.paneTooLargeToView, mode != "invalid-grid",
-                    "Only a real pane bigger than the phone may be taken at the phone's size")
+                XCTAssertFalse(control.current.paneTooLargeToView)
                 XCTAssertTrue(client.effects.isEmpty, "An unsupported observed grid must never be asked back to phone size")
                 let summary = await consumer.summary()
                 XCTAssertEqual(summary.bytes, 0)
@@ -536,6 +568,15 @@ final class MuxObservationTests: XCTestCase {
                 let firstSummary = await consumer.summary()
                 XCTAssertEqual(firstSummary.geometry.columns, controlsSize ? 80 : 256)
                 XCTAssertEqual(firstSummary.geometry.rows, controlsSize ? 24 : 100)
+                if controlsSize {
+                    let palettes = await consumer.paletteCount
+                    XCTAssertEqual(palettes, 0, "A rejected screen must not recolor the current pane")
+                    XCTAssertEqual(firstSummary.bytes, "pane-1\r\n".utf8.count)
+                    XCTAssertEqual(client.recorded.filter { $0.name == "show" }.count, 2,
+                        "The oversized reset and body need a single redraw")
+                    XCTAssertEqual(client.geometryEffects.filter { $0.name == "resize" }.count, 2,
+                        "The initial fit and one refit cover the entire desktop publication")
+                }
                 let stream = try await coordinator.makeStream(sceneID: UUID())
                 let focus = try await coordinator.changeFocus(stream, to: pump.source)
                 if permitsInput {
