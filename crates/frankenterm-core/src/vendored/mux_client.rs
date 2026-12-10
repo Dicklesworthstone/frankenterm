@@ -2547,6 +2547,14 @@ impl DirectMuxClient {
         &self.socket_path
     }
 
+    /// Set the send buffer on this connection and return the size the kernel
+    /// actually granted. Some systems round or double the requested size.
+    pub fn set_send_buffer_size(&self, bytes: usize) -> std::io::Result<usize> {
+        let socket = self.stream.as_std();
+        rustix::net::sockopt::set_socket_send_buffer_size(socket, bytes)?;
+        Ok(rustix::net::sockopt::socket_send_buffer_size(socket)?)
+    }
+
     /// Whether this live client has crossed an ambiguous transport boundary
     /// and may no longer be reused.
     #[must_use]
@@ -6751,11 +6759,9 @@ mod tests {
     const TRANSPORT_BACKPRESSURE_PASTE_BYTES: usize = 3 * 1024 * 1024;
 
     fn constrain_paste_send_buffer(client: &DirectMuxClient) {
-        let socket = client.stream.as_std();
-        rustix::net::sockopt::set_socket_send_buffer_size(socket, 8192)
-            .expect("constrain the owned test socket send buffer");
-        let actual = rustix::net::sockopt::socket_send_buffer_size(socket)
-            .expect("read back the owned test socket send buffer");
+        let actual = client
+            .set_send_buffer_size(8192)
+            .expect("constrain and read back the owned test socket send buffer");
         assert!(
             actual <= 64 * 1024,
             "test send buffer is too large: {actual}"

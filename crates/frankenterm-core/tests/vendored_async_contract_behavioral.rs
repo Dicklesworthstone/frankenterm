@@ -51,9 +51,8 @@ use frankenterm_core::{
     },
 };
 
-// Stay below the default 4 MiB frame limit while exceeding ordinary Unix
-// socket send buffers, so the write-timeout scenario reaches transport
-// backpressure instead of failing at pre-write frame admission.
+// Stay below the default 4 MiB frame limit. The test constrains its own
+// socket because tuned hosts can buffer the entire paste.
 #[cfg(all(feature = "vendored", unix, feature = "asupersync-runtime"))]
 const TRANSPORT_BACKPRESSURE_PASTE_BYTES: usize = 3 * 1024 * 1024;
 #[cfg(all(feature = "vendored", unix))]
@@ -1140,6 +1139,13 @@ fn b23c_explicit_cx_public_send_paste_write_timeout_contract() {
             .await
             .expect("connect_with_cx");
 
+        let send_buffer = client
+            .set_send_buffer_size(8192)
+            .expect("constrain and read back the client send buffer");
+        assert!(
+            send_buffer <= 64 * 1024,
+            "send buffer too large: {send_buffer}"
+        );
         let payload = "x".repeat(TRANSPORT_BACKPRESSURE_PASTE_BYTES);
         let err = Box::pin(client.send_paste_with_cx(&cx, 0, payload))
             .await

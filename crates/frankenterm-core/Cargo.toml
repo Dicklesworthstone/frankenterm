@@ -200,7 +200,7 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system", 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 nix = { workspace = true, optional = true, features = ["fs", "socket", "user"] }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 xattr.workspace = true
@@ -209,7 +209,7 @@ nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Diagnostic examples correlate their phases with same-host perf samples.
-rustix = { workspace = true, features = ["time", "net"] }
+rustix = { workspace = true, features = ["time"] }
 # Real LocalPane parser tests must own the same admitted event scheduler as
 # the headless mux, rather than relying on another test to configure one.
 promise.workspace = true
