@@ -894,6 +894,27 @@ run_selected_worker_sync_fixture() {
 run_selected_worker_sync_fixture "selected_worker_sync_failure_blocks_fixture" \
     "42" "1"
 
+check_worker_summary() {
+    local name="$1" line="$2" worker="$3" log="${LOG_DIR}/$1.log"
+    printf '%s\n' "${line}" >"${log}"
+    if [[ "$(rch_extract_selected_worker "${log}")" != "${worker}" ]]; then
+        record_result "${name}" false "wrong worker"
+    elif rch_log_has_remote_execution_marker "${log}"; then
+        if [[ -n "${worker}" ]]; then record_result "${name}" true
+        else record_result "${name}" false "accepted an incomplete job"; fi
+    elif [[ -z "${worker}" ]]; then
+        record_result "${name}" true
+    else
+        record_result "${name}" false "missed a remote completion"
+    fi
+}
+
+check_worker_summary "named_worker_seconds" "[RCH] remote ts1 (25.9s)" "ts1"
+check_worker_summary "named_worker_milliseconds" "[RCH] remote ovh-a (462ms)" "ovh-a"
+check_worker_summary "remote_refusal" "[RCH] remote required; refusing local fallback [RCH-E301]" ""
+check_worker_summary "remote_completion_pending" "[RCH] remote ts1 completion unconfirmed; ownership retained for recovery" ""
+check_worker_summary "job_submission_only" "[*] Job j-123 submitted to ts1 (0 slots remaining)" ""
+
 jq -cn \
   --arg test "rch_worker_mirror_attestation" \
   --arg log_dir "${LOG_DIR}" \

@@ -63,9 +63,9 @@ ensure_rch_ready
 # transitive dep graph). The DFS only needs intra-workspace edges.
 cycle_log="${ARTIFACT_DIR}/workspace-cycles-${RUN_ID}.rch.log"
 set +e
-run_rch_cargo_logged "${cycle_log}" \
+run_rch_cargo_logged "${cycle_log}" --job \
     env CARGO_TARGET_DIR="${RCH_CARGO_TARGET_DIR}" \
-    bash -lc 'cargo metadata --format-version=1 --no-deps | python3 scripts/check_workspace_cycles.py'
+    bash -o pipefail -c 'cargo metadata --format-version=1 --no-deps | python3 scripts/check_workspace_cycles.py'
 rc=$?
 set -e
 

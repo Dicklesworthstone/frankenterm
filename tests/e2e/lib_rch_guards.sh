@@ -29,6 +29,7 @@
 _LIB_RCH_GUARDS_LOADED=1
 
 RCH_FAIL_OPEN_REGEX='\[RCH\][[:space:]]+local|Remote execution failed: .*running locally|running locally|Failed to connect to ubuntu@|too long for Unix domain socket'
+RCH_REMOTE_SUCCESS_REGEX='^\[RCH\][[:space:]]+remote[[:space:]]+([[:alnum:]][[:alnum:]_.-]*)[[:space:]]+\(([0-9]+ms|[0-9]+\.[0-9]+s)\)[[:space:]]*$'
 RCH_STEP_TIMEOUT_SECS="${RCH_STEP_TIMEOUT_SECS:-900}"
 RCH_SMOKE_TIMEOUT_SECS="${RCH_SMOKE_TIMEOUT_SECS:-600}"
 RCH_PROBE_TIMEOUT_SECS="${RCH_PROBE_TIMEOUT_SECS:-120}"
@@ -637,6 +638,7 @@ rch_extract_selected_worker() {
     {
         sed -nE 's/.*Selected worker: ([^ ]+) at .*/\1/p' "${output_file}" 2>/dev/null
         sed -nE 's/.*\[RCH\][[:space:]]+remote[[:space:]]+(vmi[[:alnum:]_.-]+)([[:space:]:].*)?$/\1/p' "${output_file}" 2>/dev/null
+        sed -nE "s/${RCH_REMOTE_SUCCESS_REGEX}/\\1/p" "${output_file}" 2>/dev/null
     } | tail -n 1
 }
 
@@ -673,7 +675,7 @@ rch_extract_remote_exit_code() {
 
 rch_log_has_remote_execution_marker() {
     local output_file="$1"
-    grep -Eq "Selected worker:|Sync complete:|Remote command finished:|\[RCH\][[:space:]]+remote[[:space:]]+vmi[[:alnum:]_.-]+([[:space:]:]|$)" "${output_file}" 2>/dev/null
+    grep -Eq "Selected worker:|Sync complete:|Remote command finished:|\[RCH\][[:space:]]+remote[[:space:]]+vmi[[:alnum:]_.-]+([[:space:]:]|$)|${RCH_REMOTE_SUCCESS_REGEX}" "${output_file}" 2>/dev/null
 }
 
 rch_log_has_remote_mirror_missing_file() {
@@ -1617,6 +1619,7 @@ run_rch_cargo_logged_with_timeout() {
     local caller_had_errexit="false"
     local runner_pid=""
     local monitor_pid=""
+    local command_text="run_rch_cargo_logged_with_timeout ${timeout_secs} ${output_file} $*"
 
     rch_remote_only_required || rch_fatal "RCH_REQUIRE_REMOTE must be enabled; refusing local cargo execution."
 
@@ -1633,7 +1636,16 @@ run_rch_cargo_logged_with_timeout() {
 
     : >"${output_file}"
     local selected_worker=""
-    selected_worker="$(rch_attest_selected_worker_before_cargo "${output_file}" "$@")"
+    local -a rch_exec=(exec)
+    if [[ "${1:-}" == "--job" ]]; then
+        shift
+        rch_exec+=(--job --require-remote)
+        # The pipeline has no compilation classification. When a mirror proof is
+        # requested, select and attest a Rust worker, then pin the job to it.
+        selected_worker="$(rch_attest_selected_worker_before_cargo "${output_file}" cargo check --help)" || return $?
+    else
+        selected_worker="$(rch_attest_selected_worker_before_cargo "${output_file}" "$@")" || return $?
+    fi
 
     local rch_env=(
         "TMPDIR=${RCH_LOCAL_TMPDIR}"
@@ -1674,7 +1686,7 @@ run_rch_cargo_logged_with_timeout() {
         cd "${_RCH_REPO_ROOT}"
         exec env "${rch_env[@]}" \
             "${TIMEOUT_BIN}" --signal=TERM --kill-after=10 "${timeout_secs}" \
-            rch exec -- "$@"
+            rch "${rch_exec[@]}" -- "$@"
     ) >"${output_file}" 2>&1 &
     runner_pid="$!"
     monitor_pid="$(start_rch_fallback_monitor "${runner_pid}" "${output_file}")"
@@ -1684,13 +1696,12 @@ run_rch_cargo_logged_with_timeout() {
     set -e
     stop_rch_fallback_monitor "${monitor_pid}"
     rch_write_meta_json "${output_file}" "${rc}"
-    local target_dir target_dir_lifecycle command_text residual_risk_notes
+    local target_dir target_dir_lifecycle residual_risk_notes
     target_dir="$(rch_extract_cargo_target_dir_from_args "$@")"
     target_dir_lifecycle="retained"
     if [[ "${target_dir}" == "not_applicable" ]]; then
         target_dir_lifecycle="not_applicable"
     fi
-    command_text="run_rch_cargo_logged_with_timeout ${timeout_secs} ${output_file} $*"
     residual_risk_notes="$(rch_extract_failure_reason_detail "${output_file}")"
     rch_emit_proof_ledger_entry \
         "${command_text}" \
@@ -1714,7 +1725,7 @@ run_rch_cargo_logged_with_timeout() {
     return "${rc}"
 }
 
-# Usage: run_rch_cargo_logged <output_file> <args passed to rch exec -- ...>
+# Usage: run_rch_cargo_logged <output_file> [--job] <remote command and args>
 # The caller is responsible for including `env CARGO_TARGET_DIR=... cargo ...`
 # in the args.
 run_rch_cargo_logged() {

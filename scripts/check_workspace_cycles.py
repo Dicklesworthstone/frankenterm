@@ -15,32 +15,41 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 
 def main() -> int:
     meta = json.loads(sys.stdin.read())
 
-    # `cargo metadata --no-deps` returns packages = workspace members
-    # only (transitive deps are suppressed). So every package.name in
-    # the response IS a workspace member; collect them as the graph
-    # node set.
-    #
-    # (Note: the `workspace_members` field switched format around cargo
-    # 1.78 from "name version (url)" to "path+file:///path#version".
-    # Going via packages[].name avoids that fragility entirely.)
-    ws_names: set[str] = {pkg["name"] for pkg in meta.get("packages", [])}
+    # With --no-deps Cargo emits exactly the workspace packages. Compare the
+    # opaque IDs directly so a missing or partial inventory cannot pass.
+    packages = meta.get("packages", [])
+    members = meta.get("workspace_members", [])
+    package_ids = {pkg["id"] for pkg in packages}
+    if (
+        not package_ids
+        or len(packages) != len(package_ids)
+        or len(members) != len(package_ids)
+        or set(members) != package_ids
+    ):
+        print("ft-94juo guard: missing or inconsistent workspace membership", file=sys.stderr)
+        return 2
+    ws_names = {pkg["name"] for pkg in packages}
 
     # Build adjacency list: pkg.name -> [(dep.name, kind)]
     # `kind` is one of: "normal" / "build" / "dev" (cargo terminology).
     graph: dict[str, list[tuple[str, str]]] = {}
-    for pkg in meta.get("packages", []):
+    for pkg in packages:
         name = pkg["name"]
-        if name not in ws_names:
-            continue
         edges: list[tuple[str, str]] = []
-        for dep in pkg.get("dependencies", []):
-            dep_name = dep.get("name")
-            if dep_name in ws_names and dep_name != name:
+        for dep in pkg["dependencies"]:
+            dep_name = dep["name"]
+            if dep_name == name:
+                # A dependency on an older published version can share the name.
+                path = dep.get("path")
+                if not path or Path(path).resolve() != Path(pkg["manifest_path"]).resolve().parent:
+                    continue
+            if dep_name in ws_names:
                 kind = dep.get("kind") or "normal"
                 edges.append((dep_name, kind))
         graph[name] = edges
