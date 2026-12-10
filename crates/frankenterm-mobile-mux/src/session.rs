@@ -1754,8 +1754,7 @@ impl Session {
         // An oversized render can outrun the pane list. Compare the fit
         // against the very grid native code saw, and give that grid back
         // on detach. An unsettled resize still owns its original evidence.
-        let mut preceding_desktop = None;
-        if guarded_resize
+        let preceding_desktop = if guarded_resize
             && let Some(desktop) = self
                 .mirrors
                 .get(&pane_id)
@@ -1764,8 +1763,10 @@ impl Session {
             && sizing.can_fit_desktop(desktop)
             && wire::conditional_resize_size_is_valid(desktop)
         {
-            preceding_desktop = Some(std::mem::replace(&mut sizing.desktop, desktop));
-        }
+            Some(std::mem::replace(&mut sizing.desktop, desktop))
+        } else {
+            None
+        };
         let desktop = sizing.desktop;
         let Some(pixel_width) = (desktop.pixel_width / desktop.cols.max(1)).checked_mul(cols)
         else {

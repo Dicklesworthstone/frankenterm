@@ -257,17 +257,16 @@ fn an_oversized_fit_on_an_owned_pane_preserves_the_latest_desktop_grid() {
         harness.server.term.resize(support::size(129, 256));
         let oversized = observation(&mut harness, std::iter::once(0..129).collect(), false);
         deliver(&mut harness.session, 25, 0, &oversized);
-        assert!(matches!(
-            std::iter::from_fn(|| harness.session.next_event()).find(|event| matches!(
+        assert!(
+            std::iter::from_fn(|| harness.session.next_event()).any(|event| matches!(
                 event,
-                frankenterm_mobile_mux::Event::PreparingOutput { .. }
-            )),
-            Some(frankenterm_mobile_mux::Event::PreparingOutput {
-                rows: 129,
-                cols: 256,
-                ..
-            })
-        ));
+                frankenterm_mobile_mux::Event::PreparingOutput {
+                    rows: 129,
+                    cols: 256,
+                    ..
+                }
+            ))
+        );
         assert!(harness.session.take_outgoing().is_empty());
         harness.session.resize(pane, 4, 28);
         // The native owner starts a fresh visit immediately after requesting the fit.

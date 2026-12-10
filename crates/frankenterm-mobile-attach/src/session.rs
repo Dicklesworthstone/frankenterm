@@ -354,16 +354,17 @@ impl Layout {
         let last_top = dims
             .physical_top
             .saturating_add(isize::try_from(hidden).unwrap_or(isize::MAX));
-        let mut top = previous_top.unwrap_or(last_top);
-        if cursor.visibility == CursorVisibility::Visible
+        let top = if cursor.visibility == CursorVisibility::Visible
             && cursor.y >= dims.physical_top
             && cursor.y.abs_diff(dims.physical_top) < dims.viewport_rows
         {
             // Start with as much preceding output as fits. On later frames
             // move only when the cursor would leave the visible rows.
             let first = cursor.y.saturating_sub((phone_rows - 1) as isize);
-            top = previous_top.unwrap_or(first).clamp(first, cursor.y);
-        }
+            previous_top.unwrap_or(first).clamp(first, cursor.y)
+        } else {
+            previous_top.unwrap_or(last_top)
+        };
         Self {
             top: top.clamp(dims.physical_top, last_top),
             shown: dims.viewport_rows.min(phone_rows),
