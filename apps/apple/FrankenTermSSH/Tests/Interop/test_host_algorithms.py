@@ -56,10 +56,13 @@ class OpenSSHPeer:
     def __init__(self, directory, name, key, certificate, algorithms, authorized_keys=None):
         self.directory, self.log_path = directory, directory / (name + ".log")
         self.config = directory / (name + ".conf")
+        # At DEBUG3 sshd-auth can block writing diagnostics while sshd-session
+        # waits for its key state on a different pipe. DEBUG1 still records both
+        # userauth and channel requests, verified by the log control below.
         lines = ["HostKey " + str(key), "HostKeyAlgorithms " + algorithms,
                  "UsePAM no", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
                  "PubkeyAuthentication " + ("yes" if authorized_keys else "no"),
-                 "PermitRootLogin prohibit-password", "StrictModes no", "LogLevel DEBUG3",
+                 "PermitRootLogin prohibit-password", "StrictModes no", "LogLevel DEBUG1",
                  "LoginGraceTime 15", "MaxSessions 0", "PermitTTY no", "AllowTcpForwarding no",
                  "AllowAgentForwarding no", "X11Forwarding no", "PermitUserEnvironment no"]
         if certificate is not None:
@@ -68,13 +71,18 @@ class OpenSSHPeer:
             lines += ["AuthorizedKeysFile " + str(authorized_keys), "AuthenticationMethods publickey"]
         self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0)); self.listener.listen(1)
-        self.listener.settimeout(0.1)
-        self.address = self.listener.getsockname()
-        self.stop, self.done = threading.Event(), threading.Event()
-        self.accepted_connections, self.process, self.errors = 0, None, []
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
+        try:
+            self.listener.bind(("127.0.0.1", 0))
+            self.listener.listen(1)
+            self.listener.settimeout(0.1)
+            self.address = self.listener.getsockname()
+            self.stop, self.done = threading.Event(), threading.Event()
+            self.accepted_connections, self.process, self.errors = 0, None, []
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.listener.close()
+            raise
 
     def run(self):
         try:
@@ -93,6 +101,9 @@ class OpenSSHPeer:
                 self.process = subprocess.Popen([shutil.which("sshd") or "/usr/sbin/sshd",
                     "-i", "-e", "-f", str(self.config)], stdin=peer, stdout=peer,
                     stderr=log, close_fds=True)
+                # close() may have run while Popen was starting the child.
+                if self.stop.is_set():
+                    self.process.terminate()
                 self.process.wait(timeout=20)
         except Exception as error:
             if not self.stop.is_set():
@@ -134,18 +145,18 @@ class AlgorithmFixtures:
         self.authorized_keys.chmod(0o600)
         self.ca = self.directory / "rsa-ca"
         subprocess.run([self.keygen, "-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(self.ca)],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, timeout=10)
         self.certificates = {}
         for bits in [256, 512]:
             subject = self.directory / ("ed-host-" + str(bits))
             subprocess.run([self.keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(subject)],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, timeout=10)
             subprocess.run([self.keygen, "-q", "-s", str(self.ca), "-I", "fixture-" + str(bits),
                 "-h", "-n", "127.0.0.1", "-V", "20200101000000:20500101000000",
-                "-t", "rsa-sha2-" + str(bits), str(subject) + ".pub"], check=True, capture_output=True)
+                "-t", "rsa-sha2-" + str(bits), str(subject) + ".pub"], check=True, capture_output=True, timeout=10)
             self.certificates[bits] = (subject, Path(str(subject) + "-cert.pub"))
         subprocess.run([self.keygen, "-q", "-s", str(self.ca), "-I", "rsa-fixture", "-h", "-n", "127.0.0.1",
-            "-V", "20200101000000:20500101000000", str(self.rsa_path) + ".pub"], check=True, capture_output=True)
+            "-V", "20200101000000:20500101000000", str(self.rsa_path) + ".pub"], check=True, capture_output=True, timeout=10)
 
     @staticmethod
     def blob(path):
@@ -163,17 +174,48 @@ def material():
 
 
 class NativeHostAlgorithmPolicyTests(unittest.TestCase):
+    def test_peer_log_observes_authentication_and_rejected_channel_opens(self):
+        """Prove both absence checks below would catch an actual request."""
+        keys = material()
+        ssh = shutil.which("ssh")
+        self.assertIsNotNone(ssh, "The log control requires the OpenSSH client")
+        client = keys.directory / "control-client"
+        subprocess.run([keys.keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(client)],
+                       check=True, capture_output=True, timeout=10)
+        peer = OpenSSHPeer(keys.directory, "log-control", keys.rsa_path, None, "rsa-sha2-512",
+                           client.with_suffix(".pub"))
+        try:
+            port = peer.address[1]
+            host = keys.rsa_path.with_suffix(".pub").read_text(encoding="utf-8")
+            (keys.directory / "control-hosts").write_text(f"[127.0.0.1]:{port} {host}", encoding="utf-8")
+            # An authenticated client deliberately requests a session. MaxSessions 0
+            # must deny it, and the same log used by the negative tests must show it.
+            result = subprocess.run([
+                ssh, "-F", os.devnull, "-T", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
+                "-oIdentityAgent=none", "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=control-hosts",
+                "-oGlobalKnownHostsFile=" + os.devnull, "-oHostKeyAlgorithms=rsa-sha2-512",
+                "-i", client.name, "-p", str(port), "127.0.0.1", "true",
+            ], cwd=keys.directory, capture_output=True, timeout=10, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(peer.done.wait(3))
+        finally:
+            peer.close()
+        log = peer.log_path.read_text(errors="replace")
+        self.assertIn("userauth-request", log)
+        self.assertIn("Accepted publickey", log)
+        self.assertIn("server_input_channel_open: failure session", log)
+
     def exchange(self, preferred, offered, *, bad_lists=(), expected=None, certificate=False, success=True):
         self.assertEqual(DRIVER.ftssh_supports_host_algorithm_policy(), 1)
         keys = material()
         name = "native-" + str(time.monotonic_ns())
         peer = OpenSSHPeer(keys.directory, name, keys.rsa_path,
             Path(str(keys.rsa_path) + "-cert.pub") if certificate else None, offered)
-        client = socket.create_connection(peer.address, timeout=5)
         handle = P()
         try:
-            self.assertEqual(DRIVER.ftssh_create(client.fileno(), 4 * 1024 * 1024, C.byref(handle)), 0)
-            client.detach()
+            with socket.create_connection(peer.address, timeout=5) as client:
+                self.assertEqual(DRIVER.ftssh_create(client.fileno(), 4 * 1024 * 1024, C.byref(handle)), 0)
+                client.detach()
             encoded = preferred.encode("ascii")
             self.assertEqual(DRIVER.ftssh_set_host_key_algorithms(handle, encoded, len(encoded)), 0)
             for invalid in bad_lists:
@@ -181,9 +223,11 @@ class NativeHostAlgorithmPolicyTests(unittest.TestCase):
                     self.assertNotEqual(DRIVER.ftssh_set_host_key_algorithms(handle, invalid, len(invalid)), 0)
             deadline = time.monotonic() + 10
             result = DRIVER.ftssh_handshake(handle)
-            # An EAGAIN handshake still freezes both policy entry points.
-            self.assertNotEqual(DRIVER.ftssh_set_host_key_algorithms(handle, b"rsa-sha2-512", 12), 0)
-            self.assertNotEqual(DRIVER.ftssh_set_host_key_policy(handle, 0), 0)
+            # A failed KEX preserves its terminal error. Even an EAGAIN freezes
+            # both policy entry points before the exchange completes.
+            refusal = -1004 if result == -1004 else -1001
+            self.assertEqual(DRIVER.ftssh_set_host_key_algorithms(handle, b"rsa-sha2-512", 12), refusal)
+            self.assertEqual(DRIVER.ftssh_set_host_key_policy(handle, 0), refusal)
             while result == 1:
                 self.assertLess(time.monotonic(), deadline, "OpenSSH KEX did not complete")
                 fd, directions = DRIVER.ftssh_descriptor(handle), DRIVER.ftssh_directions(handle)
@@ -200,10 +244,11 @@ class NativeHostAlgorithmPolicyTests(unittest.TestCase):
                 public = Path(str(keys.rsa_path) + ("-cert.pub" if cert else ".pub"))
                 self.assertEqual(buffer.raw[:length.value], keys.blob(public))
         finally:
-            client.close()
-            if handle:
-                self.assertEqual(DRIVER.ftssh_destroy(C.byref(handle)), 0)
-            peer.close()
+            try:
+                if handle:
+                    self.assertEqual(DRIVER.ftssh_destroy(C.byref(handle)), 0)
+            finally:
+                peer.close()
         self.assertNotIn("userauth-request", peer.log_path.read_text(errors="replace"))
 
     def test_rsa_signature_order_is_distinct_from_raw_blob_type(self):
@@ -238,9 +283,7 @@ class WorkspaceHostAlgorithmInteropTests(unittest.TestCase):
         if certificate is not None:
             environment["FT_HOST_ALGORITHM_CERTIFICATE"] = base64.b64encode(certificate).decode()
             environment["FT_HOST_ALGORITHM_USER"] = pwd.getpwuid(os.geteuid()).pw_name
-        command = (["xcrun", "xctest", "-XCTest", LIVE_TEST, TEST_BUNDLE] if os.path.isdir(TEST_BUNDLE)
-                   else [TEST_BUNDLE, LIVE_TEST])
-        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=25)
+        result = fixture.run_xctest(TEST_BUNDLE, LIVE_TEST, environment)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output[-20000:])
         self.assertIn("Executed 1 test", output)

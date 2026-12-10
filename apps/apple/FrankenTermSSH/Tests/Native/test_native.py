@@ -13,10 +13,12 @@ import fcntl
 from functools import lru_cache
 import hmac
 import json
+import os
 from pathlib import Path
 import select
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import termios
@@ -121,6 +123,18 @@ if TRANSPORT_FAULTS:
     bind(DRIVER, "ftssh_test_queued_ciphertext", Z, P)
 
 
+def run_xctest(product_path, selector, environment):
+    """Run a built test product with a fixed selector and no shell interpolation."""
+    product = Path(product_path).resolve(strict=True)
+    if product.is_dir() and product.suffix == ".xctest":
+        command = ["/usr/bin/xcrun", "xctest", "-XCTest", selector, str(product)]
+    elif product.is_file() and os.access(product, os.X_OK):
+        command = [str(product), selector]
+    else:
+        raise ValueError("Pass the built XCTest bundle or executable")
+    return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=25, check=False)
+
+
 def ssh_string(value):
     return struct.pack(">I", len(value)) + value
 
@@ -133,7 +147,11 @@ def public_blob(key):
 def rsa_client_key(bits):
     """Independent ssh-keygen/OpenSSL fixtures, shared with production import tests."""
     path = Path(__file__).resolve().parents[5] / "fixtures" / "ios-airgap" / "rsa-source-keys.json"
-    record = next(item for item in json.loads(path.read_text())["keys"] if item["bits"] == bits)
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))["keys"]
+        record = next(item for item in records if item["bits"] == bits)
+    except (json.JSONDecodeError, KeyError, StopIteration, TypeError) as error:
+        raise ValueError(f"Cannot read the {bits}-bit RSA fixture in {path.name}") from error
     key = serialization.load_pem_private_key(record["pkcs8PEM"].encode("ascii"), password=None)
     if not isinstance(key, rsa.RSAPrivateKey) or key.key_size != bits:
         raise ValueError("RSA test fixture does not match its named size")
@@ -239,13 +257,17 @@ class LoopbackServer:
         self.stop = threading.Event()
         self.done = threading.Event()
         self.listener = socket.socket(family, socket.SOCK_STREAM)
-        self.listener.bind(("127.0.0.1" if family == socket.AF_INET else "::1", 0))
-        self.listener.listen(1)
-        self.listener.settimeout(0.1)
-        self.address = self.listener.getsockname()
-        self.control = None
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
+        try:
+            self.listener.bind(("127.0.0.1" if family == socket.AF_INET else "::1", 0))
+            self.listener.listen(1)
+            self.listener.settimeout(0.1)
+            self.address = self.listener.getsockname()
+            self.control = None
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.listener.close()
+            raise
 
     def run(self):
         try:
@@ -701,21 +723,28 @@ class NativeSSHTests(unittest.TestCase):
         for server in self.servers:
             server.close()
 
+    def connect_handle(self, address, *, family=socket.AF_INET, small_send_buffer=False):
+        # ftssh_create takes ownership only on success. Keep the socket scoped
+        # until it does, including when the session budget is exhausted.
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(3)
+            sock.connect(address)
+            sock.settimeout(None)
+            if small_send_buffer:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            handle = P()
+            self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
+            sock.detach()
+            self.handles.append(handle)
+            return handle
+
     def start(self, key=None, reject=False, family=socket.AF_INET, completion="unknown", auth_mode="normal", password=None,
               user_signature=None, interactive_rounds=None):
         key = key or ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
         server = LoopbackServer(key, reject, family, completion, auth_mode=auth_mode, password=password,
                                 user_signature=user_signature, interactive_rounds=interactive_rounds)
         self.servers.append(server)
-        sock = socket.socket(family, socket.SOCK_STREAM)
-        sock.settimeout(3)
-        sock.connect(server.address)
-        sock.settimeout(None)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        handle = P()
-        self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-        sock.detach()
-        self.handles.append(handle)
+        handle = self.connect_handle(server.address, family=family, small_send_buffer=True)
         return handle, server, key
 
     def advance(self, handle, operation, terminal=(0,), timeout=3):
@@ -997,11 +1026,7 @@ class NativeSSHTests(unittest.TestCase):
                 hop = LoopbackServer(keys[0], auth_mode="publickeyInteractive" if mfa_hop else "normal",
                                      interactive_rounds=[challenge] if mfa_hop else None, forward_to=destination.address)
                 self.servers.extend([hop, destination])
-                sock = socket.create_connection(hop.address, timeout=3)
-                sock.settimeout(None)
-                handle = P()
-                self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-                sock.detach(); self.handles.append(handle)
+                handle = self.connect_handle(hop.address)
                 for index, peer in enumerate([hop, destination]):
                     if peer.interactive_rounds:
                         self.assertEqual(self.authenticate(handle, peer, keys[index], terminal=(8,),
@@ -1218,11 +1243,7 @@ class NativeSSHTests(unittest.TestCase):
                 hop = LoopbackServer(keys[0], interactive_rounds=[challenge] if interactive_hop else None,
                                      forward_to=destination.address)
                 self.servers.extend([hop, destination])
-                sock = socket.create_connection(hop.address, timeout=3)
-                sock.settimeout(None)
-                handle = P()
-                self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-                sock.detach(); self.handles.append(handle)
+                handle = self.connect_handle(hop.address)
                 for index, peer in enumerate([hop, destination]):
                     if peer.interactive_rounds:
                         self.begin_interactive(handle, peer)
@@ -1517,11 +1538,7 @@ class NativeSSHTests(unittest.TestCase):
                 hop = LoopbackServer(keys[0], password=b"hop-password" if password_hop else None,
                                      forward_to=destination.address)
                 self.servers.extend([hop, destination])
-                sock = socket.create_connection(hop.address, timeout=3)
-                sock.settimeout(None)
-                handle = P()
-                self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-                sock.detach(); self.handles.append(handle)
+                handle = self.connect_handle(hop.address)
                 for index, peer in enumerate([hop, destination]):
                     if peer.password is not None:
                         self.assertEqual(self.request_password(handle, peer), 5)
@@ -1565,12 +1582,7 @@ class NativeSSHTests(unittest.TestCase):
             peers.insert(0, LoopbackServer(key, forward_to=peers[0].address))
             keys.insert(0, key)
         self.servers.extend(peers)
-        sock = socket.create_connection(peers[0].address, timeout=3)
-        sock.settimeout(None)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        handle = P()
-        self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-        sock.detach(); self.handles.append(handle)
+        handle = self.connect_handle(peers[0].address, small_send_buffer=True)
         return handle, peers, keys
 
     def forwarded(self, handle, destination):
@@ -1922,34 +1934,33 @@ class NativeSSHTests(unittest.TestCase):
 
     def handshake_against(self, serve):
         """The handshake's result against a raw server running serve(peer, finished)."""
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
         finished, errors = threading.Event(), []
-        def run():
-            peer, _ = listener.accept()
-            peer.settimeout(3)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(3)
+            # The TCP backlog can hold this connection until native admission
+            # succeeds. A refusal must never start the peer or strand accept().
+            handle = self.connect_handle(listener.getsockname())
+
+            def run():
+                try:
+                    peer, _ = listener.accept()
+                    with peer:
+                        peer.settimeout(3)
+                        serve(peer, finished)
+                except Exception as error:
+                    errors.append(error)
+
+            thread = threading.Thread(target=run)
+            thread.start()
             try:
-                serve(peer, finished)
-            except Exception as error:
-                errors.append(error)
+                return self.advance(handle, DRIVER.ftssh_handshake, (-1003, -1004))
             finally:
-                peer.close()
-        thread = threading.Thread(target=run)
-        thread.start()
-        sock = socket.create_connection(listener.getsockname(), timeout=3)
-        sock.settimeout(None)
-        handle = P()
-        self.assertEqual(DRIVER.ftssh_create(sock.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
-        sock.detach()
-        self.handles.append(handle)
-        try:
-            return self.advance(handle, DRIVER.ftssh_handshake, (-1003, -1004))
-        finally:
-            finished.set()
-            thread.join(3)
-            listener.close()
-            self.assertFalse(errors)
+                finished.set()
+                thread.join(3)
+                self.assertFalse(thread.is_alive(), "raw handshake peer did not stop")
+                self.assertFalse(errors)
 
     def test_a_transport_lost_mid_exchange_is_not_a_negotiation_answer(self):
         def read_client_kexinit(peer):
@@ -2175,23 +2186,30 @@ class NativeSSHTests(unittest.TestCase):
             a.close(); b.close()
 
     def test_global_connection_limit_and_released_capacity(self):
-        peers = []
+        sockets = []
         try:
             for _ in range(32):
-                a, b = socket.socketpair(); peers.append(b)
+                a, b = socket.socketpair()
+                # Keep both ends covered until the native session owns a.
+                sockets.extend([a, b])
                 handle = P()
                 self.assertEqual(DRIVER.ftssh_create(a.fileno(), 2 * 1024 * 1024, C.byref(handle)), 0)
                 a.detach(); self.handles.append(handle)
-            a, b = socket.socketpair(); peers.extend([a, b])
+            a, b = socket.socketpair()
+            sockets.extend([a, b])
             refused = P()
             self.assertEqual(DRIVER.ftssh_create(a.fileno(), 2 * 1024 * 1024, C.byref(refused)), -1002)
             self.assertFalse(refused.value)
+            started = threading.Event()
+            with self.assertRaisesRegex(AssertionError, "-1002"):
+                self.handshake_against(lambda peer, finished: started.set())
+            self.assertFalse(started.is_set(), "a refused native session must not start a peer")
             self.assertEqual(DRIVER.ftssh_destroy(C.byref(self.handles[-1])), 0)
             self.assertEqual(DRIVER.ftssh_create(a.fileno(), 2 * 1024 * 1024, C.byref(refused)), 0)
             a.detach(); self.handles.append(refused)
         finally:
-            for peer in peers:
-                peer.close()
+            for sock in sockets:
+                sock.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import select
 import socket
-import subprocess
 import sys
 import time
 import unittest
@@ -59,11 +58,11 @@ class NativeTransportAlgorithmPolicyTests(unittest.TestCase):
     def exchange(self, selected, offered, *, expected=None, invalid=(), success=True):
         self.assertEqual(DRIVER.ftssh_supports_transport_algorithm_policy(), 1)
         peer = fixture.LoopbackServer(CLIENT, transport_algorithms=offered)
-        client = socket.create_connection(peer.address, timeout=5)
         handle = P()
         try:
-            self.assertEqual(DRIVER.ftssh_create(client.fileno(), 4 * 1024 * 1024, C.byref(handle)), 0)
-            client.detach()
+            with socket.create_connection(peer.address, timeout=5) as client:
+                self.assertEqual(DRIVER.ftssh_create(client.fileno(), 4 * 1024 * 1024, C.byref(handle)), 0)
+                client.detach()
             self.assertEqual(set_policy(handle, selected), 0)
             before = fixture.Stats()
             self.assertEqual(DRIVER.ftssh_get_stats(handle, C.byref(before)), 0)
@@ -75,13 +74,17 @@ class NativeTransportAlgorithmPolicyTests(unittest.TestCase):
             self.assertEqual(after.allocated, before.allocated, "Refused policy must not retain validation allocations")
             deadline = time.monotonic() + 8
             result = DRIVER.ftssh_handshake(handle)
-            self.assertEqual(set_policy(handle, selected), -1001, "The first handshake freezes every list, even on EAGAIN")
+            # A peer can reject the offer on the very first call. Failed sessions
+            # preserve FTSSH_NEGOTIATION. A pending or successful KEX freezes
+            # the lists with FTSSH_STATE.
+            self.assertEqual(set_policy(handle, selected), -1004 if result == -1004 else -1001)
             while result == 1:
                 self.assertLess(time.monotonic(), deadline, "Independent peer KEX did not settle")
                 fd, directions = DRIVER.ftssh_descriptor(handle), DRIVER.ftssh_directions(handle)
                 select.select([fd] if directions & 1 else [], [fd] if directions & 2 else [], [], 0.02)
                 result = DRIVER.ftssh_handshake(handle)
             self.assertEqual(result, 0 if success else -1004)
+            self.assertEqual(set_policy(handle, selected), -1001 if success else -1004)
             if success:
                 negotiated = []
                 for method in [0, 2, 3, 4, 5]:
@@ -90,10 +93,11 @@ class NativeTransportAlgorithmPolicyTests(unittest.TestCase):
                     negotiated.append(value.value.decode("ascii"))
                 self.assertEqual(negotiated, expected)
         finally:
-            client.close()
-            if handle:
-                self.assertEqual(DRIVER.ftssh_destroy(C.byref(handle)), 0)
-            peer.close()
+            try:
+                if handle:
+                    self.assertEqual(DRIVER.ftssh_destroy(C.byref(handle)), 0)
+            finally:
+                peer.close()
         self.assertEqual([e for e in peer.events if e[0] in AUTH_EVENTS | {"channel", "pty", "shell", "forward"}], [])
         self.assertEqual(peer.accepted_connections, 1)
 
@@ -150,9 +154,7 @@ class WorkspaceTransportAlgorithmInteropTests(unittest.TestCase):
             FT_TRANSPORT_POLICY_HOSTKEY=base64.b64encode(peer.host_blob).decode(),
             FT_TRANSPORT_POLICY_HOP=json.dumps(descriptor), FT_TRANSPORT_POLICY_EXPECTED=json.dumps(expected),
             PYTHONDONTWRITEBYTECODE="1")
-        command = (["xcrun", "xctest", "-XCTest", LIVE_TEST, TEST_BUNDLE] if os.path.isdir(TEST_BUNDLE)
-                   else [TEST_BUNDLE, LIVE_TEST])
-        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=25)
+        result = fixture.run_xctest(TEST_BUNDLE, LIVE_TEST, environment)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, mode + "\n" + output[-20000:])
         self.assertIn("Executed 1 test", output)
