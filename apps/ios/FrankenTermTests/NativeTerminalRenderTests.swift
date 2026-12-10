@@ -320,6 +320,8 @@ final class NativeTerminalRenderTests: XCTestCase {
             "\u{1b}[1;32mFrankenTerm\u{1b}[0m on iOS: Rust parser -> Metal\r\n"
             + "\u{1b}[30;41m  red  \u{1b}[0m \u{1b}[30;42m green \u{1b}[0m \u{1b}[30;44m blue \u{1b}[0m\r\n"
             + "unicode: \u{00e9}\u{00e8} \u{4f60}\u{597d} \u{2603}\r\n$ ", name: "canonical-terminal-metal-frame")
+        XCTAssertEqual(renderedFontName, NativeTerminalRenderConfiguration().fontName,
+                       "The default configuration must name the actual PostScript face used for drawing")
         // The SGR 41/42/44 runs paint saturated red, green and blue cell
         // backgrounds; the default background is dark. Count each.
         var red = 0, green = 0, blue = 0, light = 0

@@ -45,7 +45,8 @@ public enum NativeTerminalFonts {
 }
 
 public struct NativeTerminalRenderConfiguration: Equatable, Sendable {
-    public var fontName = "Menlo"
+    /// PostScript face name passed directly to CoreText during frame preparation.
+    public var fontName = "Menlo-Regular"
     /// PostScript names tried, in order, for characters the base font lacks,
     /// before the system cascade. "SymbolsNFM" is the bundled Symbols Nerd Font
     /// Mono (powerline separators and prompt icons, which Menlo lacks). Names
