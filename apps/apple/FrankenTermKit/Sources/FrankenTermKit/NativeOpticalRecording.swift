@@ -56,6 +56,7 @@ public struct OpticalRecordingReadResult: Sendable {
 #if canImport(AVFoundation) && canImport(ImageIO) && canImport(Vision) && canImport(Darwin)
 @preconcurrency import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CoreVideo
 import ImageIO
@@ -202,11 +203,12 @@ public actor NativeOpticalRecording {
         reader.add(output)
         guard reader.startReading() else { throw FTError.malformed("recording.video") }
         var count = 0, priorTexts: [String] = []
+        var barcodes = RecordingBarcodes(includesTransferCodeQR: includesTransferCodeQR)
         while true {
             try checkpoint(deadline)
             // Native sample buffers and Vision requests die before the actor
             // awaits its consumer. At most one decoded frame is in flight.
-            guard let frame = try Self.nextVideoFrame(output, includesTransferCodeQR: includesTransferCodeQR) else { break }
+            guard let frame = try Self.nextVideoFrame(output, barcodes: &barcodes) else { break }
             count += 1
             guard count <= OpticalRecordingLimits.maximumFrames else { throw FTError.limit("recording.frames") }
             guard frame.seconds.isFinite, frame.seconds >= 0,
@@ -231,7 +233,7 @@ public actor NativeOpticalRecording {
         return .init(framesRead: count, reachedEnd: true)
     }
 
-    private static func nextVideoFrame(_ output: AVAssetReaderTrackOutput, includesTransferCodeQR: Bool) throws -> (texts: [String], seconds: Double)? {
+    private static func nextVideoFrame(_ output: AVAssetReaderTrackOutput, barcodes: inout RecordingBarcodes) throws -> (texts: [String], seconds: Double)? {
         try autoreleasepool {
             guard let sample = output.copyNextSampleBuffer() else { return nil }
             guard CMSampleBufferGetNumSamples(sample) == 1,
@@ -240,10 +242,9 @@ public actor NativeOpticalRecording {
             guard CVPixelBufferGetDataSize(pixels) <= OpticalRecordingLimits.maximumPixels * 4 + 65_536 else {
                 throw FTError.limit("recording.frame_bytes")
             }
-            let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
-            try VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([request])
-            return (try texts(request.results ?? [], includesTransferCodeQR: includesTransferCodeQR),
-                    CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            let texts = try barcodes.read(VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]),
+                                          softwareImage: CIImage(cvPixelBuffer: pixels))
+            return (texts, CMSampleBufferGetPresentationTimeStamp(sample).seconds)
         }
     }
 
@@ -273,9 +274,10 @@ public actor NativeOpticalRecording {
         let count = CGImageSourceGetCount(source)
         guard count > 0, count <= OpticalRecordingLimits.maximumImageFrames else { throw FTError.limit("recording.frames") }
         var priorTexts: [String] = []
+        var barcodes = RecordingBarcodes(includesTransferCodeQR: includesTransferCodeQR)
         for index in 0..<count {
             try checkpoint(deadline)
-            let decoded = try Self.imageFrame(source, index: index, includesTransferCodeQR: includesTransferCodeQR)
+            let decoded = try Self.imageFrame(source, index: index, barcodes: &barcodes)
             let changed = decoded != priorTexts
             priorTexts = decoded
             let progress = OpticalRecordingProgress(framesRead: index + 1, totalFrames: count,
@@ -291,7 +293,7 @@ public actor NativeOpticalRecording {
         return .init(framesRead: count, reachedEnd: true)
     }
 
-    private static func imageFrame(_ source: CGImageSource, index: Int, includesTransferCodeQR: Bool) throws -> [String] {
+    private static func imageFrame(_ source: CGImageSource, index: Int, barcodes: inout RecordingBarcodes) throws -> [String] {
         try autoreleasepool {
             guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -300,18 +302,46 @@ public actor NativeOpticalRecording {
             guard let image = CGImageSourceCreateImageAtIndex(source, index,
                 [kCGImageSourceShouldCache: false] as CFDictionary) else { throw FTError.malformed("recording.image") }
             try OpticalRecordingLimits.checkDimensions(width: image.width, height: image.height)
-            let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
-            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-            return try texts(request.results ?? [], includesTransferCodeQR: includesTransferCodeQR)
+            return try barcodes.read(VNImageRequestHandler(cgImage: image, options: [:]),
+                                     softwareImage: CIImage(cgImage: image))
         }
     }
 
-    private static func texts(_ results: [VNBarcodeObservation], includesTransferCodeQR: Bool) throws -> [String] {
-        guard results.count <= OpticalRecordingLimits.maximumCodesPerFrame else { throw FTError.limit("recording.qr_count") }
-        return results.compactMap(\.payloadStringValue).filter { text in
-            guard text.utf8.count <= FTLimit.qrText else { return false }
-            return text.hasPrefix("FTQR1/") || (includesTransferCodeQR && TransferCodeFrame.parse(text) != nil)
-        }.sorted()
+    private struct RecordingBarcodes {
+        let includesTransferCodeQR: Bool
+        var softwareDetector: CIDetector?
+
+        mutating func read(_ handler: @autoclosure () -> VNImageRequestHandler,
+                           softwareImage: @autoclosure () -> CIImage) throws -> [String] {
+            let detector: CIDetector
+            if let softwareDetector {
+                detector = softwareDetector
+            } else {
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr]
+                do {
+                    try handler().perform([request])
+                    return try texts(request.results ?? [], payload: \.payloadStringValue)
+                } catch let error as NSError where error.domain == VNErrorDomain && error.code == VNErrorCode.internalError.rawValue {
+                    // Vision can fail to create its inference context. Retry this same frame
+                    // and keep the software QR detector for the rest of this file.
+                    let context = CIContext(options: [.useSoftwareRenderer: true])
+                    guard let fallback = CIDetector(ofType: CIDetectorTypeQRCode, context: context,
+                                                    options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else { throw error }
+                    softwareDetector = fallback
+                    detector = fallback
+                }
+            }
+            return try texts(detector.features(in: softwareImage())) { ($0 as? CIQRCodeFeature)?.messageString }
+        }
+
+        private func texts<T>(_ results: [T], payload: (T) -> String?) throws -> [String] {
+            guard results.count <= OpticalRecordingLimits.maximumCodesPerFrame else { throw FTError.limit("recording.qr_count") }
+            return results.compactMap(payload).filter { text in
+                guard text.utf8.count <= FTLimit.qrText else { return false }
+                return text.hasPrefix("FTQR1/") || (includesTransferCodeQR && TransferCodeFrame.parse(text) != nil)
+            }.sorted()
+        }
     }
 }
 #endif

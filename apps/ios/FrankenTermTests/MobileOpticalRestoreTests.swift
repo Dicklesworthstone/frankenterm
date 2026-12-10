@@ -1,7 +1,6 @@
 import XCTest
 import ImageIO
 import UIKit
-import Vision
 @preconcurrency import AVFoundation
 @testable import FrankenTermKit
 @testable import FrankenTerm
@@ -187,12 +186,6 @@ final class MobileOpticalRestoreTests: XCTestCase {
         for text in frames {
             let qr = try text.hasPrefix("FTCODE1:") ? FixedQRCode(transferCodeFrame: text) : FixedQRCode(text: text)
             let image = try recordingImage(qr)
-            #if targetEnvironment(simulator)
-            do { try VNImageRequestHandler(cgImage: image).perform([VNDetectBarcodesRequest()]) }
-            catch let error as NSError where error.domain == VNErrorDomain && error.code == VNErrorCode.internalError.rawValue {
-                throw XCTSkip("This simulator cannot run Vision barcode inference. Run on an iPhone.")
-            }
-            #endif
             CGImageDestinationAddImage(writer, image, options)
         }
         XCTAssertTrue(CGImageDestinationFinalize(writer))
@@ -588,14 +581,6 @@ final class MobileOpticalRestoreTests: XCTestCase {
         for number in (count - 1)...count {
             let text = try sender.frame(page: 1, sequence: UInt32(number), using: crypto)
             let image = try recordingImage(FixedQRCode(text: text))
-            #if targetEnvironment(simulator)
-            if files.isEmpty {
-                do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([VNDetectBarcodesRequest()]) }
-                catch let error as NSError where error.domain == VNErrorDomain && error.code == VNErrorCode.internalError.rawValue {
-                    throw XCTSkip("This simulator cannot run Vision barcode inference. Run the recording intake test on a device.")
-                }
-            }
-            #endif
             let file = directory.appendingPathComponent("piece-\(number).png")
             try XCTUnwrap(UIImage(cgImage: image).pngData()).write(to: file)
             files.append(file)

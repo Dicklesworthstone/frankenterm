@@ -1051,7 +1051,6 @@ private final class MacExportModel {
     private(set) var rate = 5
     private(set) var repairPage = -1
     private(set) var repairRequest: OpticalRepairRequest?
-    var approveSelectedKeys = false
     private(set) var protection = ExportProtection.code
     private(set) var recipientRequest: RecipientRequest?
     private(set) var recipientComparison: String?
@@ -1077,7 +1076,6 @@ private final class MacExportModel {
     @ObservationIgnored private var sourceKeyOperation: UUID?
     @ObservationIgnored private var sshSelectionID: UUID?
     @ObservationIgnored private var loadedAtLaunch = false
-    @ObservationIgnored private var playWhenPrepared = false
     @ObservationIgnored private var playbackSettings = UUID()
     @ObservationIgnored private var codeRevealEpoch = UUID()
     @ObservationIgnored private var sessionActive = true
@@ -1109,11 +1107,10 @@ private final class MacExportModel {
         document = result.source; selection = result.selection; identityDecisions = result.decisions
         includedFingerprints = result.loadedFingerprints; exportReview = result.review
         identityReferences = result.identityReferences
-        prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1; repairRequest = nil
+        prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
     }
     private func invalidatePrepared() {
-        pause(); prepared = nil; approveSelectedKeys = false; emitted = 0; repairPage = -1; repairRequest = nil
-        playWhenPrepared = false
+        pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
     }
     private func retireSourceKeyPrompt() {
         sourceKeyOperation = nil; keyUnlockRequest = nil
@@ -1156,7 +1153,7 @@ private final class MacExportModel {
     }
     private func acceptRecipient(_ request: RecipientRequest) {
         recipientRequest = request; recipientComparison = request.comparison(using: AppleCryptography())
-        confirmedRecipientDigest = nil; approveSelectedKeys = false
+        confirmedRecipientDigest = nil
         message = "Compare the recipient value directly with the iPhone before approving this destination."
     }
     private func presentRecipientCamera(scanID: UUID) {
@@ -1386,7 +1383,7 @@ private final class MacExportModel {
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
         }
-        perform(resumingPlayback: resume) { [self] operation in
+        perform(playAfterWork: resume) { [self] operation in
             try await engine.saveRecordingCheckpoint(to: url)
             try requireCurrentWork(operation)
             message = "Encrypted recovery progress saved. Choose Open Saved Recovery to continue after closing this window. Later progress requires another explicit save; the transfer code and phone's private request key are never included."
@@ -1664,36 +1661,21 @@ private final class MacExportModel {
     /// The one button: these keys are approved by pressing it, and the
     /// animation starts as soon as the transfer is sealed.
     func sendToPhone() {
-        guard !busy, exportReview?.canPrepare == true, destinationReady else { return }
-        approveSelectedKeys = true
-        playWhenPrepared = true
-        prepare()
-    }
-    func prepare() {
         guard !busy, foreground, sourceSheet == nil, sourceKeyOperation == nil,
-              approveSelectedKeys, exportReview?.canPrepare == true, destinationReady else { return }
+              exportReview?.canPrepare == true, destinationReady else { return }
         let mode = protection
         let recipient = mode == .recipient ? recipientRequest : nil
         let digest = mode == .recipient ? confirmedRecipientDigest : nil
         retireSourceKeyPrompt()
         pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
         let token = generation
-        perform { [self] operation in
+        perform(playAfterWork: true) { [self] operation in
             do {
                 let result = try await engine.prepare(protection: mode, recipient: recipient, confirmedRequestDigest: digest)
                 guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
                     await engine.invalidateExport(); throw CancellationError()
                 }
                 prepared = result; emitted = 0; repairPage = -1; repairRequest = nil
-                if playWhenPrepared {
-                    playWhenPrepared = false
-                    // After this work settles (busy clears), not inside it.
-                    let exportID = result.id, presentation = generation
-                    Task { @MainActor [weak self] in
-                        guard let self, self.prepared?.id == exportID, self.generation == presentation else { return }
-                        self.play()
-                    }
-                }
             } catch let error as FTError where mode == .recipient && error == .authentication {
                 guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
                     await engine.invalidateExport(); throw CancellationError()
@@ -1709,16 +1691,17 @@ private final class MacExportModel {
     private func requireCurrentWork(_ operation: UUID) throws {
         guard !Task.isCancelled, windowOpen, workOperationID == operation else { throw CancellationError() }
     }
-    /// `resumingPlayback`: a save paused the animation; it plays again once
-    /// the save settles, however it ends.
-    private func perform(resumingPlayback: Bool = false, _ body: @escaping @MainActor (UUID) async throws -> Void) {
+    /// Start or resume playback after this operation releases the busy state.
+    private func perform(playAfterWork: Bool = false, _ body: @escaping @MainActor (UUID) async throws -> Void) {
         guard !busy, windowOpen else { return }
-        let operation = UUID()
+        let operation = UUID(), presentation = generation
         workOperationID = operation; busy = true; message = nil
         work = Task {
             defer {
-                if workOperationID == operation { busy = false; work = nil; workOperationID = nil }
-                if resumingPlayback { play() }
+                if workOperationID == operation {
+                    busy = false; work = nil; workOperationID = nil
+                    if playAfterWork, generation == presentation { play() }
+                }
             }
             do { try requireCurrentWork(operation); try await body(operation) }
             catch {
@@ -1902,7 +1885,7 @@ private final class MacExportModel {
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
         }
-        perform(resumingPlayback: resume) { [self] operation in
+        perform(playAfterWork: resume) { [self] operation in
             try await engine.saveEncryptedFile(exportID: exportID, to: url)
             try requireCurrentWork(operation)
             message = recipientOnly
@@ -1936,7 +1919,7 @@ private final class MacExportModel {
             if resume { play() }; return
         }
         let speed = rate
-        perform(resumingPlayback: resume) { [self] operation in
+        perform(playAfterWork: resume) { [self] operation in
             let bytes = try await engine.encryptedEnvelope(exportID: exportID)
             try requireCurrentWork(operation)
             let count = try await renderer.saveAnimation(envelope: bytes, to: url, symbolsPerSecond: speed)
@@ -1958,7 +1941,7 @@ private final class MacExportModel {
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else {
             if resume { play() }; return
         }
-        perform(resumingPlayback: resume) { [self] operation in
+        perform(playAfterWork: resume) { [self] operation in
             let bytes = try await engine.encryptedEnvelope(exportID: exportID)
             try requireCurrentWork(operation)
             let count = try await NativeOpticalVideo.savePageSet(source: OpticalVideoSource(envelope: bytes),
@@ -2001,7 +1984,7 @@ private final class MacExportModel {
         }
         guard self.prepared?.id == exportID, request == nil || request == repairRequest else { return }
         let speed = rate
-        perform(resumingPlayback: resume) { [self] operation in
+        perform(playAfterWork: resume) { [self] operation in
             let bytes = try await engine.encryptedEnvelope(exportID: exportID)
             try requireCurrentWork(operation)
             let source = try OpticalVideoSource(envelope: bytes)
@@ -2038,7 +2021,7 @@ private final class MacExportModel {
     private func clearVisibleMaterial() {
         retireSourceKeyPrompt(); retireSSHSelection(); resetRecipient(); protection = .code
         document = nil; selection = nil; identityDecisions = [:]; exportReview = nil
-        includedFingerprints = []; prepared = nil; approveSelectedKeys = false; repairPage = -1; repairRequest = nil
+        includedFingerprints = []; prepared = nil; repairPage = -1; repairRequest = nil
         identityReferences = [:]; message = nil
         isReadingRecording = false; recordingRecovery = nil; recordingReadProgress = nil
     }
@@ -2389,11 +2372,15 @@ private struct MacExportView: View {
                             Rectangle().fill(.white)
                             if let symbol = model.symbol {
                                 PixelPerfectQRCode(symbol: symbol).padding(20).privacySensitive()
+                            } else if model.playing {
+                                ProgressView("Starting QR transfer…")
+                                    .foregroundStyle(.black).tint(.black)
+                            } else if model.busy {
+                                ProgressView().tint(.black).accessibilityLabel("Processing transfer")
                             } else {
                                 VStack(spacing: 12) {
                                     Image(systemName: "pause.circle").font(.system(size: 48))
-                                    Text(model.busy ? "Preparing your transfer…" : "Playback paused").font(.title3)
-                                    Text("Resume to display encrypted QR frames.").font(.callout)
+                                    Text("Playback paused").font(.title3)
                                 }.foregroundStyle(.black)
                             }
                         }.aspectRatio(1, contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity)
