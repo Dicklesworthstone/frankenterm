@@ -866,6 +866,8 @@ struct AliasResolver {
     revocation_lists: BTreeMap<String, Option<Vec<PathBuf>>>,
     proxies: BTreeMap<String, ProxySetting>,
     authentication_values: BTreeMap<String, Option<String>>,
+    /// Resolver token for the first all-host system GSSAPI setting.
+    system_gssapi_default: Option<String>,
     identity_templates: Vec<(String, Option<String>)>,
     certificate_paths: Vec<(String, Option<PathBuf>)>,
     aliases: BTreeSet<String>,
@@ -1128,6 +1130,13 @@ impl AliasResolver {
             match self.authentication_value(options, keyword) {
                 Ok(None) => {}
                 Ok(Some(value)) if value.eq_ignore_ascii_case(disabled) => {}
+                // Ubuntu enables an optional GSSAPI attempt for every host.
+                // Keep the winning value for the preferred-method check below:
+                // an explicit gssapi-with-mic order still requires support.
+                Ok(Some(value))
+                    if keyword == "gssapiauthentication"
+                        && value.eq_ignore_ascii_case("yes")
+                        && options.get(keyword) == self.system_gssapi_default.as_ref() => {}
                 _ => problems.push(format!(
                     "{} requires authentication behavior the phone cannot enforce; this route remains blocked",
                     keyword
@@ -1398,11 +1407,13 @@ fn alias_resolver_with_system(
     let mut combined = config?.to_string();
     // A separate file starts in unconditional context; it does not inherit the
     // final user Host stanza. Values already assigned by the user still win.
-    combined.push_str("\nHost *\n");
+    combined.push('\n');
+    let system_start = combined.lines().count();
+    combined.push_str("Host *\n");
     if let KnownHostsSource::Present(text) = system {
         combined.push_str(text);
     }
-    let mut resolver = alias_resolver(Some(&combined), home)?;
+    let mut resolver = parse_alias_config(&combined, home, Some(system_start))?;
     if matches!(system, KnownHostsSource::Unavailable) {
         resolver.incomplete = true;
     }
@@ -1410,7 +1421,14 @@ fn alias_resolver_with_system(
 }
 
 fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
-    let text = config?;
+    parse_alias_config(config?, home, None)
+}
+
+fn parse_alias_config(
+    text: &str,
+    home: &Path,
+    system_start: Option<usize>,
+) -> Option<AliasResolver> {
     if text.len() > MAX_SOURCE_BYTES || text.lines().count() > MAX_SOURCE_LINES {
         return None;
     }
@@ -1418,11 +1436,13 @@ fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
     let mut revocation_lists = BTreeMap::new();
     let mut proxies = BTreeMap::new();
     let mut authentication_values = BTreeMap::new();
+    let mut system_gssapi_default = None;
+    let mut system_wildcard = false;
     let mut identity_templates = Vec::new();
     let mut certificate_paths = Vec::new();
     let mut passive = String::new();
     let mut incomplete = false;
-    for line in text.lines() {
+    for (line_number, line) in text.lines().enumerate() {
         if let Some((keyword, value)) = directive(line) {
             if keyword
                 .to_ascii_lowercase()
@@ -1446,6 +1466,7 @@ fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
                     continue;
                 }
                 "match" => {
+                    system_wildcard = false;
                     incomplete = true;
                     passive.push_str("Host __frankenterm_unresolved_match__\n");
                     continue;
@@ -1548,6 +1569,9 @@ fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
                     let value = configuration_words(value)
                         .filter(|words| words.len() == 1 && !words[0].is_empty())
                         .map(|words| words[0].clone());
+                    if system_wildcard && keyword.eq_ignore_ascii_case("gssapiauthentication") {
+                        system_gssapi_default.get_or_insert_with(|| token.clone());
+                    }
                     authentication_values.insert(token.clone(), value);
                     // The deprecated spelling controls the same OpenSSH slot;
                     // whichever matching spelling appears first takes effect.
@@ -1572,6 +1596,8 @@ fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
                         }) =>
                 {
                     if keyword.eq_ignore_ascii_case("host") {
+                        system_wildcard = system_start.is_some_and(|start| line_number >= start)
+                            && words == ["*"];
                         // The general matcher returns at its first positive
                         // match. OpenSSH requires ANY matching negation to win.
                         words.sort_by_key(|word| !word.starts_with('!'));
@@ -1618,6 +1644,7 @@ fn alias_resolver(config: Option<&str>, home: &Path) -> Option<AliasResolver> {
         revocation_lists,
         proxies,
         authentication_values,
+        system_gssapi_default,
         identity_templates,
         certificate_paths,
         aliases,
@@ -6031,6 +6058,52 @@ socket = "/run/frankenterm.sock"
             assert_eq!(
                 export.identity_files.len(),
                 usize::from(expected.contains(&"publickey"))
+            );
+        }
+    }
+
+    #[test]
+    fn ubuntu_system_gssapi_default_preserves_the_selected_phone_methods() {
+        let system = "Host *\n SendEnv LANG LC_* COLORTERM NO_COLOR\n HashKnownHosts yes\n GSSAPIAuthentication yes\n";
+        for (policy, methods) in [
+            ("", json!(["publickey", "keyboard-interactive", "password"])),
+            ("PreferredAuthentications publickey", json!(["publickey"])),
+            (
+                "GSSAPIAuthentication no\n PreferredAuthentications gssapi-with-mic,publickey",
+                json!(["publickey"]),
+            ),
+        ] {
+            let mut sources = authentication_sources(policy);
+            sources.system_config = present(system);
+            let export = jump_export(&sources).unwrap();
+            for id in ["r.app.ssh", "r.app.mux"] {
+                let trust = route_trust(&export, id);
+                assert!(trust["required_capabilities"].is_null(), "{}", trust);
+                assert_eq!(
+                    exported_route(&export, id)["authentication_methods"],
+                    methods
+                );
+            }
+        }
+        for (policy, system) in [
+            ("GSSAPIAuthentication yes", system),
+            ("Host *\n GSSAPIAuthentication yes", system),
+            ("PreferredAuthentications gssapi-with-mic,publickey", system),
+            (
+                "",
+                "Host app\n GSSAPIAuthentication yes\nHost *\n GSSAPIAuthentication yes\n",
+            ),
+            ("", "Host *\n GSSAPIAuthentication maybe\n"),
+        ] {
+            let mut sources = authentication_sources(policy);
+            sources.system_config = present(system);
+            let export = jump_export(&sources).unwrap();
+            assert_eq!(
+                route_trust(&export, "r.app.ssh")["required_capabilities"],
+                json!([UNRESOLVED_POLICY]),
+                "user {:?}, system {:?}",
+                policy,
+                system
             );
         }
     }
