@@ -226,6 +226,7 @@ fn desktop_resize_past_native_limits_reaches_recovery_without_row_reads_or_publi
         harness.pump();
         harness.output(b"\x1b[H\x1b[2KRECOVERED SCREEN");
         assert!(harness.session.is_ready(), "{:?}", harness.events);
+        assert_eq!(harness.server.resizes, [support::size(4, 30)]);
         assert!(screen(&mut harness).contains("RECOVERED SCREEN"));
         assert!(harness.events.iter().any(|event| matches!(
             event,
@@ -235,6 +236,67 @@ fn desktop_resize_past_native_limits_reaches_recovery_without_row_reads_or_publi
                 ..
             }
         )));
+        harness.session.restore_size(pane);
+        harness.pump();
+        assert_eq!(harness.server.term.get_size(), support::size(129, 256));
+        assert!(!harness.session.restoring());
+    }
+}
+
+#[test]
+fn an_oversized_fit_on_an_owned_pane_preserves_the_latest_desktop_grid() {
+    for competing_resize in [false, true] {
+        let mut harness = connected(codec::CODEC_VERSION);
+        let pane = harness.server.pane_id;
+        harness.session.resize(pane, 4, 28);
+        harness.pump();
+        harness.session.refresh_panes();
+        harness.pump();
+        harness.events.clear();
+
+        harness.server.term.resize(support::size(129, 256));
+        let oversized = observation(&mut harness, std::iter::once(0..129).collect(), false);
+        deliver(&mut harness.session, 25, 0, &oversized);
+        assert!(matches!(
+            std::iter::from_fn(|| harness.session.next_event()).find(|event| matches!(
+                event,
+                frankenterm_mobile_mux::Event::PreparingOutput { .. }
+            )),
+            Some(frankenterm_mobile_mux::Event::PreparingOutput {
+                rows: 129,
+                cols: 256,
+                ..
+            })
+        ));
+        assert!(harness.session.take_outgoing().is_empty());
+        harness.session.resize(pane, 4, 28);
+        // The native owner starts a fresh visit immediately after requesting the fit.
+        harness.session.show(pane);
+        if competing_resize {
+            harness.server.term.resize(support::size(7, 45));
+        }
+        harness.pump();
+        if competing_resize {
+            assert!(harness.events.iter().any(|event| matches!(
+                event,
+                frankenterm_mobile_mux::Event::PhoneSizeRefused {
+                    withdraw_record: false,
+                    ..
+                }
+            )));
+            harness.session.restore_size(pane);
+            harness.pump();
+            assert_eq!(harness.server.resizes, [support::size(4, 28)]);
+            assert_eq!(harness.server.term.get_size(), support::size(7, 45));
+        } else {
+            harness.output(b"\x1b[H\x1b[2KREFITTED");
+            assert!(screen(&mut harness).contains("REFITTED"));
+            harness.session.restore_size(pane);
+            harness.pump();
+            assert_eq!(harness.server.term.get_size(), support::size(129, 256));
+        }
+        assert!(harness.session.is_ready(), "{:?}", harness.events);
+        assert!(!harness.session.restoring());
     }
 }
 

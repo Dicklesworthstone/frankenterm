@@ -510,6 +510,8 @@ struct ResizeIntent {
     request: wire::ResizePaneConditional,
     restore: bool,
     preceding_phone: Option<PhoneGrid>,
+    /// Restore the prior recovery record if a guarded oversized fit loses a race.
+    preceding_desktop: Option<TerminalSize>,
     deadline_ns: u64,
 }
 
@@ -1738,6 +1740,22 @@ impl Session {
             sizing.restore_observation = None;
             sizing.phone_grid = None;
         }
+        // An oversized render can outrun the pane list. Compare the fit
+        // against the very grid native code saw, and give that grid back
+        // on detach. An unsettled resize still owns its original evidence.
+        let mut preceding_desktop = None;
+        if guarded_resize
+            && (sizing.phone_until.is_none()
+                || (sizing.phone_until == Some(u64::MAX)
+                    && matches!(sizing.phone_grid, Some(PhoneGrid::Observed(_)))))
+            && let Some(dims) = self
+                .mirrors
+                .get(&pane_id)
+                .and_then(PaneMirror::reported_oversized_dimensions)
+            && wire::conditional_resize_size_is_valid(dims.terminal_size())
+        {
+            preceding_desktop = Some(std::mem::replace(&mut sizing.desktop, dims.terminal_size()));
+        }
         let desktop = sizing.desktop;
         let Some(pixel_width) = (desktop.pixel_width / desktop.cols.max(1)).checked_mul(cols)
         else {
@@ -1765,7 +1783,7 @@ impl Session {
         } else {
             Request::Action
         };
-        if !self.send_resize(tab_id, pane_id, size, request) {
+        if !self.send_resize(tab_id, pane_id, size, request, preceding_desktop) {
             return;
         }
         if !guarded_resize {
@@ -1858,7 +1876,13 @@ impl Session {
                 mirror.require_observation();
             }
         }
-        self.send_resize(tab_id, pane_id, desktop, Request::RestoreSize { pane_id });
+        self.send_resize(
+            tab_id,
+            pane_id,
+            desktop,
+            Request::RestoreSize { pane_id },
+            None,
+        );
     }
 
     /// Whether a size [`Session::restore_size`] gave back is still
@@ -2354,6 +2378,7 @@ impl Session {
         pane_id: usize,
         size: TerminalSize,
         request: Request,
+        preceding_desktop: Option<TerminalSize>,
     ) -> bool {
         let restore = matches!(&request, Request::RestoreSize { .. });
         if self.conditional_resize_enabled() {
@@ -2387,6 +2412,7 @@ impl Session {
                 },
                 restore,
                 preceding_phone: None,
+                preceding_desktop,
                 deadline_ns,
             };
             if self.requests.values().any(|request| {
@@ -2429,7 +2455,11 @@ impl Session {
             };
             intent.preceding_phone = sizing.phone_grid;
             let expected = match sizing.phone_grid {
-                _ if !intent.restore && sizing.restore_observation.is_some() => sizing.desktop,
+                _ if intent.preceding_desktop.is_some()
+                    || (!intent.restore && sizing.restore_observation.is_some()) =>
+                {
+                    sizing.desktop
+                }
                 Some(PhoneGrid::Observed(grid) | PhoneGrid::Awaiting(grid)) => grid,
                 None if !intent.restore => sizing.desktop,
                 None => return false,
@@ -3065,6 +3095,9 @@ impl Session {
                 | wire::ConditionalResizeOutcome::Unavailable => {
                     self.resize_successors.remove(&pane_id);
                     if let Some(sizing) = self.sizing.get_mut(&pane_id) {
+                        if let Some(desktop) = intent.preceding_desktop {
+                            sizing.desktop = desktop;
+                        }
                         sizing.phone_grid = intent.preceding_phone;
                         sizing.phone_until = intent.preceding_phone.map(|_| u64::MAX);
                         sizing.restore_observation = None;
@@ -3425,14 +3458,7 @@ impl Session {
                         self.render_read_answered(pane_id);
                     }
                     if correlated && let Some(sizing) = self.sizing.get_mut(&pane_id) {
-                        let dims = head.dimensions;
-                        let size = TerminalSize {
-                            rows: dims.viewport_rows,
-                            cols: dims.cols,
-                            pixel_height: dims.pixel_height,
-                            pixel_width: dims.pixel_width,
-                            dpi: dims.dpi,
-                        };
+                        let size = head.dimensions.terminal_size();
                         if sizing.observe_phone_grid(size, frame.serial, self.next_serial) {
                             self.events
                                 .push_back(Event::PhoneSizeSuperseded { pane_id });

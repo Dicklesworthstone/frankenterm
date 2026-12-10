@@ -875,6 +875,16 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
+    pub(crate) fn terminal_size(self) -> TerminalSize {
+        TerminalSize {
+            rows: self.viewport_rows,
+            cols: self.cols,
+            pixel_height: self.pixel_height,
+            pixel_width: self.pixel_width,
+            dpi: self.dpi,
+        }
+    }
+
     /// The server's `same_line_layout_geometry`: scrolling and retention move
     /// bounds without reinterpreting coordinates of surviving stable rows.
     pub fn same_line_layout(&self, other: &Self) -> bool {

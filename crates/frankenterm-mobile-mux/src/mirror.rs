@@ -337,6 +337,16 @@ impl PaneMirror {
         self.observation
     }
 
+    /// Only the current visit's published geometry can authorize a fit.
+    pub fn reported_oversized_dimensions(&self) -> Option<Dimensions> {
+        let target = self.target.as_ref()?;
+        (self.visible
+            && !self.awaiting_observation
+            && self.resizing.is_none()
+            && self.reported_oversized == Some((target.rows(), target.dims.cols)))
+        .then_some(target.dims)
+    }
+
     pub fn require_observation(&mut self) {
         self.awaiting_observation = true;
         self.observation_request = None;
