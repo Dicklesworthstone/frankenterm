@@ -5,11 +5,13 @@ import XCTest
 final class WorkspaceExportTests: XCTestCase {
     private let crypto = TestCryptography()
 
-    private func fixture(aliasAlgorithm: String = "ssh-ed25519", aliasFingerprint: String? = nil) throws -> WorkspaceDocument {
+    private func fixture(aliasAlgorithm: String = "ssh-ed25519", aliasFingerprint: String? = nil,
+                         sourceKind: String? = nil) throws -> WorkspaceDocument {
         let (_, identity) = try sampleKey(using: crypto)
         var root = try XCTUnwrap(JSONSerialization.jsonObject(with: sampleManifest(fingerprint: identity)) as? [String: Any])
         var workspace = try XCTUnwrap(root["workspace"] as? [String: Any])
         var source = try XCTUnwrap(root["source"] as? [String: Any])
+        if let sourceKind { source["kind"] = sourceKind }
         source["export_sequence"] = NSNumber(value: UInt64.max)
         root["source"] = source
         workspace["groups"] = [
@@ -163,6 +165,32 @@ final class WorkspaceExportTests: XCTestCase {
         XCTAssertEqual(selected.availableMachines.map(\.id), ["build", "gpu", "archive"])
         XCTAssertEqual(selected.workspace.routes.map(\.id), ["gpu-route"])
         XCTAssertEqual(selected.workspace.credentials.map(\.id), ["key-alias"])
+    }
+
+    func testSendOffersOnlyTheSelectedSSHKeyAndDoesNotGrantConsent() throws {
+        let source = try fixture(sourceKind: "ssh_config")
+        let selection = try WorkspaceExportSelection(workspace: source, groupIDs: ["selected"], machineIDs: ["gpu"])
+        let paths = ["key-alias": "~/.ssh/gpu.pub", "key": "~/.ssh/other"]
+        let offer = try XCTUnwrap(selection.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: paths))
+        let fingerprint = offer.file.fingerprint
+        XCTAssertEqual(offer.machineIDs, ["gpu"])
+        XCTAssertEqual(offer.file.fileReference, "~/.ssh/gpu.pub")
+        XCTAssertFalse(try selection.review(decisions: [:], loadedFingerprints: []).canPrepare)
+        XCTAssertThrowsError(try selection.archive(decisions: [:], keys: [], bundleID: "pending", using: crypto))
+        XCTAssertEqual(offer, selection.singleSSHKeyForSend(decisions: [fingerprint: .includePrivateKey],
+            loadedFingerprints: [], fileReferences: paths))
+        XCTAssertNil(selection.singleSSHKeyForSend(decisions: [fingerprint: .keepReferenceOnly],
+            loadedFingerprints: [], fileReferences: paths))
+        XCTAssertNil(selection.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [fingerprint], fileReferences: paths))
+        XCTAssertNil(selection.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: ["key": "~/.ssh/other"]))
+        XCTAssertNil(selection.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: ["key-alias": "%d/key"]))
+        XCTAssertNotEqual(offer, selection.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [],
+            fileReferences: ["key-alias": "~/.ssh/replaced"]))
+        let multiple = try WorkspaceExportSelection(workspace: source, groupIDs: ["selected"])
+        XCTAssertNil(multiple.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: paths))
+        let other = try WorkspaceExportSelection(workspace: fixture(sourceKind: "desktop_snapshot"),
+            groupIDs: ["selected"], machineIDs: ["gpu"])
+        XCTAssertNil(other.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: paths))
     }
 
     func testConfiguredKeyUsesSelectedAliasThenAnIdenticalUnselectedSourceAlias() throws {
@@ -378,9 +406,10 @@ final class WorkspaceMultiGroupExportTests: XCTestCase {
     }
 
     private func fixture(fingerprint: String = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                         sourceKind: String = "mac_snapshot",
                          change: ((inout [String: Any]) -> Void)? = nil) throws -> WorkspaceDocument {
         var root = try JSONSerialization.jsonObject(with: sampleManifest(fingerprint: fingerprint)) as! [String: Any]
-        root["source"] = ["exporter_id": "mac", "kind": "mac_snapshot", "configuration_revision": "frozen-7", "export_sequence": 7]
+        root["source"] = ["exporter_id": "mac", "kind": sourceKind, "configuration_revision": "frozen-7", "export_sequence": 7]
         var workspace = root["workspace"] as! [String: Any]
         workspace["groups"] = [
             ["id": "gpu-group", "name": "GPU", "machine_order": ["gpu"], "auto_connect": false],
@@ -421,6 +450,24 @@ final class WorkspaceMultiGroupExportTests: XCTestCase {
         workspace["preferences"] = ["initial_machine_ref": "gpu", "initial_group_ref": "gpu-group", "connect_on_open": true]
         change?(&workspace); root["workspace"] = workspace
         return try WorkspaceDocument(data: JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]))
+    }
+
+    func testSharedKeyOfferIsBoundToExactlyTheDisplayedMachines() async throws {
+        for kind in ["ssh_config", "machines_toml"] {
+            let source = try fixture(sourceKind: kind) { workspace in
+                var routes = workspace["routes"] as! [[String: Any]]
+                routes[0]["credential_refs"] = ["selected-key"]
+                workspace["routes"] = routes
+            }
+            let both = try WorkspaceExportSelection(workspace: source, groupIDs: ["both-group"])
+            let one = try WorkspaceExportSelection(workspace: source, groupIDs: ["gpu-group"])
+            let paths = ["selected-key": "~/.ssh/shared"]
+            let offer = try XCTUnwrap(both.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: paths))
+            let narrowed = try XCTUnwrap(one.singleSSHKeyForSend(decisions: [:], loadedFingerprints: [], fileReferences: paths))
+            XCTAssertEqual(offer.file, narrowed.file)
+            XCTAssertEqual(Set(offer.machineIDs), ["gpu", "build"])
+            XCTAssertNotEqual(offer, narrowed)
+        }
     }
 
     func testCertificateAuthorityPreviewAndSelectionPreserveDenialsAndOtherRequiredPolicy() async throws {

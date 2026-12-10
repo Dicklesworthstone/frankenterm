@@ -91,7 +91,7 @@ private final class ExportApplicationDelegate: NSObject, NSApplicationDelegate {
 /// File reads, parsing, key validation, compression and encryption remain off UI.
 /// SSH source selection reads the chosen user config, bounded local includes,
 /// referenced public identities, and each route's local known-hosts files.
-/// Private keys need a separate pick.
+/// The user can approve the displayed SSH key on Send or choose keys in Details.
 private actor MacExportEngine {
     struct Prepared: Sendable {
         let id: UUID
@@ -106,6 +106,10 @@ private actor MacExportEngine {
         case ready(OpticalExportSession)
         case partial(OpticalRecordingRecovery.Progress)
     }
+    struct SendPreview: Sendable {
+        let key: WorkspaceExportSelection.SendKey
+        let findings: [AirGapArchive.Portability]
+    }
     struct SelectionState: Sendable {
         let source: WorkspaceDocument
         let selection: WorkspaceExportSelection
@@ -113,6 +117,7 @@ private actor MacExportEngine {
         let loadedFingerprints: Set<String>
         let review: WorkspaceExportSelection.Review
         let identityReferences: [String: String]
+        let sendPreview: SendPreview?
     }
     enum KeyLoadResult: Sendable {
         case loaded(SelectionState), passphraseRequired(SourceKeyUnlockRequest)
@@ -143,9 +148,19 @@ private actor MacExportEngine {
     private func state() throws -> SelectionState {
         guard let document, let selection else { throw FTError.stale }
         let loaded = Set(keys.map(fingerprint))
+        let review = try selection.review(decisions: decisions, loadedFingerprints: loaded)
+        var preview: SendPreview?
+        if review.blockedRouteIDs.isEmpty,
+           let key = selection.singleSSHKeyForSend(decisions: decisions, loadedFingerprints: loaded,
+                                                   fileReferences: identityReferences) {
+            // Details previews the proposed transfer. Actual readiness and
+            // approval still require successfully loading this exact key.
+            let proposed = try selection.review(decisions: [key.file.fingerprint: .includePrivateKey],
+                                                loadedFingerprints: [key.file.fingerprint])
+            preview = SendPreview(key: key, findings: proposed.findings)
+        }
         return .init(source: document, selection: selection, decisions: decisions, loadedFingerprints: loaded,
-                     review: try selection.review(decisions: decisions, loadedFingerprints: loaded),
-                     identityReferences: identityReferences)
+                     review: review, identityReferences: identityReferences, sendPreview: preview)
     }
     func invalidateExport() { transfer = nil }
     private func retireKeyRequest() {
@@ -193,7 +208,7 @@ private actor MacExportEngine {
     }
     /// This Mac's FrankenTerm machines with every group selected, and every
     /// key their routes use included, read from the files the desktop's own
-    /// ssh uses. A key that needs a passphrase is left for an explicit choice.
+    /// ssh uses. A protected key can be unlocked on Send or in Details.
     func loadThisMac() throws -> MachineSourceResult {
         retireKeyRequest(); invalidateExport()
         guard let command = Self.machineSourceCommand() else { throw MachineSourceError.noCommand }
@@ -281,6 +296,10 @@ private actor MacExportEngine {
         }
         guard reference.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: reference)
+    }
+    static func privateKeyURL(_ reference: String) -> URL? {
+        guard let hint = identityURL(reference) else { return nil }
+        return hint.pathExtension == "pub" ? hint.deletingPathExtension() : hint
     }
     func loadSSHSelection(_ aliases: [String]) throws -> SelectionState {
         retireKeyRequest(); invalidateExport()
@@ -374,14 +393,20 @@ private actor MacExportEngine {
         }
     }
     func loadConfiguredKey(_ file: WorkspaceExportSelection.ConfiguredIdentityFile,
-                           operationID: UUID) throws -> KeyLoadResult {
+                           operationID: UUID, forSend offer: WorkspaceExportSelection.SendKey? = nil) throws -> KeyLoadResult {
         // A delayed UI action cannot change its file, identity or inclusion
         // decision after a group/source change. The normal source unlocker then
         // verifies the actual public header and private key before admission.
-        guard let selection, decisions[file.fingerprint] == .includePrivateKey,
-              selection.configuredIdentityFile(for: file.fingerprint, fileReferences: identityReferences) == file,
-              let hint = Self.identityURL(file.fileReference) else { throw FTError.stale }
-        let url = hint.pathExtension == "pub" ? hint.deletingPathExtension() : hint
+        guard let selection, let url = Self.privateKeyURL(file.fileReference) else { throw FTError.stale }
+        if let offer {
+            let current = try state()
+            guard offer.file == file, current.sendPreview?.key == offer else { throw FTError.stale }
+        } else {
+            guard decisions[file.fingerprint] == .includePrivateKey,
+                  selection.configuredIdentityFile(for: file.fingerprint, fileReferences: identityReferences) == file
+            else { throw FTError.stale }
+        }
+        try Task.checkCancellation()
         return try loadKey(url, credentialID: file.credentialID, operationID: operationID)
     }
     func unlockKey(operationID: UUID, requestID: UUID, passphrase: Data) throws -> SelectionState {
@@ -1033,6 +1058,8 @@ private final class MacExportModel {
     var selection: WorkspaceExportSelection?
     var identityDecisions: [String: WorkspaceExportSelection.IdentityDecision] = [:]
     var exportReview: WorkspaceExportSelection.Review?
+    private(set) var sendPreview: MacExportEngine.SendPreview?
+    var sendKey: WorkspaceExportSelection.SendKey? { sendPreview?.key }
     var includedFingerprints = Set<String>()
     var identityReferences: [String: String] = [:]
     var sshAliases: [String] = []
@@ -1040,6 +1067,7 @@ private final class MacExportModel {
     var sshSearch = ""
     var sourceSheet: ExportSourceSheet?
     var keyUnlockRequest: SourceKeyUnlockRequest?
+    private(set) var sendAfterUnlock = false
     var prepared: MacExportEngine.Prepared?
     private(set) var revealedTransferCode: String?
     private(set) var revealedCodeSymbol: QRCodeSymbol?
@@ -1106,14 +1134,14 @@ private final class MacExportModel {
     private func apply(_ result: MacExportEngine.SelectionState) {
         document = result.source; selection = result.selection; identityDecisions = result.decisions
         includedFingerprints = result.loadedFingerprints; exportReview = result.review
-        identityReferences = result.identityReferences
+        identityReferences = result.identityReferences; sendPreview = result.sendPreview
         prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
     }
     private func invalidatePrepared() {
         pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
     }
     private func retireSourceKeyPrompt() {
-        sourceKeyOperation = nil; keyUnlockRequest = nil
+        sourceKeyOperation = nil; keyUnlockRequest = nil; sendAfterUnlock = false
         if case .some(.keyUnlock(_)) = sourceSheet { sourceSheet = nil }
     }
     private func retireSSHSelection() {
@@ -1588,8 +1616,7 @@ private final class MacExportModel {
         cancelRequestScan()
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
-        if let reference = identityReferences[credentialID], let hint = MacExportEngine.identityURL(reference) {
-            let privateHint = hint.pathExtension == "pub" ? hint.deletingPathExtension() : hint
+        if let reference = identityReferences[credentialID], let privateHint = MacExportEngine.privateKeyURL(reference) {
             panel.directoryURL = privateHint.deletingLastPathComponent()
             panel.nameFieldStringValue = privateHint.lastPathComponent
         }
@@ -1597,25 +1624,26 @@ private final class MacExportModel {
         guard panel.runModal() == .OK, let url = panel.url, windowOpen, foreground, !busy else { return }
         startKeyLoad(.selectedFile(url, credentialID: credentialID))
     }
-    private func startKeyLoad(_ source: KeySource) {
+    private func startKeyLoad(_ source: KeySource, forSend offer: WorkspaceExportSelection.SendKey? = nil) {
         cancelRequestScan(); retireSourceKeyPrompt(); retireSSHSelection(); invalidatePrepared()
         let token = UUID(); sourceKeyOperation = token
-        perform { [self] operation in
+        let presentation = generation
+        perform(playAfterWork: offer != nil) { [self] operation in
             do {
                 let result: MacExportEngine.KeyLoadResult
                 switch source {
                 case let .selectedFile(url, credentialID):
                     result = try await engine.loadKey(url, credentialID: credentialID, operationID: token)
                 case let .configuredFile(file):
-                    result = try await engine.loadConfiguredKey(file, operationID: token)
+                    result = try await engine.loadConfiguredKey(file, operationID: token, forSend: offer)
                 }
                 try requireCurrentWork(operation)
                 guard foreground, sourceKeyOperation == token else { throw CancellationError() }
                 switch result {
                 case let .loaded(state):
-                    retireSourceKeyPrompt(); apply(state)
-                    await engine.acknowledgeKey(operationID: token)
+                    try await acceptKey(state, token: token, operation: operation, send: offer != nil, presentation: presentation)
                 case let .passphraseRequired(request):
+                    sendAfterUnlock = offer != nil
                     keyUnlockRequest = request; sourceSheet = .keyUnlock(request)
                 }
             } catch {
@@ -1626,9 +1654,10 @@ private final class MacExportModel {
         }
     }
     func unlockSourceKey(requestID: UUID, passphrase: Data) {
-        guard !busy, foreground, sourceSheet?.id == requestID, keyUnlockRequest?.id == requestID,
+        guard !busy, foreground, sessionActive, screensAwake, sourceSheet?.id == requestID, keyUnlockRequest?.id == requestID,
               let token = sourceKeyOperation else { return }
-        perform { [self] operation in
+        let send = sendAfterUnlock, presentation = generation
+        perform(playAfterWork: send) { [self] operation in
             var secret = passphrase
             defer { secret.resetBytes(in: 0..<secret.count) }
             do {
@@ -1636,8 +1665,7 @@ private final class MacExportModel {
                 try requireCurrentWork(operation)
                 guard foreground, sourceSheet?.id == requestID, sourceKeyOperation == token,
                       keyUnlockRequest?.id == requestID else { throw CancellationError() }
-                retireSourceKeyPrompt(); apply(result)
-                await engine.acknowledgeKey(operationID: token)
+                try await acceptKey(result, token: token, operation: operation, send: send, presentation: presentation)
             } catch {
                 let remaining = await engine.pendingKeyRequest(operationID: token)
                 if !Task.isCancelled, workOperationID == operation, foreground, sourceSheet?.id == requestID,
@@ -1652,6 +1680,12 @@ private final class MacExportModel {
             }
         }
     }
+    private func acceptKey(_ state: MacExportEngine.SelectionState, token: UUID, operation: UUID,
+                           send: Bool, presentation: UUID) async throws {
+        retireSourceKeyPrompt(); apply(state)
+        await engine.acknowledgeKey(operationID: token)
+        if send { try await prepareTransfer(operation: operation, generation: presentation) }
+    }
     func cancelKeyUnlock(requestID: UUID) {
         guard keyUnlockRequest?.id == requestID, let token = sourceKeyOperation else { return }
         work?.cancel(); retireSourceKeyPrompt()
@@ -1660,32 +1694,42 @@ private final class MacExportModel {
     }
     /// The one button: these keys are approved by pressing it, and the
     /// animation starts as soon as the transfer is sealed.
-    func sendToPhone() {
-        guard !busy, foreground, sourceSheet == nil, sourceKeyOperation == nil,
-              exportReview?.canPrepare == true, destinationReady else { return }
+    func sendToPhone(including offer: WorkspaceExportSelection.SendKey?) {
+        guard !busy, windowOpen, foreground, NSApplication.shared.isActive, sessionActive, screensAwake,
+              sourceSheet == nil, sourceKeyOperation == nil, offer == sendKey, destinationReady else { return }
+        if let offer {
+            startKeyLoad(.configuredFile(offer.file), forSend: offer)
+            return
+        }
+        guard exportReview?.canPrepare == true else { return }
+        invalidatePrepared()
+        let token = generation
+        perform(playAfterWork: true) { [self] operation in
+            try await prepareTransfer(operation: operation, generation: token)
+        }
+    }
+    private func prepareTransfer(operation: UUID, generation token: UUID) async throws {
+        try requireCurrentWork(operation)
+        guard foreground, sessionActive, screensAwake, generation == token,
+              exportReview?.canPrepare == true, destinationReady else { throw CancellationError() }
         let mode = protection
         let recipient = mode == .recipient ? recipientRequest : nil
         let digest = mode == .recipient ? confirmedRecipientDigest : nil
-        retireSourceKeyPrompt()
-        pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
-        let token = generation
-        perform(playAfterWork: true) { [self] operation in
-            do {
-                let result = try await engine.prepare(protection: mode, recipient: recipient, confirmedRequestDigest: digest)
-                guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
-                    await engine.invalidateExport(); throw CancellationError()
-                }
-                prepared = result; emitted = 0; repairPage = -1; repairRequest = nil
-            } catch let error as FTError where mode == .recipient && error == .authentication {
-                guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
-                    await engine.invalidateExport(); throw CancellationError()
-                }
-                recipientRequest = nil; recipientComparison = nil; confirmedRecipientDigest = nil
-                await engine.invalidateExport()
-                try requireCurrentWork(operation)
-                guard foreground, generation == token else { throw CancellationError() }
-                message = "The recipient request could not be used for encryption. Create a new request on the iPhone, then scan and compare it again."
+        do {
+            let result = try await engine.prepare(protection: mode, recipient: recipient, confirmedRequestDigest: digest)
+            guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
+                await engine.invalidateExport(); throw CancellationError()
             }
+            prepared = result; emitted = 0; repairPage = -1; repairRequest = nil
+        } catch let error as FTError where mode == .recipient && error == .authentication {
+            guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
+                await engine.invalidateExport(); throw CancellationError()
+            }
+            recipientRequest = nil; recipientComparison = nil; confirmedRecipientDigest = nil
+            await engine.invalidateExport()
+            try requireCurrentWork(operation)
+            guard foreground, generation == token else { throw CancellationError() }
+            message = "The recipient request could not be used for encryption. Create a new request on the iPhone, then scan and compare it again."
         }
     }
     private func requireCurrentWork(_ operation: UUID) throws {
@@ -1851,11 +1895,15 @@ private final class MacExportModel {
     }
     func setSessionActive(_ value: Bool) {
         sessionActive = value
-        if !value { pause(); cancelRequestScan(); if isReadingRecording { work?.cancel() } }
+        if !value { interruptPresentation() }
     }
     func setScreensAwake(_ value: Bool) {
         screensAwake = value
-        if !value { pause(); cancelRequestScan(); if isReadingRecording { work?.cancel() } }
+        if !value { interruptPresentation() }
+    }
+    private func interruptPresentation() {
+        pause(); cancelRequestScan()
+        if isReadingRecording || sourceKeyOperation != nil { cancelWork() }
     }
     func setForeground(_ value: Bool) {
         foreground = value && windowOpen
@@ -1864,13 +1912,7 @@ private final class MacExportModel {
             // sequence until paused, the display sleeps, or the session locks.
             hideTransferCode()
             cancelRequestScan()
-            if isReadingRecording { work?.cancel() }
-            if let token = sourceKeyOperation {
-                work?.cancel(); retireSourceKeyPrompt()
-                // The bounded worker checks cancellation before installing its
-                // result; retire the selected source once that worker returns.
-                Task { await engine.cancelKeyUnlock(operationID: token) }
-            }
+            if isReadingRecording || sourceKeyOperation != nil { cancelWork() }
         }
     }
     func saveEncryptedFile() {
@@ -2020,7 +2062,7 @@ private final class MacExportModel {
     }
     private func clearVisibleMaterial() {
         retireSourceKeyPrompt(); retireSSHSelection(); resetRecipient(); protection = .code
-        document = nil; selection = nil; identityDecisions = [:]; exportReview = nil
+        document = nil; selection = nil; identityDecisions = [:]; exportReview = nil; sendPreview = nil
         includedFingerprints = []; prepared = nil; repairPage = -1; repairRequest = nil
         identityReferences = [:]; message = nil
         isReadingRecording = false; recordingRecovery = nil; recordingReadProgress = nil
@@ -2614,11 +2656,14 @@ private struct MacExportView: View {
     private func sendSummary(_ selection: WorkspaceExportSelection, _ review: WorkspaceExportSelection.Review) -> some View {
         let sourceFindings = MachineCompanionSource.sendNotices(review.findings, in: selection.workspace)
         let narrowed = !sourceFindings.isEmpty || !review.blockedRouteIDs.isEmpty
+        let offer = model.sendKey
+        let keyCount = review.includedIdentityCount + (offer == nil ? 0 : 1)
+        let sendTitle = narrowed ? "Send Available Settings to iPhone" : "Send to iPhone"
         let canChooseMachines = selection.availableMachines.count > 1
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Send your machines to your iPhone").font(.title.bold())
-                Text("\(counted(selection.orderedMachines.count, "machine")) and \(counted(review.includedIdentityCount, "key")) from \(selection.workspace.name)")
+                Text("\(counted(selection.orderedMachines.count, "machine")) and \(counted(keyCount, "key")) from \(selection.workspace.name)")
                     .font(.title3).foregroundStyle(.secondary)
             }
             if let scope = review.findings.first(where: { $0.setting == MachineCompanionSource.desktopScopeSetting }) {
@@ -2659,7 +2704,12 @@ private struct MacExportView: View {
             if excluded > 0 {
                 Text("\(counted(excluded, "machine")) excluded.").font(.caption).foregroundStyle(.secondary)
             }
-            if !review.canPrepare {
+            if let offer, let url = MacExportEngine.privateKeyURL(offer.file.fileReference) {
+                Label {
+                    Text(verbatim: url.path).font(.system(.callout, design: .monospaced))
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                } icon: { Image(systemName: "key") }
+            } else if !review.canPrepare {
                 Label(review.pendingIdentityCount + review.missingApprovedKeyCount == 1
                       ? "One key needs your attention under Details."
                       : "\(review.pendingIdentityCount + review.missingApprovedKeyCount) keys need your attention under Details.",
@@ -2682,15 +2732,15 @@ private struct MacExportView: View {
             }
             HStack(spacing: 14) {
                 Button {
-                    model.sendToPhone()
+                    model.sendToPhone(including: offer)
                 } label: {
-                    Label(narrowed ? "Send Available Settings to iPhone" : "Send to iPhone", systemImage: "iphone.and.arrow.forward")
+                    Label(offer == nil ? sendTitle : sendTitle + " with Private Key", systemImage: "iphone.and.arrow.forward")
                         .font(.title3.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 4)
                 }.buttonStyle(.borderedProminent).controlSize(.extraLarge).keyboardShortcut(.defaultAction)
-                    .disabled(model.busy || !review.canPrepare || !model.destinationReady)
+                    .disabled(model.busy || (!review.canPrepare && offer == nil) || !model.destinationReady)
                 if model.busy { ProgressView().controlSize(.small) }
             }
-            if review.includedIdentityCount > 0 && model.protection == .code {
+            if keyCount > 0 && model.protection == .code {
                 Text("Anyone who records this QR transfer can import the selected private keys.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -2764,14 +2814,18 @@ private struct MacExportView: View {
             destinationChoice
             GroupBox("Review the export") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("\(review.includedIdentityCount) private identities included · \(review.omittedIdentityCount) references kept without private material")
-                    if review.pendingIdentityCount > 0 {
-                        Text("Choose whether to include or omit each of the \(review.pendingIdentityCount) remaining identities.").foregroundStyle(.orange)
+                    if model.sendKey != nil {
+                        Text("Send will verify and include the private key shown above.")
+                    } else {
+                        Text("\(review.includedIdentityCount) private identities included · \(review.omittedIdentityCount) references kept without private material")
+                        if review.pendingIdentityCount > 0 {
+                            Text("Choose whether to include or omit each of the \(review.pendingIdentityCount) remaining identities.").foregroundStyle(.orange)
+                        }
+                        if review.missingApprovedKeyCount > 0 {
+                            Text("Choose matching key files for \(review.missingApprovedKeyCount) identities marked for inclusion.").foregroundStyle(.orange)
+                        }
                     }
-                    if review.missingApprovedKeyCount > 0 {
-                        Text("Choose matching key files for \(review.missingApprovedKeyCount) identities marked for inclusion.").foregroundStyle(.orange)
-                    }
-                    ForEach(Array(review.findings.enumerated()), id: \.offset) { _, finding in
+                    ForEach(Array((model.sendPreview?.findings ?? review.findings).enumerated()), id: \.offset) { _, finding in
                         VStack(alignment: .leading, spacing: 3) {
                             Label(finding.disposition == 1 ? "Required policy unavailable"
                                   : finding.setting == "credential_policy" ? "Credential policy preserved"
@@ -2911,7 +2965,7 @@ private struct MacExportView: View {
     }
 
     private func identityChoice(_ identity: WorkspaceExportSelection.Identity) -> some View {
-        let supported = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"].contains(identity.algorithm)
+        let supported = identity.supportsPrivateKey
         let certified = model.selection?.workspace.credentials.filter {
             $0.fingerprint == identity.fingerprint && $0.userCertificate != nil
         } ?? []
@@ -2941,7 +2995,8 @@ private struct MacExportView: View {
                 Picker("Private material", selection: Binding(
                     get: { model.identityDecisions[identity.fingerprint, default: .pending] },
                     set: { model.decide($0, fingerprint: identity.fingerprint) })) {
-                    Text("Choose…").tag(WorkspaceExportSelection.IdentityDecision.pending)
+                    Text(model.sendKey == nil ? "Choose…" : "Verify on Send")
+                        .tag(WorkspaceExportSelection.IdentityDecision.pending)
                     Text("Include Private Key").tag(WorkspaceExportSelection.IdentityDecision.includePrivateKey).disabled(!supported)
                     Text("Keep Reference Only").tag(WorkspaceExportSelection.IdentityDecision.keepReferenceOnly)
                 }.frame(maxWidth: 365).disabled(model.busy)
@@ -3057,7 +3112,7 @@ private struct SourceKeyUnlockSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.busy { ProgressView().controlSize(.small) }
-                Button("Unlock Key", action: submit).buttonStyle(.borderedProminent)
+                Button(model.sendAfterUnlock ? "Unlock & Send" : "Unlock Key", action: submit).buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction).disabled(!canUnlock)
             }
         }.padding(24).frame(width: 510)

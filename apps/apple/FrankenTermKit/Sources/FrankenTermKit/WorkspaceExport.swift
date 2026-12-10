@@ -11,6 +11,9 @@ public struct WorkspaceExportSelection: Sendable {
         public let fingerprint: String, algorithm: String
         public let credentialIDs: [String], routeIDs: [String]
         public var id: String { fingerprint }
+        public var supportsPrivateKey: Bool {
+            ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"].contains(algorithm)
+        }
     }
     public struct Review: Sendable {
         public let pendingIdentityCount: Int, missingApprovedKeyCount: Int
@@ -79,6 +82,24 @@ public struct WorkspaceExportSelection: Sendable {
                          fingerprint: fingerprint, fileReference: path)
         }
         return nil
+    }
+
+    /// The exact offer displayed on Send. Discovery only uses public metadata.
+    /// A different host, source revision or path requires a fresh click.
+    public struct SendKey: Equatable, Sendable {
+        public let bundleID: String, machineIDs: [String]
+        public let file: ConfiguredIdentityFile
+    }
+
+    public func singleSSHKeyForSend(decisions: [String: IdentityDecision], loadedFingerprints: Set<String>,
+                                    fileReferences: [String: String]) -> SendKey? {
+        guard workspace.sourceKind == "ssh_config" || workspace.sourceKind == "machines_toml",
+              identities.count == 1, let identity = identities.first, identity.supportsPrivateKey,
+              decisions[identity.fingerprint] != .keepReferenceOnly,
+              !loadedFingerprints.contains(identity.fingerprint),
+              let file = configuredIdentityFile(for: identity.fingerprint, fileReferences: fileReferences),
+              identity.credentialIDs.contains(file.sourceCredentialID) else { return nil }
+        return SendKey(bundleID: workspace.bundleID, machineIDs: workspace.machines.map(\.id), file: file)
     }
 
     public init(workspace source: WorkspaceDocument, groupIDs: Set<String>,
