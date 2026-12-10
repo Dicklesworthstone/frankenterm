@@ -340,16 +340,32 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(phone: PtySize, dims: &RenderableDimensions) -> Self {
+    fn new(
+        phone: PtySize,
+        dims: &RenderableDimensions,
+        cursor: &StableCursorPosition,
+        previous_top: Option<StableRowIndex>,
+    ) -> Self {
         let phone_rows = usize::from(phone.rows).max(1);
         let phone_cols = usize::from(phone.cols).max(1);
-        // A pane taller than the phone (its resize not yet applied, or
-        // refused by a split) shows its bottom rows, where the cursor is.
+        // Read-only panes keep the desktop grid. A fresh shell can be at
+        // the very top of it, with nothing but blank rows at the bottom.
         let hidden = dims.viewport_rows.saturating_sub(phone_rows);
+        let last_top = dims
+            .physical_top
+            .saturating_add(isize::try_from(hidden).unwrap_or(isize::MAX));
+        let mut top = previous_top.unwrap_or(last_top);
+        if cursor.visibility == CursorVisibility::Visible
+            && cursor.y >= dims.physical_top
+            && cursor.y.abs_diff(dims.physical_top) < dims.viewport_rows
+        {
+            // Start with as much preceding output as fits. On later frames
+            // move only when the cursor would leave the visible rows.
+            let first = cursor.y.saturating_sub((phone_rows - 1) as isize);
+            top = previous_top.unwrap_or(first).clamp(first, cursor.y);
+        }
         Self {
-            top: dims
-                .physical_top
-                .saturating_add(isize::try_from(hidden).unwrap_or(isize::MAX)),
+            top: top.clamp(dims.physical_top, last_top),
             shown: dims.viewport_rows.min(phone_rows),
             cols: dims.cols.min(phone_cols),
             phone_rows,
@@ -908,7 +924,7 @@ impl<'w> Session<'w> {
     /// viewport, cursor and title.
     fn initial_paint(&mut self, pane: u64) -> Result<(), SessionError> {
         let state = self.first_render(pane)?;
-        let layout = Layout::new(self.phone, &state.dimensions);
+        let layout = Layout::new(self.phone, &state.dimensions, &state.cursor_position, None);
         let mut body = Vec::new();
         if self.view.alt {
             body.extend_from_slice(b"\x1b[?1049l");
@@ -969,7 +985,11 @@ impl<'w> Session<'w> {
         mut state: GetPaneRenderChangesResponse,
     ) -> Result<(), SessionError> {
         let dims = state.dimensions;
-        let layout = Layout::new(self.phone, &dims);
+        let alt_changed = state.alt_screen_active != self.view.alt;
+        let geometry_changed =
+            !self.view.valid || self.view.dims != (dims.cols, dims.viewport_rows);
+        let previous_top = (!alt_changed && !geometry_changed).then_some(self.view.top);
+        let layout = Layout::new(self.phone, &dims, &state.cursor_position, previous_top);
         let shown = layout.shown_rows();
 
         let mut lines: BTreeMap<StableRowIndex, Line> = BTreeMap::new();
@@ -991,7 +1011,6 @@ impl<'w> Session<'w> {
         }
 
         let mut body = Vec::new();
-        let alt_changed = state.alt_screen_active != self.view.alt;
         if alt_changed {
             body.extend_from_slice(if state.alt_screen_active {
                 b"\x1b[?1049h"
@@ -999,8 +1018,6 @@ impl<'w> Session<'w> {
                 b"\x1b[?1049l"
             });
         }
-        let geometry_changed =
-            !self.view.valid || self.view.dims != (dims.cols, dims.viewport_rows);
         let scrolled = layout.top.saturating_sub(self.view.top);
         let can_stream = !state.alt_screen_active && dims.viewport_rows >= layout.phone_rows;
 
@@ -1197,16 +1214,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_taller_than_the_phone_shows_its_bottom_rows() {
-        let layout = Layout::new(phone(10, 40), &dims(80, 24, 100));
-        assert_eq!(layout.top, 114);
-        assert_eq!(layout.shown, 10);
-        assert_eq!(layout.cols, 40);
+    fn a_pane_taller_than_the_phone_shows_its_bottom_rows_at_the_last_prompt() {
         let cursor = StableCursorPosition {
             x: 79,
             y: 123,
             ..StableCursorPosition::default()
         };
+        let layout = Layout::new(phone(10, 40), &dims(80, 24, 100), &cursor, None);
+        assert_eq!(layout.top, 114);
+        assert_eq!(layout.shown, 10);
+        assert_eq!(layout.cols, 40);
         assert_eq!(
             layout.cursor(&cursor),
             Some((9, 39)),
@@ -1220,8 +1237,34 @@ mod tests {
     }
 
     #[test]
+    fn a_short_view_follows_the_prompt_without_jumping_on_every_cursor_move() {
+        let view = |y, visibility, previous_top| {
+            let cursor = StableCursorPosition {
+                y,
+                visibility,
+                ..StableCursorPosition::default()
+            };
+            Layout::new(phone(10, 40), &dims(80, 24, 100), &cursor, previous_top).shown_rows()
+        };
+        use CursorVisibility::{Hidden, Visible};
+        assert_eq!(view(102, Visible, None), 100..110);
+        assert_eq!(view(110, Visible, Some(100)), 101..111);
+        assert_eq!(view(105, Visible, Some(101)), 101..111);
+        assert_eq!(view(103, Visible, Some(114)), 103..113);
+        assert_eq!(view(123, Visible, Some(103)), 114..124);
+        assert_eq!(view(100, Hidden, Some(114)), 114..124);
+        assert_eq!(view(99, Visible, None), 114..124);
+        assert_eq!(view(124, Visible, Some(99)), 100..110);
+    }
+
+    #[test]
     fn a_pane_shorter_than_the_phone_leaves_blank_rows_below() {
-        let layout = Layout::new(phone(30, 100), &dims(80, 24, 7));
+        let layout = Layout::new(
+            phone(30, 100),
+            &dims(80, 24, 7),
+            &StableCursorPosition::default(),
+            None,
+        );
         assert_eq!(layout.top, 7);
         assert_eq!(layout.shown, 24);
         assert_eq!(layout.cols, 80);
