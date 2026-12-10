@@ -1067,6 +1067,39 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+    func testNewTerminalWaitsForAnAvailableConnectionAttempt() async throws {
+        let otherMachines = ["beta", "gamma", "delta"]
+        let live = try await liveScene(machineIDs: ["alpha"] + otherMachines)
+        let scene = live.scene
+        defer { scene.requestClose() }
+        let primary = try await connect(scene, "alpha")
+        XCTAssertEqual(primary.phase, .live)
+        XCTAssertTrue(scene.canCreateAdditionalTerminal)
+        // Reserve the three primary attempts in one MainActor turn, before
+        // any of the background sign-ins can finish.
+        for id in otherMachines { scene.connect(id) }
+        XCTAssertFalse(scene.canCreateAdditionalTerminal, "All three attempt slots are reserved")
+        scene.newTerminal()
+        XCTAssertEqual(scene.terminalControllers("alpha").count, 1)
+        guard scene.terminalControllers("alpha").count == 1 else { await scene.close(); return }
+
+        for _ in 0..<300 where !scene.canCreateAdditionalTerminal {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(scene.canCreateAdditionalTerminal)
+        scene.newTerminal()
+        let tab = try XCTUnwrap(scene.additionalSessions["alpha"]?.last?.controller)
+        for _ in 0..<400 where tab.phase != .live && !tab.settled {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(tab.phase, .live)
+        XCTAssertEqual(primary.phase, .live)
+        XCTAssertTrue(scene.selectedSession === tab)
+        await scene.close()
+        let remaining = await live.connections.manager.connections()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testDirectTerminalTabsKeepSeparateShellsFocusAndExactCloseOwnership() async throws {
         let live = try await liveScene(), scene = live.scene
         let primary = try await connect(scene, "alpha")

@@ -435,9 +435,12 @@ final class MobileWorkspaceModel {
 
     init(restore: OfflineRestore<AppleCryptography>? = nil, store: WorkspaceStore? = nil,
          navigationDefaults: UserDefaults = .standard,
+         scanRecovery: OpticalDecoderRecovery<AppleCryptography>? = nil,
+         verifiedScanRecovery: OpticalScanRecovery<AppleCryptography>? = nil,
          opticalScanNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.navigationDefaults = navigationDefaults
         self.restore = restore; self.store = store; self.opticalScanNow = opticalScanNow
+        self.scanRecovery = scanRecovery; self.verifiedScanRecovery = verifiedScanRecovery
     }
 
     private func updateIdleTimer() {
@@ -644,14 +647,20 @@ final class MobileWorkspaceModel {
             if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 // A dedicated protected namespace, separate from workspace and
                 // import journals. Opening it does not opt a scan into saving.
+                var scanStorageFailures: [String] = []
                 do {
                     verifiedScanRecovery = try OpticalScanRecovery(directory: support.appendingPathComponent("FrankenTermScanRecovery", isDirectory: true),
                                                                    using: AppleCryptography())
+                } catch {
+                    scanStorageFailures.append("Older saved scans are unavailable. \(error.localizedDescription)")
+                }
+                do {
                     scanRecovery = try OpticalDecoderRecovery(directory: support.appendingPathComponent("FrankenTermDecoderRecovery", isDirectory: true),
                                                               using: AppleCryptography())
                 } catch {
-                    scanProgressMessage = "Saving scan progress is unavailable. You can still scan and restore normally. \(error.localizedDescription)"
+                    scanStorageFailures.append("Saving scan progress is unavailable. \(error.localizedDescription)")
                 }
+                if !scanStorageFailures.isEmpty { scanProgressMessage = scanStorageFailures.joined(separator: " ") }
                 connections = try MobileConnections(store: created,
                     journalDirectory: support.appendingPathComponent("FrankenTermSessions", isDirectory: true))
                 connections?.setAuthenticationForeground(active)
@@ -1231,11 +1240,11 @@ final class MobileWorkspaceModel {
 
     /// User actions join the existing writer. Initial consent failures can have
     /// published, so read the actual store and require a new exact review.
-    private func scanOperation(advanceWhenFinished: Bool = true, _ operation: @escaping @MainActor
-        (OfflineRestore<AppleCryptography>, OpticalDecoderRecovery<AppleCryptography>, UUID) async throws -> Void) {
-        guard active, showRestore, !busy, !offlineModeBlocked,
-              let restore, let scanRecovery else { return }
-        busy = true; scanProgressMessage = nil; cancelScanSaveTimer()
+    private func scanOperation(advanceWhenFinished: Bool = true, preserveScheduledSave: Bool = false,
+                               _ operation: @escaping @MainActor (OfflineRestore<AppleCryptography>, UUID) async throws -> Void) {
+        guard active, showRestore, !busy, !offlineModeBlocked, let restore else { return }
+        busy = true; scanProgressMessage = nil
+        if !preserveScheduledSave { cancelScanSaveTimer() }
         let ticket = epoch, pendingLifecycle = lifecycle
         Task { [weak self] in
             await pendingLifecycle?.value
@@ -1246,7 +1255,7 @@ final class MobileWorkspaceModel {
                 if advanceWhenFinished { self.advanceAutomatically() }
             }
             guard self.active, self.showRestore, self.epoch == ticket, !self.offlineModeBlocked else { return }
-            do { try await operation(restore, scanRecovery, ticket) }
+            do { try await operation(restore, ticket) }
             catch is CancellationError { }
             catch {
                 guard self.active, self.epoch == ticket else { return }
@@ -1297,8 +1306,9 @@ final class MobileWorkspaceModel {
 
     func saveScanProgress(generation: UUID, identity: OpticalFrame.Identity,
                           replacing reviewed: OpticalDecoderRecoveryReview?) {
-        scanOperation { [weak self] restore, recovery, ticket in
+        scanOperation { [weak self] restore, ticket in
             guard let self, self.state?.generation == generation, self.state?.identity == identity else { throw FTError.stale }
+            guard let recovery = self.scanRecovery else { throw FTError.storage }
             let checkpoint = try await restore.exportDecoderCheckpoint(generation: generation)
             guard self.active, self.epoch == ticket else { throw CancellationError() }
             let writer = self.scanSaveEpoch
@@ -1319,8 +1329,9 @@ final class MobileWorkspaceModel {
     }
 
     func resumeSavedScan(_ reviewed: SavedOpticalScan) {
-        scanOperation { [weak self] restore, recovery, ticket in
+        scanOperation { [weak self] restore, ticket in
             guard let self else { return }
+            guard let recovery = self.scanRecovery else { throw FTError.storage }
             self.scannedCode = nil; self.stopSavingScanProgress(); self.cameraRequested = false
             await self.scanWrite?.task.value
             let current = await restore.status()
@@ -1354,24 +1365,38 @@ final class MobileWorkspaceModel {
     }
 
     func discardSavedScan(_ reviewed: SavedOpticalScan) {
-        scanOperation { [weak self] _, recovery, _ in
+        scanOperation(preserveScheduledSave: true) { [weak self] _, ticket in
             guard let self else { return }
-            // Discard itself rotates the epoch using the exact reviewed bytes;
-            // rotating it with stopSaving first would invalidate this review.
-            switch reviewed {
-            case .partial(let saved): try await recovery.discard(saved, confirmedByUser: true)
-            case .verified(let saved):
-                guard let legacy = self.verifiedScanRecovery else { throw FTError.storage }
-                try await legacy.discard(saved)
+            do {
+                switch reviewed {
+                case .partial(let saved):
+                    guard let recovery = self.scanRecovery else { throw FTError.storage }
+                    // Let the store validate the exact review and rotate its
+                    // writer before retiring the local save session.
+                    try await recovery.discard(saved, confirmedByUser: true)
+                    if self.epoch == ticket { self.stopSavingScanProgress() }
+                case .verified(let saved):
+                    guard let legacy = self.verifiedScanRecovery else { throw FTError.storage }
+                    try await legacy.discard(saved)
+                }
+            } catch is CancellationError { }
+            catch {
+                guard self.active, self.epoch == ticket else { return }
+                // A stale review or a separate store cannot retire this
+                // writer. An uncertain discard of its own store may have.
+                if case .partial = reviewed, error as? OpticalDecoderRecoveryError != .staleReview {
+                    self.stopSavingScanProgress()
+                }
+                self.scanProgressMessage = "Discarding saved progress could not be confirmed. \(error.localizedDescription)"
             }
-            self.stopSavingScanProgress()
         }
     }
 
     /// Drain the bounded camera stream before the final snapshot. No suspend or
     /// source mutation can overtake this explicitly requested save.
     func saveAndPauseScan() {
-        scanOperation(advanceWhenFinished: false) { [weak self] restore, _, ticket in
+        guard isSavingScanProgress else { return }
+        scanOperation(advanceWhenFinished: false) { [weak self] restore, ticket in
             guard let self else { return }
             self.cameraRequested = false; self.scannedCode = nil
             let consumer = self.observationTask
@@ -1392,7 +1417,7 @@ final class MobileWorkspaceModel {
     }
 
     func retryScanSave() {
-        scanOperation { [weak self] restore, _, ticket in
+        scanOperation { [weak self] restore, ticket in
             guard let self, let failed = self.scanSaveFailure,
                   self.scanSaveGeneration == failed.generation,
                   self.state?.generation == failed.generation else { throw FTError.stale }

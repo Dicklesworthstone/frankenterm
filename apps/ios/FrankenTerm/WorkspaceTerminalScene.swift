@@ -53,7 +53,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     private(set) var additionalSessions: [String: [DirectTerminalSlot]] = [:]
     private(set) var selectedTerminalSessionIDs: [String: UUID] = [:]
     private(set) var invalidatedTerminalSlots: Set<UUID> = []
-    @ObservationIgnored private var additionalJobs: [UUID: Task<Void, Never>] = [:]
+    private var additionalJobs: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var installedAuthenticationOwnerID: UUID?
     private(set) var orphanedTerminalRecords: [TerminalSessionRecord] = []
     private(set) var terminalHistoryFailure: String?
@@ -156,7 +156,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     }
     /// Startup and Ready activation share one exact-controller owner. Phase
     /// callbacks cannot start a second activation while its wrapper settles.
-    @ObservationIgnored private var controllerJobs: [String: ControllerJob] = [:]
+    private var controllerJobs: [String: ControllerJob] = [:]
     /// A user retry may replace an ended owner once its cleanup has joined;
     /// imported warm-up intent alone never restarts an authentication failure.
     @ObservationIgnored private var requestedConnections: Set<String> = []
@@ -280,8 +280,12 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         }
     }
 
+    var hasConnectionAttemptCapacity: Bool {
+        controllerJobs.count + additionalJobs.count < WorkspaceSSHConnectionManager.maximumPendingConnections
+    }
+
     var canCreateAdditionalTerminal: Bool {
-        guard permitsTerminalCreation, onScreen, let machineID = selectedMachineID,
+        guard permitsTerminalCreation, hasConnectionAttemptCapacity, onScreen, let machineID = selectedMachineID,
               let primary = sessions[machineID], primary.phase == .live,
               primary.additionalTerminalTarget != nil,
               !disconnected.contains(machineID), additionalJobs.isEmpty,
@@ -318,7 +322,8 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     }
 
     private func startAdditional(_ controller: TerminalSessionController) {
-        guard let slotID = controller.terminalSessionID, additionalJobs[slotID] == nil else { return }
+        guard hasConnectionAttemptCapacity, let slotID = controller.terminalSessionID,
+              additionalJobs[slotID] == nil else { return }
         let generation = appearanceGeneration
         additionalJobs[slotID] = Task { [weak self, controller] in
             guard let self else { return }
@@ -365,7 +370,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// Replaces only the selected logical slot. Its own journal continuation
     /// and consent are preserved; sibling slots never participate.
     func restartTerminal(_ controller: TerminalSessionController) {
-        guard permitsTerminalCreation, onScreen, owns(controller), selectedSession === controller,
+        guard permitsTerminalCreation, hasConnectionAttemptCapacity, onScreen, owns(controller), selectedSession === controller,
               controller.settled, let slotID = controller.terminalSessionID,
               !invalidatedTerminalSlots.contains(slotID),
               additionalJobs[slotID] == nil,
@@ -1604,7 +1609,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// Automatic callers have already reserved their retry budget. Keeping this
     /// separate from Connect prevents a retry from resetting its own limit.
     private func startConnection(_ machineID: String, preservingSuccessfulCandidate: Bool = false) {
-        guard permitsTerminalCreation, controllerJobs[machineID] == nil,
+        guard permitsTerminalCreation, hasConnectionAttemptCapacity, controllerJobs[machineID] == nil,
               var target = machines.first(where: { $0.id == machineID })?.target else { return }
         if let theme = themes[machineID] { target = target.wearing(theme) }
         // A session that has not settled (starting, live, tearing down) blocks a second one.
@@ -1663,7 +1668,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// Session can acknowledge an earlier terminal's journal before sign-in.
     /// The retained wrapper also covers the controller's task-publication gap.
     private func runController(_ controller: TerminalSessionController, machineID: String, starting: Bool) {
-        guard controllerJobs[machineID] == nil else { return }
+        guard hasConnectionAttemptCapacity, controllerJobs[machineID] == nil else { return }
         let id = UUID()
         let task = Task { [weak self, weak controller] in
             guard let self, let controller else { return }
@@ -1829,7 +1834,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         let ready = Set(sessions.filter { $0.value.phase == .idle || $0.value.phase == .ready }.map(\.key))
         let readyOrder = (try? TerminalConnectionOrder.prioritize(machines.map(\.id), selected: selectedMachineID,
                                                                  including: ready)) ?? []
-        for id in readyOrder where controllerJobs.count + additionalJobs.count < 3 && controllerJobs[id] == nil {
+        for id in readyOrder where hasConnectionAttemptCapacity && controllerJobs[id] == nil {
             guard let controller = sessions[id], !disconnected.contains(id) else { continue }
             if controller.phase == .idle {
                 runController(controller, machineID: id, starting: true)
@@ -1847,7 +1852,6 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         let first = Set(preparedOrder)
         let inventory = preparedOrder + machines.map(\.id).filter { !first.contains($0) }
         let order = (try? TerminalConnectionOrder.prioritize(inventory, selected: selectedMachineID, including: included)) ?? preparedOrder
-        var slots = max(0, 3 - controllerJobs.count - additionalJobs.count)
         for id in order {
             guard !disconnected.contains(id), controllerJobs[id] == nil, permitsPreparation(id) else { continue }
             if let session = sessions[id] {
@@ -1863,7 +1867,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                     }
                 }
             }
-            guard slots > 0 else { continue }
+            guard hasConnectionAttemptCapacity else { continue }
             if allControllers.filter({ !$0.settled }).count >= residency.limit {
                 // Background warming alone must never evict another warm-up.
                 // Only visible approved demand or an explicit action may do so.
@@ -1880,7 +1884,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                 guard reconnectPolicies[id, default: .init()].beginRetry() else { continue }
                 reconnectJobs[id] = nil
             }
-            startConnection(id, preservingSuccessfulCandidate: retry); slots -= 1
+            startConnection(id, preservingSuccessfulCandidate: retry)
         }
     }
 
@@ -2630,6 +2634,7 @@ struct WorkspaceTerminalScreen: View {
                     if session.terminalSessionID != nil, session.settled {
                         if !scene.invalidatedTerminalSlots.contains(session.terminalSessionID!) {
                             Button("New Session in This Tab", systemImage: "arrow.clockwise") { scene.restartTerminal(session) }
+                                .disabled(!scene.hasConnectionAttemptCapacity)
                         }
                         Button("Remove This Tab", systemImage: "xmark.rectangle", role: .destructive) { scene.removeTerminal(session) }
                             .accessibilityIdentifier("terminal.tab.remove")
@@ -2872,7 +2877,9 @@ struct WorkspaceTerminalScreen: View {
                 } else if scene.hostKeyMismatch(for: session) != nil {
                     hostKeyChangedCard(session, accent: accent)
                 } else {
-                    connectionHelp(help, settled: session.settled, automaticallyRetriesTailscale: session.terminalSessionID == nil) {
+                    connectionHelp(help, settled: session.settled
+                        && (session.terminalSessionID == nil || scene.hasConnectionAttemptCapacity),
+                        automaticallyRetriesTailscale: session.terminalSessionID == nil) {
                         scene.retryConnection(session)
                     }
                 }
@@ -2951,6 +2958,7 @@ struct WorkspaceTerminalScreen: View {
         return sceneCard(symbol: "checkmark.shield", title: "Signed in to \(machine.name)", message: message, accent: accent) {
             Button(action, systemImage: "terminal") { scene.openTerminal(session) }
                 .buttonStyle(.borderedProminent).controlSize(.large).tint(accent)
+                .disabled(session.terminalSessionID != nil && !scene.hasConnectionAttemptCapacity)
                 .accessibilityIdentifier("terminal.ready.open")
         }
     }
@@ -2971,7 +2979,7 @@ struct WorkspaceTerminalScreen: View {
                 }
             }
             .buttonStyle(.borderedProminent).controlSize(.large).tint(accent)
-            .disabled(!session.settled)
+            .disabled(!session.settled || (!routeChanged && session.terminalSessionID != nil && !scene.hasConnectionAttemptCapacity))
             if let output = session.retainedOutput {
                 Button("View Last Output", systemImage: "doc.text.magnifyingglass") { retainedOutput = output }
                     .buttonStyle(.bordered)

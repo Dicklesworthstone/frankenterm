@@ -394,6 +394,28 @@ final class WorkspaceStoreTests: XCTestCase {
         }
     }
 
+    func testRepeatedAutoConnectChoiceReaffirmsUncertainCatalogPublication() async throws {
+        let disk = StoreTestPersistence(), vault = StoreTestVault()
+        let store = WorkspaceStore(persistence: disk, vault: vault)
+        let workspace = try await store.install(archive(), envelopeDigest: digest,
+            expectedRevision: nil, sourceAndContentsConfirmed: true).workspace
+        for enabled in [false, nil] as [Bool?] {
+            disk.configureWriteAndRecoveryFailure()
+            for _ in 0..<2 {
+                do {
+                    try await store.setMachineAutoConnect(workspaceID: workspace.id,
+                        expectedRevision: workspace.revision, machineID: "build", enabled: enabled)
+                    XCTFail("A preference save reported durability while catalog publication failed")
+                } catch { XCTAssertEqual(error as? FTError, .storage) }
+            }
+            let confirmed = try await store.setMachineAutoConnect(workspaceID: workspace.id,
+                expectedRevision: workspace.revision, machineID: "build", enabled: enabled)
+            XCTAssertEqual(confirmed.autoConnectOverrides["build"], enabled)
+        }
+        XCTAssertNil(disk.bytes(.journal))
+        XCTAssertEqual(vault.creates, 1)
+    }
+
     func testPublishedVersionFourMigratesWithoutInventingConnectionChoices() async throws {
         let disk = StoreTestPersistence(), vault = StoreTestVault()
         let store = WorkspaceStore(persistence: disk, vault: vault)
@@ -562,6 +584,33 @@ final class WorkspaceStoreTests: XCTestCase {
             XCTAssertEqual(state.workspace.bindings, first.bindings)
             XCTAssertEqual(vault.count, 1); XCTAssertNil(disk.bytes(.journal))
         }
+    }
+
+    func testReopenedOrderSheetReaffirmsUncertainCatalogPublication() async throws {
+        let disk = StoreTestPersistence(), vault = StoreTestVault()
+        let store = WorkspaceStore(persistence: disk, vault: vault), original = try archive()
+        let workspace = try await store.install(original, envelopeDigest: digest,
+            expectedRevision: nil, sourceAndContentsConfirmed: true).workspace
+        let group = try XCTUnwrap(original.workspace.groups.first)
+        var expected = group.machineOrder
+        for order in [["gpu", "build"], nil] as [[String]?] {
+            disk.configureWriteAndRecoveryFailure()
+            for _ in 0..<2 {
+                do {
+                    try await store.setMachineOrder(workspaceID: workspace.id, expectedRevision: workspace.revision,
+                        groupID: group.id, expectedOrder: expected, machineIDs: order)
+                    XCTFail("An order save reported durability while catalog publication failed")
+                } catch { XCTAssertEqual(error as? FTError, .storage) }
+                let latest = try await store.loadWithLocalPolicy()
+                expected = try XCTUnwrap(latest.first).navigationPreferences.machineOrder(for: group)
+                XCTAssertEqual(expected, order ?? group.machineOrder)
+            }
+            let confirmed = try await store.setMachineOrder(workspaceID: workspace.id,
+                expectedRevision: workspace.revision, groupID: group.id, expectedOrder: expected, machineIDs: order)
+            XCTAssertEqual(confirmed.machineOrderOverrides[group.id], order)
+        }
+        XCTAssertNil(disk.bytes(.journal))
+        XCTAssertEqual(vault.creates, 1)
     }
 
     func testPublishedVersionFiveMigratesWithoutInventingNavigationChoices() async throws {
@@ -996,6 +1045,18 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(saved.first?.revision, receipt.workspace.revision)
         XCTAssertThrowsError(try disk.read(.catalog, limit: 10))
     }
+    func testFilePersistenceRejectsNonRegularCatalogAndJournal() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ft-slot-test-" + UUID().uuidString)
+        let disk = try FileWorkspacePersistence(directory: directory)
+        for slot in [WorkspaceStorageSlot.catalog, .journal] {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent(slot.rawValue + ".json"),
+                                                    withIntermediateDirectories: false)
+            XCTAssertThrowsError(try disk.read(slot, limit: 4096)) {
+                XCTAssertEqual($0 as? FTError, .storage)
+            }
+        }
+    }
+
     func testFailedDurabilityReaffirmationKeepsOldKeysUntilRecovery() async throws {
         let persistence = StoreTestPersistence(), vault = StoreTestVault()
         let store = WorkspaceStore(persistence: persistence, vault: vault)

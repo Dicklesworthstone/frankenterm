@@ -31,12 +31,15 @@ final class MobileOpticalRestoreTests: XCTestCase {
         try FTAG.seal(workspaceArchive(), using: AppleCryptography())
     }
 
-    private func receivingModel(persistence: StoreTestPersistence = StoreTestPersistence()) async -> MobileWorkspaceModel {
+    private func receivingModel(persistence: StoreTestPersistence = StoreTestPersistence(),
+                                scanRecovery: OpticalDecoderRecovery<AppleCryptography>? = nil,
+                                verifiedScanRecovery: OpticalScanRecovery<AppleCryptography>? = nil) async -> MobileWorkspaceModel {
         let store = WorkspaceStore(persistence: persistence, vault: AppleWorkspaceVault())
         let restore = OfflineRestore(using: AppleCryptography(), store: store, networkActivity: WorkspaceNetworkActivity(),
                                      routeSupport: WorkspaceNativeSSHAuthentication.routeSupport)
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
-        let model = MobileWorkspaceModel(restore: restore, store: store, navigationDefaults: defaults)
+        let model = MobileWorkspaceModel(restore: restore, store: store, navigationDefaults: defaults,
+                                         scanRecovery: scanRecovery, verifiedScanRecovery: verifiedScanRecovery)
         model.active = true; model.setRestoreVisible(true)
         await model.restoreSettled()
         model.cameraRequested = true
@@ -54,6 +57,107 @@ final class MobileOpticalRestoreTests: XCTestCase {
         let request = try XCTUnwrap(model.state?.recipientRequest)
         return try FTAG.seal(workspaceArchive(), recipient: request,
                              confirmedRequestDigest: request.digest(using: AppleCryptography()), using: AppleCryptography())
+    }
+
+    private func saveVerifiedScan(in recovery: OpticalScanRecovery<AppleCryptography>) async throws -> OpticalScanRecoveryReview {
+        let crypto = AppleCryptography(), exported = try sealedWorkspace()
+        let sender = try OpticalSender(envelope: exported.envelope, using: crypto)
+        XCTAssertEqual(sender.identity.pageCount, 1)
+        let checkpoint = try OpticalScanCheckpoint(identity: sender.identity, pages: [0: exported.envelope],
+            pageDigests: [0: crypto.sha256(exported.envelope)], using: crypto)
+        _ = try await recovery.beginSaving(checkpoint, confirmedByUser: true)
+        let reviewed = try await recovery.review()
+        return try XCTUnwrap(reviewed)
+    }
+
+    private func startSavingPartialScan(in model: MobileWorkspaceModel) async throws -> OpticalSender {
+        let crypto = AppleCryptography(), exported = try sealedWorkspace()
+        let sender = try OpticalSender(envelope: exported.envelope, using: crypto)
+        let first = try OpticalFrame(text: sender.frame(page: 0, sequence: 1, using: crypto))
+        var receiver = OpticalReceiver(selecting: first)
+        try receiver.receive(first, using: crypto)
+        let checkpoint = try receiver.decoderCheckpoint(using: crypto)
+        model.run { restore, state in
+            try await restore.acceptDecoderCheckpoint(checkpoint, generation: state.generation)
+        }
+        try await waitForAction(model)
+        let state = try XCTUnwrap(model.state)
+        XCTAssertEqual(state.phase, .collecting)
+        XCTAssertEqual(state.receivedParts, 1)
+        model.saveScanProgress(generation: state.generation, identity: sender.identity, replacing: nil)
+        try await waitForAction(model)
+        XCTAssertTrue(model.isSavingScanProgress)
+        return sender
+    }
+
+    func testDiscardingOlderVerifiedScanKeepsPartialWriterAndTrailingSave() async throws {
+        let crypto = AppleCryptography()
+        let decoder = OpticalDecoderRecovery(persistence: StoreTestPersistence(), using: crypto)
+        let verified = OpticalScanRecovery(persistence: StoreTestPersistence(), using: crypto)
+        let earlier = try await saveVerifiedScan(in: verified)
+        let model = await receivingModel(scanRecovery: decoder, verifiedScanRecovery: verified)
+        let sender = try await startSavingPartialScan(in: model)
+        XCTAssertNotEqual(sender.identity, earlier.identity)
+
+        model.observed(try sender.frame(page: 0, sequence: 2, using: crypto), cameraGeneration: model.cameraGeneration)
+        for _ in 0..<200 where model.state?.receivedParts != 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.state?.receivedParts, 2)
+        let before = try await decoder.review()
+        XCTAssertEqual(before?.receivedParts, 1, "The trailing save should still be pending")
+
+        model.discardSavedScan(.verified(earlier))
+        try await waitForAction(model)
+        XCTAssertTrue(model.isSavingScanProgress)
+        let legacy = try await verified.review()
+        XCTAssertNil(legacy)
+        var saved = try await decoder.review()
+        for _ in 0..<350 where saved?.receivedParts != 2 {
+            try await Task.sleep(for: .milliseconds(10))
+            saved = try await decoder.review()
+        }
+        XCTAssertEqual(saved?.receivedParts, 2)
+        XCTAssertEqual(saved?.identity, sender.identity)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testStaleDiscardKeepsNewerPartialWriterAndCurrentDiscardRetiresIt() async throws {
+        let crypto = AppleCryptography()
+        let decoder = OpticalDecoderRecovery(persistence: StoreTestPersistence(), using: crypto)
+        let model = await receivingModel(scanRecovery: decoder)
+        let sender = try await startSavingPartialScan(in: model)
+        let old = try await decoder.review()
+        let reviewed = try XCTUnwrap(old)
+        let frame = try sender.frame(page: 0, sequence: 2, using: crypto)
+        model.run { restore, state in try await restore.observe(frame, generation: state.generation) }
+        try await waitForAction(model)
+
+        model.discardSavedScan(.partial(reviewed))
+        try await waitForAction(model)
+        XCTAssertTrue(model.isSavingScanProgress)
+        let current = try await decoder.review()
+        XCTAssertEqual(current?.receivedParts, 2)
+        XCTAssertNotNil(model.scanProgressMessage)
+
+        model.discardSavedScan(.partial(try XCTUnwrap(current)))
+        try await waitForAction(model)
+        XCTAssertFalse(model.isSavingScanProgress)
+        let discarded = try await decoder.review()
+        XCTAssertNil(discarded)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
+    }
+
+    func testVerifiedScanCanBeDiscardedWithoutDecoderStorage() async throws {
+        let verified = OpticalScanRecovery(persistence: StoreTestPersistence(), using: AppleCryptography())
+        let earlier = try await saveVerifiedScan(in: verified)
+        let model = await receivingModel(verifiedScanRecovery: verified)
+        model.discardSavedScan(.verified(earlier))
+        try await waitForAction(model)
+        let remaining = try await verified.review()
+        XCTAssertNil(remaining)
+        model.setRestoreVisible(false)
+        await model.restoreSettled()
     }
 
     func testMatchingRecipientOpensReviewAndRequiresExplicitResumeAfterSuspension() async throws {

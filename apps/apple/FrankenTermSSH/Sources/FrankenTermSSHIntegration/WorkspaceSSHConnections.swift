@@ -97,6 +97,7 @@ public struct WorkspaceSSHLiveness: Sendable, Equatable {
 /// call connect; each attempt requires explicit user confirmation. All native
 /// work uses WorkspaceNativeSSHConnection and its process-wide offline exclusion.
 public actor WorkspaceSSHConnectionManager {
+    public static let maximumPendingConnections = 3
     public static let maximumTerminalSessionsPerMachine = 4
     private struct Machine: Hashable, Sendable {
         let workspaceID: UUID
@@ -380,7 +381,7 @@ public actor WorkspaceSSHConnectionManager {
         let machine = Machine(workspaceID: workspaceID, machineID: machineID, purpose: purpose,
             terminalSessionID: terminalSessionID)
         guard pending[machine] == nil, live[machine] == nil else { throw WorkspaceSSHConnectionError.busy }
-        guard pending.count < 3, pending.count + live.count + settlements.count < 16 else {
+        guard pending.count < Self.maximumPendingConnections, pending.count + live.count + settlements.count < 16 else {
             throw WorkspaceSSHConnectionError.capacity
         }
         if purpose == .fileTransfer {

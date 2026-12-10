@@ -615,9 +615,6 @@ public actor WorkspaceStore {
             if let enabled {
                 let value = MachineConnectionPreference(workspaceID: workspaceID, machineID: machineID, autoConnect: enabled)
                 if let index {
-                    if catalog.machineConnectionPreferences[index].autoConnect == enabled {
-                        return connectionPreferences(workspaceID, catalog: catalog)
-                    }
                     catalog.machineConnectionPreferences[index] = value
                 } else {
                     guard catalog.machineConnectionPreferences.count < Self.connectionPreferenceLimit else {
@@ -627,10 +624,10 @@ public actor WorkspaceStore {
                 }
             } else if let index {
                 catalog.machineConnectionPreferences.remove(at: index)
-            } else { return connectionPreferences(workspaceID, catalog: catalog) }
+            }
             try Task.checkCancellation()
-            // A thrown publication may already have written. The caller must
-            // reload actual state before retrying, just like other catalog edits.
+            // A prior write may be visible even though synchronization failed.
+            // Confirm the requested choice durably on repeat calls as well.
             try persistence.write(encode(catalog, limit: Self.catalogLimit), to: .catalog)
             return connectionPreferences(workspaceID, catalog: catalog)
         }
@@ -669,7 +666,6 @@ public actor WorkspaceStore {
             }
             if let machineIDs {
                 if let index {
-                    if catalog.groupNavigationPreferences[index].machineIDs == machineIDs { return preferences }
                     catalog.groupNavigationPreferences[index] = .init(workspaceID: workspaceID, groupID: groupID, machineIDs: machineIDs)
                 } else {
                     guard catalog.groupNavigationPreferences.count < Self.navigationPreferenceLimit else {
@@ -679,8 +675,10 @@ public actor WorkspaceStore {
                 }
             } else if let index {
                 catalog.groupNavigationPreferences.remove(at: index)
-            } else { return preferences }
+            }
             try Task.checkCancellation()
+            // A reopened sheet can already show a choice whose last write
+            // failed to synchronize. A save must confirm that choice on disk.
             try persistence.write(encode(catalog, limit: Self.catalogLimit), to: .catalog)
             return navigationPreferences(workspaceID, catalog: catalog)
         }
@@ -2759,9 +2757,12 @@ public struct FileWorkspacePersistence: WorkspacePersistence {
         try url.setResourceValues(values)
     }
     public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
-        let fd = root.appendingPathComponent("store.lock").path.withCString { open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600) }
+        let fd = root.appendingPathComponent("store.lock").path.withCString {
+            open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        }
         guard fd >= 0 else { throw FTError.storage }
         defer { _ = close(fd) }
+        try requireRegularFile(fd)
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw WorkspaceStoreError.busy }
         defer { _ = flock(fd, LOCK_UN) }
         return try body()
@@ -2769,13 +2770,16 @@ public struct FileWorkspacePersistence: WorkspacePersistence {
     public func read(_ slot: WorkspaceStorageSlot, limit: Int) throws -> Data? {
         guard limit > 0, limit <= 16 * 1024 * 1024 else { throw FTError.limit("store.read_limit") }
         let url = path(slot)
-        let fd = url.path.withCString { open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) }
+        // Check the opened descriptor. Nonblocking open lets us reject a
+        // special file without waiting for it to become readable.
+        let fd = url.path.withCString { open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) }
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw FTError.storage
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        try requireRegularFile(fd)
         var result = Data()
         while let chunk = try handle.read(upToCount: min(65536, limit + 1 - result.count)), !chunk.isEmpty {
             result += chunk
@@ -2801,6 +2805,12 @@ public struct FileWorkspacePersistence: WorkspacePersistence {
         do { try FileManager.default.removeItem(at: path(.journal)) }
         catch CocoaError.fileNoSuchFile { return }
         try synchronizeDirectory()
+    }
+    private func requireRegularFile(_ fd: Int32) throws {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw FTError.storage
+        }
     }
     private func path(_ slot: WorkspaceStorageSlot) -> URL { root.appendingPathComponent(slot.rawValue + ".json") }
     private func synchronizeDirectory() throws {
