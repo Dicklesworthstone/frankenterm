@@ -53,13 +53,20 @@ private final class ObservationMuxClient: TerminalMuxClient, @unchecked Sendable
         sizes = [1: dimensions, 2: (100, 256)]
         events = [.ready(serverVersion: "fixture"), .incarnation(Self.incarnation),
                   .panes(mode == "no-panes" ? [] : panes)]
+        if mode.hasPrefix("probe-") { events = [] }
     }
     var recorded: [Call] { lock.withLock { calls } }
     var effects: [Call] {
         recorded.filter { ["resize", "restore", "adopt", "write", "paste", "wheel", "click"].contains($0.name) }
     }
     var geometryEffects: [Call] { recorded.filter { ["resize", "restore", "adopt"].contains($0.name) } }
-    func receive(_ bytes: Data) throws {}
+    func receive(_ bytes: Data) throws {
+        // The independent server finishes its greeting after the discovery
+        // window. A fragmented first byte is progress, but cannot list panes.
+        if mode.hasPrefix("probe-"), bytes.contains(0x0a) {
+            lock.withLock { events += [.ready(serverVersion: "fixture"), .panes([])] }
+        }
+    }
     func channelClosed() throws {}
     func outgoing(limit: Int) throws -> Data { Data() }
     func pollInputTimer() throws -> Duration? {
@@ -283,6 +290,37 @@ final class MuxObservationTests: XCTestCase {
             XCTAssertEqual(NativeSSHConnector.accounting().connectingSockets, before.connectingSockets)
             XCTAssertEqual(activity.accounting().connections, 0)
         }
+    }
+
+    func testOnlyUnansweredOptionalDiscoveryFallsBackEarly() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let port = env["FT_MUX_OBSERVATION_PORT"].flatMap(UInt16.init),
+              let host = env["FT_MUX_OBSERVATION_HOSTKEY"].flatMap({ Data(base64Encoded: $0) }),
+              let mode = env["FT_MUX_OBSERVATION_MODE"], mode.hasPrefix("probe-") else {
+            throw XCTSkip("Requires the delayed mux greeting in test_mux_observation.py")
+        }
+        let fixture = try await SSHWorkspaceTestFixture.make(hostname: "127.0.0.1", port: port,
+            hostBlob: host, routeMode: mode == "probe-explicit" ? "frankenterm_mux" : "direct_ssh")
+        let activity = WorkspaceNetworkActivity()
+        let client = ObservationMuxClient(mode: mode)
+        let owner = try await WorkspaceNativeSSHConnection.connect(workspaceID: fixture.installed.id,
+            expectedRevision: fixture.installed.revision, machineID: "machine", routeID: "route",
+            credentialID: "key", confirmedByUser: true, store: fixture.store, broker: fixture.broker,
+            networkActivity: activity, muxClientFactory: { client }, requiresExistingMux: mode == "probe-required")
+        do {
+            let pump = try await owner.openTerminal(geometry: .init(columns: 80, rows: 24),
+                coordinator: TerminalInputCoordinator()) { _ in }
+            pump.requestStop()
+            XCTAssertNotEqual(mode, "probe-optional", "the silent default probe waited for the late greeting")
+        } catch TerminalMuxError.unavailable {
+            XCTAssertEqual(mode, "probe-optional", "a required or responding channel was abandoned")
+        } catch {
+            await owner.close()
+            throw error
+        }
+        await owner.close()
+        XCTAssertTrue(client.effects.isEmpty)
+        XCTAssertEqual(activity.accounting().connections, 0)
     }
 
     func testPreparingOutputAndPaletteCannotAdmitInputBeforeTheCompleteModelUpdate() async throws {

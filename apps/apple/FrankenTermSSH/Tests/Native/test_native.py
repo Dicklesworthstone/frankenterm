@@ -180,7 +180,8 @@ class LoopbackServer:
     def __init__(self, key, reject=False, family=socket.AF_INET, completion="unknown",
                  auth_mode="normal", connections=1, host_key=None, host_signature=None,
                  forward_to=None, forward_host="target.internal.invalid", password=None, user_signature=None,
-                 interactive_rounds=None, allow_exec=False, sftp_handler=None, transport_algorithms=None):
+                 interactive_rounds=None, allow_exec=False, sftp_handler=None, transport_algorithms=None,
+                 greeting="immediate"):
         if not isinstance(connections, int) or not 1 <= connections <= 8:
             raise ValueError("test connection count must be bounded")
         if host_signature not in (None, "rsa-sha2-256", "rsa-sha2-512", "ssh-rsa"):
@@ -201,6 +202,9 @@ class LoopbackServer:
         self.public = public_blob(key)
         self.password = password
         self.allow_exec = allow_exec
+        if greeting not in ("immediate", "delayed", "fragmented"):
+            raise ValueError("unknown loopback greeting mode")
+        self.greeting = greeting
         if sftp_handler is not None and (not callable(sftp_handler) or forward_to is not None):
             raise ValueError("test SFTP handler must own a dedicated session channel")
         self.sftp_handler = sftp_handler
@@ -512,7 +516,13 @@ class LoopbackServer:
             if self.sftp_handler is not None:
                 self.sftp_handler(self, session, channel)
                 return
-            SERVER.ssh_channel_write(channel, b"ready\r\n", 7)
+            greeting = b"ready\r\n"
+            if self.greeting == "fragmented":
+                SERVER.ssh_channel_write(channel, greeting[:1], 1)
+                greeting = greeting[1:]
+            if self.greeting != "immediate" and self.stop.wait(3):
+                return
+            SERVER.ssh_channel_write(channel, greeting, len(greeting))
             SERVER.ssh_channel_write_stderr(channel, b"stderr\r\n", 8)
             SERVER.ssh_set_blocking(session, 0)
             pending = b""

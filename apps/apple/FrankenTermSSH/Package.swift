@@ -1,6 +1,14 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
+// All three probes share one directory with their Python loopback harnesses.
+let interopHarnesses = [
+    "test_explicit_selection.py", "test_host_algorithms.py", "test_host_mismatch.py",
+    "test_host_revocations.py", "test_interactive.py", "test_multifactor.py",
+    "test_multiple_terminals.py", "test_mux_observation.py", "test_password.py",
+    "test_pump.py", "test_sftp.py", "test_swift.py", "test_transport_algorithms.py", "test_workspace.py"
+]
+
 var dependencies: [Package.Dependency] = [.package(path: "../FrankenTermKit")]
 var testDependencies: [Target.Dependency] = ["FrankenTermSSH", "FrankenTermSSHIntegration",
     .product(name: "FrankenTermKit", package: "FrankenTermKit")]
@@ -43,15 +51,15 @@ let package = Package(
         // Independent loopback test driver only; not linked into the app.
         .executableTarget(name: "FrankenTermSSHInteropProbe", dependencies: ["FrankenTermSSHIntegration", "FrankenTermSSH",
                 .product(name: "FrankenTermKit", package: "FrankenTermKit")],
-                path: "Tests/Interop", exclude: ["PumpProbe.swift", "WorkspaceProbe.swift", "test_swift.py", "test_pump.py", "test_workspace.py", "test_password.py", "test_interactive.py", "test_mux_observation.py", "test_multifactor.py", "test_explicit_selection.py", "test_host_mismatch.py", "test_sftp.py"],
+                path: "Tests/Interop", exclude: interopHarnesses + ["PumpProbe.swift", "WorkspaceProbe.swift"],
                 sources: ["SessionProbe.swift"]),
         // Published legacy UUID-bound adapter probe, retained independently.
         .executableTarget(name: "TerminalPumpProbe", dependencies: ["FrankenTermSSHIntegration"],
-                path: "Tests/Interop", exclude: ["SessionProbe.swift", "WorkspaceProbe.swift", "test_swift.py", "test_pump.py", "test_workspace.py", "test_password.py", "test_interactive.py", "test_mux_observation.py", "test_multifactor.py", "test_explicit_selection.py", "test_host_mismatch.py", "test_sftp.py"],
+                path: "Tests/Interop", exclude: interopHarnesses + ["SessionProbe.swift", "WorkspaceProbe.swift"],
                 sources: ["PumpProbe.swift"]),
         // Independently generated keys, protected broker races, durable journal.
         .executableTarget(name: "WorkspaceSSHProbe", dependencies: testDependencies,
-                path: "Tests/Interop", exclude: ["SessionProbe.swift", "PumpProbe.swift", "test_swift.py", "test_pump.py", "test_workspace.py", "test_password.py", "test_interactive.py", "test_mux_observation.py", "test_multifactor.py", "test_explicit_selection.py", "test_host_mismatch.py", "test_sftp.py"],
+                path: "Tests/Interop", exclude: interopHarnesses + ["SessionProbe.swift", "PumpProbe.swift"],
                 sources: ["WorkspaceProbe.swift"])
     ],
     cLanguageStandard: .c11
