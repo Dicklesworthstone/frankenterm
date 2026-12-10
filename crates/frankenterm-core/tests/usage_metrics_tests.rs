@@ -1235,7 +1235,9 @@ fn integration_record_metrics_then_check_alerts() {
         let (_dir, path) = temp_db();
         let storage = StorageHandle::new(&path).await.expect("create storage");
 
-        let ts = now_ms();
+        // Keep the last sample inside the alert window even if both writes
+        // and the check finish within the same millisecond.
+        let ts = now_ms() - 300;
 
         // Record cost metrics totaling $45 (90% of $50 threshold)
         let batch = vec![
