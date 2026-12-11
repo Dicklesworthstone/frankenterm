@@ -90,6 +90,13 @@
       <button id="pane-output-context-cancel" type="button" hidden disabled>Cancel context request</button>
       <button id="pane-output-anchor" type="button" hidden disabled>Return to selected segment</button>
     </div>
+    <div class="output-toolbar">
+      <button id="pane-output-export" type="button" disabled aria-describedby="pane-output-export-help">Prepare history export</button>
+      <button id="pane-output-export-cancel" type="button" hidden disabled>Cancel export</button>
+      <a id="pane-output-export-download" hidden>Download history JSON</a>
+    </div>
+    <p id="pane-output-export-status" role="status" aria-live="polite"></p>
+    <p id="pane-output-export-help" class="output-note">Export redacted retained history around the selected segment for review or handoff. Each JSON file is limited to 4 MiB and 4,096 segments, with at most 256 page reads over 30 seconds. The file records gaps, truncation and limits; it cannot verify the original beginning or complete capture-loss history.</p>
     <p id="pane-output-warnings" role="status" hidden></p>
     <form id="pane-output-find-form" class="output-toolbar">
       <label for="pane-output-search">Find text</label>

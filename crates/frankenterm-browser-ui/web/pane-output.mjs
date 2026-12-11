@@ -1,5 +1,7 @@
 // Read-only captured output, not a terminal emulator or a pane-input transport.
 // One owner binds a bounded transcript and its received cursor to one pane.
+import { mountCaptureExport } from "./capture-export-panel.mjs";
+
 const U64_MAX = 18_446_744_073_709_551_615n;
 const I64_MAX = 9_223_372_036_854_775_807n;
 const RETRY_MAX_MS = 30_000;
@@ -1009,6 +1011,12 @@ export function mountPaneOutput({
   onPin = () => {},
   onSearchCapture = null,
   onOpen = () => {},
+  readBody = null,
+  setTimer = globalThis.setTimeout,
+  clearTimer = globalThis.clearTimeout,
+  BlobImpl = globalThis.Blob,
+  createObjectURL = globalThis.URL?.createObjectURL?.bind(globalThis.URL),
+  revokeObjectURL = globalThis.URL?.revokeObjectURL?.bind(globalThis.URL),
   output = createPaneOutput({ apiRoot }),
 } = {}) {
   const listeners = createListenerScope();
@@ -1058,9 +1066,16 @@ export function mountPaneOutput({
     // Avoid repeating live-region announcements on every output frame.
     if (node.textContent !== value) node.textContent = value;
   };
+  const captureExport = mountCaptureExport({
+    document: doc, getState: () => output.snapshot(), readBody,
+    decodeContext: decodeCaptureContext, setTimer, clearTimer,
+    BlobImpl, createObjectURL, revokeObjectURL,
+  });
 
   function render(force = false) {
     if (disposed) return;
+    // Export progresses independently of the selected text and replay cursor.
+    captureExport.render();
     let state = output.takeUpdate() ?? (force ? output.snapshot() : null);
     if (!state) return;
     const opened = state.paneId !== null;
@@ -1152,6 +1167,9 @@ export function mountPaneOutput({
   }
 
   function presentSelection(message, followLive) {
+    // A pinned fork can share the exact capture object. Replacing its owner
+    // still retires downloads and in-flight reads from the previous inspector.
+    captureExport.clear();
     onOpen();
     transcript.setSelectionRange(0, 0);
     const state = output.snapshot();
@@ -1254,6 +1272,7 @@ export function mountPaneOutput({
     if (disposed) return;
     transcript.setSelectionRange(0, 0);
     output.close();
+    captureExport.clear();
     matchAt = -1;
     matchQuery = matchText = "";
     search.value = "";
@@ -1319,6 +1338,7 @@ export function mountPaneOutput({
     const state = output.snapshot();
     if (state.capture !== null) {
       if (!output.followCapture()) return;
+      captureExport.clear();
       transcript.setSelectionRange(transcript.selectionEnd, transcript.selectionEnd);
       follow.checked = true;
       hint.textContent = "Following captured output after the selected segment.";
@@ -1331,6 +1351,7 @@ export function mountPaneOutput({
   });
   function navigateContext(direction) {
     if ((direction === "earlier" ? earlierButton : laterButton).disabled) return;
+    captureExport.clear();
     const selected = output.snapshot().capture;
     transcript.setSelectionRange(0, 0);
     const pending = direction === "earlier" ? output.loadEarlier() : output.loadLater();
@@ -1395,12 +1416,13 @@ export function mountPaneOutput({
   render();
   return {
     render, openSelected, openRegisteredPane, openCapture, openPinned, openLinkedCapture, fillPaneForm, close,
-    suspend() { if (!disposed) { output.suspend(); render(); } },
-    restore() { if (!disposed) { output.restore(); render(); } },
+    suspend() { if (!disposed) { output.suspend(); captureExport.suspend(); render(); } },
+    restore() { if (!disposed) { output.restore(); captureExport.restore(); render(); } },
     dispose() {
       if (disposed) return;
       listeners.dispose();
       close(false);
+      captureExport.dispose();
       disposed = true;
     },
   };

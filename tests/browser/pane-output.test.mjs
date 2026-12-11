@@ -19,6 +19,8 @@ function fixture(options = {}) {
   const sources = [];
   const timers = new Map();
   let nextTimer = 0;
+  const setTimer = (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; };
+  const clearTimer = (id) => timers.delete(id);
   class Source {
     static CLOSED = 2;
     constructor(url) {
@@ -51,11 +53,10 @@ function fixture(options = {}) {
   }
   const output = createPaneOutput({
     apiRoot: new URL("https://example.test/prefix/"), EventSourceImpl: Source,
-    setTimer: (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
-    clearTimer: (id) => timers.delete(id), ...options,
+    setTimer, clearTimer, ...options,
   });
   return {
-    output, sources, timers,
+    output, sources, timers, setTimer, clearTimer,
     latest: () => sources.at(-1),
     retry() {
       assert.equal(timers.size, 1);
@@ -1056,6 +1057,7 @@ const CONTROL_IDS = [
   "workspace", "pane-output", "pane-output-title", "pane-output-status", "pane-output-warnings",
   "pane-output-text", "pane-output-follow", "pane-output-pause", "pane-output-history", "pane-output-recent",
   "pane-output-earlier", "pane-output-later", "pane-output-context-cancel", "pane-output-anchor",
+  "pane-output-export", "pane-output-export-cancel", "pane-output-export-download", "pane-output-export-status",
   "pane-output-attach-link", "pane-output-close", "pane-output-pin", "pane-output-open", "pane-output-id", "pane-output-form", "pane-output-submit",
   "pane-output-hint", "pane-output-search", "pane-output-find-form", "pane-output-previous",
   "pane-output-find-status", "pane-output-search-capture", "terminal",
@@ -1095,7 +1097,11 @@ function panelFixture(options = {}) {
   }
   const nodes = Object.fromEntries(CONTROL_IDS.map((id) => [id, new Element(id)]));
   const document = { getElementById: (id) => nodes[id] };
-  const mount = (output = f.output) => mountPaneOutput({ document, output, getSelectedPane: () => ({ paneId: selected, paneUuid: OUTPUT_EPOCH }) });
+  const mount = (output = f.output) => mountPaneOutput({
+    document, output, getSelectedPane: () => ({ paneId: selected, paneUuid: OUTPUT_EPOCH }),
+    readBody: options.readBody, setTimer: options.setTimer ?? f.setTimer, clearTimer: options.clearTimer ?? f.clearTimer,
+    createObjectURL: options.createObjectURL, revokeObjectURL: options.revokeObjectURL,
+  });
   const panel = mount();
   return { ...f, panel, mount, nodes, focused: () => focused, selectRow: (id) => { selected = id; } };
 }
@@ -2157,6 +2163,85 @@ test("inspector later controls show bounded following text without opening a str
   assert.equal(later.disabled, false);
   assert.equal(f.nodes["pane-output-history"].disabled, false);
   f.panel.close();
+});
+
+test("inspector export reads both sides without moving its selected text or replay cursor", async () => {
+  const downloads = [], revoked = [];
+  const f = contextFixture({ panel: true,
+    createObjectURL: blob => { downloads.push(blob); return "blob:inspector-history"; },
+    revokeObjectURL: url => revoked.push(url),
+  });
+  const selected = f.output.snapshot();
+  const prepare = f.nodes["pane-output-export"];
+  assert.equal(prepare.disabled, false);
+  prepare.emit("click"); await flushContext();
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.output.takeUpdate(), null, "the separate export must not dirty inspector output");
+  f.reads[0].resolve(contextReply({ next: null, horizon: "14", horizonSequence: "17" }));
+  await flushContext();
+  assert.equal(f.reads.length, 2);
+  f.panel.render();
+  assert.match(f.nodes["pane-output-export-status"].textContent, /3 segments.*2 pages/,
+    "the host frame must render export progress even without an output update");
+  assert.equal(f.nodes["pane-output-text"].value, "selected diagnostic");
+  assert.equal(f.output.snapshot().context, null);
+  assert.equal(f.output.snapshot().capture, selected.capture);
+  assert.equal(f.output.snapshot().resumeCursor, selected.resumeCursor);
+  assert.equal(f.output.snapshot().sequence, selected.sequence);
+  const later = new URL(f.reads[1].path, "https://example.test/prefix/").searchParams;
+  assert.equal(later.get("after_id"), "12");
+  assert.equal(later.get("horizon_id"), "14");
+  f.reads[1].resolve(contextReply({ after: "12", next: null, horizon: "14", horizonSequence: "17",
+    rows: [{ id: "13", seq: "16", content: "after " }, { id: "14", seq: "17", content: "the failure" }] }));
+  await flushContext();
+  assert.equal(downloads.length, 1);
+  const artifact = JSON.parse(await downloads[0].text());
+  assert.deepEqual(artifact.segments.map(row => row.segment_id), ["10", "11", "12", "13", "14"]);
+  assert.equal(artifact.segments[2].content, "selected diagnostic");
+  assert.equal(artifact.capture.anchor.capture_cursor, f.hit.captureCursor);
+  assert.equal(f.nodes["pane-output-export-download"].attributes.href, "blob:inspector-history");
+  assert.equal(f.nodes["pane-output-text"].value, "selected diagnostic");
+  assert.equal(f.sources.length, 1, "an export must not create a live stream");
+  f.panel.close();
+  assert.deepEqual(revoked, ["blob:inspector-history"]);
+  assert.equal(f.nodes["pane-output-export-download"].attributes.href, undefined);
+  assert.equal(f.timers.size, 0);
+  f.panel.dispose();
+});
+
+test("inspector navigation and retirement cancel export ownership before a late read can publish", async () => {
+  for (const action of ["context", "pinned", "replace", "close", "suspend", "dispose"]) {
+    const downloads = [];
+    const f = contextFixture({ panel: true,
+      createObjectURL: blob => { downloads.push(blob); return `blob:retired-${action}`; },
+      revokeObjectURL: () => {},
+    });
+    f.nodes["pane-output-export"].emit("click"); await flushContext();
+    const request = f.reads[0];
+    assert.ok(request, action);
+    if (action === "context") f.nodes["pane-output-earlier"].emit("click");
+    if (action === "pinned") {
+      // A pin can carry the same frozen capture object, text and sequence.
+      // Replacing the controller is still an ownership boundary.
+      assert.equal(f.panel.openPinned(f.output), true);
+    }
+    if (action === "replace") f.panel.openCapture(captureHit({ segmentId: "13" }));
+    if (action === "close") f.panel.close();
+    if (action === "suspend") f.panel.suspend();
+    if (action === "dispose") f.panel.dispose();
+    assert.equal(request.signal.aborted, true, action);
+    request.resolve(contextReply({ next: null })); await flushContext();
+    if (action === "context") {
+      assert.equal(f.reads.length, 2, "context navigation keeps its own independent request");
+      f.reads[1].resolve(contextReply({ next: null })); await flushContext();
+    }
+    if (action === "suspend") f.panel.restore();
+    f.panel.render();
+    assert.equal(downloads.length, 0, action);
+    assert.equal(f.nodes["pane-output-export-download"].attributes.href, undefined, action);
+    f.panel.dispose();
+    assert.equal(f.timers.size, 0, action);
+  }
 });
 
 test("an attributed search seed upgrades to a bound cursor before its finite read can follow", () => {
