@@ -228,7 +228,8 @@ public final class TerminalFleetHistorySearch {
                     startBatch(entry, control: control, admissionTime: admissionTime)
                     continue
                 }
-                let complete = search.issue == nil && !search.limitReached && entry.coverage.failedPanes == 0
+                let complete = search.issue == nil && !search.limitReached && entry.coverage.issue == nil
+                    && entry.coverage.failedPanes == 0
                     && entry.coverage.searchedPanes == entry.coverage.totalPanes
                 finish(entry, status: complete ? .complete : .partial,
                        reason: search.issue ?? (complete ? nil : entry.coverage.issue ?? "Some panes did not finish searching."))
@@ -406,8 +407,11 @@ public final class TerminalFleetHistorySearch {
             guard let result = search.results[pane.id] else { continue }
             entry.harvested.insert(pane.id); revision = UUID()
             if let error = result.error {
-                entry.coverage.failedPanes += 1; entry.coverage.issue = entry.coverage.issue ?? error
-                continue
+                entry.coverage.issue = entry.coverage.issue ?? error
+                if result.missingRows != true {
+                    entry.coverage.failedPanes += 1
+                    continue
+                }
             }
             guard (try? control.inputRouting.validateNavigation(pane.plan)) != nil,
                   let sessionID = entry.source.sessionID else {

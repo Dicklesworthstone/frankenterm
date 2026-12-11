@@ -225,6 +225,48 @@ final class TerminalFleetHistorySearchTests: XCTestCase {
         XCTAssertNil(first.control.current.search); XCTAssertNil(second.control.current.search)
     }
 
+    func testMissingRowsKeepOnlyFetchedHitsAndReportIncompleteCoverage() async throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let hit = #"{"row":5,"start_column":0,"end_row":5,"end_column":6,"text":"needle"}"#
+        for hits in ["", hit] {
+            let fixture = try machine("one")
+            let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source])
+            let id = try XCTUnwrap(fixture.control.current.search?.id)
+            let json = #"{"search":1,"matches":[\#(hits)],"searched_rows":42,"missing_rows":true,"error":null}"#
+            let result = try decoder.decode(TerminalMuxSearchResults.self, from: Data(json.utf8))
+            fixture.control.deliver(search: id, pane: 1, results: result)
+            let pane = try XCTUnwrap(fixture.control.current.search?.results[1])
+            XCTAssertNotNil(pane.error, "A single-pane search must not claim a complete result")
+            owner.advance()
+            XCTAssertEqual(owner.coverage.first?.status, .partial)
+            XCTAssertEqual(owner.coverage.first?.issue, pane.error)
+            XCTAssertEqual(owner.coverage.first?.searchedRows, 42)
+            XCTAssertEqual(owner.hits.map(\.match.text), hits.isEmpty ? [] : ["needle"])
+            if let retained = owner.hits.first {
+                XCTAssertNoThrow(try owner.navigationTarget(retained.id))
+            }
+            XCTAssertNil(fixture.control.current.search)
+        }
+    }
+
+    func testMissingRowsCannotPromoteARejectedOrMalformedPaneReply() async throws {
+        let fixture = try machine("one", panes: [1, 2])
+        let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source])
+        let id = try XCTUnwrap(fixture.control.current.search?.id)
+        let hit = TerminalMuxSearchMatch(row: 5, startColumn: 0, endRow: 5, endColumn: 6, text: "needle")
+        fixture.control.deliver(search: id, pane: 1, results: .init(search: 1, matches: [hit],
+            searchedRows: 42, error: "Search refused", missingRows: true))
+        fixture.control.deliver(search: id, pane: 2, results: .init(search: 2, matches: [hit, hit],
+            searchedRows: 42, error: nil, missingRows: true))
+        owner.advance()
+        XCTAssertTrue(owner.hits.isEmpty)
+        XCTAssertEqual(owner.coverage.first?.status, .partial)
+        XCTAssertEqual(owner.coverage.first?.failedPanes, 2)
+        XCTAssertEqual(owner.coverage.first?.searchedRows, 0)
+        XCTAssertEqual(owner.coverage.first?.issue, "Search refused")
+    }
+
     func testPaneFailureIsPartialAndSuccessfulRowsRemainReadable() async throws {
         let now = ContinuousClock.now, fixture = try machine("one", panes: [1, 2])
         let owner = try TerminalFleetHistorySearch(query: query, sources: [fixture.source], at: now)

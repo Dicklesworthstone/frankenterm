@@ -359,6 +359,7 @@ fn event_parts(event: Option<Event>) -> Result<(u32, u64, u32, u32, Vec<u8>), Er
             pane_id,
             matches,
             searched_rows,
+            missing_rows,
             error,
         }) => (
             EVENT_SEARCH_RESULTS,
@@ -369,6 +370,7 @@ fn event_parts(event: Option<Event>) -> Result<(u32, u64, u32, u32, Vec<u8>), Er
                 "search": search,
                 "matches": matches,
                 "searched_rows": searched_rows,
+                "missing_rows": missing_rows,
                 "error": error,
             }))
             .map_err(|_| Error::Invalid)?,
@@ -932,6 +934,25 @@ pub unsafe extern "C" fn ft_mux_v1_unanswered_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_search_rows_are_distinct_from_a_complete_empty_result() {
+        for missing_rows in [false, true] {
+            let (kind, pane, _, _, payload) = event_parts(Some(Event::SearchResults {
+                search: 3,
+                pane_id: 7,
+                matches: Vec::new(),
+                searched_rows: 42,
+                missing_rows,
+                error: None,
+            }))
+            .unwrap();
+            assert_eq!((kind, pane), (EVENT_SEARCH_RESULTS, 7));
+            let decoded: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(decoded["missing_rows"].as_bool(), Some(missing_rows));
+            assert_eq!(decoded["searched_rows"].as_u64(), Some(42));
+        }
+    }
 
     #[test]
     fn shell_creation_events_preserve_exact_operation_identity_and_bounded_certainty() {

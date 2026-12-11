@@ -99,6 +99,8 @@ pub enum Event {
         pane_id: usize,
         matches: Vec<SearchMatch>,
         searched_rows: usize,
+        /// Some hit rows expired between the coordinate and text reads.
+        missing_rows: bool,
         error: Option<String>,
     },
     /// The answer to [`Session::context`]: the asked-for rows that exist,
@@ -1599,7 +1601,7 @@ impl Session {
     /// answers. The walk starts once a fresh pane list says where the
     /// pane's newest row is.
     pub fn search(&mut self, pane_id: usize, query: &SearchQuery) -> Option<u64> {
-        if !self.is_ready() || query.text.is_empty() {
+        if !self.is_ready() || !(1..=4096).contains(&query.text.len()) {
             return None;
         }
         self.next_lookup += 1;
@@ -1613,7 +1615,7 @@ impl Session {
 
     /// The text of the pane's `rows`; an [`Event::Context`] answers.
     pub fn context(&mut self, pane_id: usize, rows: Range<StableRowIndex>) -> Option<u64> {
-        if !self.is_ready() || rows.is_empty() || rows.end - rows.start > 1000 {
+        if !self.is_ready() || rows.is_empty() || rows.start.abs_diff(rows.end) > 1000 {
             return None;
         }
         self.next_lookup += 1;
@@ -1714,16 +1716,20 @@ impl Session {
         let Some(job) = self.searches.remove(&search) else {
             return;
         };
-        let matches = if error.is_some() {
-            Vec::new()
+        let (matches, missing_rows) = if error.is_some() {
+            (Vec::new(), false)
         } else {
-            SearchJob::matches(&job.best(), &|row| rows.get(&row))
+            let best = job.best();
+            let matches = SearchJob::matches(&best, &|row| rows.get(&row));
+            let missing_rows = matches.len() < best.len();
+            (matches, missing_rows)
         };
         self.events.push_back(Event::SearchResults {
             search,
             pane_id: job.pane_id,
             matches,
             searched_rows: job.searched_rows,
+            missing_rows,
             error,
         });
     }

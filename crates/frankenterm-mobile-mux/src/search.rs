@@ -241,7 +241,8 @@ impl SearchJob {
         ranges
     }
 
-    /// Each match with the text of its rows (`text` maps a row to it).
+    /// Keep a hit only if every requested row of its bounded excerpt arrived.
+    /// Scrollback can expire between SearchScrollback and GetLines.
     pub fn matches<'a>(
         best: &[SearchResult],
         text: &impl Fn(StableRowIndex) -> Option<&'a RowText>,
@@ -250,21 +251,20 @@ impl SearchJob {
             .filter_map(|hit| {
                 let rows = text_rows(hit)?;
                 let mut joined = String::new();
-                let (mut text_start, mut text_end) = (None, None);
+                let mut text_start = 0;
+                let mut text_end = None;
                 for row in rows {
-                    let Some(line) = text(row) else { continue };
-                    if !joined.is_empty() {
-                        joined.push('\n');
-                    }
+                    let line = text(row)?;
                     if row == hit.start_y {
-                        text_start = Some(joined.len() + line.offset(hit.start_x));
+                        text_start = line.offset(hit.start_x);
+                    } else {
+                        joined.push('\n');
                     }
                     if row == hit.end_y {
                         text_end = Some(joined.len() + line.offset(hit.end_x));
                     }
                     joined.push_str(&line.text);
                 }
-                let text_start = text_start.unwrap_or(0).min(joined.len());
                 let text_end = text_end
                     .unwrap_or(joined.len())
                     .clamp(text_start, joined.len());
@@ -506,6 +506,47 @@ mod tests {
             ..hit(1, 0)
         };
         assert_eq!(SearchJob::rows(&[long]), [1..5]);
+    }
+
+    #[test]
+    fn blank_rows_keep_their_positions_and_utf8_offsets() {
+        let rows = [
+            RowText::plain(""),
+            RowText::plain(""),
+            RowText::wide(&[("界", 0), ("x", 2)]),
+            RowText::plain(""),
+        ];
+        let multiline = SearchResult {
+            end_y: 2,
+            end_x: 2,
+            ..hit(0, 0)
+        };
+        let trailing = SearchResult {
+            end_y: 3,
+            end_x: 0,
+            ..hit(2, 2)
+        };
+        let found = SearchJob::matches(&[multiline, trailing], &|row| rows.get(row as usize));
+        assert_eq!(found[0].text, "\n\n界x");
+        assert_eq!((found[0].text_start, found[0].text_end), (0, 5));
+        assert_eq!(found[1].text, "界x\n");
+        assert_eq!((found[1].text_start, found[1].text_end), (3, 5));
+    }
+
+    #[test]
+    fn missing_rows_never_become_empty_or_stitched_hits() {
+        let row = RowText::plain("abc");
+        let spanning = SearchResult {
+            end_y: 2,
+            ..hit(0, 0)
+        };
+        for missing in 0..=2 {
+            let found = SearchJob::matches(&[hit(3, 0), spanning, hit(missing, 0)], &|index| {
+                (index != missing).then_some(&row)
+            });
+            assert_eq!(found.len(), 1, "missing row {missing}");
+            assert_eq!((found[0].row, found[0].text.as_str()), (3, "abc"));
+        }
     }
 
     #[test]

@@ -1220,6 +1220,70 @@ fn a_refused_search_reports_why_and_context_reads_rows() {
 }
 
 #[test]
+fn search_drops_only_the_rows_evicted_before_the_text_fetch() {
+    let mut harness = Harness::new(4, 30);
+    harness.quiet_output(b"old needle\r\none\r\ntwo\r\nthree\r\nnew needle\r\n");
+    harness.attach();
+    let pane = harness.server.pane_id;
+    let search = harness.session.search(pane, &query("needle")).unwrap();
+    // Let the real terminal supply both coordinates, then expire the older
+    // hit before the client can fetch either excerpt.
+    for _ in 0..4 {
+        harness.server.receive(&harness.session.take_outgoing());
+        let reply = std::mem::take(&mut harness.server.to_phone);
+        harness.session.receive(&reply);
+        if !harness.server.search_ranges.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(harness.server.search_ranges.len(), 1);
+    harness.server.term.erase_scrollback();
+    harness.pump();
+    let (matches, _, error) = search_results(&harness, search);
+    assert_eq!(error, None);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].text, "new needle");
+    assert!(harness.events.iter().any(|event| matches!(
+        event,
+        Event::SearchResults {
+            search: id,
+            missing_rows: true,
+            ..
+        } if *id == search
+    )));
+    let next = harness.session.search(pane, &query("needle")).unwrap();
+    harness.pump();
+    assert_eq!(search_results(&harness, next).0, matches);
+    assert!(harness.events.iter().any(|event| matches!(
+        event,
+        Event::SearchResults {
+            search: id,
+            missing_rows: false,
+            ..
+        } if *id == next
+    )));
+}
+
+#[test]
+fn invalid_history_requests_never_reach_the_wire() {
+    let mut harness = Harness::new(4, 20);
+    harness.attach();
+    let pane = harness.server.pane_id;
+    for rows in [isize::MIN..isize::MAX, 0..1001, 7..7] {
+        assert!(harness.session.context(pane, rows).is_none());
+    }
+    let limit = "界".repeat(1365) + "x";
+    assert!(harness.session.search(pane, &query("")).is_none());
+    let oversized = query(&format!("{limit}x"));
+    assert!(harness.session.search(pane, &oversized).is_none());
+    assert!(harness.session.take_outgoing().is_empty());
+    assert!(harness.session.context(pane, 0..1000).is_some());
+    assert!(harness.session.search(pane, &query(&limit)).is_some());
+    harness.pump();
+    assert!(harness.session.is_ready());
+}
+
+#[test]
 fn search_and_context_reject_line_text_from_another_pane() {
     for context in [false, true] {
         let mut harness = Harness::new(4, 20);

@@ -92,9 +92,14 @@ public struct TerminalMuxSearchResults: Decodable, Equatable, Sendable {
     public let matches: [TerminalMuxSearchMatch]
     /// How many of the pane's newest rows were searched.
     public let searchedRows: Int
+    /// The native client found coordinates whose text was no longer available.
+    /// An older client can omit this field. The other hits remain usable.
+    let missingRows: Bool?
     public let error: String?
-    public init(search: UInt64, matches: [TerminalMuxSearchMatch], searchedRows: Int, error: String?) {
+    public init(search: UInt64, matches: [TerminalMuxSearchMatch], searchedRows: Int, error: String?,
+                missingRows: Bool? = nil) {
         self.search = search; self.matches = matches; self.searchedRows = searchedRows; self.error = error
+        self.missingRows = missingRows
     }
 }
 
@@ -1332,9 +1337,13 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 }
                 if results.matches.count > Self.maximumMatchesPerPane { search.limitReached = true }
             }
+            // Only validated hits can accompany a partial result. A transport
+            // or validation failure still discards the entire pane reply.
+            let missingRows = issue == nil && results.missingRows == true
             if issue != nil { matches = [] }
+            if missingRows { issue = "Some matched rows were no longer available. Search again for current output." }
             search.results[pane] = .init(search: results.search, matches: matches,
-                searchedRows: max(0, results.searchedRows), error: issue)
+                searchedRows: max(0, results.searchedRows), error: issue, missingRows: missingRows)
             search.pending.remove(pane)
             if search.limitReached {
                 search.issue = "The device's search-result limit was reached. Narrow the query or search fewer panes."

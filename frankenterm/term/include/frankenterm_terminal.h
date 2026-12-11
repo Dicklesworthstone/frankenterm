@@ -224,10 +224,12 @@ uint32_t ft_terminal_v1_frame_release(uint64_t frame);
  *   FAILED     payload: why; the session is over, close the channel
  *   SEARCH_RESULTS pane_id; payload: JSON {search, matches: [{row,
  *              start_column, end_row, end_column, text, text_start,
- *              text_end}], searched_rows, error}: the newest matches,
+ *              text_end}], searched_rows, missing_rows, error}: the newest matches,
  *              newest first; text is the matched rows (at most four,
  *              newline-joined) and text_start..text_end the match within
- *              it, as UTF-8 byte offsets
+ *              it, as UTF-8 byte offsets. When missing_rows is true, one
+ *              or more excerpts could not be fetched. Available hits are
+ *              retained and the result is incomplete even if matches is empty.
  *   CONTEXT    pane_id; payload: JSON {request, lines: [{row, text}]}
  *   PHONE_SIZE pane_id, rows, cols: the phone's size is in effect for the
  *              pane; payload: JSON {rows, cols, pixel_width, pixel_height,

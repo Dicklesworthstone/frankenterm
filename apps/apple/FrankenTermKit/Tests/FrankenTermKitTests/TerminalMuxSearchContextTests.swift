@@ -2,6 +2,17 @@ import XCTest
 @testable import FrankenTermKit
 
 final class TerminalMuxSearchContextTests: XCTestCase {
+    func testLeadingBlankRowsKeepTheMatchAnchoredToItsFirstRow() throws {
+        let match = TerminalMuxSearchMatch(row: 7, startColumn: 0, endRow: 9, endColumn: 2,
+            text: "\n\n界x", textStart: 0, textEnd: 5)
+        let rows: [TerminalMuxContextLine] = [
+            .init(row: 7, text: ""), .init(row: 8, text: ""), .init(row: 9, text: "界x")
+        ]
+        XCTAssertTrue(match.isPresent(in: rows))
+        XCTAssertFalse(match.isPresent(in: Array(rows.dropFirst())))
+        XCTAssertEqual(match.text[try XCTUnwrap(match.matchedRange)], "\n\n界")
+    }
+
     func testOnlyTheCompleteOriginalRowsCanIdentifyTheMatch() {
         let match = TerminalMuxSearchMatch(row: 9, startColumn: 1, endRow: 11, endColumn: 2,
                                            text: "α\n\n終")
