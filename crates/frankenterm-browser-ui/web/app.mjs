@@ -5,6 +5,7 @@
 // read-only: nothing here writes to a pane.
 import { createListenerScope, createPaneOutput, decodeFrame, mountPaneOutput, mountPinnedOutputs } from "./pane-output.mjs";
 import { mountHistorySearch } from "./history-panel.mjs";
+import { mountDetectionHistory } from "./detection-history-panel.mjs";
 import { captureSearchScope } from "./history-search.mjs";
 import { mountNativeObserver } from "./terminal-observer.mjs";
 
@@ -1417,6 +1418,11 @@ export function mountFleetApp({
       element("pane-output-form").requestSubmit();
     },
   });
+  const detectionHistory = mountDetectionHistory({
+    document: doc, readBody: readCapturedBody, setTimer, clearTimer,
+    inspectCapture: hit => inspector.openCapture(hit),
+  });
+  detectionHistory.suspend();
   const nativeObserver = mountNativeObserver({
     document: doc, apiRoot, fetchImpl, sessionEpoch: nativeSessionEpoch,
     setTimer, clearTimer,
@@ -1678,6 +1684,7 @@ export function mountFleetApp({
     openPaneLink();
     inspector.restore();
     pinnedOutputs.restore();
+    detectionHistory.restore();
     nativeObserver.resume();
     updateMode();
     resize();
@@ -1695,6 +1702,7 @@ export function mountFleetApp({
     pinnedOutputs.suspend();
     paneDirectory.close();
     historySearch.suspend();
+    detectionHistory.suspend();
     nativeObserver.suspend();
     if (frameHandle !== null) cancelFrame(frameHandle);
     frameHandle = null;
@@ -1713,6 +1721,7 @@ export function mountFleetApp({
     inspector.dispose();
     pinnedOutputs.dispose();
     historySearch.dispose();
+    detectionHistory.dispose();
     nativeObserver.dispose();
     paneDirectory.dispose();
     resizeObserver?.disconnect?.();

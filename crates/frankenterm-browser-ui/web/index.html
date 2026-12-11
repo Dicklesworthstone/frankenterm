@@ -25,6 +25,7 @@
 <header id="inspect-toolbar" hidden>
   <button id="pane-directory-open" type="button" disabled>Find a pane</button>
   <button id="history-search-open" type="button" disabled>Search captured history</button>
+  <button id="detection-history-open" type="button" disabled>Search detections</button>
   <button id="history-search-selected" type="button" disabled title="Search only the selected pane's captured lifetime, including after its numeric ID is reused.">Search this capture</button>
   <button id="fleet-detection-capture" type="button" disabled>Open selected detection’s triggering output</button>
   <span id="fleet-detection-capture-status" role="status"></span>
@@ -225,6 +226,49 @@
   </nav>
   <p id="history-note">Open a captured segment to inspect that historical result without following a current pane. Deleted or changed captures appear unavailable. Opening current output is a separate action: the pane may no longer exist or its ID may have been reused. Use Return to search results to inspect another match without repeating the query. All views are read-only. Relevance returns a capped ranked set; Newest first pages through older retained matches without including captures added after the search began. Previous pages are re-read, so retention can remove matches. Close or Escape clears this search.</p>
   <ol id="history-results" aria-label="Ranked captured-history matches"></ol>
+</dialog>
+<dialog id="detection-history" aria-labelledby="detection-history-title" aria-describedby="detection-history-help">
+  <div class="output-toolbar">
+    <h1 id="detection-history-title">Search stored detections</h1>
+    <button id="detection-history-close" type="button">Close</button>
+  </div>
+  <p id="detection-history-help">Find retained errors, prompts and other detections beyond the recent fleet feed. Rule, type, triage and label filters match exact stored values. Times are local; result timestamps use UTC. A numeric pane ID can include multiple sessions that reused that ID.</p>
+  <form id="detection-history-form">
+    <label for="detection-history-pane">Pane ID (blank = all retained panes)
+      <input id="detection-history-pane" type="text" inputmode="numeric" maxlength="19" pattern="[0-9]{1,19}" autocomplete="off">
+    </label>
+    <label for="detection-history-rule">Exact rule ID
+      <input id="detection-history-rule" type="text" maxlength="256" autocomplete="off">
+    </label>
+    <label for="detection-history-type">Event type
+      <input id="detection-history-type" type="text" maxlength="128" autocomplete="off">
+    </label>
+    <label for="detection-history-triage">Triage state
+      <input id="detection-history-triage" type="text" maxlength="128" autocomplete="off">
+    </label>
+    <label for="detection-history-label">Label
+      <input id="detection-history-label" type="text" maxlength="256" autocomplete="off">
+    </label>
+    <label for="detection-history-since">From local time
+      <input id="detection-history-since" type="datetime-local" step="0.001">
+    </label>
+    <label for="detection-history-until">Through local time
+      <input id="detection-history-until" type="datetime-local" step="0.001">
+    </label>
+    <label for="detection-history-limit">Maximum results
+      <input id="detection-history-limit" type="number" min="1" max="200" step="1" value="100" required>
+    </label>
+    <label for="detection-history-unhandled" class="detection-checkbox">
+      <input id="detection-history-unhandled" type="checkbox">Only unhandled detections
+    </label>
+    <div class="output-toolbar">
+      <button type="submit">Search detections</button>
+      <button id="detection-history-cancel" type="button" disabled>Cancel request</button>
+    </div>
+  </form>
+  <p id="detection-history-status" role="status" aria-live="polite"></p>
+  <p class="detection-history-note">Results are a capped window, ordered newest first. Narrow the time range or other filters to find older matches. Open triggering output verifies the detection's original capture and lets you browse or export its retained history. Missing source identity or expired history leaves the detection readable. Return to detection results keeps this query in tab memory; Close, Escape, hiding the page and sign-out clear it. Browsing these records does not change their handled or triage state.</p>
+  <ol id="detection-history-results" aria-label="Stored detection results"></ol>
 </dialog>
 <div id="error" role="alert" hidden></div>
 <script type="module" src="./__FT_UI_BUILD_SHA256__/app.mjs"></script>

@@ -197,7 +197,8 @@ function fixture(t, options = {}) {
   const rendererModule = { default: async () => {}, FrankenTermWeb: Renderer };
   const fetchImpl = async (url, init) => {
     const request = { url: new URL(url), ...init }; requests.push(request);
-    if (request.url.pathname.endsWith("/events/capture") && options.captureReply) return options.captureReply();
+    if (request.url.pathname.endsWith("/events/capture") && options.captureReply) return options.captureReply(request);
+    if (request.url.pathname.endsWith("/events") && options.detectionHistoryReply) return options.detectionHistoryReply(request);
     if (request.url.pathname.endsWith("/captures/context") && options.contextReply) return options.contextReply(request);
     if (request.url.pathname.endsWith("/search") && options.pendingSearch) return searchGate.promise;
     if (request.url.pathname.endsWith("/search")) return new Response(JSON.stringify({ ok: true, data: {
@@ -293,6 +294,129 @@ test("manual output and real history search work before either WASM import settl
   assert.doesNotMatch(f.get("fleet-mode").textContent, /private|missing model/);
   f.get("pane-output-close").emit("click");
   assert.equal(f.doc.activeElement, f.get("pane-output-id"));
+});
+
+function historicalDetection({ scoped = false } = {}) {
+  const id = "9007199254740993", pane = "9007199254740995", uuid = "b".repeat(32);
+  const epoch = "c".repeat(32);
+  const cursor = `event-v1:${epoch}:${scoped ? `pane:${pane}` : "all"}:${id}`;
+  const body = `{"ok":true,"data":{"observed_at":1700000001000,"total":1,"events":[{` +
+    `"id":${id},"pane_id":${pane},"pane_uuid":"${uuid}","event_cursor":"${cursor}",` +
+    `"rule_id":"agent.waiting","event_type":"input.required","severity":"warning",` +
+    `"confidence":0.9,"detected_at":1700000000000,"matched_text":"<b>stored prompt</b>",` +
+    `"annotations":{"triage_state":"needs_review","labels":["review"]}}]}}`;
+  const capture = JSON.stringify({ ok: true, data: { event_id: id, event_epoch: epoch,
+    pane_id: pane, pane_uuid: uuid, segment_id: "900", captured_at: "1000", content_len: "12",
+    capture_cursor: deltaCursor("899", pane) } });
+  return { id, pane, uuid, cursor, body, capture };
+}
+
+function detectionAction(row) {
+  if (row.tag === "button" && row.textContent === "Open triggering output") return row;
+  for (const child of row.children) {
+    const action = detectionAction(child);
+    if (action) return action;
+  }
+  return null;
+}
+
+test("stored detection queries and exact triggering output work without either WASM module", async t => {
+  const stored = historicalDetection({ scoped: true });
+  const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+    detectionHistoryReply: () => new Response(stored.body),
+    captureReply: () => new Response(stored.capture),
+  });
+  await f.app.ready; await flush();
+  assert.equal(f.doc.documentElement.dataset.viewerMode, "capture-only");
+  assert.equal(f.get("detection-history-open").disabled, false);
+  assert.equal(f.requests.length, 0);
+  f.get("detection-history-open").emit("click"); await flush();
+  assert.equal(f.requests.length, 0, "opening a dialog must not issue an implicit query");
+  f.get("detection-history-pane").value = stored.pane;
+  f.get("detection-history-rule").value = "agent.waiting";
+  f.get("detection-history-type").value = "input.required";
+  f.get("detection-history-triage").value = "needs_review";
+  f.get("detection-history-label").value = "review";
+  f.get("detection-history-unhandled").checked = true;
+  f.get("detection-history-form").requestSubmit(); await flush();
+  assert.equal(f.requests.length, 1);
+  const query = f.requests[0];
+  assert.equal(query.url.pathname, "/prefix/events");
+  assert.equal(query.method ?? "GET", "GET");
+  assert.equal(query.credentials, "same-origin");
+  assert.equal(query.cache, "no-store");
+  assert.deepEqual(Object.fromEntries(query.url.searchParams), { pane_id: stored.pane,
+    rule_id: "agent.waiting", event_type: "input.required", triage_state: "needs_review",
+    label: "review", unhandled: "true", limit: "100" });
+  const results = f.get("detection-history-results");
+  assert.equal(results.children.length, 1);
+  const action = detectionAction(results.children[0]);
+  assert.equal(action.disabled, false);
+  action.emit("click"); await flush();
+  assert.equal(f.requests.length, 2);
+  const capture = f.requests[1];
+  assert.equal(capture.url.pathname, "/prefix/events/capture");
+  assert.equal(capture.method ?? "GET", "GET");
+  assert.deepEqual(Object.fromEntries(capture.url.searchParams), {
+    cursor: stored.cursor, pane_id: stored.pane, pane_uuid: stored.uuid,
+  });
+  assert.equal(f.get("detection-history").open, false);
+  assert.equal(f.sources.length, 1, "historical inspection opens only its exact finite capture read");
+  const source = f.sources[0];
+  assert.equal(source.url.searchParams.get("pane_uuid"), stored.uuid);
+  assert.equal(source.url.searchParams.get("cursor"), deltaCursor("899", stored.pane));
+  readyPinned(source, "899");
+  source.emit("delta", { lastEventId: deltaCursor("900", stored.pane, stored.uuid),
+    data: `{"schema":"ft.stream.v1","stream":"deltas","kind":"delta","data":{` +
+      `"pane_id":${stored.pane},"pane_uuid":"${stored.uuid}","segment_id":900,"seq":42,` +
+      `"captured_at":1000,"content_len":12,"content":"original row"}}` });
+  f.frame();
+  assert.equal(f.get("pane-output-text").value, "original row");
+  assert.equal(source.closed, true);
+  f.get("detection-history-open").emit("click");
+  assert.equal(results.children.length, 1);
+  assert.equal(f.requests.length, 2, "returning to results must reuse only the bounded admitted query");
+});
+
+test("page hiding and session disposal retire detection queries and capture lookup replies", async t => {
+  for (const phase of ["query", "capture"]) {
+    for (const action of ["hide", "dispose"]) {
+      const stored = historicalDetection(), query = deferred(), capture = deferred();
+      const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
+        detectionHistoryReply: () => phase === "query" ? query.promise : new Response(stored.body),
+        captureReply: () => capture.promise,
+      });
+      await f.app.ready; await flush();
+      f.get("detection-history-open").emit("click");
+      f.get("detection-history-rule").value = "agent.waiting";
+      f.get("detection-history-label").value = "private-label";
+      f.get("detection-history-form").requestSubmit(); await flush();
+      if (phase === "capture") {
+        detectionAction(f.get("detection-history-results").children[0]).emit("click"); await flush();
+      }
+      const pending = f.requests.at(-1);
+      if (action === "hide") f.visibility("hidden");
+      else f.app.dispose();
+      assert.equal(pending.signal.aborted, true, `${phase} ${action}`);
+      assert.equal(f.get("detection-history").open, false);
+      assert.equal(f.get("detection-history-rule").value, "");
+      assert.equal(f.get("detection-history-label").value, "");
+      assert.equal(f.get("detection-history-results").children.length, 0);
+      const requestCount = f.requests.length;
+      if (phase === "query") query.resolve(new Response(stored.body));
+      else capture.resolve(new Response(stored.capture));
+      await flush();
+      assert.equal(f.sources.length, 0, "retired detection lookup cannot reopen captured output");
+      if (action === "hide") {
+        f.visibility("visible"); await flush();
+        assert.equal(f.get("detection-history-open").disabled, false);
+      } else assert.equal(f.get("detection-history-open").disabled, true);
+      assert.equal(f.get("detection-history").open, false);
+      assert.equal(f.get("detection-history-results").children.length, 0);
+      assert.equal(f.requests.length, requestCount, "resuming the page does not resubmit a private query");
+      f.app.dispose();
+    }
+  }
 });
 
 test("the pane directory searches the authenticated inventory and opens exact capture lifetimes without WASM", async (t) => {

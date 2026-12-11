@@ -77,6 +77,7 @@ cp "$crate_dir/web/index.html" "$crate_dir/web/app.mjs" "$crate_dir/web/pane-out
 cp "$crate_dir/web/history-search.mjs" "$crate_dir/web/history-panel.mjs" "$crate_dir/web/history-panel.css" "$out/site/"
 cp "$crate_dir/web/terminal-observer.mjs" "$out/site/"
 cp "$crate_dir/web/capture-export.mjs" "$crate_dir/web/capture-export-panel.mjs" "$out/site/"
+cp "$crate_dir/web/detection-history.mjs" "$crate_dir/web/detection-history-panel.mjs" "$out/site/"
 cp "$out/renderer-source/fonts/pragmasevka-nf-subset.woff2" "$out/site/fonts/"
 cp "$out/renderer-source/LICENSE" "$out/site/RENDERER-LICENSE"
 cp "$repo/LICENSE" "$out/site/LICENSE"
