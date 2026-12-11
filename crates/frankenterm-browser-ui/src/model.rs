@@ -21,6 +21,16 @@ pub const MAX_PANES: usize = 4096;
 /// Data older than this is labelled stale.
 pub const STALE_AFTER_MS: i64 = 30_000;
 
+fn pane_capture_uuid(pane: &Pane) -> Option<&str> {
+    // Distributed registration UUIDs name the remote source; capture_uuid
+    // names the stored output. Local inventories use pane_uuid for both.
+    // An explicit empty binding must not fall back to the registration.
+    pane.capture_uuid
+        .as_deref()
+        .or(pane.pane_uuid.as_deref())
+        .filter(|uuid| !uuid.is_empty())
+}
+
 /// Which list the viewer shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -302,13 +312,7 @@ impl FleetModel {
     pub fn selected_pane_uuid(&self) -> Option<&str> {
         let index = self.selected()?;
         match self.view {
-            View::Panes => {
-                let pane = self.panes.get(index)?;
-                pane.capture_uuid
-                    .as_deref()
-                    .or(pane.pane_uuid.as_deref())
-                    .filter(|uuid| !uuid.is_empty())
-            }
+            View::Panes => self.panes.get(index).and_then(pane_capture_uuid),
             View::Events => {
                 let event = self.events.get(index)?;
                 let uuid = event.pane_uuid.as_deref().filter(|uuid| !uuid.is_empty())?;
@@ -316,8 +320,7 @@ impl FleetModel {
                     .panes
                     .iter()
                     .find(|pane| pane.pane_id == event.pane_id)?;
-                (pane.pane_uuid.as_deref() == Some(uuid))
-                    .then_some(pane.capture_uuid.as_deref().unwrap_or(uuid))
+                (pane_capture_uuid(pane) == Some(uuid)).then_some(uuid)
             }
         }
     }
@@ -1230,6 +1233,98 @@ mod tests {
             model.ingest_events(&history.to_string()).unwrap();
             model.update(key(KeyCode::Home));
             assert_eq!(model.selected_detection_capture(), None);
+        }
+    }
+
+    #[test]
+    fn selected_remote_detection_uses_its_capture_binding_from_history_and_stream() {
+        let pane_id = 4_611_686_018_427_387_911_u64;
+        let capture_uuid = "a".repeat(32);
+        let registration = format!("distributed:build:7:{}", "b".repeat(32));
+        let event_cursor = format!("event-v1:{}:all:5", "d".repeat(32));
+        for live in [false, true] {
+            let mut model = FleetModel::new();
+            let mut inventory = serde_json::json!({"ok": true, "data": {"panes": [{
+                "pane_id": pane_id, "pane_uuid": registration, "capture_uuid": capture_uuid,
+                "domain": "distributed:build", "first_seen_at": 100, "last_seen_at": 10000
+            }]}});
+            model.ingest_panes(&inventory.to_string()).unwrap();
+            assert_eq!(model.selected_pane_id(), Some(pane_id));
+            assert_eq!(model.selected_pane_uuid(), Some(capture_uuid.as_str()));
+            if live {
+                let frame = serde_json::json!({"schema": "ft.stream.v1", "kind": "event",
+                    "ts_ms": 10000, "data": {"delivery": "durable", "detected_at": 9500,
+                        "event_cursor": event_cursor, "event": {
+                            "type": "pattern_detected", "event_id": 5, "pane_id": pane_id,
+                            "pane_uuid": capture_uuid,
+                            "detection": {"rule_id": "test.rule", "severity": "warning"}
+                        }}});
+                model.ingest_stream_frame(&frame.to_string()).unwrap();
+            } else {
+                let history = serde_json::json!({"ok": true, "data": {"events": [{
+                    "id": 5, "pane_id": pane_id, "pane_uuid": capture_uuid,
+                    "event_cursor": event_cursor, "rule_id": "test.rule",
+                    "severity": "warning", "detected_at": 9500
+                }]}});
+                model.ingest_events(&history.to_string()).unwrap();
+            }
+            model.update(key(KeyCode::Char('2')));
+            assert_eq!(model.selected_pane_id(), Some(pane_id));
+            assert_eq!(model.selected_pane_uuid(), Some(capture_uuid.as_str()));
+            assert_eq!(
+                model.selected_detection_capture(),
+                Some((event_cursor.as_str(), pane_id, capture_uuid.as_str()))
+            );
+
+            let replacement = "c".repeat(32);
+            for binding in [Some(replacement.as_str()), Some(""), None] {
+                inventory["data"]["panes"][0]["capture_uuid"] = serde_json::json!(binding);
+                model.ingest_panes(&inventory.to_string()).unwrap();
+                assert_eq!(model.selected_pane_id(), Some(pane_id));
+                assert_eq!(
+                    model.selected_pane_uuid(),
+                    None,
+                    "live={live}: a replaced or missing binding must not retarget the detection"
+                );
+            }
+            inventory["data"]["panes"] = serde_json::json!([]);
+            model.ingest_panes(&inventory.to_string()).unwrap();
+            assert_eq!(model.selected_pane_uuid(), None);
+            assert_eq!(
+                model.selected_detection_capture(),
+                Some((event_cursor.as_str(), pane_id, capture_uuid.as_str())),
+                "the original historical capture remains available independently of current inventory"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_detection_never_translates_registration_into_another_capture() {
+        let registration = "a".repeat(32);
+        let capture_uuid = "b".repeat(32);
+        for binding in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("invalid"),
+            serde_json::json!(capture_uuid),
+        ] {
+            let mut model = FleetModel::new();
+            let inventory = serde_json::json!({"ok": true, "data": {"panes": [{
+                "pane_id": 7, "pane_uuid": registration, "capture_uuid": binding,
+                "domain": "local", "last_seen_at": 10000
+            }]}});
+            model.ingest_panes(&inventory.to_string()).unwrap();
+            let history = serde_json::json!({"ok": true, "data": {"events": [{
+                "id": 5, "pane_id": 7, "pane_uuid": registration,
+                "rule_id": "test.rule", "severity": "warning", "detected_at": 9500
+            }]}});
+            model.ingest_events(&history.to_string()).unwrap();
+            model.update(key(KeyCode::Char('2')));
+            assert_eq!(
+                model.selected_pane_uuid(),
+                binding.is_null().then_some(registration.as_str()),
+                "only an absent explicit capture binding may use the local pane identity"
+            );
         }
     }
 
