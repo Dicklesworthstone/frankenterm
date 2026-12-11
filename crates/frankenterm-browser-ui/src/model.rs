@@ -1253,12 +1253,12 @@ mod tests {
             assert_eq!(model.selected_pane_uuid(), Some(capture_uuid.as_str()));
             if live {
                 let frame = serde_json::json!({"schema": "ft.stream.v1", "kind": "event",
-                    "ts_ms": 10000, "data": {"delivery": "durable", "detected_at": 9500,
-                        "event_cursor": event_cursor, "event": {
-                            "type": "pattern_detected", "event_id": 5, "pane_id": pane_id,
-                            "pane_uuid": capture_uuid,
-                            "detection": {"rule_id": "test.rule", "severity": "warning"}
-                        }}});
+                "ts_ms": 10000, "data": {"delivery": "durable", "detected_at": 9500,
+                    "event_cursor": event_cursor, "event": {
+                        "type": "pattern_detected", "event_id": 5, "pane_id": pane_id,
+                        "pane_uuid": capture_uuid,
+                        "detection": {"rule_id": "test.rule", "severity": "warning"}
+                    }}});
                 model.ingest_stream_frame(&frame.to_string()).unwrap();
             } else {
                 let history = serde_json::json!({"ok": true, "data": {"events": [{

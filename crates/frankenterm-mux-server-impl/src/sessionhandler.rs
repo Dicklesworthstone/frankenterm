@@ -20447,7 +20447,10 @@ mod tests {
             else {
                 panic!("settled pane removal must produce a coherent snapshot");
             };
-            let mut remaining = panes.iter().map(|entry| entry.pane.pane_id).collect::<Vec<_>>();
+            let mut remaining = panes
+                .iter()
+                .map(|entry| entry.pane.pane_id)
+                .collect::<Vec<_>>();
             remaining.sort_unstable();
             assert_eq!(remaining, pane_ids[index + 1..]);
 

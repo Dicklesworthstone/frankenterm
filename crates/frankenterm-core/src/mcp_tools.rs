@@ -23901,8 +23901,7 @@ mod tests {
             let completed = test_submit_idempotency_binding(pane_id, text, caller_key);
             let persisted_before = crate::submit_idempotency_store::lookup(ft_dir, &completed)
                 .expect("lookup the completed receipt");
-            let unresolved =
-                test_submit_idempotency_binding(pane_id, text, "stop-bound-reconcile");
+            let unresolved = test_submit_idempotency_binding(pane_id, text, "stop-bound-reconcile");
             let token = match crate::submit_idempotency_store::claim(ft_dir, &unresolved).unwrap() {
                 crate::submit_idempotency_store::ClaimOutcome::Claimed(token) => token,
                 other => panic!("expected fresh reconciliation claim, got {other:?}"),
@@ -23954,7 +23953,12 @@ mod tests {
             );
             assert_eq!(replay["data"]["submit"], first["data"]["submit"]);
             assert_eq!(
-                mock.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                mock.pane_state(pane_id)
+                    .await
+                    .unwrap()
+                    .content
+                    .matches(text)
+                    .count(),
                 1,
                 "preview, blocked replay, and reset replay must not resend"
             );
@@ -24000,7 +24004,10 @@ mod tests {
             // A fresh policy engine must retain its handler's high watermark.
             let connection = rusqlite::Connection::open(db.as_path()).unwrap();
             for (key, value) in [
-                (KILL_SWITCH_STATE_KEY, serde_json::to_string(&initial).unwrap()),
+                (
+                    KILL_SWITCH_STATE_KEY,
+                    serde_json::to_string(&initial).unwrap(),
+                ),
                 (KILL_SWITCH_REVISION_KEY, initial.revision.to_string()),
             ] {
                 connection
@@ -24013,7 +24020,12 @@ mod tests {
             let restored = call();
             assert_eq!(restored["ok"], false, "{restored}");
             assert_eq!(restored["error_code"], MCP_ERR_POLICY);
-            assert!(restored["error"].as_str().unwrap().contains("authority unavailable"));
+            assert!(
+                restored["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("authority unavailable")
+            );
             assert_eq!(mock.pane_state(pane_id).await.unwrap().content, "");
         });
     }
@@ -24834,12 +24846,18 @@ mod tests {
             )
             .await
             .expect("the watchdog must not wait on the parked caller clock");
-            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
+            assert!(matches!(
+                outcome,
+                super::McpSubmitObservationOutcome::Deferred
+            ));
             assert!(started.load(std::sync::atomic::Ordering::Acquire));
             assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
             assert_eq!(driver.now(), asupersync::Time::ZERO);
             assert_eq!(driver.pending_count(), 0);
-            assert!(request.checkpoint().is_ok(), "timeout must not cancel the caller");
+            assert!(
+                request.checkpoint().is_ok(),
+                "timeout must not cancel the caller"
+            );
 
             assert_eq!(
                 super::mcp_submit_idempotency_end_observation(ft_dir, &binding, token, true)
@@ -24909,7 +24927,10 @@ mod tests {
                 },
             )
             .await;
-            assert!(matches!(expired, super::McpSubmitObservationOutcome::Deferred));
+            assert!(matches!(
+                expired,
+                super::McpSubmitObservationOutcome::Deferred
+            ));
             assert!(!polled_after_deadline.load(std::sync::atomic::Ordering::Acquire));
             let observe_and_cancel = async {
                 crate::runtime_async::join!(
@@ -24936,10 +24957,16 @@ mod tests {
             )
             .await
             .expect("caller cancellation must interrupt a pending observation promptly");
-            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
+            assert!(matches!(
+                outcome,
+                super::McpSubmitObservationOutcome::Deferred
+            ));
             assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
             assert!(request.checkpoint().is_err());
-            assert!(owner.checkpoint().is_ok(), "caller cancellation must remain scoped");
+            assert!(
+                owner.checkpoint().is_ok(),
+                "caller cancellation must remain scoped"
+            );
             assert_eq!(driver.now(), asupersync::Time::ZERO);
             assert_eq!(driver.pending_count(), 0);
 
@@ -24956,7 +24983,10 @@ mod tests {
                 },
             )
             .await;
-            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
+            assert!(matches!(
+                outcome,
+                super::McpSubmitObservationOutcome::Deferred
+            ));
         });
     }
 
@@ -25761,7 +25791,10 @@ mod tests {
             assert_eq!(first["ok"], true, "{first}");
             assert_eq!(first["data"]["injection"]["status"], "allowed");
             assert_eq!(first["data"]["wait_for"], serde_json::Value::Null);
-            assert_eq!(first["data"]["verification_error"], "Wait-for blocked by policy");
+            assert_eq!(
+                first["data"]["verification_error"],
+                "Wait-for blocked by policy"
+            );
             assert!(!first.to_string().contains(wait_pattern));
             let stored_receipt = receipt_at_wait.lock().unwrap().clone().unwrap();
             assert_eq!(
@@ -25784,7 +25817,13 @@ mod tests {
                 "replay must not repeat an observation interrupted by a stop"
             );
             assert_eq!(
-                inner.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                inner
+                    .pane_state(pane_id)
+                    .await
+                    .unwrap()
+                    .content
+                    .matches(text)
+                    .count(),
                 1,
                 "replay must not repeat an already-applied pane effect"
             );
@@ -26003,7 +26042,13 @@ mod tests {
             assert_eq!(envelope["data"]["submit"]["guarantee_met"], true);
             assert_eq!(post_send_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
             assert_eq!(
-                inner.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                inner
+                    .pane_state(pane_id)
+                    .await
+                    .unwrap()
+                    .content
+                    .matches(text)
+                    .count(),
                 1
             );
         });

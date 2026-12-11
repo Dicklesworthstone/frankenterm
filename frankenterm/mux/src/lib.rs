@@ -36833,7 +36833,12 @@ mod tests {
                 register_attached_test_pane(&guard, &other_mux, &other_pane);
             Mux::set_mux(&other_mux);
 
-            finish_pane_reader_eof(&Arc::downgrade(&pane), &generation, 227, ExitBehavior::Close);
+            finish_pane_reader_eof(
+                &Arc::downgrade(&pane),
+                &generation,
+                227,
+                ExitBehavior::Close,
+            );
             if hold_operation {
                 assert_eq!(kills.load(Ordering::SeqCst), 0);
                 assert!(mux.get_tab(tab.tab_id()).is_some());
@@ -36846,7 +36851,12 @@ mod tests {
             let (successor, successor_kills) = KillCountingPane::new(227, test_size());
             let (successor_tab, successor_window_id) =
                 register_attached_test_pane(&guard, &mux, &successor);
-            finish_pane_reader_eof(&Arc::downgrade(&pane), &generation, 227, ExitBehavior::Close);
+            finish_pane_reader_eof(
+                &Arc::downgrade(&pane),
+                &generation,
+                227,
+                ExitBehavior::Close,
+            );
             assert!(mux
                 .get_pane(227)
                 .is_some_and(|current| Arc::ptr_eq(&current, &successor)));

@@ -614,8 +614,8 @@ impl NotificationService {
             .map(|channel| channel.run_with_cx(cx));
         // This outer owner also interrupts a custom sender whose default
         // send_with_cx implementation does not itself observe cancellation.
-        let _ = crate::runtime_async::until_cancelled(cx, futures::future::join_all(channels))
-            .await;
+        let _ =
+            crate::runtime_async::until_cancelled(cx, futures::future::join_all(channels)).await;
     }
 }
 
@@ -1233,7 +1233,10 @@ mod tests {
             }
             crate::runtime_async::yield_now().await;
         }
-        assert!(condition(), "notification service did not make bounded progress");
+        assert!(
+            condition(),
+            "notification service did not make bounded progress"
+        );
     }
 
     #[test]
@@ -1257,8 +1260,7 @@ mod tests {
             let cx = crate::cx::for_testing();
             futures::join!(service.run_with_cx(&cx), async {
                 wait_service_turns(|| {
-                    held.active.load(Ordering::Acquire) == 1
-                        && fast_sent.lock().unwrap().len() == 1
+                    held.active.load(Ordering::Acquire) == 1 && fast_sent.lock().unwrap().len() == 1
                 })
                 .await;
                 // A duplicate remains suppressed independently for both
@@ -1270,7 +1272,10 @@ mod tests {
                 assert_eq!(held.active.load(Ordering::Acquire), 1);
                 held.release();
                 wait_service_turns(|| held.sent.lock().unwrap().len() == 2).await;
-                cx.cancel_with(crate::outcome::CancelKind::User, Some("service test complete"));
+                cx.cancel_with(
+                    crate::outcome::CancelKind::User,
+                    Some("service test complete"),
+                );
             });
             assert_eq!(*held.sent.lock().unwrap(), [7, 8]);
             assert_eq!(
@@ -1306,8 +1311,7 @@ mod tests {
             assert_eq!(bus.publish(service_detection(1)), 2);
             futures::join!(service.run_with_cx(&cx), async {
                 wait_service_turns(|| {
-                    held.active.load(Ordering::Acquire) == 1
-                        && fast_sent.lock().unwrap().len() == 1
+                    held.active.load(Ordering::Acquire) == 1 && fast_sent.lock().unwrap().len() == 1
                 })
                 .await;
                 for pane_id in 2..=6 {
@@ -1320,7 +1324,10 @@ mod tests {
                 assert!(held.sent.lock().unwrap().is_empty());
                 held.release();
                 wait_service_turns(|| held.sent.lock().unwrap().len() == 3).await;
-                cx.cancel_with(crate::outcome::CancelKind::User, Some("overflow test complete"));
+                cx.cancel_with(
+                    crate::outcome::CancelKind::User,
+                    Some("overflow test complete"),
+                );
             });
             assert_eq!(*held.sent.lock().unwrap(), [1, 5, 6]);
             assert_eq!(

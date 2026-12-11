@@ -1988,7 +1988,10 @@ mod tests {
                     assert_eq!(driver.now(), asupersync::Time::ZERO);
                     assert_eq!(driver.pending_count(), 0, "no timer borrowed from caller");
                     assert_eq!(request.checkpoint().is_err(), cancelled);
-                    assert!(owner.checkpoint().is_ok(), "caller cannot cancel the runtime");
+                    assert!(
+                        owner.checkpoint().is_ok(),
+                        "caller cannot cancel the runtime"
+                    );
                 }
             }
         });

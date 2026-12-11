@@ -3685,10 +3685,7 @@ impl IdempotencyStore {
         let metadata = lock_file
             .metadata()
             .map_err(|err| IdempotencyError::LedgerPersist {
-                reason: format!(
-                    "inspect {kind} lock {}: {err}",
-                    lock_display.display()
-                ),
+                reason: format!("inspect {kind} lock {}: {err}", lock_display.display()),
             })?;
         validate_open_regular_file(&metadata, &lock_display)?;
         let lock_file = lock_file.into_std();
@@ -3699,10 +3696,7 @@ impl IdempotencyStore {
             }
             Err(err) => {
                 return Err(IdempotencyError::LedgerPersist {
-                    reason: format!(
-                        "acquire {kind} lock {}: {err}",
-                        lock_display.display()
-                    ),
+                    reason: format!("acquire {kind} lock {}: {err}", lock_display.display()),
                 });
             }
         }
@@ -4629,7 +4623,9 @@ impl IdempotencyStore {
                 maximum: self.policy.max_spool_total_bytes,
             });
         }
-        let records = existing_spool.records.saturating_add(ledger.records().len());
+        let records = existing_spool
+            .records
+            .saturating_add(ledger.records().len());
         if records > self.policy.max_spool_records {
             return Err(IdempotencyError::SpoolRecordCountExceeded {
                 actual: records,
@@ -10313,7 +10309,10 @@ mod tests {
         assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
         assert!(ledger_recovery_artifacts(&spool).is_empty());
         let reopened = IdempotencyStore::open(ft_dir.path(), policy).unwrap();
-        assert_eq!(reopened.get_ledger("exec-first").unwrap().records().len(), 1);
+        assert_eq!(
+            reopened.get_ledger("exec-first").unwrap().records().len(),
+            1
+        );
         assert!(
             reopened
                 .get_ledger("exec-first")
@@ -10344,7 +10343,10 @@ mod tests {
             )
             .unwrap();
         let reopened = IdempotencyStore::open(ft_dir.path(), second.policy.clone()).unwrap();
-        assert_eq!(reopened.get_ledger("exec-second").unwrap().records().len(), 1);
+        assert_eq!(
+            reopened.get_ledger("exec-second").unwrap().records().len(),
+            1
+        );
         assert!(
             reopened
                 .get_ledger("exec-second")
