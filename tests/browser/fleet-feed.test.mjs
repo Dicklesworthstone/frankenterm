@@ -1241,23 +1241,54 @@ test("input-required detections alert without a warning severity and ordinary ac
 });
 
 test("notification inspection requires exact retained pane identity, not a rounded or reused ID", () => {
-  const target = detection("1");
-  const body = '{"ok":true,"data":{"panes":[{"pane_id":18446744073709551615,"pane_uuid":"pane-original"}]}}';
+  const uuid = "a".repeat(32);
+  const target = detection("1", { paneUuid: uuid });
+  const body = `{"ok":true,"data":{"panes":[{"pane_id":18446744073709551615,"pane_uuid":"${uuid}"}]}}`;
   assert.equal(notificationPaneExists(target, body), true);
   for (const invalid of [
     body.replace("18446744073709551615", "18446744073709551614"),
-    body.replace("pane-original", "pane-reused"),
+    body.replace(uuid, "b".repeat(32)),
     body.replace("18446744073709551615", '"18446744073709551615"'),
     '{"ok":true,"data":{"panes":[]}}',
-    '{"ok":true,"data":{"panes":[{"pane_id":18446744073709551615,"pane_uuid":"pane-original"},{"pane_id":18446744073709551615,"pane_uuid":"pane-reused"}]}}',
+    `{"ok":true,"data":{"panes":[{"pane_id":18446744073709551615,"pane_uuid":"${uuid}"},{"pane_id":18446744073709551615,"pane_uuid":"${"b".repeat(32)}"}]}}`,
     '{"ok":false,"data":{"panes":[]}}', "not JSON",
   ]) assert.equal(notificationPaneExists(target, invalid), false);
   assert.equal(notificationPaneExists({ ...target, paneUuid: null }, body), false);
 });
 
+test("remote detection inspection resolves capture provenance rather than registration identity", () => {
+  const uuid = "a".repeat(32), remoteUuid = "b".repeat(32), paneId = "4611686018427387911";
+  const target = detection("1", { paneId, paneUuid: uuid });
+  const registration = `distributed:build:7:${remoteUuid}`;
+  const inventory = (fields) => `{"ok":true,"data":{"panes":[{"pane_id":${paneId},${fields}}]}}`;
+  const body = inventory(`"pane_uuid":"${registration}","capture_uuid":"${uuid}"`);
+  assert.equal(notificationPaneExists(target, body), true);
+  assert.equal(notificationPaneExists({ ...target, paneUuid: remoteUuid }, body), false);
+  assert.equal(notificationPaneExists({ ...target, paneUuid: registration }, body), false);
+  for (const capture of [null, "", "invalid", uuid.toUpperCase(), uuid + "\n", uuid + "\r", uuid + "\t", 123, "c".repeat(32)]) {
+    assert.equal(notificationPaneExists(target,
+      inventory(`"pane_uuid":"${registration}","capture_uuid":${JSON.stringify(capture)}`)), false);
+  }
+  assert.equal(notificationPaneExists({ ...target, paneUuid: uuid + "\n" },
+    inventory(`"pane_uuid":"${registration}","capture_uuid":${JSON.stringify(uuid + "\n")}`)), false,
+    "even a matching malformed identity must not be admitted");
+  assert.equal(notificationPaneExists(target,
+    inventory(`"pane_uuid":"${uuid}","capture_uuid":null`)), true,
+    "local pane identity remains the fallback when no separate capture binding is supplied");
+  assert.equal(notificationPaneExists(target, inventory(`"pane_uuid":"${registration}"`)), false,
+    "a metadata-only remote registration cannot prove a capture lifetime");
+  assert.equal(notificationPaneExists(target,
+    inventory(`"pane_uuid":"${uuid}","capture_uuid":"${"c".repeat(32)}"`)), false,
+    "an explicit capture binding takes precedence over a matching legacy pane identity");
+  assert.equal(notificationPaneExists(target,
+    inventory(`"pane_uuid":"${uuid}","capture_uuid":"invalid"`)), false,
+    "an invalid explicit binding cannot fall back to another identity");
+});
+
 test("partial inventories verify present notification targets only when counts are consistent", () => {
-  const target = detection("1");
-  const body = '{"ok":true,"data":{"total":5000,"returned":1,"omitted":4999,"truncated":true,"panes":[{"pane_id":18446744073709551615,"pane_uuid":"pane-original"}]}}';
+  const uuid = "a".repeat(32);
+  const target = detection("1", { paneUuid: uuid });
+  const body = `{"ok":true,"data":{"total":5000,"returned":1,"omitted":4999,"truncated":true,"panes":[{"pane_id":18446744073709551615,"pane_uuid":"${uuid}"}]}}`;
   assert.equal(notificationPaneExists(target, body), true);
   for (const invalid of [
     body.replace('"total":5000', '"total":0'),

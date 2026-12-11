@@ -369,6 +369,15 @@ function decodePaneInventory(payload) {
   return { frame, exact, omitted };
 }
 
+function inventoryCaptureUuid(pane) {
+  // Distributed registrations keep a namespaced pane_uuid. Their captured
+  // output and detections use the separate, segment-backed capture_uuid.
+  // Local inventories expose that capture identity as pane_uuid.
+  const capture = pane.capture_uuid ?? pane.pane_uuid;
+  return typeof capture === "string" && capture.length === 32
+    && /^[0-9a-f]{32}$/.test(capture) ? capture : null;
+}
+
 // The inventory contains retained panes, not a liveness promise. Never resolve
 // a notification through today's selected row, a rounded ID, or a reused ID.
 // Absence from a partial snapshot cannot establish that a pane disappeared.
@@ -376,7 +385,7 @@ function notificationPaneState(target, payload) {
   if (typeof target?.paneUuid !== "string" || !target.paneUuid.length) return "unavailable";
   const { frame, exact, omitted } = decodePaneInventory(payload);
   const index = exact.data.panes.findIndex(pane => pane.pane_id === target.paneId);
-  if (index >= 0) return frame.data.panes[index].pane_uuid === target.paneUuid ? "matched" : "unavailable";
+  if (index >= 0) return inventoryCaptureUuid(frame.data.panes[index]) === target.paneUuid ? "matched" : "unavailable";
   return omitted > 0n ? "omitted" : "unavailable";
 }
 
@@ -464,9 +473,7 @@ function mountPaneDirectory({ doc, readPanes, inspect, active, setTimer, clearTi
       omitted = inventory.omitted;
       rows = frame.data.panes.map((pane, index) => {
         const paneId = exact.data.panes[index]?.pane_id;
-        const capture = pane.capture_uuid ?? pane.pane_uuid;
-        const paneUuid = typeof capture === "string" && capture.length === 32
-          && /^[0-9a-f]{32}$/.test(capture) ? capture : null;
+        const paneUuid = inventoryCaptureUuid(pane);
         const fields = [pane.domain, pane.title, pane.cwd].filter(value => typeof value === "string" && value);
         // Search full paths and titles while bounding the amount of captured
         // metadata the browser must lay out for any one result.

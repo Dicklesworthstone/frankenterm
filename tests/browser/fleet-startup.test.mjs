@@ -333,16 +333,18 @@ test("the pane directory searches the authenticated inventory and opens exact ca
   assert.equal(source.url.searchParams.get("recent"), "32");
 });
 
-test("remote directory opens the bound capture and leaves metadata-only panes disabled", async (t) => {
+test("remote directory opens the bound capture and disables missing or malformed bindings", async (t) => {
   const uuid = "a".repeat(32), raw = "b".repeat(32), id = "4611686018427387911";
   const records = ['{"pane_id":' + id + ',"pane_uuid":"distributed:build:7:' + raw + '","capture_uuid":"' + uuid + '"}',
-    '{"pane_id":4611686018427387912,"pane_uuid":"distributed:build:8:' + raw + '"}'];
+    '{"pane_id":4611686018427387912,"pane_uuid":"distributed:build:8:' + raw + '"}',
+    '{"pane_id":4611686018427387913,"pane_uuid":"distributed:build:9:' + raw + '","capture_uuid":' + JSON.stringify(uuid + "\n") + '}',
+    '{"pane_id":4611686018427387914,"pane_uuid":"distributed:build:10:' + raw + '","capture_uuid":' + JSON.stringify(uuid + "\t") + '}'];
   const f = fixture(t, { modelImportFailure: true, rendererFailure: "import",
     paneSnapshot: '{"ok":true,"data":{"panes":[' + records.join(",") + ']}}' });
   await f.app.ready;
   f.get("pane-directory-open").emit("click"); await flush();
   const rows = f.get("pane-directory-results").children;
-  assert.equal(rows[1].children[0].disabled, true);
+  for (const row of rows.slice(1)) assert.equal(row.children[0].disabled, true);
   rows[0].children[0].emit("click");
   const url = f.sources.at(-1).url;
   assert.equal(url.searchParams.get("pane_id"), id);
@@ -997,12 +999,12 @@ function notificationReady(source) {
   source.message("ready", { schema: "ft.stream.v1", stream: "events", kind: "ready",
     data: { channel: "all", pane_id: null, durable_detections: true, cursor } }, cursor);
 }
-function emitNotificationDetection(source, id = "1", paneUuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", { detectedAt = 1000, severity = "warning", eventType = "usage", sentAt = null } = {}) {
+function emitNotificationDetection(source, id = "1", paneUuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", { detectedAt = 1000, severity = "warning", eventType = "usage", sentAt = null, paneId = "18446744073709551615" } = {}) {
   source.emit("event", {
     data: '{"schema":"ft.stream.v1","stream":"events","kind":"event",'
       + (sentAt === null ? "" : '"ts_ms":' + JSON.stringify(sentAt) + ",")
       + '"data":{"delivery":"durable","detected_at":'
-      + JSON.stringify(detectedAt) + ',"event":{"type":"pattern_detected","event_id":' + id + ',"pane_id":18446744073709551615,"pane_uuid":' + JSON.stringify(paneUuid)
+      + JSON.stringify(detectedAt) + ',"event":{"type":"pattern_detected","event_id":' + id + ',"pane_id":' + paneId + ',"pane_uuid":' + JSON.stringify(paneUuid)
       + ',"detection":{"severity":' + JSON.stringify(severity) + ',"event_type":' + JSON.stringify(eventType)
       + ',"matched_text":"secret terminal text"}}}}',
     lastEventId: "event-v1:" + DETECTION_EPOCH + ":all:" + id,
@@ -1088,6 +1090,68 @@ test("notification click verifies session and exact pane identity without openin
   pinnedDelta(manual, "2", "manual selection");
   f.frame();
   assert.equal(f.get("pane-output-text").value, "manual selection");
+});
+
+test("remote notification and attention inspection opens the detection's bound capture", async (t) => {
+  const paneId = "4611686018427387911", uuid = "a".repeat(32), rawUuid = "b".repeat(32);
+  for (const surface of ["notification", "attention"]) {
+    const f = fixture(t, { notifications: surface === "notification",
+      paneSnapshot: `{"ok":true,"data":{"panes":[{"pane_id":${paneId},"pane_uuid":"distributed:build:7:${rawUuid}","capture_uuid":"${uuid}"}]}}`,
+    }); await f.app.ready; await flush();
+    const feed = f.fleetSources()[0]; notificationReady(feed); await flush();
+    if (surface === "notification") { f.get("fleet-notifications-toggle").emit("click"); await flush(); }
+    emitNotificationDetection(feed, "1", uuid, { paneId }); f.frame();
+    const sources = f.sources.length;
+    if (surface === "notification") f.notifications[0].onclick();
+    else {
+      const list = f.get("attention-items");
+      list.value = list.children[0].value; list.emit("change");
+      f.get("attention-inspect").emit("click");
+    }
+    await flush();
+    assert.equal(f.get("pane-output-id").value, paneId, surface);
+    assert.match(f.get(surface === "notification" ? "fleet-notifications-status" : "attention-status").textContent,
+      /identity was verified/, surface);
+    assert.equal(f.sources.length, sources, "inspection still requires an explicit Open output action");
+    f.get("pane-output-form").requestSubmit();
+    const output = f.sources.at(-1);
+    assert.equal(output.url.searchParams.get("pane_id"), paneId);
+    assert.equal(output.url.searchParams.get("pane_uuid"), uuid, "use the capture binding, never the remote registration UUID");
+    readyPinned(output);
+    pinnedDelta(output, "1", "remote diagnostic", "1", uuid); f.frame();
+    assert.equal(f.get("pane-output-text").value, "remote diagnostic");
+    pinnedDelta(output, "2", "replacement terminal", "2", "c".repeat(32)); f.frame();
+    assert.equal(output.closed, true);
+    assert.equal(f.get("pane-output-text").value, "remote diagnostic", "a reused remote pane ID cannot replace the selected capture");
+    f.app.dispose();
+  }
+});
+
+test("remote detection inspection refuses replaced or missing capture bindings", async (t) => {
+  const paneId = "4611686018427387911", uuid = "a".repeat(32), rawUuid = "b".repeat(32);
+  for (const surface of ["notification", "attention"]) {
+    for (const binding of [`,"capture_uuid":"${"c".repeat(32)}"`, ""]) {
+      const f = fixture(t, { notifications: surface === "notification",
+        paneSnapshot: `{"ok":true,"data":{"panes":[{"pane_id":${paneId},"pane_uuid":"distributed:build:7:${rawUuid}"${binding}}]}}`,
+      }); await f.app.ready; await flush();
+      const feed = f.fleetSources()[0]; notificationReady(feed); await flush();
+      if (surface === "notification") { f.get("fleet-notifications-toggle").emit("click"); await flush(); }
+      emitNotificationDetection(feed, "1", uuid, { paneId }); f.frame();
+      const sources = f.sources.length;
+      if (surface === "notification") f.notifications[0].onclick();
+      else {
+        const list = f.get("attention-items");
+        list.value = list.children[0].value; list.emit("change");
+        f.get("attention-inspect").emit("click");
+      }
+      await flush();
+      assert.equal(f.get("pane-output-id").value, "");
+      assert.equal(f.sources.length, sources);
+      assert.match(f.get(surface === "notification" ? "fleet-notifications-status" : "attention-status").textContent,
+        /identity changed/);
+      f.app.dispose();
+    }
+  }
 });
 
 test("notification clicks cannot resolve a reused pane or outlive session retirement", async (t) => {
