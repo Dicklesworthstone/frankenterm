@@ -768,7 +768,10 @@ mod tests {
         .into_iter()
         .map(|source| {
             let mut write = pending(id, CAPTURE_C);
-            write.capture_uuid = Some(SegmentCapture::Distributed(source));
+            write.capture_uuid = Some(SegmentCapture::Distributed {
+                source,
+                delivery: None,
+            });
             write
         })
         .collect();
