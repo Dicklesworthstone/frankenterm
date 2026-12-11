@@ -4557,6 +4557,46 @@ impl PaneRegistrationGeneration {
         }
     }
 
+    /// Preserve a late exit's prune intent even if an admitted operation still
+    /// retains the retired pane in its tab. The removal event is queued before
+    /// retirement becomes visible and cannot drain until those leases quiesce.
+    fn prune_dead_windows_after_retirement(&self) -> bool {
+        if self.operation_state.load(Ordering::Acquire) & PANE_REGISTRATION_RETIRED == 0 {
+            return false;
+        }
+        let Some(mux) = self.owner.upgrade() else {
+            return false;
+        };
+        let deferred = {
+            let mut pending = mux.pending_pane_lifecycle.lock();
+            if let Some(notification) = pending.by_pane.get_mut(&self.pane_id).and_then(|queue| {
+                queue.iter_mut().find(|notification| {
+                    matches!(
+                        &notification.notification,
+                        PaneLifecycleNotification::Removed(_)
+                    ) && notification
+                        .cleanup_complete
+                        .as_ref()
+                        .is_some_and(|token| Arc::ptr_eq(token, &self.cleanup_complete))
+                })
+            }) {
+                if notification.removal_follow_up == PaneRemovalFollowUp::None {
+                    notification.removal_follow_up = PaneRemovalFollowUp::PruneDeadWindows;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        // If the event already drained, the generation is quiescent and this
+        // sweep suffices. Otherwise its exact cleanup token retains the nudge
+        // through the last lease without affecting a same-ID successor.
+        if !deferred {
+            mux.prune_dead_windows();
+        }
+        true
+    }
+
     fn attach_cleanup(self: &Arc<Self>, completion: PaneRetirementCompletion) {
         {
             let mut cleanup = self.cleanup.lock();
@@ -6957,6 +6997,10 @@ mod pane_registration_handle {
             self.generation.owner.upgrade()
         }
 
+        pub(crate) fn prune_dead_windows_after_retirement(&self) -> bool {
+            self.generation.prune_dead_windows_after_retirement()
+        }
+
         fn is_rebindable_retirement(&self) -> bool {
             pane_registration_is_quiescent(self.generation.operation_state.load(Ordering::Acquire))
                 && self.generation.cleanup_complete.load(Ordering::Acquire)
@@ -7186,6 +7230,14 @@ mod pane_registration_handle {
                 return false;
             };
             true
+        }
+
+        /// Retire this exact registration and prune its dead tab/window after
+        /// every admitted operation finishes. Ordinary activity deferral still
+        /// applies, and cleanup runs before the replacement fence is released.
+        pub fn retire_and_prune_dead_windows_if_current(&self) -> bool {
+            self.remove_if_current_without_recompute(true, PaneRemovalFollowUp::PruneDeadWindows)
+                .is_some()
         }
 
         /// Retire this exact registration and force its dead tab/window sweep
@@ -13828,6 +13880,7 @@ fn finish_pane_reader_eof(
     exit_behavior: ExitBehavior,
 ) {
     let Some(operation) = generation.try_acquire() else {
+        generation.prune_dead_windows_after_retirement();
         return;
     };
     let Some(expected) = pane.upgrade() else {
@@ -36729,6 +36782,84 @@ mod tests {
         );
         assert!(mux.get_window(window_id).is_none());
         Mux::shutdown();
+    }
+
+    #[test]
+    fn registration_retire_and_prune_waits_for_admitted_operations() {
+        let guard = global_test_lock();
+        for hold_operation in [false, true] {
+            let mux = Arc::new(Mux::new(None));
+            let (pane, kills) = KillCountingPane::new(226, test_size());
+            let (tab, window_id) = register_attached_test_pane(&guard, &mux, &pane);
+            let registration = mux.capture_pane_registration(&pane).unwrap();
+            let operation = hold_operation.then(|| registration.operation_guard(&mux).unwrap());
+
+            assert!(registration.retire_and_prune_dead_windows_if_current());
+            assert!(mux.get_pane(226).is_none());
+            if hold_operation {
+                assert_eq!(kills.load(Ordering::SeqCst), 0);
+                assert!(mux.get_tab(tab.tab_id()).is_some());
+                assert!(mux.get_window(window_id).is_some());
+                let (replacement, _) = KillCountingPane::new(226, test_size());
+                assert!(mux.add_pane(&replacement).is_err());
+            }
+
+            drop(operation);
+            assert_eq!(kills.load(Ordering::SeqCst), 1);
+            assert!(mux.get_tab(tab.tab_id()).is_none());
+            assert!(mux.get_window(window_id).is_none());
+            assert!(!registration.retire_and_prune_dead_windows_if_current());
+            assert_structural_pane_count_authority(&mux);
+        }
+    }
+
+    #[test]
+    fn retired_pane_reader_eof_prunes_exact_owner_after_last_lease() {
+        let guard = global_test_lock();
+        Mux::shutdown();
+        for hold_operation in [false, true] {
+            let mux = Arc::new(Mux::new(None));
+            let (pane, kills) = KillCountingPane::new(227, test_size());
+            let (tab, window_id) = register_attached_test_pane(&guard, &mux, &pane);
+            let registration = mux.capture_pane_registration(&pane).unwrap();
+            let generation = Arc::clone(&mux.panes.read().get(&227).unwrap().generation);
+            let operation = hold_operation.then(|| registration.operation_guard(&mux).unwrap());
+            assert!(registration.retire_if_current());
+            assert!(mux.get_tab(tab.tab_id()).is_some());
+
+            let other_mux = Arc::new(Mux::new(None));
+            let (other_pane, other_kills) = KillCountingPane::new(227, test_size());
+            let (other_tab, other_window_id) =
+                register_attached_test_pane(&guard, &other_mux, &other_pane);
+            Mux::set_mux(&other_mux);
+
+            finish_pane_reader_eof(&Arc::downgrade(&pane), &generation, 227, ExitBehavior::Close);
+            if hold_operation {
+                assert_eq!(kills.load(Ordering::SeqCst), 0);
+                assert!(mux.get_tab(tab.tab_id()).is_some());
+            }
+            drop(operation);
+            assert_eq!(kills.load(Ordering::SeqCst), 1);
+            assert!(mux.get_tab(tab.tab_id()).is_none());
+            assert!(mux.get_window(window_id).is_none());
+
+            let (successor, successor_kills) = KillCountingPane::new(227, test_size());
+            let (successor_tab, successor_window_id) =
+                register_attached_test_pane(&guard, &mux, &successor);
+            finish_pane_reader_eof(&Arc::downgrade(&pane), &generation, 227, ExitBehavior::Close);
+            assert!(mux
+                .get_pane(227)
+                .is_some_and(|current| Arc::ptr_eq(&current, &successor)));
+            assert_eq!(successor_kills.load(Ordering::SeqCst), 0);
+            assert!(mux.get_tab(successor_tab.tab_id()).is_some());
+            assert!(mux.get_window(successor_window_id).is_some());
+            assert_eq!(other_kills.load(Ordering::SeqCst), 0);
+            assert!(other_mux.get_tab(other_tab.tab_id()).is_some());
+            assert!(other_mux.get_window(other_window_id).is_some());
+            assert_structural_pane_count_authority(&mux);
+            assert_structural_pane_count_authority(&other_mux);
+            Mux::shutdown();
+        }
     }
 
     #[test]

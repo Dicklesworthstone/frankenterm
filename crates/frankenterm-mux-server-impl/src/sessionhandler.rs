@@ -9333,7 +9333,8 @@ impl SessionHandler {
                         catch(
                             move || {
                                 pane_authority.request().ensure_effect_admitted()?;
-                                let retired = registration.retire_if_current();
+                                let retired =
+                                    registration.retire_and_prune_dead_windows_if_current();
                                 if !retired {
                                     return Err(
                                         SessionAuthorityError::PaneNotFound { pane_id }.into()
@@ -20398,6 +20399,82 @@ mod tests {
             ],
             "membership must be captured before the first callback, preserving closed versus missing",
         );
+    }
+
+    #[test]
+    fn kill_pane_prunes_tabs_and_windows_and_preserves_authoritative_listings() {
+        let _lock = crate::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let executor = SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        let _mux_guard = ScopedMux::install(&mux);
+        let pane_ids = [7_301, 7_302, 7_303];
+        let first = register_snapshot_tab(&mux, Arc::new(FakePane::new_with_id(pane_ids[0], None)));
+        let first_window = attach_snapshot_tab_to_new_window(&mux, &first);
+        let second =
+            register_snapshot_tab(&mux, Arc::new(FakePane::new_with_id(pane_ids[1], None)));
+        mux.add_tab_to_window(&second, first_window).unwrap();
+        let third = register_snapshot_tab(&mux, Arc::new(FakePane::new_with_id(pane_ids[2], None)));
+        let second_window = attach_snapshot_tab_to_new_window(&mux, &third);
+        let tabs = [first, second, third];
+        let (sender, captured) = capturing_sender();
+        let mut handler =
+            SessionHandler::new_for_session(sender, SessionOwner::new(Arc::clone(&mux))).unwrap();
+
+        for (index, &pane_id) in pane_ids.iter().enumerate() {
+            handler.process_one(DecodedPdu {
+                serial: 601,
+                pdu: Pdu::KillPane(KillPane { pane_id }),
+            });
+            tick_until_response(&executor, &captured, 1);
+            assert!(matches!(take_response(&captured).pdu, Pdu::UnitResponse(_)));
+            assert!(mux.get_pane(pane_id).is_none());
+            assert!(mux.get_tab(tabs[index].tab_id()).is_none());
+            assert_eq!(mux.get_window(first_window).is_some(), index == 0);
+            assert_eq!(mux.get_window(second_window).is_some(), index < 2);
+
+            handler.process_one(DecodedPdu {
+                serial: 602,
+                pdu: Pdu::ListPanesWithDomainsV1(codec::ListPanesWithDomainsV1 {}),
+            });
+            tick_until_response(&executor, &captured, 1);
+            let Pdu::ListPanesWithDomainsV1Response(response) = take_response(&captured).pdu else {
+                panic!("killing a pane must not break pane-domain discovery");
+            };
+            response.validate().unwrap();
+            let codec::ListPanesWithDomainsOutcomeV1::Snapshot { panes, .. } = response.outcome
+            else {
+                panic!("settled pane removal must produce a coherent snapshot");
+            };
+            let mut remaining = panes.iter().map(|entry| entry.pane.pane_id).collect::<Vec<_>>();
+            remaining.sort_unstable();
+            assert_eq!(remaining, pane_ids[index + 1..]);
+
+            handler.process_one(DecodedPdu {
+                serial: 603,
+                pdu: Pdu::ListPanesCoherent(ListPanesCoherent {
+                    supported: TopologyCapabilities::FENCED_SNAPSHOT_V1,
+                    required: TopologyCapabilities::FENCED_SNAPSHOT_V1,
+                }),
+            });
+            tick_until_response(&executor, &captured, 1);
+            let Pdu::ListPanesCoherentResponse(response) = take_response(&captured).pdu else {
+                panic!("killing a pane must preserve coherent topology discovery");
+            };
+            let ListPanesCoherentOutcome::Snapshot(snapshot) = response.outcome else {
+                panic!("settled pane removal must not retain stale topology");
+            };
+            assert_eq!(snapshot.panes.tabs.len(), pane_ids.len() - index - 1);
+            assert_eq!(
+                snapshot.panes.window_titles.len(),
+                usize::from(index == 0) + usize::from(index < 2)
+            );
+            assert_eq!(
+                (snapshot.session_incarnation, snapshot.snapshot_revision),
+                mux.topology_snapshot_authority().unwrap()
+            );
+        }
     }
 
     #[test]

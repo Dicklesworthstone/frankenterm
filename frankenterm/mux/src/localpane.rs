@@ -1041,7 +1041,8 @@ impl ChildExitPruneDispatch {
             .try_with_current(|pane| {
                 pane.prune_dead_windows();
             })
-            .is_some();
+            .is_some()
+            || registration.prune_dead_windows_after_retirement();
         self.state
             .finish_dispatch(&self.target_intent, &registration, pruned);
         self.finished = true;
@@ -16202,6 +16203,56 @@ mod tests {
         );
         tracker.record_success(&replacement_generation_intent);
         assert!(!tracker.has_pending_intent());
+    }
+
+    #[test]
+    fn child_exit_prune_dispatch_preserves_cleanup_after_registration_retires() {
+        let _lock = crate::MUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for hold_operation in [false, true] {
+            let (pane, mux, registration, _sink, _token) = cold_resize_fixture(false);
+            let dynamic_pane: Arc<dyn Pane> = pane.clone();
+            let tab = Arc::new(crate::tab::Tab::new(&term_size(3, 2)));
+            tab.assign_pane(&dynamic_pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            let window = mux.new_empty_window(None, None);
+            let window_id = *window;
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            drop(window);
+
+            // Keep the queued intent independent of the real child waiter,
+            // which retirement wakes when it kills the fixture's child.
+            let state = ChildExitPruneState::new(Arc::clone(&pane.mux_registration));
+            let target_intent = {
+                let mut tracker = state.tracker.lock();
+                tracker.record_child_exit();
+                tracker.scheduled = true;
+                Arc::clone(tracker.current_intent.as_ref().unwrap())
+            };
+            let operation = hold_operation.then(|| registration.operation_guard(&mux).unwrap());
+            assert!(registration.retire_if_current());
+            assert!(mux.get_tab(tab.tab_id()).is_some());
+
+            ChildExitPruneDispatch {
+                state: Arc::clone(&state),
+                registration: Some(registration),
+                target_intent,
+                finished: false,
+            }
+            .execute();
+
+            if hold_operation {
+                assert!(mux.get_tab(tab.tab_id()).is_some());
+            }
+            drop(operation);
+            assert!(mux.get_tab(tab.tab_id()).is_none());
+            assert!(mux.get_window(window_id).is_none());
+            let tracker = state.tracker.lock();
+            assert!(!tracker.scheduled);
+            assert!(!tracker.has_pending_intent());
+            assert!(tracker.failed_registration.is_none());
+        }
     }
 
     #[test]
