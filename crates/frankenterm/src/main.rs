@@ -49281,7 +49281,7 @@ async fn run_watcher(
     disable_lock: bool,
     dangerous_bind_any: bool,
 ) -> anyhow::Result<()> {
-    use frankenterm_core::events::{Event, EventBus};
+    use frankenterm_core::events::EventBus;
     use frankenterm_core::lock::WatcherLock;
     use frankenterm_core::notifications::NotificationService;
     use frankenterm_core::patterns::PatternEngine;
