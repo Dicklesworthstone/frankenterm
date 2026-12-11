@@ -246,7 +246,8 @@ fn distributed_delivery_resumes_after_both_processes_restart() -> anyhow::Result
         std::fs::write(
             &config,
             format!(
-                "[distributed]\nenabled = true\nbind_addr = {address:?}\ntoken_env = \"FT_TEST_AGENT_TOKEN\"\n",
+                "[distributed]\nenabled = true\nbind_addr = {address:?}\ntoken_env = \"FT_TEST_AGENT_TOKEN\"\n\
+                 [tuning.wire_protocol]\nmax_sender_id_len = 32\n",
             ),
         )?;
         std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600))?;

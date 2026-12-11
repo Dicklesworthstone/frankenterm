@@ -48364,7 +48364,8 @@ async fn run_distributed_agent(
             let source = storage
                 .get_segment_stream_snapshot_with_cx(&storage_open_cx, None)
                 .await?;
-            let agent_id = format!("agent-{}", source.cursor_epoch);
+            // The stable fallback fits the supported 32-byte sender limit.
+            let agent_id = format!("agent-{:.26}", source.cursor_epoch);
             distributed_agent_validate_id(&agent_id, wire_limits)?;
             agent_id
         }
@@ -123686,7 +123687,7 @@ recorder_backend = "rusqlite"
                 let storage = Arc::new(Mutex::new(writer.clone()));
                 let shutdown = Arc::new(ShutdownSignal::new());
                 let mut streamer = AgentStreamer::new("handoff-test".to_string());
-                let mut segments = std::collections::HashMap::new();
+                let mut segments = DistributedSegmentCursors::default();
                 let mut gaps = std::collections::HashMap::new();
                 let session = distributed_agent_stream_session(
                     Box::new(UnixStream::from_std(outbound).unwrap()),
