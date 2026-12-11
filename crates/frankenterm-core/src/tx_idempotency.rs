@@ -1788,19 +1788,33 @@ struct ProofBarrierGuard {
 ///
 /// Serializes durable ledger creation and global capacity enforcement across all processes.
 ///
-/// # Canonical Lock Hierarchy & Ordering:
-/// 1. `SpoolCatalogLock` (`plan_locks/spool_catalog.lock`): Acquired FIRST for operations that
-///    allocate global active ledger capacity or perform cross-plan catalog sweeps.
-/// 2. `PlanLock` (`plan_locks/<digest>.catalog.lock`): Acquired SECOND for plan-wide operations
-///    (e.g., creating a ledger or retiring matching ledgers for a plan).
-/// 3. `ExecutionLock` (`execution_locks/<execution_id>.lock`): Acquired THIRD for per-execution operations
-///    (sorted lexicographically when acquiring multiple execution locks).
-/// 4. `ProofBarrier` / `KeyLock` (`key_locks/<key_hash>.lock`): Acquired FOURTH for individual step reservations/outcomes.
+/// Creation takes the spool catalog lock, plan catalog lock, then execution
+/// lock. Step writers instead take their plan proof barrier, optional key lock,
+/// then execution lock. Retirement takes the plan catalog lock followed by
+/// lexically ordered execution locks, possibly under an existing proof lease.
+/// Every path acquires the separate publication lock LAST and never acquires
+/// another lease while holding it. In particular, a reserved step must not
+/// acquire this catalog lock: a creator may already hold it while waiting for
+/// that step's execution lock.
 #[derive(Debug)]
 pub struct DurableSpoolCatalogLockGuard {
+    _lock: DurableSpoolFileLock,
+}
+
+/// Serializes quota validation with the namespace publication that consumes
+/// it. Unlike catalog admission, this lease is safe to acquire while an
+/// execution reservation is held and is never retained across an effect.
+#[derive(Debug)]
+struct DurableSpoolPublicationLockGuard {
+    _lock: DurableSpoolFileLock,
+}
+
+#[derive(Debug)]
+struct DurableSpoolFileLock {
     _lock_dir: Arc<Dir>,
     _lock_name: PathBuf,
     _spool_display: PathBuf,
+    kind: &'static str,
     _lock_file: File,
 }
 
@@ -2095,10 +2109,11 @@ impl PendingReconciliation {
 
 /// Exclusive cross-process lock for one execution ledger.
 ///
-/// Durable writer lock order is always plan barrier first, optional
-/// idempotency-key lock second, and execution lock last. Operations that do
-/// not publish outcomes (create, phase transition, archive, abort) take only
-/// the execution lock. This prevents different-key writers from publishing
+/// Step writer lock order is plan barrier first, optional
+/// idempotency-key lock second, and execution lock third. Operations that do
+/// not publish outcomes omit the proof/key leases; creation and plan retirement
+/// additionally take their catalog locks. All publications take the spool
+/// publication lock last. This prevents different-key writers from publishing
 /// stale whole-ledger snapshots over each other while allowing an atomic batch
 /// proof reader to freeze one plan without consuming one descriptor per key.
 #[derive(Debug)]
@@ -2146,9 +2161,9 @@ impl Drop for DurablePlanLockGuard {
     }
 }
 
-impl Drop for DurableSpoolCatalogLockGuard {
+impl Drop for DurableSpoolFileLock {
     fn drop(&mut self) {
-        release_owned_advisory_lock(&self._lock_file, "spool_catalog");
+        release_owned_advisory_lock(&self._lock_file, self.kind);
     }
 }
 
@@ -2353,13 +2368,14 @@ struct DurableSpool {
     display_path: PathBuf,
 }
 
-/// Observed durable spool occupancy before admitting a new ledger.
-/// The catalog lock serializes creators; existing executions may still append
-/// records under their own locks, so byte occupancy is a bounded scan result.
+/// Verified durable spool occupancy. Publication holds the spool publication
+/// lock from this scan through the final namespace mutation and directory sync,
+/// so another writer cannot consume the same byte or record quota.
 #[derive(Debug, Clone, Copy)]
 struct DurableSpoolUsage {
     files: usize,
     bytes: u64,
+    records: usize,
 }
 
 /// Cross-instance idempotency store that tracks execution across multiple tx runs.
@@ -3560,9 +3576,12 @@ impl IdempotencyStore {
             durable_refresh_scan_count: 0,
         };
         let mut verified_ledgers = Vec::new();
-        store.visit_verified_spool_ledgers(|execution_id, ledger| {
-            verified_ledgers.push((execution_id, ledger));
-        })?;
+        {
+            let _publication_lock = store.acquire_spool_publication_lock()?;
+            store.visit_verified_spool_ledgers(|execution_id, ledger, _bytes| {
+                verified_ledgers.push((execution_id, ledger));
+            })?;
+        }
 
         let active_count = verified_ledgers
             .iter()
@@ -3633,15 +3652,33 @@ fn plan_lock_name(plan_id: &str, plan_hash: u64) -> PathBuf {
 
 impl IdempotencyStore {
     fn acquire_spool_catalog_lock(&self) -> Result<DurableSpoolCatalogLockGuard, IdempotencyError> {
+        Ok(DurableSpoolCatalogLockGuard {
+            _lock: self.acquire_spool_file_lock("spool_catalog.lock", "spool_catalog")?,
+        })
+    }
+
+    fn acquire_spool_publication_lock(
+        &self,
+    ) -> Result<DurableSpoolPublicationLockGuard, IdempotencyError> {
+        Ok(DurableSpoolPublicationLockGuard {
+            _lock: self.acquire_spool_file_lock("spool_publication.lock", "spool_publication")?,
+        })
+    }
+
+    fn acquire_spool_file_lock(
+        &self,
+        name: &str,
+        kind: &'static str,
+    ) -> Result<DurableSpoolFileLock, IdempotencyError> {
         let spool = self.durable_spool()?;
-        let lock_name = PathBuf::from("spool_catalog.lock");
+        let lock_name = PathBuf::from(name);
         let lock_display = spool.display_path.join(PLAN_LOCK_DIR_NAME).join(&lock_name);
         let options = lock_open_options();
         let lock_file =
             crate::lock::open_or_create_exclusively(&spool.plan_lock_dir, &lock_name, &options)
                 .map_err(|err| IdempotencyError::LedgerPersist {
                     reason: format!(
-                        "open spool catalog lock {} without following symlinks: {err}",
+                        "open {kind} lock {} without following symlinks: {err}",
                         lock_display.display()
                     ),
                 })?;
@@ -3649,7 +3686,7 @@ impl IdempotencyStore {
             .metadata()
             .map_err(|err| IdempotencyError::LedgerPersist {
                 reason: format!(
-                    "inspect spool catalog lock {}: {err}",
+                    "inspect {kind} lock {}: {err}",
                     lock_display.display()
                 ),
             })?;
@@ -3663,25 +3700,29 @@ impl IdempotencyStore {
             Err(err) => {
                 return Err(IdempotencyError::LedgerPersist {
                     reason: format!(
-                        "acquire spool catalog lock {}: {err}",
+                        "acquire {kind} lock {}: {err}",
                         lock_display.display()
                     ),
                 });
             }
         }
         validate_pinned_file_entry(&spool.plan_lock_dir, &lock_name, &lock_file, &lock_display)
-            .inspect_err(|_| release_owned_advisory_lock(&lock_file, "spool_catalog"))?;
-        Ok(DurableSpoolCatalogLockGuard {
+            .inspect_err(|_| release_owned_advisory_lock(&lock_file, kind))?;
+        Ok(DurableSpoolFileLock {
             _lock_dir: Arc::clone(&spool.plan_lock_dir),
             _lock_name: lock_name,
             _spool_display: spool.display_path.clone(),
+            kind,
             _lock_file: lock_file,
         })
     }
 
-    fn rescan_all_active_ledgers(&mut self) -> Result<DurableSpoolUsage, IdempotencyError> {
+    fn rescan_all_active_ledgers(
+        &mut self,
+        _publication_lock: &DurableSpoolPublicationLockGuard,
+    ) -> Result<DurableSpoolUsage, IdempotencyError> {
         let mut on_disk_active = HashMap::new();
-        let usage = self.visit_verified_spool_ledgers(|execution_id, ledger| {
+        let usage = self.visit_verified_spool_ledgers(|execution_id, ledger, _bytes| {
             if !ledger.phase().is_terminal() {
                 on_disk_active.insert(execution_id, ledger);
             }
@@ -3696,10 +3737,12 @@ impl IdempotencyStore {
     /// Read the complete spool with startup's per-file validation and bounds.
     /// Visitors must stage their changes until this returns: a later file can
     /// still invalidate the scan. Terminal ledgers are verified too, since
-    /// their records remain authoritative replay evidence.
+    /// their records remain authoritative replay evidence. The visitor receives
+    /// the exact persisted byte count, including whitespace, for replacement
+    /// accounting. Callers hold a publication lease for a coherent scan.
     fn visit_verified_spool_ledgers(
         &self,
-        mut visit: impl FnMut(String, TxExecutionLedger),
+        mut visit: impl FnMut(String, TxExecutionLedger, u64),
     ) -> Result<DurableSpoolUsage, IdempotencyError> {
         let spool = self.durable_spool()?;
         let entries = spool
@@ -3737,8 +3780,8 @@ impl IdempotencyStore {
         let mut usage = DurableSpoolUsage {
             files: candidates.len(),
             bytes: 0,
+            records: 0,
         };
-        let mut total_records = 0_usize;
         for (execution_id, name) in candidates {
             let display_path = spool.display(&name);
             let contents = read_regular_nofollow_bounded(
@@ -3747,9 +3790,8 @@ impl IdempotencyStore {
                 &display_path,
                 self.policy.max_ledger_bytes,
             )?;
-            usage.bytes = usage
-                .bytes
-                .saturating_add(u64::try_from(contents.len()).unwrap_or(u64::MAX));
+            let file_bytes = u64::try_from(contents.len()).unwrap_or(u64::MAX);
+            usage.bytes = usage.bytes.saturating_add(file_bytes);
             if usage.bytes > self.policy.max_spool_total_bytes {
                 return Err(IdempotencyError::SpoolByteLimitExceeded {
                     actual: usage.bytes,
@@ -3781,14 +3823,14 @@ impl IdempotencyStore {
                     ),
                 });
             }
-            total_records = total_records.saturating_add(ledger.records().len());
-            if total_records > self.policy.max_spool_records {
+            usage.records = usage.records.saturating_add(ledger.records().len());
+            if usage.records > self.policy.max_spool_records {
                 return Err(IdempotencyError::SpoolRecordCountExceeded {
-                    actual: total_records,
+                    actual: usage.records,
                     maximum: self.policy.max_spool_records,
                 });
             }
-            visit(execution_id, ledger);
+            visit(execution_id, ledger, file_bytes);
         }
         Ok(usage)
     }
@@ -3852,8 +3894,9 @@ impl IdempotencyStore {
         plan_id: &str,
         plan_hash: u64,
     ) -> Result<(), IdempotencyError> {
+        let _publication_lock = self.acquire_spool_publication_lock()?;
         let mut matching_ledgers = Vec::new();
-        self.visit_verified_spool_ledgers(|execution_id, ledger| {
+        self.visit_verified_spool_ledgers(|execution_id, ledger, _bytes| {
             if ledger.plan_id() == plan_id && ledger.plan_hash() == plan_hash {
                 matching_ledgers.push((execution_id, ledger));
             }
@@ -4315,6 +4358,7 @@ impl IdempotencyStore {
         }
 
         let durable_high_water_ms = {
+            let _publication_lock = self.acquire_spool_publication_lock()?;
             let spool = self.durable_spool()?;
             let entries = spool
                 .dir
@@ -4490,6 +4534,51 @@ impl IdempotencyStore {
                 "refusing to replace durable ledger {execution_id} without the exact file handle used by its locked live read"
             ),
         })?;
+        let _publication_lock = self.acquire_spool_publication_lock()?;
+        // Attribute the replaced bytes and records to the verified current
+        // on-disk leaf, never this store's potentially stale in-memory ledger.
+        // The execution lease keeps our predecessor stable; the publication
+        // lease keeps every other writer from consuming the same global quota.
+        validate_ledger_replacement_target(
+            spool,
+            &final_name,
+            expected_file,
+            &spool.display(&final_name),
+        )?;
+        let mut previous_usage = None;
+        let usage = self.visit_verified_spool_ledgers(|id, previous, bytes| {
+            if id == execution_id {
+                previous_usage = Some((bytes, previous.records().len()));
+            }
+        })?;
+        let (previous_bytes, previous_records) =
+            previous_usage.ok_or_else(|| IdempotencyError::LedgerPersist {
+                reason: format!(
+                    "replacement ledger {execution_id} was absent from the verified spool"
+                ),
+            })?;
+        let bytes = usage
+            .bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(actual);
+        if bytes > self.policy.max_spool_total_bytes {
+            return Err(IdempotencyError::SpoolByteLimitExceeded {
+                actual: bytes,
+                maximum: self.policy.max_spool_total_bytes,
+            });
+        }
+        let records = usage
+            .records
+            .saturating_sub(previous_records)
+            .saturating_add(ledger.records().len());
+        if records > self.policy.max_spool_records {
+            return Err(IdempotencyError::SpoolRecordCountExceeded {
+                actual: records,
+                maximum: self.policy.max_spool_records,
+            });
+        }
+        // Refuse before creating a recovery artifact. Publication retains the
+        // same lease through rename and directory synchronization.
         persist_ledger_bytes(
             spool,
             &final_name,
@@ -4502,6 +4591,7 @@ impl IdempotencyStore {
         &self,
         ledger: &TxExecutionLedger,
         existing_spool: DurableSpoolUsage,
+        _publication_lock: &DurableSpoolPublicationLockGuard,
     ) -> Result<(), IdempotencyError> {
         let spool = self.durable_spool_for_write()?;
         let execution_id = ledger.execution_id();
@@ -4539,6 +4629,13 @@ impl IdempotencyStore {
                 maximum: self.policy.max_spool_total_bytes,
             });
         }
+        let records = existing_spool.records.saturating_add(ledger.records().len());
+        if records > self.policy.max_spool_records {
+            return Err(IdempotencyError::SpoolRecordCountExceeded {
+                actual: records,
+                maximum: self.policy.max_spool_records,
+            });
+        }
         persist_ledger_bytes(
             spool,
             &PathBuf::from(format!("{execution_id}.json")),
@@ -4568,8 +4665,10 @@ impl IdempotencyStore {
         } else {
             None
         };
-        let existing_spool = if self.is_durable() {
-            Some(self.rescan_all_active_ledgers()?)
+        let durable_admission = if self.is_durable() {
+            let publication_lock = self.acquire_spool_publication_lock()?;
+            let usage = self.rescan_all_active_ledgers(&publication_lock)?;
+            Some((publication_lock, usage))
         } else {
             None
         };
@@ -4588,8 +4687,8 @@ impl IdempotencyStore {
         // before the first step still leaves a recoverable execution record.
         // Publish before installing the active value so a persistence failure
         // leaves no half-created in-memory execution behind.
-        if let Some(existing_spool) = existing_spool {
-            self.persist_new_ledger_snapshot(&ledger, existing_spool)?;
+        if let Some((publication_lock, existing_spool)) = durable_admission {
+            self.persist_new_ledger_snapshot(&ledger, existing_spool, &publication_lock)?;
         } else {
             self.persist_ledger_snapshot(&ledger, None)?;
         }
@@ -5605,7 +5704,8 @@ pub enum IdempotencyError {
     #[error("idempotency reservation already in progress for key {key}")]
     ReservationInProgress { key: String },
 
-    #[error("spool catalog mutation already in progress")]
+    /// Another process owns catalog admission or a quota-checked publication.
+    #[error("durable spool mutation already in progress")]
     SpoolCatalogMutationInProgress,
 
     #[error("plan mutation already in progress for plan {plan_id} ({plan_hash:016x})")]
@@ -5753,9 +5853,14 @@ mod tests {
         );
 
         let guard = store.acquire_spool_catalog_lock().unwrap();
-        let duplicate_catalog = guard._lock_file.try_clone().unwrap();
+        let duplicate_catalog = guard._lock._lock_file.try_clone().unwrap();
         drop(guard);
         drop(store.acquire_spool_catalog_lock().unwrap());
+
+        let guard = store.acquire_spool_publication_lock().unwrap();
+        let duplicate_publication = guard._lock._lock_file.try_clone().unwrap();
+        drop(guard);
+        drop(store.acquire_spool_publication_lock().unwrap());
 
         let guard = store.acquire_plan_catalog_lock("plan", 1).unwrap();
         let duplicate_plan = guard._lock_file.try_clone().unwrap();
@@ -5792,6 +5897,7 @@ mod tests {
             duplicate,
             duplicate_execution,
             duplicate_catalog,
+            duplicate_publication,
             duplicate_plan,
             duplicate_barrier,
             duplicate_key,
@@ -8240,10 +8346,12 @@ mod tests {
                     1_000,
                 )
                 .expect("append historical skipped fixture");
+            let publication_lock = store.acquire_spool_publication_lock().unwrap();
             store
                 .persist_new_ledger_snapshot(
                     &source,
-                    store.visit_verified_spool_ledgers(|_, _| {}).unwrap(),
+                    store.visit_verified_spool_ledgers(|_, _, _| {}).unwrap(),
+                    &publication_lock,
                 )
                 .expect("persist skipped fixture");
         }
@@ -8322,12 +8430,16 @@ mod tests {
                 1_001,
             )
             .expect("append skipped compensation fixture");
-        store
-            .persist_new_ledger_snapshot(
-                &skipped_source,
-                store.visit_verified_spool_ledgers(|_, _| {}).unwrap(),
-            )
-            .expect("persist skipped compensation fixture");
+        {
+            let publication_lock = store.acquire_spool_publication_lock().unwrap();
+            store
+                .persist_new_ledger_snapshot(
+                    &skipped_source,
+                    store.visit_verified_spool_ledgers(|_, _, _| {}).unwrap(),
+                    &publication_lock,
+                )
+                .expect("persist skipped compensation fixture");
+        }
         record_durable_outcome(
             &mut store,
             "txe-compensation-source",
@@ -9880,21 +9992,23 @@ mod tests {
             let invalid_path = spool.join("exec-z-invalid.json");
             std::fs::write(&invalid_path, &invalid_bytes).unwrap();
 
-            for retire in [false, true] {
-                let error = if retire {
-                    store
+            for operation in ["create", "retire", "replace"] {
+                let error = match operation {
+                    "retire" => store
                         .abort_and_archive_matching_ledgers(&plan.plan_id, plan.plan_hash)
-                        .expect_err("an invalid predecessor cannot be skipped during retirement")
-                } else {
-                    store
+                        .expect_err("an invalid predecessor cannot be skipped during retirement"),
+                    "replace" => store
+                        .transition_phase("exec-a-retained", TxPhase::Preparing)
+                        .expect_err("an invalid predecessor cannot authorize replacement"),
+                    _ => store
                         .create_ledger("exec-c-successor", &plan)
-                        .expect_err("an invalid predecessor cannot free active capacity")
+                        .expect_err("an invalid predecessor cannot free active capacity"),
                 };
                 assert!(
                     matches!(error, IdempotencyError::LedgerPersist { .. }),
-                    "{case}, retire={retire}: {error:?}"
+                    "{case}, operation={operation}: {error:?}"
                 );
-                assert_eq!(store.active_count(), 1, "{case}, retire={retire}");
+                assert_eq!(store.active_count(), 1, "{case}, operation={operation}");
                 assert_eq!(
                     store.get_ledger("exec-a-retained").unwrap().phase(),
                     TxPhase::Planned
@@ -9905,6 +10019,8 @@ mod tests {
                 assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
                 assert_eq!(std::fs::read(&unseen_path).unwrap(), unseen_bytes);
                 assert_eq!(std::fs::read(&invalid_path).unwrap(), invalid_bytes);
+                #[cfg(unix)]
+                assert!(ledger_recovery_artifacts(&spool).is_empty());
             }
             assert!(IdempotencyStore::open(ft_dir.path(), IdempotencyPolicy::default()).is_err());
 
@@ -9912,6 +10028,9 @@ mod tests {
             // neither poison the store nor strand any catalog/execution lock.
             let repaired = TxExecutionLedger::new("exec-z-invalid", &plan.plan_id, plan.plan_hash);
             std::fs::write(&invalid_path, serde_json::to_vec(&repaired).unwrap()).unwrap();
+            store
+                .transition_phase("exec-a-retained", TxPhase::Preparing)
+                .unwrap();
             store.create_ledger("exec-c-successor", &plan).unwrap();
             assert_eq!(store.active_count(), 4);
             let retired = store
@@ -9963,6 +10082,10 @@ mod tests {
                 store.abort_and_archive_matching_ledgers(&plan.plan_id, plan.plan_hash),
                 Err(IdempotencyError::LedgerPersist { .. })
             ));
+            assert!(matches!(
+                store.transition_phase("exec-retained", TxPhase::Preparing),
+                Err(IdempotencyError::LedgerPersist { .. })
+            ));
             assert_eq!(store.active_count(), 1, "{leaf_kind}");
             assert!(!spool.join("exec-successor.json").exists());
             assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
@@ -10004,22 +10127,24 @@ mod tests {
                 "ledger" => store.policy.max_ledger_bytes = 1,
                 _ => unreachable!(),
             }
-            for retire in [false, true] {
-                let error = if retire {
-                    store
+            for operation in ["create", "retire", "replace"] {
+                let error = match operation {
+                    "retire" => store
                         .abort_and_archive_matching_ledgers(&plan.plan_id, plan.plan_hash)
-                        .expect_err("an over-budget spool cannot authorize retirement")
-                } else {
-                    store
+                        .expect_err("an over-budget spool cannot authorize retirement"),
+                    "replace" => store
+                        .transition_phase("exec-retained", TxPhase::Committing)
+                        .expect_err("an over-budget spool cannot authorize replacement"),
+                    _ => store
                         .create_ledger("exec-successor", &plan)
-                        .expect_err("an over-budget spool cannot admit new work")
+                        .expect_err("an over-budget spool cannot admit new work"),
                 };
                 match (bound, error) {
                     ("files", IdempotencyError::SpoolFileCountExceeded { .. })
                     | ("bytes", IdempotencyError::SpoolByteLimitExceeded { .. })
                     | ("records", IdempotencyError::SpoolRecordCountExceeded { .. })
                     | ("ledger", IdempotencyError::LedgerOversized { .. }) => {}
-                    (_, error) => panic!("{bound}, retire={retire}: {error:?}"),
+                    (_, error) => panic!("{bound}, operation={operation}: {error:?}"),
                 }
                 assert_eq!(store.active_count(), 1);
                 assert_eq!(
@@ -10103,6 +10228,308 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_reserved_appends_share_the_spool_record_budget() {
+        let ft_dir = tempfile::tempdir().unwrap();
+        let plan = make_plan(2);
+        let policy = IdempotencyPolicy {
+            max_spool_records: 1,
+            ..IdempotencyPolicy::default()
+        };
+        let mut first = IdempotencyStore::open(ft_dir.path(), policy.clone()).unwrap();
+        let mut second = IdempotencyStore::open(ft_dir.path(), policy.clone()).unwrap();
+        first.create_ledger("exec-first", &plan).unwrap();
+        second.create_ledger("exec-second", &plan).unwrap();
+        first
+            .transition_phase("exec-first", TxPhase::Preparing)
+            .unwrap();
+        second
+            .transition_phase("exec-second", TxPhase::Preparing)
+            .unwrap();
+        let first_key = make_key("test-plan", &plan.steps[0].id);
+        let second_key = make_key("test-plan", &plan.steps[1].id);
+        // Both callers reserve against the empty spool before either appends.
+        // A cached occupancy check would incorrectly admit both dispatches.
+        let mut first_reservation = first
+            .acquire_durable_reservation("exec-first", &first_key, 1_000)
+            .unwrap();
+        let mut second_reservation = second
+            .acquire_durable_reservation("exec-second", &second_key, 1_000)
+            .unwrap();
+        first
+            .record_execution_reserved(
+                &mut first_reservation,
+                "exec-first",
+                first_key.clone(),
+                StepOutcome::Pending,
+                StepRisk::Low,
+                "first-agent",
+                1_000,
+            )
+            .unwrap();
+        // Completing an existing record does not consume a second record slot.
+        first
+            .complete_execution_reserved(
+                first_reservation,
+                "exec-first",
+                first_key,
+                StepOutcome::Success { result: None },
+                1_001,
+            )
+            .unwrap();
+
+        let spool = ft_dir.path().join("tx_ledgers");
+        let second_path = spool.join("exec-second.json");
+        let second_bytes = std::fs::read(&second_path).unwrap();
+        let error = second
+            .record_execution_reserved(
+                &mut second_reservation,
+                "exec-second",
+                second_key.clone(),
+                StepOutcome::Pending,
+                StepRisk::Low,
+                "second-agent",
+                1_001,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            IdempotencyError::SpoolRecordCountExceeded {
+                actual: 2,
+                maximum: 1,
+            }
+        );
+        assert!(!second_reservation.pending_recorded);
+        assert!(
+            second
+                .get_ledger("exec-second")
+                .unwrap()
+                .records()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+        assert!(ledger_recovery_artifacts(&spool).is_empty());
+        let reopened = IdempotencyStore::open(ft_dir.path(), policy).unwrap();
+        assert_eq!(reopened.get_ledger("exec-first").unwrap().records().len(), 1);
+        assert!(
+            reopened
+                .get_ledger("exec-first")
+                .unwrap()
+                .verify_chain()
+                .chain_intact
+        );
+        assert!(
+            reopened
+                .get_ledger("exec-second")
+                .unwrap()
+                .records()
+                .is_empty()
+        );
+
+        // A refused pre-dispatch write does not consume its reservation. Once
+        // capacity is available, the same token can publish exactly once.
+        second.policy.max_spool_records = 2;
+        second
+            .record_execution_reserved(
+                &mut second_reservation,
+                "exec-second",
+                second_key,
+                StepOutcome::Pending,
+                StepRisk::Low,
+                "second-agent",
+                1_001,
+            )
+            .unwrap();
+        let reopened = IdempotencyStore::open(ft_dir.path(), second.policy.clone()).unwrap();
+        assert_eq!(reopened.get_ledger("exec-second").unwrap().records().len(), 1);
+        assert!(
+            reopened
+                .get_ledger("exec-second")
+                .unwrap()
+                .verify_chain()
+                .chain_intact
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_completion_accounts_exact_persisted_bytes_before_publication() {
+        let plan = make_plan(1);
+        for exceeds_limit in [true, false] {
+            let ft_dir = tempfile::tempdir().unwrap();
+            let mut store =
+                IdempotencyStore::open(ft_dir.path(), IdempotencyPolicy::default()).unwrap();
+            store.create_ledger("exec-growing", &plan).unwrap();
+            store.create_ledger("exec-retained", &plan).unwrap();
+            store
+                .transition_phase("exec-growing", TxPhase::Preparing)
+                .unwrap();
+            store
+                .transition_phase("exec-retained", TxPhase::Aborted)
+                .unwrap();
+            store.archive_ledger("exec-retained").unwrap();
+            let key = make_key("test-plan", &plan.steps[0].id);
+            let mut reservation = store
+                .acquire_durable_reservation("exec-growing", &key, 1_000)
+                .unwrap();
+            store
+                .record_execution_reserved(
+                    &mut reservation,
+                    "exec-growing",
+                    key.clone(),
+                    StepOutcome::Pending,
+                    StepRisk::Low,
+                    "agent",
+                    1_000,
+                )
+                .unwrap();
+            let spool = ft_dir.path().join("tx_ledgers");
+            let growing_path = spool.join("exec-growing.json");
+            let retained_path = spool.join("exec-retained.json");
+            let retained_bytes = std::fs::read(&retained_path).unwrap();
+            let mut pending_bytes = std::fs::read(&growing_path).unwrap();
+            // Legal JSON whitespace is durable occupancy too. Subtracting a
+            // reserialized or cached predecessor would overcount replacement.
+            pending_bytes.extend_from_slice(b"\n                                \n");
+            std::fs::write(&growing_path, &pending_bytes).unwrap();
+            let outcome = StepOutcome::Success {
+                result: Some("x".repeat(2_048)),
+            };
+            let mut candidate = store.get_ledger("exec-growing").unwrap().clone();
+            candidate
+                .complete_pending(&key, outcome.clone(), 1_001)
+                .unwrap();
+            let candidate_bytes = serde_json::to_vec_pretty(&candidate).unwrap();
+            let required_bytes =
+                u64::try_from(retained_bytes.len() + candidate_bytes.len()).unwrap();
+            let maximum = required_bytes - u64::from(exceeds_limit);
+            assert!(u64::try_from(retained_bytes.len() + pending_bytes.len()).unwrap() < maximum);
+            store.policy.max_spool_total_bytes = maximum;
+
+            let result = store.complete_execution_reserved(
+                reservation,
+                "exec-growing",
+                key,
+                outcome.clone(),
+                1_001,
+            );
+            if exceeds_limit {
+                assert_eq!(
+                    result.unwrap_err(),
+                    IdempotencyError::SpoolByteLimitExceeded {
+                        actual: required_bytes,
+                        maximum,
+                    }
+                );
+                assert_eq!(std::fs::read(&growing_path).unwrap(), pending_bytes);
+                assert!(
+                    store.get_ledger("exec-growing").unwrap().records()[0]
+                        .outcome
+                        .is_pending()
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(&growing_path).unwrap(), candidate_bytes);
+                assert_eq!(
+                    store.get_ledger("exec-growing").unwrap().records()[0].outcome,
+                    outcome
+                );
+            }
+            assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
+            assert!(ledger_recovery_artifacts(&spool).is_empty());
+            let reopened = IdempotencyStore::open(ft_dir.path(), store.policy.clone()).unwrap();
+            let ledger = reopened.get_ledger("exec-growing").unwrap();
+            assert!(ledger.verify_chain().chain_intact);
+            assert_eq!(ledger.records().len(), 1);
+            if exceeds_limit {
+                // The unknown effect stays Pending rather than fabricating
+                // success or making the entire store impossible to reopen.
+                assert!(ledger.records()[0].outcome.is_pending());
+            } else {
+                assert_eq!(ledger.records()[0].outcome, outcome);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_publication_lease_serializes_writes_and_authoritative_scans() {
+        let ft_dir = tempfile::tempdir().unwrap();
+        let plan = make_plan(1);
+        let policy = IdempotencyPolicy::default();
+        let first = IdempotencyStore::open(ft_dir.path(), policy.clone()).unwrap();
+        let mut second = IdempotencyStore::open(ft_dir.path(), policy.clone()).unwrap();
+        second.create_ledger("exec-reserved", &plan).unwrap();
+        second
+            .transition_phase("exec-reserved", TxPhase::Preparing)
+            .unwrap();
+        let key = make_key("test-plan", &plan.steps[0].id);
+        let mut reservation = second
+            .acquire_durable_reservation("exec-reserved", &key, 1_000)
+            .unwrap();
+        let spool = ft_dir.path().join("tx_ledgers");
+        let reserved_path = spool.join("exec-reserved.json");
+        let previous_bytes = std::fs::read(&reserved_path).unwrap();
+        let publication = first.acquire_spool_publication_lock().unwrap();
+        assert_eq!(
+            second.record_execution_reserved(
+                &mut reservation,
+                "exec-reserved",
+                key.clone(),
+                StepOutcome::Pending,
+                StepRisk::Low,
+                "agent",
+                1_000,
+            ),
+            Err(IdempotencyError::SpoolCatalogMutationInProgress)
+        );
+        assert!(matches!(
+            IdempotencyStore::open(ft_dir.path(), policy.clone()),
+            Err(IdempotencyError::SpoolCatalogMutationInProgress)
+        ));
+        assert_eq!(
+            second.refresh_durable_outcome_for_key(&key, 1_000),
+            Err(IdempotencyError::SpoolCatalogMutationInProgress)
+        );
+        assert_eq!(
+            second.create_ledger("exec-blocked", &plan),
+            Err(IdempotencyError::SpoolCatalogMutationInProgress)
+        );
+        assert_eq!(std::fs::read(&reserved_path).unwrap(), previous_bytes);
+        assert!(!spool.join("exec-blocked.json").exists());
+        assert!(ledger_recovery_artifacts(&spool).is_empty());
+        drop(publication);
+
+        // A creator can hold catalog admission while waiting on a reserved
+        // execution. That reservation's publication must not need the catalog
+        // lease, or the two paths would invert their lock order.
+        let catalog = first.acquire_spool_catalog_lock().unwrap();
+        second
+            .record_execution_reserved(
+                &mut reservation,
+                "exec-reserved",
+                key,
+                StepOutcome::Pending,
+                StepRisk::Low,
+                "agent",
+                1_000,
+            )
+            .unwrap();
+        drop(catalog);
+        // Dispatch retains its reservation, but never the publication lease.
+        second.create_ledger("exec-blocked", &plan).unwrap();
+        let reopened = IdempotencyStore::open(ft_dir.path(), policy).unwrap();
+        assert_eq!(reopened.active_count(), 2);
+        assert!(
+            reopened
+                .get_ledger("exec-reserved")
+                .unwrap()
+                .verify_chain()
+                .chain_intact
+        );
     }
 
     #[cfg(not(windows))]
