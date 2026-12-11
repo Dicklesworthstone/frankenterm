@@ -10057,6 +10057,51 @@ enum McpSubmitObservationOutcome {
     Invalidated,
 }
 
+async fn mcp_submit_observation_with_deadline(
+    request_cx: &crate::cx::Cx,
+    timeout: std::time::Duration,
+    observation: impl std::future::Future<Output = McpSubmitObservationOutcome>,
+) -> McpSubmitObservationOutcome {
+    // The synchronous MCP handler owns the runtime driving this observation.
+    // Its caller may have a parked timer driver, so that caller cannot also
+    // own the watchdog for a stalled identity/read RPC or classifier delay.
+    // Keep the original caller context inside the observation for authority.
+    let timer_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+    if timeout.is_zero() || request_cx.checkpoint().is_err() || timer_cx.checkpoint().is_err() {
+        return McpSubmitObservationOutcome::Deferred;
+    }
+    let bounded = async {
+        crate::runtime_async::timeout_with_cx(&timer_cx, timeout, observation)
+            .await
+            .unwrap_or(McpSubmitObservationOutcome::Deferred)
+    };
+    let cancelled = async {
+        loop {
+            if mcp_request_wait_with_cx(
+                request_cx,
+                std::time::Duration::from_secs(1),
+                "wa.send receipt observation",
+            )
+            .await
+            .is_err()
+            {
+                return McpSubmitObservationOutcome::Deferred;
+            }
+        }
+    };
+    let outcome = crate::runtime_async::select! {
+        outcome = bounded => outcome,
+        outcome = cancelled => outcome,
+    };
+    // A classifier result and cancellation may become ready in the same
+    // poll. Cancellation must release observation, never finalize evidence.
+    if request_cx.checkpoint().is_err() || timer_cx.checkpoint().is_err() {
+        McpSubmitObservationOutcome::Deferred
+    } else {
+        outcome
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn mcp_observe_bound_submit(
     wezterm: &crate::wezterm::WeztermHandle,
@@ -10209,7 +10254,7 @@ async fn mcp_recover_pending_submit(
         phase = "observation_recovery_begin",
         "wa.send request progress"
     );
-    let observation = crate::runtime_async::timeout_with_cx(
+    let observation = mcp_submit_observation_with_deadline(
         cx,
         std::time::Duration::from_millis(remaining_ms),
         mcp_observe_bound_submit(wezterm, cx, binding, &continuation, agent_type, profile),
@@ -10219,11 +10264,6 @@ async fn mcp_recover_pending_submit(
     // A temporary read failure, cancellation, or observer-lease timeout can
     // relinquish observation authority without refunding the original budget.
     // The store decides whether that absolute deadline still permits recovery.
-    let observation = if cx.checkpoint().is_err() {
-        McpSubmitObservationOutcome::Deferred
-    } else {
-        observation.unwrap_or(McpSubmitObservationOutcome::Deferred)
-    };
     let report = match observation {
         McpSubmitObservationOutcome::Verified(report) => report,
         interrupted => {
@@ -11343,7 +11383,7 @@ impl ToolHandler for WaSendTool {
                                         )
                                         .unwrap_or_default(),
                                     );
-                                    let observation = crate::runtime_async::timeout_with_cx(
+                                    let observation = mcp_submit_observation_with_deadline(
                                         &wezterm_cx,
                                         std::time::Duration::from_millis(remaining_ms),
                                         mcp_observe_bound_submit(
@@ -11356,11 +11396,6 @@ impl ToolHandler for WaSendTool {
                                         ),
                                     )
                                     .await;
-                                    let observation = if wezterm_cx.checkpoint().is_err() {
-                                        McpSubmitObservationOutcome::Deferred
-                                    } else {
-                                        observation.unwrap_or(McpSubmitObservationOutcome::Deferred)
-                                    };
                                     match observation {
                                         McpSubmitObservationOutcome::Verified(report) => Some(report),
                                         interrupted => {
@@ -24726,6 +24761,202 @@ mod tests {
                         .is_some_and(|summary| !summary.contains(text))
                 }));
             }
+        });
+    }
+
+    #[test]
+    fn submit_observation_watchdog_releases_without_resend_or_deadline_renewal() {
+        use crate::submit_idempotency_store::{self as store, ClaimOutcome};
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let ft_dir = db.parent().unwrap();
+            let pane_id = 4_234;
+            let text = "inspect the bounded observation fixture";
+            let profile = mcp_load_submit_profile(&Config::default(), AgentType::Codex).unwrap();
+            let binding = crate::verified_submit::idempotency_binding(
+                crate::verified_submit::SubmitIdempotencyRequest {
+                    pane_id,
+                    text,
+                    caller_key: "bounded-observation-no-resend",
+                    guarantee_level: SubmitGuaranteeLevel::Submitted,
+                    wait_for: None,
+                    wait_for_regex: false,
+                    timeout_secs: 30,
+                },
+            );
+            let baseline = crate::verified_submit::prepare_verified_submit_baseline(
+                pane_id,
+                text,
+                AgentType::Codex,
+                Some(&profile),
+                Some(""),
+                None,
+            )
+            .unwrap();
+            let token = match store::claim(ft_dir, &binding).unwrap() {
+                ClaimOutcome::Claimed(token) => token,
+                other => panic!("fresh claim required: {other:?}"),
+            };
+            let started_unix_ms = mcp_now_ms_i64();
+            let deadline_unix_ms = started_unix_ms + MCP_SUBMIT_OBSERVATION_RECOVERY_WINDOW_MS;
+            store::mark_effect_applied_with_observation(
+                ft_dir,
+                &binding,
+                token,
+                &store::SubmitObservationContinuation {
+                    baseline,
+                    pane_identity: test_submit_pane_identity(),
+                    audit_action_id: None,
+                    started_unix_ms,
+                    deadline_unix_ms,
+                },
+            )
+            .unwrap();
+
+            let request = frozen_live_read_request_cx();
+            let driver = request.timer_driver().unwrap();
+            let owner = crate::cx::Cx::current().unwrap();
+            let pending = std::sync::atomic::AtomicBool::new(false);
+            let started = std::sync::atomic::AtomicBool::new(false);
+            let outcome = crate::runtime_async::timeout_with_cx(
+                &owner,
+                std::time::Duration::from_secs(2),
+                super::mcp_submit_observation_with_deadline(
+                    &request,
+                    std::time::Duration::from_millis(20),
+                    async {
+                        started.store(true, std::sync::atomic::Ordering::Release);
+                        pending_mcp_submit_observation(&pending).await
+                    },
+                ),
+            )
+            .await
+            .expect("the watchdog must not wait on the parked caller clock");
+            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
+            assert!(started.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(driver.now(), asupersync::Time::ZERO);
+            assert_eq!(driver.pending_count(), 0);
+            assert!(request.checkpoint().is_ok(), "timeout must not cancel the caller");
+
+            assert_eq!(
+                super::mcp_submit_idempotency_end_observation(ft_dir, &binding, token, true)
+                    .await
+                    .unwrap(),
+                store::ObservationFinishOutcome::Released
+            );
+            assert_eq!(
+                store::lookup(ft_dir, &binding).unwrap(),
+                Some(store::StoredSubmitState::EffectAppliedReceiptPending)
+            );
+            assert!(matches!(
+                store::claim(ft_dir, &binding).unwrap(),
+                ClaimOutcome::EffectAppliedReceiptPending
+            ));
+            match store::claim_observation(ft_dir, &binding).unwrap() {
+                store::ObservationClaimOutcome::Claimed {
+                    token,
+                    continuation,
+                    remaining_ms,
+                } => {
+                    assert_eq!(continuation.deadline_unix_ms, deadline_unix_ms);
+                    assert!(remaining_ms > 0);
+                    assert!(
+                        remaining_ms
+                            <= u64::try_from(MCP_SUBMIT_OBSERVATION_RECOVERY_WINDOW_MS).unwrap()
+                    );
+                    assert_eq!(
+                        store::release_observation(ft_dir, &binding, token).unwrap(),
+                        store::ObservationFinishOutcome::Released
+                    );
+                }
+                other => panic!("only observation may be retried after timeout: {other:?}"),
+            }
+        });
+    }
+
+    async fn pending_mcp_submit_observation(
+        pending: &std::sync::atomic::AtomicBool,
+    ) -> super::McpSubmitObservationOutcome {
+        struct PendingObservation<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for PendingObservation<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        pending.store(true, std::sync::atomic::Ordering::Release);
+        let _pending = PendingObservation(pending);
+        std::future::pending().await
+    }
+
+    #[test]
+    fn submit_observation_watchdog_preserves_caller_cancellation() {
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let request = frozen_live_read_request_cx();
+            let driver = request.timer_driver().unwrap();
+            let owner = crate::cx::Cx::current().unwrap();
+            let pending = std::sync::atomic::AtomicBool::new(false);
+            let polled_after_deadline = std::sync::atomic::AtomicBool::new(false);
+            let expired = super::mcp_submit_observation_with_deadline(
+                &request,
+                std::time::Duration::ZERO,
+                async {
+                    polled_after_deadline.store(true, std::sync::atomic::Ordering::Release);
+                    super::McpSubmitObservationOutcome::Invalidated
+                },
+            )
+            .await;
+            assert!(matches!(expired, super::McpSubmitObservationOutcome::Deferred));
+            assert!(!polled_after_deadline.load(std::sync::atomic::Ordering::Acquire));
+            let observe_and_cancel = async {
+                crate::runtime_async::join!(
+                    super::mcp_submit_observation_with_deadline(
+                        &request,
+                        std::time::Duration::from_secs(60),
+                        pending_mcp_submit_observation(&pending),
+                    ),
+                    async {
+                        while !pending.load(std::sync::atomic::Ordering::Acquire) {
+                            crate::runtime_async::yield_now().await;
+                        }
+                        request.cancel_with(
+                            crate::outcome::CancelKind::User,
+                            Some("cancel the pending receipt observation"),
+                        );
+                    }
+                )
+            };
+            let (outcome, ()) = crate::runtime_async::timeout_with_cx(
+                &owner,
+                std::time::Duration::from_secs(2),
+                observe_and_cancel,
+            )
+            .await
+            .expect("caller cancellation must interrupt a pending observation promptly");
+            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
+            assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
+            assert!(request.checkpoint().is_err());
+            assert!(owner.checkpoint().is_ok(), "caller cancellation must remain scoped");
+            assert_eq!(driver.now(), asupersync::Time::ZERO);
+            assert_eq!(driver.pending_count(), 0);
+
+            let racing_request = frozen_live_read_request_cx();
+            let outcome = super::mcp_submit_observation_with_deadline(
+                &racing_request,
+                std::time::Duration::from_secs(60),
+                async {
+                    racing_request.cancel_with(
+                        crate::outcome::CancelKind::User,
+                        Some("cancel while a classifier verdict becomes ready"),
+                    );
+                    super::McpSubmitObservationOutcome::Invalidated
+                },
+            )
+            .await;
+            assert!(matches!(outcome, super::McpSubmitObservationOutcome::Deferred));
         });
     }
 

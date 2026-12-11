@@ -829,6 +829,10 @@ async fn classify_verified_submit_polled_with_baseline(
             },
         );
     }
+    // A synchronous caller can park its timer driver while another runtime
+    // observes the submit. Only delays use the active runtime; checkpoints and
+    // every pane observation retain the original caller's authority.
+    let timer_cx = crate::cx::Cx::current().unwrap_or_else(|| cx.clone());
     let mut captures = 0usize;
     loop {
         captures += 1;
@@ -838,9 +842,14 @@ async fn classify_verified_submit_polled_with_baseline(
             } else {
                 VERIFY_SUBMIT_POLL_MS
             };
-            if crate::runtime_async::sleep_with_cx(cx, std::time::Duration::from_millis(delay_ms))
+            if cx.checkpoint().is_ok()
+                && crate::runtime_async::sleep_with_cx(
+                    &timer_cx,
+                    std::time::Duration::from_millis(delay_ms),
+                )
                 .await
                 .is_ok()
+                && cx.checkpoint().is_ok()
             {
                 capture_verified_submit_observation(cx, client, pane_id).await
             } else {
@@ -1874,6 +1883,113 @@ mod tests {
                     SubmitGuaranteeLevel::Submitted
                         .is_met_by(fresh.state, &fresh.evidence_rule_ids)
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn live_and_resumed_observation_use_active_timer_with_foreign_request_clock() {
+        let runtime = crate::runtime_async::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let clock = Arc::new(asupersync::time::VirtualClock::starting_at(
+            asupersync::Time::ZERO,
+        ));
+        let driver = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let identity = crate::cx::Cx::for_testing();
+        let request = crate::cx::Cx::new_with_drivers(
+            identity.region_id(),
+            identity.task_id(),
+            asupersync::Budget::INFINITE,
+            None,
+            None,
+            None,
+            Some(driver.clone()),
+            None,
+        );
+        runtime.block_on(async {
+            let owner = crate::cx::Cx::current().expect("active observation runtime");
+            let profile = profile();
+            let mock = Arc::new(crate::wezterm::MockWezterm::new());
+            mock.add_default_pane(7).await;
+            mock.set_pane_native_identity_with_cx(&request, 7, Some(native_identity()))
+                .await
+                .unwrap();
+            let client: crate::wezterm::WeztermHandle = mock.clone();
+            let before = capture_verified_submit_observation(&request, &client, 7).await;
+            let baseline = prepare_verified_submit_baseline(
+                7,
+                "run tests",
+                AgentType::Codex,
+                Some(&profile),
+                before.text.as_deref(),
+                before.semantic_snapshot.as_ref(),
+            )
+            .unwrap();
+            mock.inject_output(7, "run tests\nRunning\n").await.unwrap();
+
+            for cancelled in [false, true] {
+                request.set_cancel_requested(cancelled);
+                for resumed in [false, true] {
+                    let observation = async {
+                        if resumed {
+                            classify_verified_submit_polled_from_baseline(
+                                &request,
+                                &client,
+                                7,
+                                "run tests",
+                                AgentType::Codex,
+                                Some(&profile),
+                                &baseline,
+                                native_identity(),
+                                1,
+                                1,
+                            )
+                            .await
+                        } else {
+                            classify_verified_submit_polled(
+                                &request,
+                                &client,
+                                7,
+                                "run tests",
+                                AgentType::Codex,
+                                Some(&profile),
+                                &before,
+                                1,
+                                1,
+                            )
+                            .await
+                        }
+                    };
+                    let report = crate::runtime_async::timeout_with_cx(
+                        &owner,
+                        std::time::Duration::from_secs(2),
+                        observation,
+                    )
+                    .await
+                    .expect("submit capture must not await the frozen caller clock");
+                    assert_eq!(
+                        report.state,
+                        if cancelled {
+                            SubmitReceiptState::VerificationUnavailable
+                        } else {
+                            SubmitReceiptState::Submitted
+                        },
+                        "resumed={resumed}, cancelled={cancelled}: {report:?}"
+                    );
+                    assert_eq!(report.polls, 1);
+                    if cancelled {
+                        assert_eq!(report.cursor_after, None);
+                        assert_eq!(
+                            report.evidence_rule_ids,
+                            ["submit_profile:codex.default:pane_identity_unavailable"]
+                        );
+                    }
+                    assert_eq!(driver.now(), asupersync::Time::ZERO);
+                    assert_eq!(driver.pending_count(), 0, "no timer borrowed from caller");
+                    assert_eq!(request.checkpoint().is_err(), cancelled);
+                    assert!(owner.checkpoint().is_ok(), "caller cannot cancel the runtime");
+                }
             }
         });
     }
