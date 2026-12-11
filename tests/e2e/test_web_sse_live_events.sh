@@ -15,15 +15,12 @@
 # Usage: tests/e2e/test_web_sse_live_events.sh [BIN_DIR] [PORT]
 #   BIN_DIR defaults to target/debug (needs ft + frankenterm-mux-server, built
 #   with the `web` feature); PORT defaults to 18777.
-# Writes receipt.json + web.log + stream.txt into a fresh harness dir.
-#
-# The smoke refuses a non-empty evidence directory (824c3c4db), so it gets a
-# fresh workspace of its own and `ft web` joins that workspace once the
-# smoke's watcher has created the database. The watcher then still has to
-# list, send, capture and detect, so the subscriptions below are in place
-# before the detection is persisted, as before.
+# Writes a receipt, both raw SSE streams, and process logs. The PTY payload
+# waits for both subscribers to acknowledge readiness.
 set -euo pipefail
+umask 077
 BIN_DIR="${1:-target/debug}"
+BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
 PORT="${2:-18777}"
 FT="$BIN_DIR/ft"
 [ -x "$FT" ] || { echo "missing binary: $FT" >&2; exit 2; }
@@ -33,69 +30,154 @@ SMOKE="$HERE/scripts/smoke/headless-mux-observe.sh"
 
 D=$(mktemp -d "${TMPDIR:-/tmp}/ft-sse-XXXXXX")     # harness files
 W=$(mktemp -d "${TMPDIR:-/tmp}/ft-sse-ws-XXXXXX")  # the producer's workspace
+MARKER=$(python3 -c 'import secrets; print("SSE_" + secrets.token_hex(12))')
 echo "harness: $D"
 echo "workspace: $W"
 
-# Producer: the real pipeline (mux server + watcher + send + detect).
-(
-  status=0
-  "$SMOKE" "$BIN_DIR" "$W" > "$D/producer.log" 2>&1 || status=$?
-  echo "$status" > "$D/producer.exit"
-) &
+FT_SMOKE_SSE_RELEASE="$D/release" FT_SMOKE_SSE_MARKER="$MARKER" \
+  "$SMOKE" "$BIN_DIR" "$W" > "$D/producer.log" 2>&1 &
 PRODUCER_JOB=$!
 WEB=""; CURL=""; CURL_DELTAS=""
 cleanup() {
   local pid
-  for pid in ${CURL:-} ${CURL_DELTAS:-} ${WEB:-}; do
+  for pid in ${CURL:-} ${CURL_DELTAS:-} ${WEB:-} ${PRODUCER_JOB:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
-  if [ -n "$PRODUCER_JOB" ]; then wait "$PRODUCER_JOB" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 for _ in $(seq 1 300); do
-  if [ -f "$W/.ft/ft.db" ] || [ -f "$D/producer.exit" ]; then break; fi
+  if [ -f "$W/.ft/ft.db" ] || ! kill -0 "$PRODUCER_JOB" 2>/dev/null; then break; fi
   sleep 0.2
 done
 [ -f "$W/.ft/ft.db" ] || { echo "the producer never created its database: $(tail -3 "$D/producer.log")" >&2; exit 1; }
 
-"$FT" -c "$W/ft.toml" --workspace "$W" web --port "$PORT" > "$D/web.log" 2>&1 &
+env -i PATH=/usr/bin:/bin HOME="$W/home" XDG_CONFIG_HOME="$W/config" \
+  XDG_CACHE_HOME="$W/cache" XDG_DATA_HOME="$W/data" XDG_RUNTIME_DIR="$W/runtime" \
+  TMPDIR="$W/tmp" "$FT" -c "$W/ft.toml" --workspace "$W" web --port "$PORT" > "$D/web.log" 2>&1 &
 WEB=$!
 # Readiness: the server logs "ft web listening on" once bound (a debug build can
 # take several seconds to open storage first). Never probe with an unbounded curl.
 for _ in $(seq 1 150); do grep -q 'ft web listening on' "$D/web.log" 2>/dev/null && break; sleep 0.2; done
 grep -q 'ft web listening on' "$D/web.log" || { echo "ft web never listened: $(tail -3 "$D/web.log")" >&2; exit 1; }
 # The tail republishes rows persisted after the server started.
-curl -s -N --max-time 60 "http://127.0.0.1:$PORT/stream/events" > "$D/stream.txt" 2> "$D/curl.err" &
+curl --noproxy '*' -fsSN --max-time 60 "http://127.0.0.1:$PORT/stream/events" > "$D/stream.txt" 2> "$D/curl.err" &
 CURL=$!
 # Second mode: /stream/deltas is DB-backed (periodic segment scans, all panes
 # when no pane_id is given), so the producer's captured output must show up as
 # `delta` frames on a standalone ft web too.
-curl -s -N --max-time 60 "http://127.0.0.1:$PORT/stream/deltas" > "$D/deltas.txt" 2> "$D/curl-deltas.err" &
+curl --noproxy '*' -fsSN --max-time 60 "http://127.0.0.1:$PORT/stream/deltas" > "$D/deltas.txt" 2> "$D/curl-deltas.err" &
 CURL_DELTAS=$!
 
-wait "$PRODUCER_JOB"
+if ! python3 - "$D" "$W" "$MARKER" <<'PY'
+import json
+import sys
+import time
+from pathlib import Path
+
+harness, workspace = map(Path, sys.argv[1:3])
+marker = sys.argv[3]
+rule = "codex.usage.reached"
+pane = json.loads((workspace / "list.json").read_text())[0]["pane_id"]
+
+
+def frames(name):
+    raw = (harness / name).read_bytes().replace(b"\r\n", b"\n")
+    messages = []
+    for block in raw.split(b"\n\n")[:-1]:
+        fields = block.splitlines()
+        event = next((field[6:].strip() for field in fields if field.startswith(b"event:")), b"")
+        data = b"\n".join(field[5:].lstrip(b" ") for field in fields if field.startswith(b"data:"))
+        if data:
+            frame = json.loads(data)
+            if event.decode("ascii") != frame["kind"]:
+                raise ValueError(f"event name disagrees with payload in {name}")
+            messages.append(frame)
+    return messages
+
+
+def wait_for(seconds, read, label):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = read()
+        if value:
+            return value
+        time.sleep(0.1)
+    raise RuntimeError(f"deadline exceeded waiting for {label}")
+
+
+def det_ids(events):
+    return {event["event_id"] for frame in events if frame["kind"] == "event"
+            for event in [frame["data"]["event"]]
+            if event.get("pane_id") == pane and event.get("detection", {}).get("rule_id") == rule}
+
+
+def delta_ids(deltas, expected_marker):
+    return {frame["data"]["segment_id"] for frame in deltas if frame["kind"] == "delta"
+            and frame["data"]["pane_id"] == pane
+            and expected_marker in frame["data"]["content"].splitlines()}
+
+
+def ready_pair():
+    return (any(frame["kind"] == "ready" and frame["data"]["durable_detections"]
+                for frame in frames("stream.txt"))
+            and any(frame["kind"] == "ready" for frame in frames("deltas.txt")))
+
+
+def payloads():
+    events, deltas = frames("stream.txt"), frames("deltas.txt")
+    return (events, deltas) if det_ids(events) and delta_ids(deltas, marker) else None
+
+
+def persisted():
+    try:
+        events = json.loads((workspace / "events.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    return [event["id"] for event in events if event["pane_id"] == pane and event["rule_id"] == rule]
+
+
+wait_for(25, ready_pair, "both complete SSE ready frames")
+if det_ids(frames("stream.txt")) or delta_ids(frames("deltas.txt"), marker):
+    raise RuntimeError("fixture payload observed before the release barrier")
+start = time.monotonic()
+(harness / "release").touch(exist_ok=False)
+events, deltas = wait_for(12, payloads, "live detection and uniquely marked pane output")
+elapsed_ms = round((time.monotonic() - start) * 1000)
+stored = wait_for(30, persisted, "independent ft events result")
+if len(stored) != 1:
+    raise RuntimeError(f"expected one durable fixture detection, got {stored}")
+
+
+def matches(event_id, expected_marker):
+    return event_id in det_ids(events), bool(delta_ids(deltas, expected_marker))
+
+
+event_id = stored[0]
+if matches(event_id, marker) != (True, True):
+    raise RuntimeError(f"SSE payload mismatch for durable event {event_id} on pane {pane}")
+wrong_event = matches(max(det_ids(events) | {event_id}) + 1, marker)
+wrong_delta = matches(event_id, marker + "_missing")
+if wrong_event != (False, True) or wrong_delta != (True, False):
+    raise RuntimeError("an independent negative control did not reject the wrong payload")
+
+proof = dict(pane_id=pane, event_id=event_id, output_marker=marker,
+             segment_ids=sorted(delta_ids(deltas, marker)), elapsed_ms=elapsed_ms,
+             both_ready=True, wrong_event_rejected=True, wrong_marker_rejected=True)
+(harness / "proof.json").write_text(json.dumps(proof) + "\n")
+PY
+then
+  tail -n 6 "$D/producer.log" "$D/web.log" "$D/curl.err" "$D/curl-deltas.err" >&2
+  exit 1
+fi
+
+wait "$PRODUCER_JOB" || { tail -n 8 "$D/producer.log" >&2; exit 1; }
 PRODUCER_JOB=""
-PRODUCER=$(cat "$D/producer.exit" 2>/dev/null || echo 2)
-
-# Give the tail one poll interval plus slack, then stop.
-sleep 3
-cleanup
-trap - EXIT
-
-FRAMES=$(awk '/^data:/{n++} END{print n+0}' "$D/stream.txt")
-HIT=$(awk '/codex\.usage\.reached/{n++} END{print n+0}' "$D/stream.txt")
-DELTA_FRAMES=$(awk '/^event: delta/{n++} END{print n+0}' "$D/deltas.txt")
-STATUS=fail
-if [ "$PRODUCER" -eq 0 ] && [ "$HIT" -ge 1 ] && [ "$DELTA_FRAMES" -ge 1 ]; then STATUS=pass; fi
-jq -n --arg schema "ft.e2e.web-sse-live-events.v2" --arg generated_at "$(date -u +%FT%TZ)" \
+jq --arg generated_at "$(date -u +%FT%TZ)" \
   --arg commit "$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-  --arg cli_version "$("$FT" --version 2>/dev/null | head -1)" --arg status "$STATUS" \
-  --argjson producer_exit "$PRODUCER" --argjson frames "$FRAMES" --argjson detection_frames "$HIT" \
-  --argjson delta_frames "$DELTA_FRAMES" \
-  '{schema:$schema,generated_at:$generated_at,commit:$commit,cli_version:$cli_version,status:$status,producer_exit:$producer_exit,sse_frames:$frames,detection_frames:$detection_frames,delta_frames:$delta_frames}' \
+  --arg cli_version "$("$FT" --version 2>/dev/null | head -1)" \
+  '. + {schema:"ft.e2e.web-sse-live-events.v3",generated_at:$generated_at,commit:$commit,cli_version:$cli_version,status:"pass",producer_exit:0}' \
+  "$D/proof.json" \
   > "$D/receipt.json"
-echo "producer exit=$PRODUCER sse frames=$FRAMES detection frames=$HIT delta frames=$DELTA_FRAMES"
-echo "receipt: $D/receipt.json (status=$STATUS)"
-[ "$STATUS" = pass ] || { echo "stream head:"; head -c 600 "$D/stream.txt"; echo; echo "deltas head:"; head -c 400 "$D/deltas.txt"; echo; tail -5 "$D/web.log"; exit 1; }
-echo "PASS: a watcher-persisted detection reached /stream/events and captured output reached /stream/deltas on a standalone ft web"
+echo "receipt: $D/receipt.json"
+echo "PASS: /stream/events matched the durable detection and /stream/deltas matched the owned pane output"

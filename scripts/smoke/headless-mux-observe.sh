@@ -30,6 +30,8 @@
 # still running after two seconds on macOS, concurrent one-second samples of
 # that exact child and this script's owned mux. Deadlines and pass criteria do
 # not change; sampling failure is recorded, never interpreted as a clean stack.
+# FT_SMOKE_SSE_RELEASE and FT_SMOKE_SSE_MARKER let the SSE test release a
+# uniquely marked PTY payload once both subscribers are ready.
 set -u
 umask 077
 
@@ -511,7 +513,18 @@ fi
 
 ft send --no-paste "$PANE" 'printf "\033]2;codex\007"' > "$D/send1.log" 2>&1 || fail send_title "$(tail -2 "$D/send1.log" | tr '\n' ' ')"
 sleep 3
-ft send --no-paste "$PANE" "echo \"You've reached your usage limit. try again at 3:00 PM.\"" > "$D/send2.log" 2>&1 || fail send_limit "$(tail -2 "$D/send2.log" | tr '\n' ' ')"
+if [ -n "${FT_SMOKE_SSE_RELEASE:-}" ]; then
+  marker="${FT_SMOKE_SSE_MARKER:-}"
+  [[ "$marker" =~ ^SSE_[0-9a-f]{24}$ ]] || fail send_limit "invalid SSE fixture marker"
+  for _ in $(seq 1 200); do [ -f "$FT_SMOKE_SSE_RELEASE" ] && break; sleep 0.2; done
+  [ -f "$FT_SMOKE_SSE_RELEASE" ] || fail send_limit "SSE subscribers did not release the PTY payload"
+  # Both strings are assembled by the shell so the command echo cannot
+  # satisfy the detector or the exact output marker check.
+  payload="printf '%s%s\n%s%s\n' '${marker:0:16}' '${marker:16}' \"You've reached your \" 'usage limit. try again at 3:00 PM.'"
+else
+  payload="echo \"You've reached your usage limit. try again at 3:00 PM.\""
+fi
+ft send --no-paste "$PANE" "$payload" > "$D/send2.log" 2>&1 || fail send_limit "$(tail -2 "$D/send2.log" | tr '\n' ' ')"
 step send pass "title set to codex; usage-limit line sent"
 sleep 10
 
