@@ -612,6 +612,10 @@ pub struct RenderableInner {
 
     cursor_position: StableCursorPosition,
     pub dimensions: RenderableDimensions,
+    // Presentation may already reflect a local resize. Only server geometry
+    // may be paired with seqno in a fenced line read.
+    server_dimensions: RenderableDimensions,
+    optimistic_resize_pending: Option<Arc<AtomicBool>>,
     pub tiered_scrollback_status: Option<PaneTieredScrollbackStatus>,
 
     lines: LruCache<StableRowIndex, LineEntry>,
@@ -732,6 +736,8 @@ impl RenderableInner {
             liveness_deadline: LIVENESS_POLL_RPC_DEADLINE,
             cursor_position: StableCursorPosition::default(),
             dimensions,
+            server_dimensions: dimensions,
+            optimistic_resize_pending: None,
             tiered_scrollback_status: None,
             lines: LruCache::new(line_cache_capacity),
             selection_row_sequences: LruCache::new(line_cache_capacity),
@@ -766,6 +772,8 @@ impl RenderableInner {
     pub fn registration_did_bind(&mut self) {
         self.poll_in_progress.store(false, Ordering::Release);
         self.cancel_deferred_fetches();
+        self.optimistic_resize_pending = None;
+        self.dimensions = self.server_dimensions;
 
         let capacity = self.lines.cap();
         let mut stale_lines = LruCache::new(capacity);
@@ -780,6 +788,42 @@ impl RenderableInner {
             }
         }
         self.lines = stale_lines;
+    }
+
+    pub(crate) fn begin_optimistic_resize(
+        &mut self,
+        size: wezterm_term::TerminalSize,
+        pending_observation: Arc<AtomicBool>,
+    ) {
+        let before = self.dimensions;
+        self.dimensions.cols = size.cols;
+        self.dimensions.viewport_rows = size.rows;
+        self.dimensions.pixel_width = size.pixel_width;
+        self.dimensions.pixel_height = size.pixel_height;
+        self.dimensions.dpi = size.dpi;
+        if !mux::renderable::same_line_layout_geometry(&before, &self.dimensions) {
+            self.retire_selection_layout();
+        }
+        self.optimistic_resize_pending = Some(pending_observation);
+        self.cancel_deferred_fetches();
+        self.make_all_stale();
+    }
+
+    fn refresh_optimistic_resize(&mut self) {
+        let Some(pending) = &self.optimistic_resize_pending else {
+            return;
+        };
+        if pending.load(Ordering::Acquire) {
+            return;
+        }
+        // A failed/unknown delivery is not evidence of a server resize. Resume
+        // reads using the last observed geometry; never replay the mutation.
+        self.optimistic_resize_pending = None;
+        if !mux::renderable::same_line_layout_geometry(&self.dimensions, &self.server_dimensions) {
+            self.retire_selection_layout();
+        }
+        self.dimensions = self.server_dimensions;
+        self.make_all_stale();
     }
 
     /// Returns true if we think we should display the laggy connection
@@ -1361,9 +1405,12 @@ impl RenderableInner {
             .dirty_lines
             .iter()
             .any(|range| range.start < range.end && range.start < delta.dimensions.physical_top);
-        let reset_layout = authoritative_snapshot
-            || alt_screen_changed
-            || !mux::renderable::same_line_layout_geometry(&self.dimensions, &delta.dimensions);
+        let replace_screen = authoritative_snapshot || alt_screen_changed;
+        let reset_layout = replace_screen
+            || !mux::renderable::same_line_layout_geometry(
+                &self.server_dimensions,
+                &delta.dimensions,
+            );
         if reset_layout || cold_layout_invalidated {
             self.retire_selection_layout();
         }
@@ -1398,7 +1445,15 @@ impl RenderableInner {
             // (or vice versa), and never carry a speculative main-screen glyph
             // into a full-screen application that deliberately suppresses local
             // prediction.
-            self.lines.clear();
+            self.cancel_deferred_fetches();
+            if replace_screen {
+                self.lines.clear();
+            } else {
+                // Reflow retires row authority, but the previous frame remains
+                // useful while the new layout's rows arrive. Stale entries can
+                // paint without satisfying selection or an old fetch token.
+                self.make_all_stale();
+            }
             self.selection_row_sequences.clear();
             reset_prediction_state(&mut self.predictions, &mut self.prediction_score);
             self.last_prediction_miss = now;
@@ -1452,7 +1507,14 @@ impl RenderableInner {
             self.cursor_position = delta.cursor_position;
         }
         self.screen_scrolling =
-            !reset_layout && delta.dimensions.physical_top != self.dimensions.physical_top;
+            !reset_layout && delta.dimensions.physical_top != self.server_dimensions.physical_top;
+        // This observation supplies a coherent seqno/geometry pair. It may
+        // precede completion of the requested reflow, so it is not a resize
+        // acknowledgement; subsequent observations remain authoritative.
+        if let Some(pending) = self.optimistic_resize_pending.take() {
+            pending.store(false, Ordering::Release);
+        }
+        self.server_dimensions = delta.dimensions;
         self.dimensions = delta.dimensions;
         self.tiered_scrollback_status = delta.tiered_scrollback_status;
         self.title = delta.title;
@@ -2006,7 +2068,7 @@ impl RenderableInner {
             .is_some_and(|current| current.same_registration(registration))
             && rpc.same_generation(&self.client.client.rpc_scope())
             && layout.seqno == self.seqno
-            && layout.dimensions == self.dimensions
+            && layout.dimensions == self.server_dimensions
         {
             return;
         }
@@ -2067,7 +2129,7 @@ impl RenderableInner {
                 intent.rpc,
                 LineReadLayout {
                     seqno: self.seqno,
-                    dimensions: self.dimensions,
+                    dimensions: self.server_dimensions,
                 },
             ));
             return false;
@@ -2250,8 +2312,9 @@ impl RenderableInner {
         if to_fetch.is_empty() {
             return;
         }
+        self.refresh_optimistic_resize();
         self.refresh_failed_fetches();
-        if self.dead {
+        if self.dead || self.optimistic_resize_pending.is_some() {
             self.release_exact_fetch_reservations(&to_fetch, &fetch_token);
             return;
         }
@@ -2284,7 +2347,7 @@ impl RenderableInner {
                             rpc,
                             layout: LineReadLayout {
                                 seqno: self.seqno,
-                                dimensions: self.dimensions,
+                                dimensions: self.server_dimensions,
                             },
                             queue_id: rejection.queue_id,
                             scheduler_generation: rejection.scheduler_generation,
@@ -2322,6 +2385,11 @@ impl RenderableInner {
         reservation: promise::spawn::MainThreadSpawnReservation,
         authority: Option<(PaneRegistrationHandle, RpcGenerationScope, LineReadLayout)>,
     ) {
+        self.refresh_optimistic_resize();
+        if self.optimistic_resize_pending.is_some() {
+            self.release_exact_fetch_reservations(&to_fetch, &fetch_token);
+            return;
+        }
         self.refresh_failed_fetches();
         let Some(registration) = self.mux_registration.load() else {
             for range in to_fetch.iter() {
@@ -2354,7 +2422,7 @@ impl RenderableInner {
                 client.client.rpc_scope(),
                 LineReadLayout {
                     seqno: self.seqno,
-                    dimensions: self.dimensions,
+                    dimensions: self.server_dimensions,
                 },
             )
         });
@@ -2554,8 +2622,10 @@ impl RenderableInner {
         to_fetch: &RangeSet<StableRowIndex>,
         fetch_token: &FetchToken,
     ) -> bool {
-        if self.seqno < layout.seqno
-            || !mux::renderable::same_line_layout_geometry(&self.dimensions, &layout.dimensions)
+        self.refresh_optimistic_resize();
+        if self.optimistic_resize_pending.is_some()
+            || self.seqno < layout.seqno
+            || !mux::renderable::same_line_layout_geometry(&self.server_dimensions, &layout.dimensions)
         {
             self.release_exact_fetch_reservations(to_fetch, fetch_token);
             return false;
@@ -4232,7 +4302,10 @@ impl RenderableState {
         &self,
     ) -> Option<(SequenceNo, SequenceNo, RenderableDimensions, bool)> {
         let inner = self.inner.try_borrow().ok()?;
-        if inner.selection_layout_generation == SequenceNo::MAX || inner.seqno == SequenceNo::MAX {
+        if inner.selection_layout_generation == SequenceNo::MAX
+            || inner.seqno == SequenceNo::MAX
+            || inner.optimistic_resize_pending.is_some()
+        {
             return None;
         }
         Some((
@@ -4476,6 +4549,7 @@ impl RenderableState {
 
     pub fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         let mut inner = self.inner.borrow_mut();
+        inner.refresh_optimistic_resize();
         inner.refresh_failed_fetches();
         let mut result = vec![];
         let mut to_fetch = RangeSet::new();
@@ -4604,7 +4678,7 @@ impl RenderableState {
         // by the time a fetch arrives: the server refused each one and the
         // fetch budget for on-screen rows went to them (ft-2760r: ~50 refused
         // reads a second from a GUI attached to a flooding pane).
-        let [before, after] = if inner.screen_scrolling {
+        let [before, after] = if inner.screen_scrolling || inner.optimistic_resize_pending.is_some() {
             [0..0, 0..0]
         } else {
             prefetch_ranges(&lines, &inner.dimensions)
@@ -4808,7 +4882,7 @@ mod tests {
     use mux::MuxSessionIncarnation;
     use std::collections::{HashMap, HashSet};
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use termwiz::cell::{Cell, CellAttributes};
@@ -4931,6 +5005,180 @@ mod tests {
     }
 
     #[test]
+    fn optimistic_resize_preserves_paint_without_sending_an_unobserved_layout() {
+        use mux::pane::Pane;
+
+        let scope = crate::MuxTestScope::enter();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(mux::Mux::new(None));
+        scope.set_mux(&mux);
+        let (client, peer) = Client::new_test_client_with_rpc_peer(
+            Some(751),
+            ClientDomainConfig::Unix(UnixDomain::default()),
+        );
+        let client = Arc::new(ClientInner::new(751, client, None, None, false));
+        let size = wezterm_term::TerminalSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let pane = Arc::new(
+            ClientPane::new(&client, 753, 757, 761, size, "resize", false).unwrap(),
+        );
+        let registered: Arc<dyn Pane> = pane.clone();
+        mux.add_pane(&registered).unwrap();
+        peer.answer_pane_registration(|| while executor.try_tick().unwrap() {});
+        let mut delta = {
+            let state = pane.renderable.lock();
+            let mut inner = state.inner.borrow_mut();
+            inner.seqno = 7;
+            assert!(inner.put_line(
+                0,
+                Line::from_text("visible before resize", &CellAttributes::default(), 7, None),
+                None,
+            ));
+            codec::GetPaneRenderChangesResponse {
+                pane_id: 761,
+                mouse_grabbed: false,
+                alt_screen_active: false,
+                cursor_position: inner.cursor_position,
+                dimensions: inner.dimensions,
+                tiered_scrollback_status: None,
+                dirty_lines: Vec::new(),
+                title: "resize".to_string(),
+                working_dir: None,
+                bonus_lines: codec::SerializedLines::from(Vec::new()),
+                input_serial: None,
+                seqno: 6,
+            }
+        };
+
+        pane.resize(wezterm_term::TerminalSize {
+            cols: 90,
+            pixel_width: 900,
+            ..size
+        })
+        .unwrap();
+        {
+            let state = pane.renderable.lock();
+            assert!(state.selection_source_snapshot().is_none());
+            let mut inner = state.inner.borrow_mut();
+            assert_eq!(inner.dimensions.cols, 90);
+            assert_eq!(inner.server_dimensions.cols, 80);
+            assert!(!inner.apply_changes_to_surface(delta.clone(), Vec::new()));
+            assert!(inner.optimistic_resize_pending.is_some());
+        }
+        for _ in 0..3 {
+            let (_, painted) = pane.renderable.lock().get_lines(0..1);
+            assert_eq!(painted[0].as_str(), "visible before resize");
+            while executor.try_tick().unwrap() {}
+        }
+        assert_eq!(peer.queued_len(), 1, "only the resize may reach the wire");
+        let request = promise::spawn::block_on(peer.respond_next_unit()).unwrap();
+        assert!(matches!(request, codec::Pdu::Resize(_)));
+        while executor.try_tick().unwrap() {}
+        pane.renderable.lock().get_lines(0..1);
+        while executor.try_tick().unwrap() {}
+        assert!(
+            peer.is_empty(),
+            "UnitResponse does not confirm a render layout"
+        );
+
+        delta.seqno = 8;
+        delta.dimensions.cols = 90;
+        delta.dimensions.pixel_width = 900;
+        {
+            let state = pane.renderable.lock();
+            let mut inner = state.inner.borrow_mut();
+            assert!(inner.apply_changes_to_surface(delta, Vec::new()));
+            assert!(inner.optimistic_resize_pending.is_none());
+            assert_eq!(inner.server_dimensions, inner.dimensions);
+            assert!(matches!(inner.lines.peek(&0), Some(LineEntry::Stale(_))));
+            assert!(inner.selection_row_sequences.peek(&0).is_none());
+        }
+        let (_, waiting) = pane.renderable.lock().get_lines(0..1);
+        assert_eq!(waiting[0].as_str(), "visible before resize");
+        while executor.try_tick().unwrap() {}
+        assert_eq!(
+            peer.queued_len(),
+            1,
+            "observed layout resumes one batched fetch"
+        );
+        promise::spawn::block_on(peer.respond_next_lines(vec![
+            (
+                0,
+                Line::from_text("resized row", &CellAttributes::default(), 8, None),
+            ),
+            (1, Line::with_width(90, 8)),
+        ]))
+        .unwrap();
+        while executor.try_tick().unwrap() {}
+        let (_, repainted) = pane.renderable.lock().get_lines(0..1);
+        assert_eq!(repainted[0].as_str(), "resized row");
+    }
+
+    #[test]
+    fn resize_keeps_only_same_screen_rows_as_display_fallback() {
+        for replacement in ["resize", "alternate", "snapshot"] {
+            let renderable = test_renderable_state();
+            let state = renderable.lock();
+            let mut inner = state.inner.borrow_mut();
+            inner.seqno = 7;
+            let old_layout = inner.selection_layout_generation;
+            assert!(inner.put_line(
+                0,
+                Line::from_text("previous frame", &CellAttributes::default(), 7, None),
+                None,
+            ));
+            let pending = Arc::new(AtomicBool::new(true));
+            inner.begin_optimistic_resize(
+                wezterm_term::TerminalSize {
+                    cols: 90,
+                    rows: 24,
+                    pixel_width: 900,
+                    pixel_height: 480,
+                    dpi: 96,
+                },
+                Arc::clone(&pending),
+            );
+            let delta = codec::GetPaneRenderChangesResponse {
+                pane_id: 743,
+                mouse_grabbed: false,
+                alt_screen_active: replacement == "alternate",
+                cursor_position: inner.cursor_position,
+                dimensions: inner.dimensions,
+                tiered_scrollback_status: None,
+                dirty_lines: Vec::new(),
+                title: "resize".to_string(),
+                working_dir: None,
+                bonus_lines: codec::SerializedLines::from(Vec::new()),
+                input_serial: None,
+                seqno: 8,
+            };
+            assert!(inner.apply_changes_to_surface_inner(
+                delta,
+                Vec::new(),
+                replacement == "snapshot",
+                false,
+            ));
+            assert!(!pending.load(Ordering::Acquire));
+            assert!(inner.selection_layout_generation > old_layout);
+            assert!(inner.selection_row_sequences.is_empty());
+            if replacement == "resize" {
+                assert!(matches!(inner.lines.peek(&0), Some(LineEntry::Stale(line))
+                    if line.as_str() == "previous frame"));
+            } else {
+                assert!(
+                    inner.lines.is_empty(),
+                    "{replacement} must clear the old screen"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn forwarded_read_publication_fences_uncached_mutation_resize_and_pruning() {
         for change in ["selected", "resize", "prune"] {
             let renderable = test_renderable_state();
@@ -5023,6 +5271,7 @@ mod tests {
             inner.dimensions.scrollback_rows = 256;
             inner.dimensions.physical_top = 0;
             inner.dimensions.viewport_rows = 256;
+            inner.server_dimensions = inner.dimensions;
             inner.lines.resize(NonZeroUsize::new(2).unwrap());
             assert!(inner.put_line(
                 0,
@@ -5270,6 +5519,7 @@ mod tests {
             inner.seqno = 12;
             inner.dimensions.scrollback_top = 0;
             inner.dimensions.scrollback_rows = 24;
+            inner.server_dimensions = inner.dimensions;
             inner.lines.put(0, LineEntry::Fetching(token.clone()));
             assert!(inner.put_line(
                 0,
@@ -5453,6 +5703,7 @@ mod tests {
             inner.seqno = 12;
             inner.dimensions.scrollback_top = 0;
             inner.dimensions.scrollback_rows = 256;
+            inner.server_dimensions = inner.dimensions;
             inner.lines.resize(NonZeroUsize::new(128).unwrap());
         }
         let (layout, sequence, _, _) = state.selection_source_snapshot().unwrap();
@@ -5954,6 +6205,7 @@ mod tests {
             inner.dimensions.scrollback_rows = 4;
             inner.dimensions.scrollback_top = 0;
             inner.dimensions.physical_top = 0;
+            inner.server_dimensions = inner.dimensions;
             inner.seqno = 7;
             for row in 0..4 {
                 let line = Line::from_text(
@@ -5999,6 +6251,7 @@ mod tests {
                 inner.dimensions.scrollback_rows = 14;
                 inner.dimensions.scrollback_top = 0;
                 inner.dimensions.physical_top = 8;
+                inner.server_dimensions = inner.dimensions;
                 inner.seqno = 7;
                 inner.fetch_limiter = super::RateLimiter::new(|_| 1);
                 for row in 8..14 {
@@ -6895,6 +7148,7 @@ mod tests {
         inner.lines.put(1, LineEntry::Fetching(successor.clone()));
         assert!(inner.admit_fetched_layout(original, &requested, &token));
         inner.dimensions.cols += 1;
+        inner.server_dimensions = inner.dimensions;
         assert!(!inner.admit_fetched_layout(original, &requested, &token));
         assert!(inner.lines.peek(&0).is_none());
         assert!(
@@ -6908,6 +7162,7 @@ mod tests {
         inner.seqno = original.seqno + 1;
         inner.dimensions.physical_top += 1;
         inner.dimensions.scrollback_rows += 1;
+        inner.server_dimensions = inner.dimensions;
         inner.lines.put(0, LineEntry::Fetching(token.clone()));
         assert!(inner.admit_fetched_layout(original, &requested, &token));
         let mut cold_dirty = rangeset::RangeSet::new();
@@ -7202,6 +7457,7 @@ mod tests {
             }
             if change == FetchRetryChange::GeometryChanged {
                 inner.dimensions.cols += 1;
+                inner.server_dimensions = inner.dimensions;
             }
         }
         assert!(
@@ -7685,6 +7941,7 @@ mod tests {
             let mut inner = state.inner.borrow_mut();
             inner.dimensions.scrollback_top = 0;
             inner.dimensions.scrollback_rows = 2;
+            inner.server_dimensions = inner.dimensions;
             inner.seqno = 1;
             inner.lines.put(1, LineEntry::Line(Line::with_width(17, 1)));
         }

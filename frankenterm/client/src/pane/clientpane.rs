@@ -387,6 +387,9 @@ struct ResizeDeliveryState {
     attempt: u64,
     failed: bool,
     failure_notified: bool,
+    // Each attempt owns its observation gate. A cancelled or superseded
+    // delivery releases only its own gate without acquiring the render lock.
+    pending_observation: Arc<AtomicBool>,
     // No RPC was created for this request. Only its exact bootstrap generation
     // may admit it after readiness; one newer desired size replaces the old one.
     before_ready: Option<(RpcGenerationScope, TerminalSize, u64)>,
@@ -401,6 +404,8 @@ impl ResizeDeliveryState {
             .attempt
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("remote resize attempt identity exhausted"))?;
+        self.pending_observation.store(false, Ordering::Release);
+        self.pending_observation = Arc::new(AtomicBool::new(true));
         self.failed = false;
         self.before_ready = None;
         self.unadmitted_retry = None;
@@ -416,6 +421,7 @@ impl ResizeDeliveryState {
             self.failure_notified = false;
             false
         } else {
+            self.pending_observation.store(false, Ordering::Release);
             !std::mem::replace(&mut self.failure_notified, true)
         }
     }
@@ -5659,15 +5665,7 @@ impl ClientPane {
                 if state.attempt == attempt && !state.failed {
                     let render = self.renderable.lock();
                     let mut inner = render.inner.borrow_mut();
-                    if !unchanged {
-                        inner.retire_selection_layout();
-                    }
-                    inner.dimensions.cols = size.cols;
-                    inner.dimensions.viewport_rows = size.rows;
-                    inner.dimensions.pixel_width = size.pixel_width;
-                    inner.dimensions.pixel_height = size.pixel_height;
-                    inner.dimensions.dpi = size.dpi;
-                    inner.make_all_stale();
+                    inner.begin_optimistic_resize(size, Arc::clone(&state.pending_observation));
                     inner.update_last_send();
                 }
             }
@@ -5713,18 +5711,13 @@ impl ClientPane {
                 // The coordinator now owns settlement. Admission failures above
                 // retain the guard so they report the same failure as an RPC.
                 delivery.disarm();
-                let render = self.renderable.lock();
-                let mut inner = render.inner.borrow_mut();
-                if !unchanged {
-                    inner.retire_selection_layout();
+                let state = self.resize_delivery.lock();
+                if state.attempt == attempt && !state.failed {
+                    let render = self.renderable.lock();
+                    let mut inner = render.inner.borrow_mut();
+                    inner.begin_optimistic_resize(size, Arc::clone(&state.pending_observation));
+                    inner.update_last_send();
                 }
-                inner.dimensions.cols = size.cols;
-                inner.dimensions.viewport_rows = size.rows;
-                inner.dimensions.pixel_width = size.pixel_width;
-                inner.dimensions.pixel_height = size.pixel_height;
-                inner.dimensions.dpi = size.dpi;
-                inner.make_all_stale();
-                inner.update_last_send();
             }
         }
         Ok(())
@@ -8616,6 +8609,8 @@ mod tests {
         };
         pane.resize(size).unwrap();
         let admitted_attempt = pane.resize_delivery.lock().attempt;
+        let pending_observation = Arc::clone(&pane.resize_delivery.lock().pending_observation);
+        assert!(pending_observation.load(Ordering::Acquire));
         pane.resize(size).unwrap();
         assert_eq!(
             pane.resize_delivery.lock().attempt,
@@ -8639,6 +8634,9 @@ mod tests {
             pane.resize_delivery.lock().failed,
             "late failure must not disappear in detached logging"
         );
+        assert!(!pending_observation.load(Ordering::Acquire));
+        pane.renderable.lock().get_lines(0..1);
+        assert_eq!(pane.renderable.lock().inner.borrow().dimensions.cols, 80);
         pane.flush_resize_after_ready().unwrap();
         assert!(
             peer.is_empty(),
@@ -9745,6 +9743,7 @@ mod tests {
     fn resize_waiter_cancellation_retains_failure_and_old_completion_cannot_clear_newer() {
         let state = Arc::new(Mutex::new(ResizeDeliveryState::default()));
         let first = state.lock().begin().unwrap();
+        let first_observation = Arc::clone(&state.lock().pending_observation);
         let first_delivery = ResizeDelivery {
             state: Arc::clone(&state),
             attempt: first,
@@ -9753,8 +9752,14 @@ mod tests {
         };
         drop(first_delivery);
         assert!(state.lock().failed);
+        assert!(!first_observation.load(Ordering::Acquire));
         let second = state.lock().begin().unwrap();
+        let second_observation = Arc::clone(&state.lock().pending_observation);
+        assert!(!Arc::ptr_eq(&first_observation, &second_observation));
+        assert!(!state.lock().settle(first, false));
+        assert!(second_observation.load(Ordering::Acquire));
         assert!(!state.lock().settle(second, false));
+        assert!(!second_observation.load(Ordering::Acquire));
         assert!(!state.lock().settle(first, true));
         assert!(
             state.lock().failed,

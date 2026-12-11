@@ -3888,12 +3888,18 @@ impl WindowView {
                 return;
             }
 
-            if inner.paint_throttled {
+            if inner.paint_throttled && !inner.live_resizing {
                 inner.invalidated = true;
             } else {
                 let paint_started = Instant::now();
                 inner.events.dispatch(WindowEvent::NeedRepaint);
                 inner.invalidated = false;
+                if inner.live_resizing {
+                    // AppKit expects this resized layer to be painted in the
+                    // current display transaction. Keep any existing throttle
+                    // owner, but do not create a timer for every drag frame.
+                    return;
+                }
                 inner.paint_throttled = true;
 
                 let window_id = inner.window_id;
