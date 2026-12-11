@@ -354,7 +354,7 @@ impl Drop for ColdSelectionCompletion {
 
 type LineLayoutObservation = Mutex<
     Option<(
-        frankenterm_term::screen::ScreenCoordinateWitness,
+        frankenterm_term::screen::ScreenLayoutWitness,
         SequenceNo,
     )>,
 >;
@@ -5528,7 +5528,7 @@ impl LocalPane {
         };
         let screen_changed = observation
             .as_ref()
-            .is_some_and(|(witness, _)| !term.screen().matches_coordinate_witness(witness));
+            .is_some_and(|(witness, _)| !term.screen().matches_layout_witness(witness));
         if source_changed || screen_changed {
             term.increment_seqno();
         }
@@ -5543,7 +5543,7 @@ impl LocalPane {
                 .map_or(term.current_seqno(), |(_, floor)| *floor)
         }
         .max(term.screen().cold_visual_layout_seqno());
-        *observation = Some((term.screen().capture_coordinate_witness(), floor));
+        *observation = Some((term.screen().capture_layout_witness(), floor));
         Ok(Some(floor))
     }
 
@@ -17842,6 +17842,119 @@ mod tests {
             Some(Err(_))
         ));
         drop(held);
+    }
+
+    /// #158: a layout fence survives normal output even when a scroll region
+    /// moves the contents at its coordinates. The rows are still captured and
+    /// validated atomically; structural transitions invalidate the old fence.
+    #[test]
+    fn resident_line_reads_survive_alt_screen_and_scroll_region_output() {
+        use frankenterm_term::config::GridEngine;
+
+        #[derive(Debug)]
+        struct LayoutReadConfig(GridEngine);
+
+        impl TerminalConfiguration for LayoutReadConfig {
+            fn color_palette(&self) -> ColorPalette {
+                ColorPalette::default()
+            }
+
+            fn grid_engine(&self) -> GridEngine {
+                self.0
+            }
+        }
+
+        let setups: [&[u8]; 3] = [
+            b"\x1b[?1049h",
+            b"\x1b[1;3r",
+            b"\x1b[?1049h\x1b[1;3r",
+        ];
+        for engine in [GridEngine::Legacy, GridEngine::Page] {
+            for setup in setups {
+                let mut terminal = Terminal::new(
+                    term_size(20, 4),
+                    Arc::new(LayoutReadConfig(engine)),
+                    "FrankenTerm",
+                    "scrolling-layout-read",
+                    Box::new(Vec::new()),
+                );
+                terminal.advance_bytes(setup);
+                terminal.advance_bytes(b"\x1b[1;1Hone\r\ntwo\r\n");
+                let pane = make_legacy_test_pane(786, terminal);
+                let (floor, dimensions) = pane.get_line_layout().unwrap().unwrap();
+                let fence = pane.get_current_seqno();
+                let coordinates = pane.terminal.lock().screen().capture_coordinate_witness();
+
+                pane.terminal
+                    .lock()
+                    .advance_bytes(b"three\r\nfour\r\nfive\r\nsix\r\n");
+                assert!(
+                    !pane
+                        .terminal
+                        .lock()
+                        .screen()
+                        .matches_coordinate_witness(&coordinates),
+                    "the fixture must move row contents, not just append stable history"
+                );
+                let current_dimensions = pane.get_dimensions();
+                let tail = current_dimensions.physical_top..current_dimensions.physical_top + 4;
+                let mut published = Vec::new();
+                let result = pane.read_resident_lines_atomically(
+                    std::slice::from_ref(&tail),
+                    Some((fence, dimensions)),
+                    256,
+                    Duration::ZERO,
+                    &mut |reads| {
+                        published = reads
+                            .iter()
+                            .flat_map(|read| read.lines())
+                            .map(|line| line.as_str().trim_end().to_string())
+                            .collect();
+                    },
+                );
+                assert!(matches!(result, Some(Ok(true))), "{:?}", result);
+                assert!(published.iter().any(|line| line == "six"));
+                assert_eq!(pane.get_line_layout().unwrap().unwrap().0, floor);
+                assert!(pane.get_current_seqno() > fence);
+
+                // Equal dimensions after a resize round trip do not revive
+                // authority from before reflow.
+                {
+                    let mut term = pane.terminal.lock();
+                    term.resize(term_size(30, 4));
+                    term.resize(term_size(20, 4));
+                }
+                let result = pane.read_resident_lines_atomically(
+                    std::slice::from_ref(&tail),
+                    Some((fence, dimensions)),
+                    256,
+                    Duration::ZERO,
+                    &mut |_| panic!("a pre-resize layout fence was published"),
+                );
+                assert!(matches!(result, Some(Ok(false))), "{:?}", result);
+                assert!(pane.get_line_layout().unwrap().unwrap().0 > fence);
+            }
+        }
+    }
+
+    #[test]
+    fn resident_line_read_layout_rejects_screen_switch_round_trip() {
+        let pane = make_legacy_test_pane(787, guardian_lifetime_test_terminal());
+        pane.terminal.lock().advance_bytes(b"primary");
+        let (_, dimensions) = pane.get_line_layout().unwrap().unwrap();
+        let fence = pane.get_current_seqno();
+        pane.terminal
+            .lock()
+            .advance_bytes(b"\x1b[?1049h\x1b[?1049l");
+        let result = pane.read_resident_lines_atomically(
+            std::slice::from_ref(&(dimensions.physical_top..dimensions.physical_top + 1)),
+            Some((fence, dimensions)),
+            256,
+            Duration::ZERO,
+            &mut |_| panic!("a pre-screen-switch layout fence was published"),
+        );
+        assert!(matches!(result, Some(Ok(false))), "{:?}", result);
+        assert!(pane.get_line_layout().unwrap().unwrap().0 > fence);
     }
 
     /// ft-wpgjw: a full scrollback evicts its oldest cold rows on every spill.
