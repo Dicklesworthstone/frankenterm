@@ -122,7 +122,7 @@ function safeSuffix(text, limit) {
 // Context is a finite read from one capture lifetime and one retained horizon.
 // Validate the whole page before replacing any text. Its search hit and SSE
 // cursor remain fixed while explicit navigation moves either side of the hit.
-function decodeCaptureContext(body, capture, paneUuid, anchorSequence, direction, boundaryId, boundarySequence, horizonId, horizonSequence) {
+export function decodeCaptureContext(body, capture, paneUuid, anchorSequence, direction, boundaryId, boundarySequence, horizonId, horizonSequence) {
   if (typeof body !== "string" || body.length > CONTEXT_BODY_MAX_CHARS) throw new Error("invalid context size");
   const frame = JSON.parse(body);
   const data = frame?.data;
@@ -186,7 +186,8 @@ function decodeCaptureContext(body, capture, paneUuid, anchorSequence, direction
     lastSequence = sequence;
     totalBytes += new TextEncoder().encode(row.content).byteLength;
     if (totalBytes > 65536) throw new Error("oversized context page");
-    return { id, sequence, content: row.content, truncated: row.truncated };
+    return { id, sequence, capturedAt: row.captured_at, contentLength: row.content_len,
+      content: row.content, truncated: row.truncated };
   });
   const next = earlier ? data.next_before_id : data.next_after_id;
   if ((earlier ? data.next_after_id : data.next_before_id) !== null) throw new Error("invalid context continuation");
