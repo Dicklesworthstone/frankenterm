@@ -391,8 +391,69 @@ pub struct ClientInner {
     layout_tab_owners: Mutex<HashMap<TabId, WindowId>>,
     layout_snapshot: Mutex<Option<Arc<RemoteLayoutSnapshot>>>,
     layout_failed: AtomicBool,
+    topology_resync: Mutex<TopologyResyncState>,
     user_var_hydration: Mutex<UserVarHydrationState>,
     detached: AtomicBool,
+}
+
+#[derive(Default)]
+struct TopologyResyncState {
+    active: Option<Arc<TopologyResyncRun>>,
+    requested: bool,
+}
+
+struct TopologyResyncRun {
+    rpc: RpcGenerationScope,
+    finished: async_channel::Receiver<()>,
+    outcome: Mutex<Option<bool>>,
+}
+
+/// Closing the shared completion channel wakes every caller without a list of
+/// senders. Only the driver owns the sender, including when its future is
+/// cancelled while a coherent snapshot or its commit is still pending.
+struct TopologyResyncGuard {
+    inner: Arc<ClientInner>,
+    run: Arc<TopologyResyncRun>,
+    completion: Option<async_channel::Sender<()>>,
+}
+
+impl TopologyResyncGuard {
+    fn release_run(&self) {
+        let mut state = lock_or_recover(&self.inner.topology_resync, "topology_resync");
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &self.run))
+        {
+            state.active = None;
+            state.requested = false;
+        }
+    }
+
+    fn finish(&mut self, outcome: Option<bool>) {
+        self.release_run();
+        *lock_or_recover(&self.run.outcome, "topology_resync_outcome") = outcome;
+        if let Some(completion) = self.completion.take() {
+            completion.close();
+        }
+    }
+}
+
+impl Drop for TopologyResyncGuard {
+    fn drop(&mut self) {
+        if self.completion.is_some() {
+            self.release_run();
+            // Coalesced callers were promised convergence after their event.
+            // A cancelled owner must not leave that promise silently pending,
+            // or retire a successor connection that owns a different run.
+            self.run
+                .rpc
+                .abort_exact_generation("topology resynchronization failed or was cancelled");
+            if let Some(completion) = self.completion.take() {
+                completion.close();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2094,6 +2155,7 @@ impl ClientInner {
             layout_tab_owners: Mutex::new(HashMap::new()),
             layout_snapshot: Mutex::new(None),
             layout_failed: AtomicBool::new(false),
+            topology_resync: Mutex::new(TopologyResyncState::default()),
             user_var_hydration: Mutex::new(UserVarHydrationState::default()),
             detached: AtomicBool::new(false),
         }
@@ -3661,10 +3723,97 @@ impl ClientDomain {
         expected: Arc<ClientInner>,
         rpc: &RpcGenerationScope,
     ) -> anyhow::Result<bool> {
-        if self.inner_is_current(&expected) {
-            return Self::sync_remote_topology(mux, self, expected, rpc, None).await;
+        if !self.inner_is_current(&expected) || !rpc.is_available() {
+            return Ok(false);
         }
-        Ok(false)
+        let (run, completion) = {
+            let mut state = lock_or_recover(&expected.topology_resync, "topology_resync");
+            if !rpc.same_generation(&expected.client.bootstrap_rpc_scope()) {
+                return Ok(false);
+            }
+            if let Some(active) = state
+                .active
+                .as_ref()
+                .filter(|active| active.rpc.same_generation(rpc))
+                .cloned()
+            {
+                // A snapshot already in flight may precede this event. One
+                // trailing read covers every request received before it starts.
+                state.requested = true;
+                (active, None)
+            } else {
+                let (completion, finished) = async_channel::bounded(1);
+                let run = Arc::new(TopologyResyncRun {
+                    rpc: rpc.clone(),
+                    finished,
+                    outcome: Mutex::new(None),
+                });
+                state.active = Some(Arc::clone(&run));
+                state.requested = false;
+                (run, Some(completion))
+            }
+        };
+        let Some(completion) = completion else {
+            let _ = run.finished.recv().await;
+            let outcome = *lock_or_recover(&run.outcome, "topology_resync_outcome");
+            return outcome
+                .ok_or_else(|| anyhow!("topology resynchronization failed or was cancelled"));
+        };
+        let mut guard = TopologyResyncGuard {
+            inner: Arc::clone(&expected),
+            run: Arc::clone(&run),
+            completion: Some(completion),
+        };
+        loop {
+            let applied = match Self::sync_remote_topology(
+                Arc::clone(&mux),
+                self,
+                Arc::clone(&expected),
+                rpc,
+                None,
+            )
+            .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Preserve the normal snapshot error policy. Explicit
+                    // failures wake all callers; only an abandoned owner needs
+                    // the extra cancellation abort in the guard's Drop.
+                    guard.finish(None);
+                    return Err(error);
+                }
+            };
+            if !applied {
+                guard.finish(Some(false));
+                return Ok(false);
+            }
+            let repeat = {
+                let mut state = lock_or_recover(&expected.topology_resync, "topology_resync");
+                if !state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &run))
+                {
+                    None
+                } else if std::mem::take(&mut state.requested) {
+                    Some(true)
+                } else {
+                    // Release under the same lock as the trailing-bit check.
+                    // A later caller must start its own read, not join a run
+                    // whose last snapshot has already completed.
+                    state.active = None;
+                    Some(false)
+                }
+            };
+            match repeat {
+                Some(true) => {}
+                done => {
+                    let applied = done == Some(false);
+                    guard.finish(Some(applied));
+                    return Ok(applied);
+                }
+            }
+        }
     }
 
     /// Start or coalesce a complete metadata census after pane mappings and
