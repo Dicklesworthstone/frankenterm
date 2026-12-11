@@ -4092,6 +4092,7 @@ struct McpWaitPaneSource<'a> {
     db_path: &'a Path,
     engine: crate::runtime_async::OwnedMutex<PolicyEngine>,
     storage: Option<&'a StorageHandle>,
+    tool_name: &'static str,
     summary: &'a str,
     pane_id: u64,
     tail_lines: usize,
@@ -4100,7 +4101,7 @@ struct McpWaitPaneSource<'a> {
 
 impl McpWaitPaneSource<'_> {
     async fn revalidate(&self, cx: &crate::cx::Cx) -> crate::Result<()> {
-        mcp_request_checkpoint(cx, "wa.wait_for")?;
+        mcp_request_checkpoint(cx, self.tool_name)?;
         let mut engine = self.engine.lock_owned_with_cx(cx).await.map_err(|_| {
             crate::Error::Policy(mcp_kill_switch_authority_unavailable(
                 "read_authority_lock_unavailable",
@@ -4112,7 +4113,7 @@ impl McpWaitPaneSource<'_> {
                 self.db_path,
                 &mut engine,
                 self.storage,
-                "wa.wait_for",
+                self.tool_name,
                 self.summary,
             )
             .await
@@ -4127,8 +4128,8 @@ impl McpWaitPaneSource<'_> {
         // handler runs a fresh runtime. Only scheduling uses that active
         // runtime; the source and cancellation monitor retain caller authority.
         let timer_cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
-        mcp_request_checkpoint(self.request_cx, "wa.wait_for")?;
-        mcp_request_checkpoint(&timer_cx, "wa.wait_for scheduling")?;
+        mcp_request_checkpoint(self.request_cx, self.tool_name)?;
+        mcp_request_checkpoint(&timer_cx, self.tool_name)?;
         let started = Instant::now();
         let waiter = PaneWaiter::new(self).with_options(WaitOptions {
             tail_lines: self.tail_lines,
@@ -4147,7 +4148,7 @@ impl McpWaitPaneSource<'_> {
             {
                 Ok(result) => result,
                 Err(crate::runtime_async::TimeoutError::Elapsed) => {
-                    mcp_request_checkpoint(&timer_cx, "wa.wait_for scheduling")?;
+                    mcp_request_checkpoint(&timer_cx, self.tool_name)?;
                     Ok(WaitResult::TimedOut {
                         elapsed_ms: elapsed_ms(started),
                         polls: self.polls.load(Ordering::Relaxed),
@@ -4161,7 +4162,7 @@ impl McpWaitPaneSource<'_> {
                 if let Err(error) = mcp_request_wait_with_cx(
                     self.request_cx,
                     std::time::Duration::from_secs(1),
-                    "wa.wait_for",
+                    self.tool_name,
                 )
                 .await
                 {
@@ -4173,7 +4174,7 @@ impl McpWaitPaneSource<'_> {
             result = wait => result,
             error = cancelled => Err(error),
         };
-        mcp_request_checkpoint(self.request_cx, "wa.wait_for")?;
+        mcp_request_checkpoint(self.request_cx, self.tool_name)?;
         result
     }
 }
@@ -4539,6 +4540,7 @@ impl ToolHandler for WaWaitForTool {
                 db_path: &authority_path,
                 engine: crate::runtime_async::OwnedMutex::new(engine),
                 storage: storage.as_ref(),
+                tool_name: "wa.wait_for",
                 summary: &summary,
                 pane_id,
                 tail_lines: tail,
@@ -9832,6 +9834,7 @@ pub(super) struct WaSendTool {
     db_path: Arc<PathBuf>,
     wezterm: crate::wezterm::WeztermHandle,
     policy_rate_limiter: SharedRateLimiter,
+    kill_switch_gate: McpKillSwitchGate,
 }
 
 fn mcp_submit_guarantee_level(params: &SendParams) -> Option<SubmitGuaranteeLevel> {
@@ -10724,6 +10727,7 @@ impl WaSendTool {
             db_path,
             wezterm,
             policy_rate_limiter,
+            kill_switch_gate: McpKillSwitchGate::default(),
         }
     }
 }
@@ -10935,6 +10939,16 @@ impl ToolHandler for WaSendTool {
                     .await;
             }
 
+            // Preview, durable replay, and reconciliation can return without
+            // entering the injector. They must observe the same persisted
+            // stop authority as an actual send, including this handler's
+            // revision watermark across requests.
+            let admission_fence = self
+                .kill_switch_gate
+                .refresh(&wezterm_cx, &db_path, &mut engine)
+                .await
+                .map_err(|error| crate::Error::Policy(error.message))?;
+
             if params.dry_run {
                 tracing::debug!(phase = "preview_authorize", "wa.send request progress");
                 let decision = engine.authorize_preview(&input);
@@ -11009,6 +11023,11 @@ impl ToolHandler for WaSendTool {
                 };
             }
 
+            // Reconciliation above owns this guard through its durable
+            // mutation. Normal sends hand off to the injector's own fence;
+            // never hold the operator's lock across mux observations.
+            drop(admission_fence);
+
             // Complete every read-only preparation step before claiming. The
             // claim transaction is the final pre-effect owner fence, so the
             // exact-key path pays one FULL-sync transaction rather than a
@@ -11080,6 +11099,31 @@ impl ToolHandler for WaSendTool {
             let submit_idempotency_claim = if let Some(binding) =
                 submit_idempotency_binding.as_ref()
             {
+                // Preparing native submit evidence may have yielded to a
+                // cross-process stop. Fence the durable claim/replay itself,
+                // rather than disclosing a receipt using the earlier preview.
+                let replay_fence = self
+                    .kill_switch_gate
+                    .refresh(&wezterm_cx, &db_path, injector.engine_mut())
+                    .await
+                    .map_err(|error| crate::Error::Policy(error.message))?;
+                let replay_authorization = injector.engine_mut().authorize_preview(&input);
+                if !replay_authorization.is_allowed() {
+                    return Ok(McpSendData {
+                        pane_id: params.pane_id,
+                        injection: injection_from_decision(
+                            replay_authorization,
+                            summary,
+                            params.pane_id,
+                            ActionKind::SendText,
+                        ),
+                        wait_for: None,
+                        verification_error: None,
+                        submit: None,
+                        output_omissions: None,
+                        dry_run: false,
+                    });
+                }
                 match mcp_submit_idempotency_claim(ft_dir, binding)
                     .await
                     .map_err(mcp_submit_idempotency_storage_error)?
@@ -11092,7 +11136,11 @@ impl ToolHandler for WaSendTool {
                         return Ok(mcp_in_flight_submit_replay(params.pane_id));
                     }
                     crate::submit_idempotency_store::ClaimOutcome::EffectAppliedReceiptPending => {
-                        return mcp_recover_pending_submit(
+                        // Recovery observes an already-applied effect. Keep
+                        // stop responsive during observation, then refuse to
+                        // disclose its result after an emergency halt.
+                        drop(replay_fence);
+                        let recovered = mcp_recover_pending_submit(
                             ft_dir,
                             binding,
                             &wezterm,
@@ -11101,7 +11149,18 @@ impl ToolHandler for WaSendTool {
                             submit_agent_type,
                             submit_profile.as_ref(),
                         )
-                        .await;
+                        .await?;
+                        self.kill_switch_gate
+                            .revalidate_read(
+                                &wezterm_cx,
+                                &db_path,
+                                injector.engine_mut(),
+                                Some(&storage),
+                                "wa.send",
+                                &summary,
+                            )
+                            .await?;
+                        return Ok(recovered);
                     }
                     crate::submit_idempotency_store::ClaimOutcome::InDoubt => {
                         return Ok(mcp_indeterminate_submit_replay(params.pane_id));
@@ -11466,18 +11525,28 @@ impl ToolHandler for WaSendTool {
                     if let (Some(pattern), Some(matcher)) =
                         (params.wait_for.as_ref(), wait_matcher.as_ref())
                     {
-                        let options = WaitOptions {
+                        let wait_summary = format!("wa.send wait_for pane_id={}", params.pane_id);
+                        let source = McpWaitPaneSource {
+                            source: WeztermHandleSource::new(Arc::clone(&wezterm)),
+                            gate: &self.kill_switch_gate,
+                            request_cx: &wezterm_cx,
+                            db_path: &db_path,
+                            engine: crate::runtime_async::OwnedMutex::new(
+                                build_policy_engine_with_shared_rate_limiter(
+                                    &config,
+                                    false,
+                                    Arc::clone(&policy_rate_limiter),
+                                ),
+                            ),
+                            storage: Some(&storage),
+                            tool_name: "wa.send",
+                            summary: &wait_summary,
+                            pane_id: params.pane_id,
                             tail_lines: 200,
-                            escapes: false,
-                            ..WaitOptions::default()
+                            polls: std::sync::atomic::AtomicUsize::new(0),
                         };
-                        let source = WeztermHandleSource::new(Arc::clone(&wezterm));
-                        let waiter = PaneWaiter::new(&source).with_options(options);
                         let timeout = std::time::Duration::from_secs(params.timeout_secs);
-                        wait_error = match waiter
-                            .wait_for_with_cx(&wezterm_cx, params.pane_id, matcher, timeout)
-                            .await
-                        {
+                        wait_error = match source.wait_for(matcher, timeout).await {
                             Ok(WaitResult::Matched { elapsed_ms, polls }) => {
                                 let pattern_out =
                                     redacted_wait_for.as_deref().unwrap_or(pattern).to_string();
@@ -11519,6 +11588,25 @@ impl ToolHandler for WaSendTool {
                                 });
                                 Some("Wait cancelled".to_string())
                             }
+                            Err(_error) if wezterm_cx.checkpoint().is_err() => {
+                                // The source checks cancellation after a read,
+                                // before matching. Preserve the send receipt
+                                // and the established cancelled-wait shape.
+                                let pattern_out =
+                                    redacted_wait_for.as_deref().unwrap_or(pattern).to_string();
+                                wait_for_data = Some(McpWaitForData {
+                                    pane_id: params.pane_id,
+                                    pattern: pattern_out,
+                                    matched: false,
+                                    elapsed_ms: 0,
+                                    polls: source.polls.load(Ordering::Relaxed),
+                                    is_regex: params.wait_for_regex,
+                                });
+                                Some("Wait cancelled".to_string())
+                            }
+                            Err(crate::Error::Policy(_)) => {
+                                Some("Wait-for blocked by policy".to_string())
+                            }
                             Err(_error) => Some("Wait-for failed".to_string()),
                         };
                     }
@@ -11532,7 +11620,7 @@ impl ToolHandler for WaSendTool {
             // persisting the receipt as soon as its own observation completes.
             // Write-only and unavailable-profile receipts need no observation;
             // complete those before starting any optional, cancellable wait.
-            let ((submit, submit_error), (wait_for_data, wait_error)) =
+            let ((submit, submit_error), (mut wait_for_data, mut wait_error)) =
                 if injection.is_allowed() && submit_profile.is_some() {
                     crate::runtime_async::join!(receipt_future, wait_future)
                 } else {
@@ -11540,6 +11628,34 @@ impl ToolHandler for WaSendTool {
                     let wait_result = wait_future.await;
                     (receipt_result, wait_result)
                 };
+            // A match may finish before the concurrent submit observer. Do
+            // not publish it using authority from before that observer's
+            // remaining polling budget; the completed write receipt stands.
+            if wait_for_data.as_ref().is_some_and(|wait| wait.matched)
+                && let Err(error) = self
+                    .kill_switch_gate
+                    .revalidate_read(
+                        &wezterm_cx,
+                        &db_path,
+                        injector.engine_mut(),
+                        Some(&storage),
+                        "wa.send",
+                        &summary,
+                    )
+                    .await
+            {
+                wait_for_data = None;
+                wait_error = Some(
+                    if wezterm_cx.checkpoint().is_err() {
+                        "Wait cancelled"
+                    } else if matches!(error, crate::Error::Policy(_)) {
+                        "Wait-for blocked by policy"
+                    } else {
+                        "Wait-for failed"
+                    }
+                    .to_string(),
+                );
+            }
             let verification_error = match (submit_error, wait_error) {
                 (Some(submit_error), Some(wait_error)) => {
                     Some(format!("{submit_error}; {wait_error}"))
@@ -23711,6 +23827,163 @@ mod tests {
     }
 
     #[test]
+    fn wa_send_observes_live_stop_before_preview_replay_and_reconcile() {
+        use crate::policy_quarantine::KillSwitchLevel;
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let pane_id = 4_230;
+            let text = "echo stop-bound-replay";
+            let caller_key = "stop-bound-replay";
+            let mut cfg = Config::default();
+            cfg.safety.require_prompt_active = false;
+            cfg.safety.rate_limit_per_pane = 100;
+            cfg.safety.rate_limit_global = 100;
+            let cfg = Arc::new(cfg);
+            let mock = Arc::new(crate::wezterm::MockWezterm::new());
+            mock.add_default_pane(pane_id).await;
+            let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+            let tool = WaSendTool::with_wezterm_handle(
+                cfg,
+                Arc::clone(&db),
+                Arc::clone(&mock) as crate::wezterm::WeztermHandle,
+            );
+            let call = |arguments: serde_json::Value| {
+                parse_json_content(
+                    tool.call(&test_mcp_context(), arguments)
+                        .expect("wa.send returns an envelope"),
+                )
+            };
+            let request = serde_json::json!({
+                "pane_id": pane_id, "text": text, "idempotency_key": caller_key
+            });
+            let first = call(request.clone());
+            assert_eq!(first["ok"], true, "{first}");
+            assert_eq!(first["data"]["submit"]["state"], "submitted");
+
+            let ft_dir = db.parent().unwrap();
+            let completed = test_submit_idempotency_binding(pane_id, text, caller_key);
+            let persisted_before = crate::submit_idempotency_store::lookup(ft_dir, &completed)
+                .expect("lookup the completed receipt");
+            let unresolved =
+                test_submit_idempotency_binding(pane_id, text, "stop-bound-reconcile");
+            let token = match crate::submit_idempotency_store::claim(ft_dir, &unresolved).unwrap() {
+                crate::submit_idempotency_store::ClaimOutcome::Claimed(token) => token,
+                other => panic!("expected fresh reconciliation claim, got {other:?}"),
+            };
+            crate::submit_idempotency_store::mark_in_doubt(ft_dir, &unresolved, token).unwrap();
+
+            for level in [KillSwitchLevel::HardStop, KillSwitchLevel::EmergencyHalt] {
+                // A separate storage connection updates persisted authority;
+                // the warmed handler must not reuse its disarmed engine.
+                transition_mcp_test_kill_switch(&db, Some(level));
+                for arguments in [
+                    serde_json::json!({"pane_id": pane_id, "text": text, "dry_run": true}),
+                    request.clone(),
+                    serde_json::json!({
+                        "pane_id": pane_id,
+                        "text": text,
+                        "idempotency_key": "stop-bound-reconcile",
+                        "reconcile": "abandon"
+                    }),
+                ] {
+                    let denied = call(arguments);
+                    assert_eq!(denied["ok"], true, "{level:?}: {denied}");
+                    assert_eq!(denied["data"]["injection"]["status"], "denied");
+                    assert_eq!(
+                        denied["data"]["injection"]["decision"]["rule_id"],
+                        "policy.kill_switch"
+                    );
+                    assert_eq!(denied["data"]["submit"], serde_json::Value::Null);
+                    assert!(!denied.to_string().contains("private operator reason"));
+                }
+                assert_eq!(
+                    crate::submit_idempotency_store::lookup(ft_dir, &completed).unwrap(),
+                    persisted_before,
+                    "a stop must not mutate a completed receipt"
+                );
+                assert_eq!(
+                    crate::submit_idempotency_store::lookup(ft_dir, &unresolved).unwrap(),
+                    Some(crate::submit_idempotency_store::StoredSubmitState::InDoubt),
+                    "a stop must refuse reconciliation before its durable mutation"
+                );
+            }
+
+            transition_mcp_test_kill_switch(&db, None);
+            let replay = call(request);
+            assert_eq!(replay["ok"], true, "{replay}");
+            assert_eq!(
+                replay["data"]["injection"]["decision"]["rule_id"],
+                "submit_idempotency.duplicate_noop"
+            );
+            assert_eq!(replay["data"]["submit"], first["data"]["submit"]);
+            assert_eq!(
+                mock.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                1,
+                "preview, blocked replay, and reset replay must not resend"
+            );
+        });
+    }
+
+    #[test]
+    fn wa_send_retains_stop_revision_across_requests() {
+        use crate::policy_kill_switch_state::{KILL_SWITCH_REVISION_KEY, KILL_SWITCH_STATE_KEY};
+        use crate::policy_quarantine::KillSwitchLevel;
+
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = kill_switch_test_db_path();
+            let initial = transition_mcp_test_kill_switch(&db, None);
+            let pane_id = 4_231;
+            let mut cfg = Config::default();
+            cfg.safety.require_prompt_active = false;
+            let mock = Arc::new(crate::wezterm::MockWezterm::new());
+            mock.add_default_pane(pane_id).await;
+            let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+            let tool = WaSendTool::with_wezterm_handle(
+                Arc::new(cfg),
+                Arc::clone(&db),
+                Arc::clone(&mock) as crate::wezterm::WeztermHandle,
+            );
+            let call = || {
+                parse_json_content(
+                    tool.call(
+                        &test_mcp_context(),
+                        serde_json::json!({
+                            "pane_id": pane_id, "text": "echo stopped", "dry_run": true
+                        }),
+                    )
+                    .unwrap(),
+                )
+            };
+            transition_mcp_test_kill_switch(&db, Some(KillSwitchLevel::EmergencyHalt));
+            let halted = call();
+            assert_eq!(halted["data"]["injection"]["status"], "denied", "{halted}");
+
+            // Simulate restoration of an older, valid disarmed database.
+            // A fresh policy engine must retain its handler's high watermark.
+            let connection = rusqlite::Connection::open(db.as_path()).unwrap();
+            for (key, value) in [
+                (KILL_SWITCH_STATE_KEY, serde_json::to_string(&initial).unwrap()),
+                (KILL_SWITCH_REVISION_KEY, initial.revision.to_string()),
+            ] {
+                connection
+                    .execute(
+                        "UPDATE config SET value = ?1 WHERE key = ?2",
+                        [value.as_str(), key],
+                    )
+                    .unwrap();
+            }
+            let restored = call();
+            assert_eq!(restored["ok"], false, "{restored}");
+            assert_eq!(restored["error_code"], MCP_ERR_POLICY);
+            assert!(restored["error"].as_str().unwrap().contains("authority unavailable"));
+            assert_eq!(mock.pane_state(pane_id).await.unwrap().content, "");
+        });
+    }
+
+    #[test]
     fn wa_send_indeterminate_claim_refuses_automatic_resend() {
         let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
@@ -25179,6 +25452,115 @@ mod tests {
     }
 
     #[test]
+    fn wa_send_rejects_stop_committed_during_output_wait_without_losing_receipt() {
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let pane_id = 4_232;
+            let text = "echo receipt-before-stop";
+            let caller_key = "receipt-before-stopped-wait";
+            let wait_pattern = "private matching output";
+            let mut cfg = Config::default();
+            cfg.safety.require_prompt_active = false;
+            cfg.safety.rate_limit_per_pane = 100;
+            cfg.safety.rate_limit_global = 100;
+            let binding = crate::verified_submit::idempotency_binding(
+                crate::verified_submit::SubmitIdempotencyRequest {
+                    pane_id,
+                    text,
+                    caller_key,
+                    guarantee_level: crate::robot_types::SubmitGuaranteeLevel::Write,
+                    wait_for: Some(wait_pattern),
+                    wait_for_regex: false,
+                    timeout_secs: 600,
+                },
+            );
+            let ft_dir = db.parent().unwrap().to_path_buf();
+            let stop_path = Arc::clone(&db);
+            let receipt_at_wait = Arc::new(std::sync::Mutex::new(None));
+            let observed_receipt = Arc::clone(&receipt_at_wait);
+            let wait_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed_reads = Arc::clone(&wait_reads);
+            let inner = Arc::new(crate::wezterm::MockWezterm::new());
+            inner.add_default_pane(pane_id).await;
+            let backend = Arc::new(CancelDuringSubmitWezterm {
+                inner: Arc::clone(&inner),
+                cx_cancellation_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_dispatch_after_cancel: false,
+                identity_hook: None,
+                read_hook: Some(Box::new(move |_cx, result| {
+                    observed_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let stored = crate::submit_idempotency_store::lookup(&ft_dir, &binding)
+                        .expect("lookup receipt before the stop during observation");
+                    let receipt = match stored {
+                        Some(crate::submit_idempotency_store::StoredSubmitState::Completed(
+                            receipt,
+                        )) => receipt,
+                        other => panic!("write receipt must precede output wait: {other:?}"),
+                    };
+                    *observed_receipt.lock().unwrap() = Some(receipt);
+                    let fence =
+                        crate::policy_kill_switch_state::acquire_kill_switch_fence(&stop_path)
+                            .expect("an output wait must release the operator's stop fence");
+                    drop(fence);
+                    transition_mcp_test_kill_switch(
+                        &stop_path,
+                        Some(crate::policy_quarantine::KillSwitchLevel::EmergencyHalt),
+                    );
+                    *result = Ok(wait_pattern.to_string());
+                })),
+            });
+            let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+            let tool = WaSendTool::with_wezterm_handle(
+                Arc::new(cfg),
+                Arc::clone(&db),
+                backend as crate::wezterm::WeztermHandle,
+            );
+            let request = serde_json::json!({
+                "pane_id": pane_id,
+                "text": text,
+                "idempotency_key": caller_key,
+                "wait_for": wait_pattern,
+                "timeout_secs": 600
+            });
+            let first = parse_json_content(
+                tool.call(&test_mcp_context(), request.clone())
+                    .expect("send with an emergency stop during output observation"),
+            );
+            assert_eq!(first["ok"], true, "{first}");
+            assert_eq!(first["data"]["injection"]["status"], "allowed");
+            assert_eq!(first["data"]["wait_for"], serde_json::Value::Null);
+            assert_eq!(first["data"]["verification_error"], "Wait-for blocked by policy");
+            assert!(!first.to_string().contains(wait_pattern));
+            let stored_receipt = receipt_at_wait.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                serde_json::to_value(stored_receipt).unwrap(),
+                first["data"]["submit"],
+                "stopping the later observation must preserve the completed write receipt"
+            );
+            assert_eq!(first["data"]["submit"]["guarantee_met"], true);
+
+            transition_mcp_test_kill_switch(&db, None);
+            let replay = parse_json_content(
+                tool.call(&test_mcp_context(), request)
+                    .expect("replay the durable write receipt after reset"),
+            );
+            assert_eq!(replay["ok"], true, "{replay}");
+            assert_eq!(replay["data"]["submit"], first["data"]["submit"]);
+            assert_eq!(
+                wait_reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "replay must not repeat an observation interrupted by a stop"
+            );
+            assert_eq!(
+                inner.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                1,
+                "replay must not repeat an already-applied pane effect"
+            );
+        });
+    }
+
+    #[test]
     fn wa_send_observes_transient_wait_pattern_while_submit_profile_is_pending() {
         let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
@@ -25300,6 +25682,98 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(stored_receipt).expect("serialize stored receipt"),
                 envelope["data"]["submit"]
+            );
+        });
+    }
+
+    #[test]
+    fn wa_send_rechecks_matched_output_after_concurrent_submit_observation() {
+        let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (_dir, db) = temp_db_path();
+            let pane_id = 4_233;
+            let text = "inspect the session before stopping";
+            let wait_pattern = "ready-before-stop";
+            let mut cfg = Config::default();
+            cfg.safety.require_prompt_active = false;
+            cfg.safety.rate_limit_per_pane = 100;
+            cfg.safety.rate_limit_global = 100;
+            let inner = Arc::new(crate::wezterm::MockWezterm::new());
+            inner.add_default_pane(pane_id).await;
+            inner
+                .set_pane_native_identity_with_cx(
+                    &crate::cx::for_testing(),
+                    pane_id,
+                    Some(test_submit_pane_identity()),
+                )
+                .await
+                .unwrap();
+            inner
+                .inject(
+                    pane_id,
+                    crate::wezterm::MockEvent::SetTitle("Claude Code".to_string()),
+                )
+                .await
+                .unwrap();
+            let post_send_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed_reads = Arc::clone(&post_send_reads);
+            let stop_path = Arc::clone(&db);
+            let backend = Arc::new(CancelDuringSubmitWezterm {
+                inner: Arc::clone(&inner),
+                cx_cancellation_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_dispatch_after_cancel: false,
+                identity_hook: None,
+                read_hook: Some(Box::new(move |_cx, result| {
+                    if !result.as_ref().is_ok_and(|output| output.contains(text)) {
+                        return;
+                    }
+                    let read = observed_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if read == 0 {
+                        // The optional wait matches immediately. The submit
+                        // observer has not completed its later read yet.
+                        *result = Ok(wait_pattern.to_string());
+                    } else {
+                        transition_mcp_test_kill_switch(
+                            &stop_path,
+                            Some(crate::policy_quarantine::KillSwitchLevel::EmergencyHalt),
+                        );
+                        *result = Ok("Thinking".to_string());
+                    }
+                })),
+            });
+            let _pane_state = set_test_pane_state_override(safe_test_ipc_pane_state(pane_id));
+            let tool = WaSendTool::with_wezterm_handle(
+                Arc::new(cfg),
+                Arc::clone(&db),
+                backend as crate::wezterm::WeztermHandle,
+            );
+            let envelope = parse_json_content(
+                tool.call(
+                    &test_mcp_context(),
+                    serde_json::json!({
+                        "pane_id": pane_id,
+                        "text": text,
+                        "submit_level": "submitted",
+                        "wait_for": wait_pattern,
+                        "timeout_secs": 1
+                    }),
+                )
+                .expect("send with a stop between matching and publishing the response"),
+            );
+            assert_eq!(envelope["ok"], true, "{envelope}");
+            assert_eq!(envelope["data"]["injection"]["status"], "allowed");
+            assert_eq!(envelope["data"]["wait_for"], serde_json::Value::Null);
+            assert_eq!(
+                envelope["data"]["verification_error"],
+                "Wait-for blocked by policy"
+            );
+            assert!(!envelope.to_string().contains(wait_pattern));
+            assert_eq!(envelope["data"]["submit"]["state"], "submitted");
+            assert_eq!(envelope["data"]["submit"]["guarantee_met"], true);
+            assert_eq!(post_send_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(
+                inner.pane_state(pane_id).await.unwrap().content.matches(text).count(),
+                1
             );
         });
     }
@@ -29448,6 +29922,7 @@ exit 17",
                 db_path: &path,
                 engine: crate::runtime_async::OwnedMutex::new(engine),
                 storage: None,
+                tool_name: "wa.wait_for",
                 summary: "wa.wait_for foreign timer fixture",
                 pane_id: MCP_TAIL_TEST_PANE_ID,
                 tail_lines: 1,
@@ -29545,6 +30020,7 @@ exit 17",
                 db_path: &path,
                 engine: crate::runtime_async::OwnedMutex::new(engine),
                 storage: None,
+                tool_name: "wa.wait_for",
                 summary: "wa.wait_for stalled read fixture",
                 pane_id: MCP_TAIL_TEST_PANE_ID,
                 tail_lines: 1,
