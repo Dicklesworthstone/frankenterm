@@ -21,9 +21,8 @@
 //!
 //! # Transport Abstraction
 //!
-//! The actual HTTP POST is behind a [`WebhookTransport`] trait so that
-//! frankenterm-core stays free of HTTP client dependencies. The CLI crate (or
-//! feature-gated code) provides the real implementation.
+//! The actual HTTP POST is behind [`WebhookTransport`]. The CLI and watcher
+//! use [`AsupersyncWebhookTransport`] over the canonical runtime HTTP client.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,6 +36,7 @@ use crate::notifications::{
     NotificationSender,
 };
 use crate::patterns::Detection;
+use crate::runtime_async::http::{HttpClient, Method};
 
 // ============================================================================
 // Webhook endpoint configuration
@@ -492,6 +492,168 @@ pub trait WebhookTransport: Send + Sync {
         headers: &'a HashMap<String, String>,
         body: &'a serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = DeliveryResult> + Send + 'a>>;
+}
+
+// ============================================================================
+// Runtime HTTP transport
+// ============================================================================
+
+/// Production HTTP/1.1 webhook transport over the canonical runtime client.
+pub struct AsupersyncWebhookTransport {
+    client: HttpClient,
+}
+
+impl Default for AsupersyncWebhookTransport {
+    fn default() -> Self {
+        Self {
+            // Webhook requests routinely carry bearer credentials in headers
+            // and sensitive payloads in bodies. Never allow a 307/308 (or any
+            // other redirect) to replay that POST automatically elsewhere.
+            client: HttpClient::builder().no_redirects().build(),
+        }
+    }
+}
+
+impl AsupersyncWebhookTransport {
+    fn capability_failure(cx: &crate::cx::Cx) -> Option<DeliveryResult> {
+        use crate::outcome::CancelKind;
+
+        if let Some(reason) = cx.root_cancel_cause() {
+            return Some(match reason.kind {
+                CancelKind::Timeout | CancelKind::Deadline => DeliveryResult::deadline_exceeded(),
+                CancelKind::PollQuota => DeliveryResult::poll_budget_exhausted(),
+                CancelKind::CostBudget => DeliveryResult::cost_budget_exhausted(),
+                CancelKind::User
+                | CancelKind::FailFast
+                | CancelKind::RaceLost
+                | CancelKind::ParentCancelled
+                | CancelKind::ResourceUnavailable
+                | CancelKind::Shutdown
+                | CancelKind::LinkedExit => DeliveryResult::cancelled(),
+            });
+        }
+
+        // A Cx-aware HTTP timeout may observe an exhausted budget before a
+        // checkpoint has materialized its root cancellation reason. Preserve
+        // that finite identity from the content-free budget snapshot.
+        let budget = cx.budget_stats();
+        if budget.deadline.at.is_some() && budget.deadline.remaining.is_none() {
+            Some(DeliveryResult::deadline_exceeded())
+        } else if budget.polls.remaining == Some(0) {
+            Some(DeliveryResult::poll_budget_exhausted())
+        } else if budget.cost.remaining == Some(0) {
+            Some(DeliveryResult::cost_budget_exhausted())
+        } else {
+            None
+        }
+    }
+
+    fn checkpoint_failure(
+        cx: &crate::cx::Cx,
+        error: &crate::runtime_async::ContextError,
+    ) -> DeliveryResult {
+        use crate::runtime_async::ContextErrorKind;
+
+        match error.kind() {
+            ContextErrorKind::DeadlineExceeded => DeliveryResult::deadline_exceeded(),
+            ContextErrorKind::CancelTimeout => DeliveryResult::cancellation_cleanup_timeout(),
+            ContextErrorKind::PollQuotaExhausted => DeliveryResult::poll_budget_exhausted(),
+            ContextErrorKind::CostQuotaExhausted => DeliveryResult::cost_budget_exhausted(),
+            ContextErrorKind::Cancelled => {
+                Self::capability_failure(cx).unwrap_or_else(DeliveryResult::cancelled)
+            }
+            _ => DeliveryResult::context_failure(),
+        }
+    }
+
+    fn client_failure(
+        cx: &crate::cx::Cx,
+        error: &crate::runtime_async::http::ClientError,
+    ) -> DeliveryResult {
+        use crate::runtime_async::http::ClientError;
+
+        match error {
+            // `DeadlineExceeded` is overloaded: it can mean either the
+            // caller's capability deadline (which must stop fanout) or this
+            // endpoint's request-local timeout (an ordinary transport failure
+            // after which later endpoints must still be attempted). Consult
+            // the exact caller Cx instead of treating the client discriminant
+            // as authoritative on its own.
+            ClientError::DeadlineExceeded => match cx.checkpoint() {
+                Ok(()) => {
+                    Self::capability_failure(cx).unwrap_or_else(DeliveryResult::transport_failure)
+                }
+                Err(error) => Self::checkpoint_failure(cx, &error),
+            },
+            // Cancellation initiated through the Cx may have a more precise
+            // finite budget class. Never retain or format its free-text cause.
+            ClientError::Cancelled => match cx.checkpoint() {
+                Ok(()) => Self::capability_failure(cx).unwrap_or_else(DeliveryResult::cancelled),
+                Err(error) => Self::checkpoint_failure(cx, &error),
+            },
+            // URL, DNS, TLS, protocol, proxy, pool, and I/O details may carry
+            // caller-controlled or secret text. Collapse them to the finite
+            // transport class without formatting or retaining their payloads.
+            ClientError::InvalidUrl(_)
+            | ClientError::DnsError(_)
+            | ClientError::ConnectError(_)
+            | ClientError::TlsError(_)
+            | ClientError::HttpError(_)
+            | ClientError::TooManyRedirects { .. }
+            | ClientError::Io(_)
+            | ClientError::ConnectTunnelRefused { .. }
+            | ClientError::InvalidConnectInput(_)
+            | ClientError::ProxyError(_)
+            | ClientError::PoolExhausted { .. } => DeliveryResult::transport_failure(),
+        }
+    }
+}
+
+impl WebhookTransport for AsupersyncWebhookTransport {
+    fn send_with_cx<'a>(
+        &'a self,
+        cx: &'a crate::cx::Cx,
+        url: &'a str,
+        headers: &'a HashMap<String, String>,
+        body: &'a serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = DeliveryResult> + Send + 'a>> {
+        Box::pin(async move {
+            if let Err(error) = cx.checkpoint() {
+                return Self::checkpoint_failure(cx, &error);
+            }
+
+            let body_bytes = match serde_json::to_vec(body) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return DeliveryResult::context_failure();
+                }
+            };
+
+            let mut request_headers = Vec::with_capacity(headers.len() + 1);
+            request_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            for (key, value) in headers {
+                request_headers.push((key.clone(), value.clone()));
+            }
+
+            // Request construction may clone nontrivial caller-owned headers
+            // and payload data. Re-check immediately before the HTTP side
+            // effect so cancellation during that work cannot start a request.
+            if let Err(error) = cx.checkpoint() {
+                return Self::checkpoint_failure(cx, &error);
+            }
+
+            match self
+                .client
+                .request(cx, Method::Post, url, request_headers, body_bytes)
+                .await
+            {
+                // Delivery classification needs only the status. The response
+                // body is dropped here without decoding or retaining it.
+                Ok(response) => DeliveryResult::from_http_status(response.status),
+                Err(error) => Self::client_failure(cx, &error),
+            }
+        })
+    }
 }
 
 // ============================================================================
@@ -1045,6 +1207,280 @@ mod tests {
             runtime.block_on(future);
         }));
         crate::runtime_async::test_support::finish_test_runtime(runtime, result);
+    }
+
+    #[derive(Clone)]
+    struct EndpointTimeoutThenSuccessWebhookTransport {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WebhookTransport for EndpointTimeoutThenSuccessWebhookTransport {
+        fn send_with_cx<'a>(
+            &'a self,
+            cx: &'a crate::cx::Cx,
+            _url: &'a str,
+            _headers: &'a HashMap<String, String>,
+            _body: &'a serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = DeliveryResult> + Send + 'a>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    AsupersyncWebhookTransport::client_failure(
+                        cx,
+                        &crate::runtime_async::http::ClientError::DeadlineExceeded,
+                    )
+                } else {
+                    DeliveryResult::from_http_status(204)
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn asupersync_webhook_capability_failure_maps_every_cancel_kind_without_reason_text() {
+        use crate::outcome::CancelKind;
+
+        let cases = [
+            (CancelKind::Timeout, DeliveryFailureClass::DeadlineExceeded),
+            (CancelKind::Deadline, DeliveryFailureClass::DeadlineExceeded),
+            (
+                CancelKind::PollQuota,
+                DeliveryFailureClass::PollBudgetExhausted,
+            ),
+            (
+                CancelKind::CostBudget,
+                DeliveryFailureClass::CostBudgetExhausted,
+            ),
+            (CancelKind::User, DeliveryFailureClass::Cancelled),
+            (CancelKind::FailFast, DeliveryFailureClass::Cancelled),
+            (CancelKind::RaceLost, DeliveryFailureClass::Cancelled),
+            (CancelKind::ParentCancelled, DeliveryFailureClass::Cancelled),
+            (
+                CancelKind::ResourceUnavailable,
+                DeliveryFailureClass::Cancelled,
+            ),
+            (CancelKind::Shutdown, DeliveryFailureClass::Cancelled),
+            (CancelKind::LinkedExit, DeliveryFailureClass::Cancelled),
+        ];
+
+        for (kind, expected) in cases {
+            let cx = crate::cx::for_testing();
+            cx.cancel_with(kind, Some("SECRET webhook cancellation reason"));
+            let result = AsupersyncWebhookTransport::capability_failure(&cx)
+                .expect("cancelled Cx must have a finite webhook failure");
+            assert_eq!(result.status_code(), 0, "kind: {kind:?}");
+            assert!(!result.accepted(), "kind: {kind:?}");
+            assert_eq!(result.failure_class(), Some(expected), "kind: {kind:?}");
+            assert!(!format!("{result:?}").contains("SECRET"), "kind: {kind:?}");
+        }
+    }
+
+    #[test]
+    fn asupersync_webhook_capability_failure_reads_content_free_budget_state() {
+        let live = crate::cx::for_testing();
+        assert!(AsupersyncWebhookTransport::capability_failure(&live).is_none());
+
+        let deadline = crate::cx::Cx::for_testing_with_budget(
+            crate::cx::Budget::new().with_deadline(crate::runtime_async::RuntimeTime::ZERO),
+        );
+        let deadline_result = AsupersyncWebhookTransport::capability_failure(&deadline)
+            .expect("expired deadline must be classified");
+        assert_eq!(
+            deadline_result.failure_class(),
+            Some(DeliveryFailureClass::DeadlineExceeded)
+        );
+
+        let poll_quota =
+            crate::cx::Cx::for_testing_with_budget(crate::cx::Budget::new().with_poll_quota(0));
+        let poll_result = AsupersyncWebhookTransport::capability_failure(&poll_quota)
+            .expect("exhausted poll quota must be classified");
+        assert_eq!(
+            poll_result.failure_class(),
+            Some(DeliveryFailureClass::PollBudgetExhausted)
+        );
+
+        let cost_budget =
+            crate::cx::Cx::for_testing_with_budget(crate::cx::Budget::new().with_cost_quota(0));
+        let cost_result = AsupersyncWebhookTransport::capability_failure(&cost_budget)
+            .expect("exhausted cost budget must be classified");
+        assert_eq!(
+            cost_result.failure_class(),
+            Some(DeliveryFailureClass::CostBudgetExhausted)
+        );
+    }
+
+    #[test]
+    fn asupersync_webhook_checkpoint_failure_preserves_cleanup_timeout_without_details() {
+        use crate::runtime_async::{ContextError, ContextErrorKind};
+
+        let cx = crate::cx::for_testing();
+        let cleanup_timeout = ContextError::new(ContextErrorKind::CancelTimeout)
+            .with_message("SECRET cancellation cleanup diagnostic");
+        let result = AsupersyncWebhookTransport::checkpoint_failure(&cx, &cleanup_timeout);
+        assert_eq!(
+            result.failure_class(),
+            Some(DeliveryFailureClass::CancellationCleanupTimeout)
+        );
+        assert!(!format!("{result:?}").contains("SECRET"));
+
+        let unknown =
+            ContextError::new(ContextErrorKind::Internal).with_message("SECRET context diagnostic");
+        let result = AsupersyncWebhookTransport::checkpoint_failure(&cx, &unknown);
+        assert_eq!(result.failure_class(), Some(DeliveryFailureClass::Context));
+        assert!(!format!("{result:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn asupersync_webhook_client_failure_preserves_finite_discriminants_without_details() {
+        use crate::runtime_async::http::ClientError;
+
+        let live = crate::cx::for_testing();
+        let request_timeout =
+            AsupersyncWebhookTransport::client_failure(&live, &ClientError::DeadlineExceeded);
+        assert_eq!(
+            request_timeout.failure_class(),
+            Some(DeliveryFailureClass::Transport)
+        );
+
+        let cancelled = AsupersyncWebhookTransport::client_failure(&live, &ClientError::Cancelled);
+        assert_eq!(
+            cancelled.failure_class(),
+            Some(DeliveryFailureClass::Cancelled)
+        );
+
+        let deadline = crate::cx::Cx::for_testing_with_budget(
+            crate::cx::Budget::new().with_deadline(crate::runtime_async::RuntimeTime::ZERO),
+        );
+        let caller_deadline =
+            AsupersyncWebhookTransport::client_failure(&deadline, &ClientError::DeadlineExceeded);
+        assert_eq!(
+            caller_deadline.failure_class(),
+            Some(DeliveryFailureClass::DeadlineExceeded)
+        );
+        let cancelled_at_deadline =
+            AsupersyncWebhookTransport::client_failure(&deadline, &ClientError::Cancelled);
+        assert_eq!(
+            cancelled_at_deadline.failure_class(),
+            Some(DeliveryFailureClass::DeadlineExceeded)
+        );
+
+        let transport = AsupersyncWebhookTransport::client_failure(
+            &live,
+            &ClientError::InvalidUrl("SECRET webhook URL".to_string()),
+        );
+        assert_eq!(
+            transport.failure_class(),
+            Some(DeliveryFailureClass::Transport)
+        );
+        assert!(!format!("{transport:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn endpoint_local_webhook_timeout_does_not_stop_two_endpoint_fanout() {
+        run_async_test(async {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let transport = EndpointTimeoutThenSuccessWebhookTransport {
+                calls: std::sync::Arc::clone(&calls),
+            };
+            let endpoint = |name: &str| WebhookEndpointConfig {
+                name: name.to_string(),
+                url: format!("https://{name}.invalid/hook"),
+                template: WebhookTemplate::Generic,
+                events: Vec::new(),
+                headers: HashMap::new(),
+                enabled: true,
+            };
+            let dispatcher = WebhookDispatcher::new(
+                vec![endpoint("times-out"), endpoint("still-runs")],
+                Box::new(transport),
+            );
+            let payload = crate::notifications::NotificationPayload {
+                event_type: "test.webhook".to_string(),
+                pane_id: 7,
+                timestamp: "2026-08-05T00:00:00Z".to_string(),
+                summary: "test".to_string(),
+                description: "test".to_string(),
+                severity: "warning".to_string(),
+                agent_type: "test".to_string(),
+                confidence: 1.0,
+                quick_fix: None,
+                suppressed_since_last: 0,
+            };
+            let cx = crate::cx::for_testing();
+
+            let records = dispatcher.dispatch_payload_with_cx(&cx, &payload).await;
+
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "a live caller Cx must allow the second endpoint after a request-local timeout"
+            );
+            assert_eq!(records.len(), 2, "both endpoint attempts must be recorded");
+            assert_eq!(records[0].target, "times-out");
+            assert_eq!(
+                records[0].error.as_deref(),
+                Some(DeliveryFailureClass::Transport.code())
+            );
+            assert_eq!(records[1].target, "still-runs");
+            assert!(records[1].accepted);
+            assert_eq!(records[1].status_code, 204);
+        });
+    }
+
+    #[test]
+    fn webhook_http_client_constructor_pins_redirects_disabled() {
+        let source = include_str!("webhook.rs");
+        let impl_start = source
+            .find("impl Default for AsupersyncWebhookTransport")
+            .expect("webhook transport impl must exist");
+        let capability_start = source[impl_start..]
+            .find("fn capability_failure")
+            .map(|offset| impl_start + offset)
+            .expect("webhook capability classifier must follow its constructor");
+        let constructor = &source[impl_start..capability_start];
+        let builder_call = ["HttpClient", "::", "builder", "()"].concat();
+        let builder_position = constructor
+            .find(&builder_call)
+            .expect("webhook client must use the fluent builder");
+        let no_redirects_call = ["no", "_", "redirects", "()"].concat();
+        let redirect_disable_position = constructor
+            .find(&no_redirects_call)
+            .expect("webhook client must disable automatic redirects");
+        let build_call = [".", "build", "()"].concat();
+        let final_build_position = constructor
+            .rfind(&build_call)
+            .expect("webhook client builder must be finalized");
+
+        assert!(
+            builder_position < redirect_disable_position
+                && redirect_disable_position < final_build_position,
+            "webhook client construction must call no_redirects() before build()"
+        );
+    }
+
+    #[test]
+    fn asupersync_webhook_send_with_cx_short_circuits_exact_cancelled_caller() {
+        run_async_test(async {
+            let transport = AsupersyncWebhookTransport::default();
+            let cx = crate::cx::for_testing();
+            cx.cancel_with(
+                crate::outcome::CancelKind::User,
+                Some("SECRET exact caller cancellation"),
+            );
+            let headers = HashMap::new();
+            let body = serde_json::json!({"private": "SECRET body"});
+
+            let result = transport
+                .send_with_cx(&cx, "not a valid URL", &headers, &body)
+                .await;
+            assert_eq!(result.status_code(), 0);
+            assert!(!result.accepted());
+            assert_eq!(
+                result.failure_class(),
+                Some(DeliveryFailureClass::Cancelled)
+            );
+            assert!(!format!("{result:?}").contains("SECRET"));
+        });
     }
 
     // ---- Mock transport ----

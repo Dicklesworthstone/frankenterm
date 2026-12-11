@@ -44536,463 +44536,6 @@ fn build_ipc_rpc_handler(
     })
 }
 
-struct AsupersyncWebhookTransport {
-    client: frankenterm_core::runtime_async::http::HttpClient,
-}
-
-impl AsupersyncWebhookTransport {
-    fn new() -> Self {
-        Self {
-            // Webhook requests routinely carry bearer credentials in headers
-            // and sensitive payloads in bodies. Never allow a 307/308 (or any
-            // other redirect) to replay that POST automatically elsewhere.
-            client: frankenterm_core::runtime_async::http::HttpClient::builder()
-                .no_redirects()
-                .build(),
-        }
-    }
-
-    fn capability_failure(
-        cx: &frankenterm_core::cx::Cx,
-    ) -> Option<frankenterm_core::webhook::DeliveryResult> {
-        use frankenterm_core::outcome::CancelKind;
-        use frankenterm_core::webhook::DeliveryResult;
-
-        if let Some(reason) = cx.root_cancel_cause() {
-            return Some(match reason.kind {
-                CancelKind::Timeout | CancelKind::Deadline => DeliveryResult::deadline_exceeded(),
-                CancelKind::PollQuota => DeliveryResult::poll_budget_exhausted(),
-                CancelKind::CostBudget => DeliveryResult::cost_budget_exhausted(),
-                CancelKind::User
-                | CancelKind::FailFast
-                | CancelKind::RaceLost
-                | CancelKind::ParentCancelled
-                | CancelKind::ResourceUnavailable
-                | CancelKind::Shutdown
-                | CancelKind::LinkedExit => DeliveryResult::cancelled(),
-            });
-        }
-
-        // A Cx-aware HTTP timeout may observe an exhausted budget before a
-        // checkpoint has materialized its root cancellation reason. Preserve
-        // that finite identity from the content-free budget snapshot.
-        let budget = cx.budget_stats();
-        if budget.deadline.at.is_some() && budget.deadline.remaining.is_none() {
-            Some(DeliveryResult::deadline_exceeded())
-        } else if budget.polls.remaining == Some(0) {
-            Some(DeliveryResult::poll_budget_exhausted())
-        } else if budget.cost.remaining == Some(0) {
-            Some(DeliveryResult::cost_budget_exhausted())
-        } else {
-            None
-        }
-    }
-
-    fn checkpoint_failure(
-        cx: &frankenterm_core::cx::Cx,
-        error: &frankenterm_core::runtime_async::ContextError,
-    ) -> frankenterm_core::webhook::DeliveryResult {
-        use frankenterm_core::runtime_async::ContextErrorKind;
-        use frankenterm_core::webhook::DeliveryResult;
-
-        match error.kind() {
-            ContextErrorKind::DeadlineExceeded => DeliveryResult::deadline_exceeded(),
-            ContextErrorKind::CancelTimeout => DeliveryResult::cancellation_cleanup_timeout(),
-            ContextErrorKind::PollQuotaExhausted => DeliveryResult::poll_budget_exhausted(),
-            ContextErrorKind::CostQuotaExhausted => DeliveryResult::cost_budget_exhausted(),
-            ContextErrorKind::Cancelled => {
-                Self::capability_failure(cx).unwrap_or_else(DeliveryResult::cancelled)
-            }
-            _ => DeliveryResult::context_failure(),
-        }
-    }
-
-    fn client_failure(
-        cx: &frankenterm_core::cx::Cx,
-        error: &frankenterm_core::runtime_async::http::ClientError,
-    ) -> frankenterm_core::webhook::DeliveryResult {
-        use frankenterm_core::runtime_async::http::ClientError;
-        use frankenterm_core::webhook::DeliveryResult;
-
-        match error {
-            // `DeadlineExceeded` is overloaded: it can mean either the
-            // caller's capability deadline (which must stop fanout) or this
-            // endpoint's request-local timeout (an ordinary transport failure
-            // after which later endpoints must still be attempted). Consult
-            // the exact caller Cx instead of treating the client discriminant
-            // as authoritative on its own.
-            ClientError::DeadlineExceeded => match cx.checkpoint() {
-                Ok(()) => {
-                    Self::capability_failure(cx).unwrap_or_else(DeliveryResult::transport_failure)
-                }
-                Err(error) => Self::checkpoint_failure(cx, &error),
-            },
-            // Cancellation initiated through the Cx may have a more precise
-            // finite budget class. Never retain or format its free-text cause.
-            ClientError::Cancelled => match cx.checkpoint() {
-                Ok(()) => Self::capability_failure(cx).unwrap_or_else(DeliveryResult::cancelled),
-                Err(error) => Self::checkpoint_failure(cx, &error),
-            },
-            // URL, DNS, TLS, protocol, proxy, pool, and I/O details may carry
-            // caller-controlled or secret text. Collapse them to the finite
-            // transport class without formatting or retaining their payloads.
-            ClientError::InvalidUrl(_)
-            | ClientError::DnsError(_)
-            | ClientError::ConnectError(_)
-            | ClientError::TlsError(_)
-            | ClientError::HttpError(_)
-            | ClientError::TooManyRedirects { .. }
-            | ClientError::Io(_)
-            | ClientError::ConnectTunnelRefused { .. }
-            | ClientError::InvalidConnectInput(_)
-            | ClientError::ProxyError(_)
-            | ClientError::PoolExhausted { .. } => DeliveryResult::transport_failure(),
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-struct EndpointTimeoutThenSuccessWebhookTransport {
-    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[cfg(test)]
-impl frankenterm_core::webhook::WebhookTransport for EndpointTimeoutThenSuccessWebhookTransport {
-    fn send_with_cx<'a>(
-        &'a self,
-        cx: &'a frankenterm_core::cx::Cx,
-        _url: &'a str,
-        _headers: &'a std::collections::HashMap<String, String>,
-        _body: &'a serde_json::Value,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = frankenterm_core::webhook::DeliveryResult> + Send + 'a,
-        >,
-    > {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move {
-            if call == 0 {
-                AsupersyncWebhookTransport::client_failure(
-                    cx,
-                    &frankenterm_core::runtime_async::http::ClientError::DeadlineExceeded,
-                )
-            } else {
-                frankenterm_core::webhook::DeliveryResult::from_http_status(204)
-            }
-        })
-    }
-}
-
-impl frankenterm_core::webhook::WebhookTransport for AsupersyncWebhookTransport {
-    fn send_with_cx<'a>(
-        &'a self,
-        cx: &'a frankenterm_core::cx::Cx,
-        url: &'a str,
-        headers: &'a std::collections::HashMap<String, String>,
-        body: &'a serde_json::Value,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = frankenterm_core::webhook::DeliveryResult> + Send + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            if let Err(error) = cx.checkpoint() {
-                return Self::checkpoint_failure(cx, &error);
-            }
-
-            let body_bytes = match serde_json::to_vec(body) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return frankenterm_core::webhook::DeliveryResult::context_failure();
-                }
-            };
-
-            let mut request_headers = Vec::with_capacity(headers.len() + 1);
-            request_headers.push(("Content-Type".to_string(), "application/json".to_string()));
-            for (key, value) in headers {
-                request_headers.push((key.clone(), value.clone()));
-            }
-
-            // Request construction may clone nontrivial caller-owned headers
-            // and payload data. Re-check immediately before the HTTP side
-            // effect so cancellation during that work cannot start a request.
-            if let Err(error) = cx.checkpoint() {
-                return Self::checkpoint_failure(cx, &error);
-            }
-
-            match self
-                .client
-                .request(
-                    cx,
-                    frankenterm_core::runtime_async::http::Method::Post,
-                    url,
-                    request_headers,
-                    body_bytes,
-                )
-                .await
-            {
-                // Delivery classification needs only the status. The response
-                // body is dropped here without decoding or retaining it.
-                Ok(response) => {
-                    frankenterm_core::webhook::DeliveryResult::from_http_status(response.status)
-                }
-                Err(error) => Self::client_failure(cx, &error),
-            }
-        })
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn asupersync_webhook_capability_failure_maps_every_cancel_kind_without_reason_text() {
-    use frankenterm_core::outcome::CancelKind;
-    use frankenterm_core::webhook::DeliveryFailureClass;
-
-    let cases = [
-        (CancelKind::Timeout, DeliveryFailureClass::DeadlineExceeded),
-        (CancelKind::Deadline, DeliveryFailureClass::DeadlineExceeded),
-        (
-            CancelKind::PollQuota,
-            DeliveryFailureClass::PollBudgetExhausted,
-        ),
-        (
-            CancelKind::CostBudget,
-            DeliveryFailureClass::CostBudgetExhausted,
-        ),
-        (CancelKind::User, DeliveryFailureClass::Cancelled),
-        (CancelKind::FailFast, DeliveryFailureClass::Cancelled),
-        (CancelKind::RaceLost, DeliveryFailureClass::Cancelled),
-        (CancelKind::ParentCancelled, DeliveryFailureClass::Cancelled),
-        (
-            CancelKind::ResourceUnavailable,
-            DeliveryFailureClass::Cancelled,
-        ),
-        (CancelKind::Shutdown, DeliveryFailureClass::Cancelled),
-        (CancelKind::LinkedExit, DeliveryFailureClass::Cancelled),
-    ];
-
-    for (kind, expected) in cases {
-        let cx = frankenterm_core::cx::for_testing();
-        cx.cancel_with(kind, Some("SECRET webhook cancellation reason"));
-        let result = AsupersyncWebhookTransport::capability_failure(&cx)
-            .expect("cancelled Cx must have a finite webhook failure");
-        assert_eq!(result.status_code(), 0, "kind: {kind:?}");
-        assert!(!result.accepted(), "kind: {kind:?}");
-        assert_eq!(result.failure_class(), Some(expected), "kind: {kind:?}");
-        assert!(!format!("{result:?}").contains("SECRET"), "kind: {kind:?}");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn asupersync_webhook_capability_failure_reads_content_free_budget_state() {
-    use frankenterm_core::webhook::DeliveryFailureClass;
-
-    let live = frankenterm_core::cx::for_testing();
-    assert!(AsupersyncWebhookTransport::capability_failure(&live).is_none());
-
-    let deadline = frankenterm_core::cx::Cx::for_testing_with_budget(
-        frankenterm_core::cx::Budget::new()
-            .with_deadline(frankenterm_core::runtime_async::RuntimeTime::ZERO),
-    );
-    let deadline_result = AsupersyncWebhookTransport::capability_failure(&deadline)
-        .expect("expired deadline must be classified");
-    assert_eq!(
-        deadline_result.failure_class(),
-        Some(DeliveryFailureClass::DeadlineExceeded)
-    );
-
-    let poll_quota = frankenterm_core::cx::Cx::for_testing_with_budget(
-        frankenterm_core::cx::Budget::new().with_poll_quota(0),
-    );
-    let poll_result = AsupersyncWebhookTransport::capability_failure(&poll_quota)
-        .expect("exhausted poll quota must be classified");
-    assert_eq!(
-        poll_result.failure_class(),
-        Some(DeliveryFailureClass::PollBudgetExhausted)
-    );
-
-    let cost_budget = frankenterm_core::cx::Cx::for_testing_with_budget(
-        frankenterm_core::cx::Budget::new().with_cost_quota(0),
-    );
-    let cost_result = AsupersyncWebhookTransport::capability_failure(&cost_budget)
-        .expect("exhausted cost budget must be classified");
-    assert_eq!(
-        cost_result.failure_class(),
-        Some(DeliveryFailureClass::CostBudgetExhausted)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn asupersync_webhook_checkpoint_failure_preserves_cleanup_timeout_without_details() {
-    use frankenterm_core::runtime_async::{ContextError, ContextErrorKind};
-    use frankenterm_core::webhook::DeliveryFailureClass;
-
-    let cx = frankenterm_core::cx::for_testing();
-    let cleanup_timeout = ContextError::new(ContextErrorKind::CancelTimeout)
-        .with_message("SECRET cancellation cleanup diagnostic");
-    let result = AsupersyncWebhookTransport::checkpoint_failure(&cx, &cleanup_timeout);
-    assert_eq!(
-        result.failure_class(),
-        Some(DeliveryFailureClass::CancellationCleanupTimeout)
-    );
-    assert!(!format!("{result:?}").contains("SECRET"));
-
-    let unknown =
-        ContextError::new(ContextErrorKind::Internal).with_message("SECRET context diagnostic");
-    let result = AsupersyncWebhookTransport::checkpoint_failure(&cx, &unknown);
-    assert_eq!(result.failure_class(), Some(DeliveryFailureClass::Context));
-    assert!(!format!("{result:?}").contains("SECRET"));
-}
-
-#[cfg(test)]
-#[test]
-fn asupersync_webhook_client_failure_preserves_finite_discriminants_without_details() {
-    use frankenterm_core::runtime_async::http::ClientError;
-    use frankenterm_core::webhook::DeliveryFailureClass;
-
-    let live = frankenterm_core::cx::for_testing();
-    let request_timeout =
-        AsupersyncWebhookTransport::client_failure(&live, &ClientError::DeadlineExceeded);
-    assert_eq!(
-        request_timeout.failure_class(),
-        Some(DeliveryFailureClass::Transport)
-    );
-
-    let cancelled = AsupersyncWebhookTransport::client_failure(&live, &ClientError::Cancelled);
-    assert_eq!(
-        cancelled.failure_class(),
-        Some(DeliveryFailureClass::Cancelled)
-    );
-
-    let deadline = frankenterm_core::cx::Cx::for_testing_with_budget(
-        frankenterm_core::cx::Budget::new()
-            .with_deadline(frankenterm_core::runtime_async::RuntimeTime::ZERO),
-    );
-    let caller_deadline =
-        AsupersyncWebhookTransport::client_failure(&deadline, &ClientError::DeadlineExceeded);
-    assert_eq!(
-        caller_deadline.failure_class(),
-        Some(DeliveryFailureClass::DeadlineExceeded)
-    );
-    let cancelled_at_deadline =
-        AsupersyncWebhookTransport::client_failure(&deadline, &ClientError::Cancelled);
-    assert_eq!(
-        cancelled_at_deadline.failure_class(),
-        Some(DeliveryFailureClass::DeadlineExceeded)
-    );
-
-    let transport = AsupersyncWebhookTransport::client_failure(
-        &live,
-        &ClientError::InvalidUrl("SECRET webhook URL".to_string()),
-    );
-    assert_eq!(
-        transport.failure_class(),
-        Some(DeliveryFailureClass::Transport)
-    );
-    assert!(!format!("{transport:?}").contains("SECRET"));
-}
-
-#[cfg(test)]
-#[test]
-fn endpoint_local_webhook_timeout_does_not_stop_two_endpoint_fanout() {
-    use frankenterm_core::runtime_async::CompatRuntime;
-    use frankenterm_core::webhook::{
-        DeliveryFailureClass, WebhookDispatcher, WebhookEndpointConfig, WebhookTemplate,
-    };
-
-    let runtime = frankenterm_core::runtime_async::RuntimeBuilder::current_thread()
-        .enable_all()
-        .build()
-        .expect("webhook fanout test runtime");
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(async {
-            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let transport = EndpointTimeoutThenSuccessWebhookTransport {
-                calls: std::sync::Arc::clone(&calls),
-            };
-            let endpoint = |name: &str| WebhookEndpointConfig {
-                name: name.to_string(),
-                url: format!("https://{name}.invalid/hook"),
-                template: WebhookTemplate::Generic,
-                events: Vec::new(),
-                headers: std::collections::HashMap::new(),
-                enabled: true,
-            };
-            let dispatcher = WebhookDispatcher::new(
-                vec![endpoint("times-out"), endpoint("still-runs")],
-                Box::new(transport),
-            );
-            let payload = frankenterm_core::notifications::NotificationPayload {
-                event_type: "test.webhook".to_string(),
-                pane_id: 7,
-                timestamp: "2026-08-05T00:00:00Z".to_string(),
-                summary: "test".to_string(),
-                description: "test".to_string(),
-                severity: "warning".to_string(),
-                agent_type: "test".to_string(),
-                confidence: 1.0,
-                quick_fix: None,
-                suppressed_since_last: 0,
-            };
-            let cx = frankenterm_core::cx::for_testing();
-
-            let records = dispatcher.dispatch_payload_with_cx(&cx, &payload).await;
-
-            assert_eq!(
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                2,
-                "a live caller Cx must allow the second endpoint after a request-local timeout"
-            );
-            assert_eq!(records.len(), 2, "both endpoint attempts must be recorded");
-            assert_eq!(records[0].target, "times-out");
-            assert_eq!(
-                records[0].error.as_deref(),
-                Some(DeliveryFailureClass::Transport.code())
-            );
-            assert_eq!(records[1].target, "still-runs");
-            assert!(records[1].accepted);
-            assert_eq!(records[1].status_code, 204);
-        });
-    }));
-    frankenterm_core::runtime_async::test_support::finish_test_runtime(runtime, result);
-}
-
-#[cfg(test)]
-#[test]
-fn webhook_http_client_constructor_pins_redirects_disabled() {
-    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
-        .expect("webhook redirect guard must read the CLI source");
-    let impl_start = source
-        .find("impl AsupersyncWebhookTransport")
-        .expect("webhook transport impl must exist");
-    let capability_start = source[impl_start..]
-        .find("fn capability_failure")
-        .map(|offset| impl_start + offset)
-        .expect("webhook capability classifier must follow its constructor");
-    let constructor = &source[impl_start..capability_start];
-    let builder_call = ["HttpClient", "::", "builder", "()"].concat();
-    let builder_position = constructor
-        .find(&builder_call)
-        .expect("webhook client must use the fluent builder");
-    let no_redirects_call = ["no", "_", "redirects", "()"].concat();
-    let redirect_disable_position = constructor
-        .find(&no_redirects_call)
-        .expect("webhook client must disable automatic redirects");
-    let build_call = [".", "build", "()"].concat();
-    let final_build_position = constructor
-        .rfind(&build_call)
-        .expect("webhook client builder must be finalized");
-
-    assert!(
-        builder_position < redirect_disable_position
-            && redirect_disable_position < final_build_position,
-        "webhook client construction must call no_redirects() before build()"
-    );
-}
-
 #[cfg(test)]
 #[test]
 fn production_cli_filesystem_reads_and_writes_use_capability_safe_surfaces_canary() {
@@ -45100,42 +44643,6 @@ fn production_cli_filesystem_reads_and_writes_use_capability_safe_surfaces_canar
             violations.join("\n")
         );
     }
-}
-
-#[cfg(test)]
-#[test]
-fn asupersync_webhook_send_with_cx_short_circuits_exact_cancelled_caller() {
-    use frankenterm_core::runtime_async::CompatRuntime;
-    use frankenterm_core::webhook::{DeliveryFailureClass, WebhookTransport};
-
-    let runtime = frankenterm_core::runtime_async::RuntimeBuilder::current_thread()
-        .enable_all()
-        .build()
-        .expect("webhook test runtime");
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(async {
-            let transport = AsupersyncWebhookTransport::new();
-            let cx = frankenterm_core::cx::for_testing();
-            cx.cancel_with(
-                frankenterm_core::outcome::CancelKind::User,
-                Some("SECRET exact caller cancellation"),
-            );
-            let headers = std::collections::HashMap::new();
-            let body = serde_json::json!({"private": "SECRET body"});
-
-            let result = transport
-                .send_with_cx(&cx, "not a valid URL", &headers, &body)
-                .await;
-            assert_eq!(result.status_code(), 0);
-            assert!(!result.accepted());
-            assert_eq!(
-                result.failure_class(),
-                Some(DeliveryFailureClass::Cancelled)
-            );
-            assert!(!format!("{result:?}").contains("SECRET"));
-        });
-    }));
-    frankenterm_core::runtime_async::test_support::finish_test_runtime(runtime, result);
 }
 
 const WATCHER_CRASH_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -48216,6 +47723,9 @@ async fn distributed_agent_stream_session(
         Err(_) => anyhow::bail!("Distributed handshake acknowledgement timed out"),
     }
 
+    // Queue notifications during history replay. The replay cursors suppress
+    // queued duplicates, and a lagged subscriber repairs from storage.
+    let mut subscriber = event_bus.subscribe();
     let snapshot_panes =
         distributed_agent_send_pane_snapshot(streamer, storage, &mut stream, wire_limits).await?;
     let recovered = distributed_agent_flush_all_panes(
@@ -48238,7 +47748,6 @@ async fn distributed_agent_stream_session(
         "Distributed agent session primed after connect"
     );
 
-    let mut subscriber = event_bus.subscribe();
     let heartbeat_interval = Duration::from_secs(30);
     let mut next_heartbeat = Instant::now()
         .checked_add(heartbeat_interval)
@@ -48717,18 +48226,36 @@ async fn run_distributed_agent(
         handle.storage.clone(),
     ));
 
-    let mut distributed_task =
-        frankenterm_core::runtime_async::task::spawn(distributed_agent_stream_forever(
-            resolved_connect_addr.clone(),
-            config.distributed.clone(),
-            wire_limits,
-            Arc::clone(&shared_storage),
-            Arc::clone(&event_bus),
-            Arc::clone(&handle.shutdown_flag),
-            agent_id.clone(),
-            session_id,
-            token,
-        ));
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm) = {
+        use frankenterm_core::runtime_async::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    let shutdown = Arc::clone(&handle.shutdown_flag);
+    let stream = distributed_agent_stream_forever(
+        resolved_connect_addr.clone(),
+        config.distributed.clone(),
+        wire_limits,
+        shared_storage,
+        event_bus,
+        Arc::clone(&shutdown),
+        agent_id.clone(),
+        session_id,
+        token,
+    );
+    let mut distributed_task = frankenterm_core::runtime_async::task::spawn(async move {
+        let cx =
+            frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
+        // Dropping the stream retires its socket even when connect or I/O is
+        // pending, so observation shutdown can proceed to its storage flush.
+        frankenterm_core::runtime_async::select! {
+            stopped = shutdown.wait(&cx) => { stopped.map_err(anyhow::Error::from) }
+            result = stream => { result }
+        }
+    });
 
     // Wait for either a shutdown signal OR the streaming task to exit.
     // If the streaming task exits early (e.g. DB seeding failure), we must
@@ -48737,10 +48264,6 @@ async fn run_distributed_agent(
 
     #[cfg(unix)]
     {
-        use frankenterm_core::runtime_async::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-
         frankenterm_core::runtime_async::select! {
             signal = sigint.recv() => {
                 if signal.is_some() {
@@ -49533,7 +49056,7 @@ async fn run_watcher(
             // costing every notification its full retry budget.
             let dispatcher = WebhookDispatcher::new(
                 config.notifications.webhooks.clone(),
-                Box::new(AsupersyncWebhookTransport::new()),
+                Box::new(frankenterm_core::webhook::AsupersyncWebhookTransport::default()),
             )
             .with_retry_policy(frankenterm_core::webhook::WebhookRetryPolicy::production())
             .with_circuit_breaker(
@@ -79406,7 +78929,7 @@ async fn handle_notify_command(
                 let endpoint = endpoint.expect("endpoint exists for webhook channel");
                 let dispatcher = frankenterm_core::webhook::WebhookDispatcher::new(
                     vec![endpoint.clone()],
-                    Box::new(AsupersyncWebhookTransport::new()),
+                    Box::new(frankenterm_core::webhook::AsupersyncWebhookTransport::default()),
                 );
                 dispatcher.send(&output.payload).await
             };
@@ -123870,6 +123393,127 @@ recorder_backend = "rusqlite"
             let _ = std::fs::remove_file(format!("{db_path}-wal"));
             let _ = std::fs::remove_file(format!("{db_path}-shm"));
         });
+    }
+
+    #[cfg(all(unix, feature = "distributed"))]
+    #[test]
+    fn distributed_agent_replays_capture_published_while_priming() {
+        use frankenterm_core::events::{Event, EventBus};
+        use frankenterm_core::runtime_async::{Mutex, RuntimeBuilder, unix::UnixStream};
+        use frankenterm_core::storage::PaneRecord;
+        use frankenterm_core::wire_protocol::{
+            AgentStreamer, PROTOCOL_VERSION, WireEnvelope, WirePayload,
+        };
+        use runtime_io::{AsyncBufRead, AsyncWriteExt};
+        use std::pin::Pin;
+
+        RuntimeBuilder::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (writer, db_path) = setup_storage("distributed_replay_live_handoff").await;
+                let pane_id = 76_u64;
+                let now = now_ms_i64();
+                writer
+                    .upsert_pane(PaneRecord {
+                        pane_id,
+                        pane_uuid: None,
+                        domain: "local".to_string(),
+                        window_id: None,
+                        tab_id: None,
+                        title: None,
+                        cwd: None,
+                        tty_name: None,
+                        first_seen_at: now,
+                        last_seen_at: now,
+                        observed: true,
+                        ignore_reason: None,
+                        last_decision_at: Some(now),
+                    })
+                    .await
+                    .unwrap();
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let replay = "r".repeat(256 * 1024);
+                insert_distributed_replay_test_segment(&conn, pane_id, 0, &replay, now);
+
+                let (outbound, inbound) = std::os::unix::net::UnixStream::pair().unwrap();
+                use nix::sys::socket::{getsockopt, setsockopt, sockopt::SndBuf};
+                setsockopt(&outbound, SndBuf, &4096).expect("bound the replay socket buffer");
+                assert!(getsockopt(&outbound, SndBuf).unwrap() < replay.len() / 2);
+                let mut peer = runtime_io::BufReader::new(UnixStream::from_std(inbound).unwrap());
+                let bus = Arc::new(EventBus::new(16));
+                let storage = Arc::new(Mutex::new(writer.clone()));
+                let shutdown = Arc::new(ShutdownSignal::new());
+                let mut streamer = AgentStreamer::new("handoff-test".to_string());
+                let mut segments = std::collections::HashMap::new();
+                let mut gaps = std::collections::HashMap::new();
+                let session = distributed_agent_stream_session(
+                    Box::new(UnixStream::from_std(outbound).unwrap()),
+                    &mut streamer,
+                    &storage,
+                    &bus,
+                    None,
+                    "handoff-test",
+                    "handoff-test-session",
+                    &mut segments,
+                    &mut gaps,
+                    &shutdown,
+                    default_wire_limits(),
+                );
+                let observe = async {
+                    let mut line = String::new();
+                    distributed_read_test_line(&mut peer, &mut line, "read handshake").await;
+                    let ack = format!("{{\"ok\":true,\"protocol_version\":{PROTOCOL_VERSION}}}\n");
+                    AsyncWriteExt::write_all(peer.get_mut(), ack.as_bytes())
+                        .await
+                        .unwrap();
+                    distributed_read_test_line(&mut peer, &mut line, "read pane snapshot").await;
+                    let envelope = WireEnvelope::from_json(line.trim().as_bytes()).unwrap();
+                    assert!(
+                        matches!(envelope.payload, WirePayload::PaneMeta(meta) if meta.pane_id == pane_id)
+                    );
+
+                    let first = std::future::poll_fn(|cx| {
+                        Pin::new(&mut peer)
+                            .poll_fill_buf(cx)
+                            .map(|bytes| bytes.map(|bytes| bytes.first().copied()))
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(first, Some(b'{'));
+                    // The replay page has been read from SQLite and the large
+                    // first frame cannot fit in the bounded socket and buffer.
+                    // Commit a second capture before letting the writer finish.
+                    let late = "capture persisted while replay was in flight";
+                    insert_distributed_replay_test_segment(&conn, pane_id, 1, late, now + 1);
+                    let _ = bus.publish(Event::SegmentCaptured {
+                        pane_id,
+                        seq: 1,
+                        content_len: late.len(),
+                    });
+                    for (seq, content) in [(0, replay.as_str()), (1, late)] {
+                        distributed_read_test_line(&mut peer, &mut line, "read capture").await;
+                        let envelope = WireEnvelope::from_json(line.trim().as_bytes()).unwrap();
+                        let WirePayload::PaneDelta(delta) = envelope.payload else {
+                            panic!("expected pane delta");
+                        };
+                        assert_eq!(delta.pane_id, pane_id);
+                        assert_eq!(delta.seq, seq);
+                        assert!(delta.content == content, "unexpected capture content");
+                    }
+                };
+                let proof = async {
+                    frankenterm_core::runtime_async::select! {
+                        () = observe => { }
+                        result = session => { panic!("stream retired before handoff: {result:?}") }
+                    }
+                };
+                frankenterm_core::runtime_async::timeout(Duration::from_secs(8), proof)
+                    .await
+                    .expect("bounded capture handoff");
+                cleanup_storage(writer, &db_path).await;
+            });
     }
 
     #[cfg(feature = "distributed")]

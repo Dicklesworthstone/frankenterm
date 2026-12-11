@@ -1,19 +1,8 @@
 //! Hermetic local HTTP server fixture for no-mocks webhook integration
 //! tests (ft-geg03).
 //!
-//! Why this exists: `WebhookTransport` is a pub trait with no concrete
-//! real-HTTP implementer in `frankenterm-core/src/`. The labruntime
-//! tests use a `MockTransport` that pretends every URL responds the
-//! same way. To audit the dispatcher's behavior against actual HTTP/1.1
-//! framing, header propagation, status-code parsing, and
-//! connection-failure paths, this fixture spins up a TCP listener on
-//! `127.0.0.1:0` (OS-assigned port) inside the test process and serves
-//! a single canned response per accepted connection.
-//!
-//! Standard library only (no httptest / wiremock / reqwest deps). The
-//! protocol surface exercised is minimal: POST with Content-Length body,
-//! reply with `HTTP/1.1 <status> <reason>\r\nContent-Length: 0\r\n\r\n`.
-//! That covers the assertions a no-mocks webhook test cares about.
+//! Observes the production client's HTTP/1.1 framing and supplies controlled
+//! peer responses. Each fixture owns an OS-assigned loopback TCP listener.
 
 #![allow(dead_code)]
 
@@ -37,6 +26,9 @@ pub struct CapturedRequest {
 #[derive(Debug, Clone)]
 pub enum CannedResponse {
     Status(u16, &'static str),
+    Redirect {
+        location: String,
+    },
     /// Drop the connection without sending a response (simulates a peer
     /// reset / abortive close — surfaces real `WebhookTransport` error
     /// handling rather than a clean status-code path).
@@ -49,8 +41,8 @@ pub enum CannedResponse {
     },
 }
 
-/// Hermetic HTTP server bound to 127.0.0.1:0. Accepts ONE request per
-/// `expect_request` call and replies with the queued response.
+/// Hermetic HTTP server bound to 127.0.0.1:0. Accepts one request per
+/// connection and replies with the next queued response.
 pub struct LocalHttpServer {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
@@ -205,6 +197,13 @@ fn write_response(stream: &mut TcpStream, response: CannedResponse) -> std::io::
         CannedResponse::Status(code, reason) => {
             let payload = format!(
                 "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(payload.as_bytes())?;
+            stream.flush()?;
+        }
+        CannedResponse::Redirect { location } => {
+            let payload = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(payload.as_bytes())?;
             stream.flush()?;

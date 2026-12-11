@@ -6609,10 +6609,21 @@ private struct MachineWorkspaceView: View {
         model.machineThemes(workspaceID, document: document)?.theme(for: machine)
             ?? document.themes.first { $0.id == machine.themeID }
     }
+    private var groupedMachineIDs: Set<String> {
+        Set(document.groups.flatMap(\.machineOrder))
+    }
+    private func settingsMachineIDs(in group: WorkspaceDocument.Group) -> [String] {
+        let ordered = model.machineOrder(group, workspaceID: workspaceID)
+        guard group.id == document.initialGroupID else { return ordered }
+        let grouped = groupedMachineIDs
+        // Keep every machine's settings reachable without changing which
+        // machines actually belong to the initial connection group.
+        return ordered + document.machines.map(\.id).filter { !grouped.contains($0) }
+    }
     private var machines: [WorkspaceDocument.Machine] {
         let selectedGroup = groupID.isEmpty ? document.initialGroupID : groupID
         let ids = document.groups.first(where: { $0.id == selectedGroup }).map {
-            model.machineOrder($0, workspaceID: workspaceID)
+            settingsMachineIDs(in: $0)
         } ?? []
         let map = Dictionary(uniqueKeysWithValues: document.machines.map { ($0.id, $0) })
         return ids.compactMap { map[$0] }
@@ -6621,6 +6632,7 @@ private struct MachineWorkspaceView: View {
         // The navigation bar and the edges past the pages take the shown
         // machine's colors, as the terminal's do.
         let shownBackground = machines.first { $0.id == selection }.flatMap { theme(for: $0)?.background } ?? "#10223C"
+        let grouped = groupedMachineIDs
         TabView(selection: $selection) {
             ForEach(machines) { machine in
                 let theme = theme(for: machine)
@@ -6668,23 +6680,25 @@ private struct MachineWorkspaceView: View {
                         }.buttonStyle(.bordered).tint(Color(ftHex: theme?.accent ?? "#3B82F6"))
                             .disabled(model.busy || !model.active || model.localPolicies[workspaceID] == nil || !NativeSSHSession.supportsSFTP)
                             .accessibilityIdentifier("machine.files.\(machine.id)")
-                        VStack(alignment: .leading, spacing: 8) {
-                            Toggle("Connect with Group", isOn: Binding(
-                                get: { model.automaticallyConnect(machine, workspaceID: workspaceID) },
-                                set: { model.setMachineAutoConnect($0, workspaceID: workspaceID, machineID: machine.id) }))
-                                .disabled(model.busy || !model.active || model.localPolicies[workspaceID] == nil)
-                                .tint(Color(ftHex: theme?.accent ?? "#3B82F6"))
-                                .accessibilityIdentifier("machine.autoconnect.\(machine.id)")
-                            Text("Sign in automatically when this machine’s group opens. This device remembers your choice across imports.")
-                                .font(.caption).opacity(0.75)
-                            if model.localPolicies[workspaceID]?.connectionPreferences.autoConnectOverrides[machine.id] != nil {
-                                Button("Use Workspace Default (\(machine.autoConnect ? "On" : "Off"))") {
-                                    model.setMachineAutoConnect(nil, workspaceID: workspaceID, machineID: machine.id)
-                                }.font(.caption).disabled(model.busy || !model.active)
+                        if grouped.contains(machine.id) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle("Connect with Group", isOn: Binding(
+                                    get: { model.automaticallyConnect(machine, workspaceID: workspaceID) },
+                                    set: { model.setMachineAutoConnect($0, workspaceID: workspaceID, machineID: machine.id) }))
+                                    .disabled(model.busy || !model.active || model.localPolicies[workspaceID] == nil)
+                                    .tint(Color(ftHex: theme?.accent ?? "#3B82F6"))
+                                    .accessibilityIdentifier("machine.autoconnect.\(machine.id)")
+                                Text("Sign in automatically when this machine’s group opens. This device remembers your choice across imports.")
+                                    .font(.caption).opacity(0.75)
+                                if model.localPolicies[workspaceID]?.connectionPreferences.autoConnectOverrides[machine.id] != nil {
+                                    Button("Use Workspace Default (\(machine.autoConnect ? "On" : "Off"))") {
+                                        model.setMachineAutoConnect(nil, workspaceID: workspaceID, machineID: machine.id)
+                                    }.font(.caption).disabled(model.busy || !model.active)
+                                }
                             }
-                            if let message = model.connectionPreferenceMessage {
-                                Text(message).font(.caption).accessibilityIdentifier("machine.autoconnect.error")
-                            }
+                        }
+                        if let message = model.connectionPreferenceMessage {
+                            Text(message).font(.caption).accessibilityIdentifier("machine.autoconnect.error")
                         }
                         DisclosureGroup("Routes") {
                             VStack(alignment: .leading, spacing: 14) {
@@ -6802,7 +6816,7 @@ private struct MachineWorkspaceView: View {
                     ForEach(document.groups) { group in
                         Button {
                             groupID = group.id
-                            let ordered = model.machineOrder(group, workspaceID: workspaceID)
+                            let ordered = settingsMachineIDs(in: group)
                             if !ordered.contains(selection) { selection = ordered.first ?? "" }
                         } label: { Text(verbatim: group.name) }
                     }
@@ -7029,7 +7043,9 @@ private struct MachineWorkspaceView: View {
         let themes = SceneThemeSource(
             themes: { [model, workspaceID, document] in model.machineThemes(workspaceID, document: document) },
             choose: { [model, workspaceID] machineID, choice in model.chooseTheme(choice, machineID: machineID, workspaceID: workspaceID) })
-        let ordered = machines + document.machines.filter { machine in !machines.contains { $0.id == machine.id } }
+        let grouped = groupedMachineIDs
+        let groupOrder = machines.filter { grouped.contains($0.id) }
+        let ordered = groupOrder + document.machines.filter { machine in !groupOrder.contains { $0.id == machine.id } }
         let selectedGroupID = groupID.isEmpty ? document.initialGroupID : groupID
         // A receipt can open any machine, including one outside every group.
         let selectedGroup = document.groups.first { $0.id == selectedGroupID && $0.machineOrder.contains(initial) }

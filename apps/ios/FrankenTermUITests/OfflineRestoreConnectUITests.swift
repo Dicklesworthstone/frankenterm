@@ -8,6 +8,7 @@ import UIKit
 //   FT_UI_AIRGAP_PATH (host path of the .ftairgap), FT_UI_AIRGAP_CODE,
 //   FT_UI_WORKSPACE_NAME, FT_UI_MACHINE_NAME. Skipped when absent.
 //   Set FT_UI_RESTORE_MACHINE_ID to choose a machine from a multi-machine review.
+//   Set FT_UI_UNGROUPED_MACHINE_ID for a blocked machine outside every group.
 //
 // Every check reads text the remote shell produced: each command computes its
 // marker, so the echoed command line itself can never satisfy the wait.
@@ -147,6 +148,23 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 30), "the restore must publish")
         snapshot("3-restored")
+    }
+
+    @MainActor
+    func testRestoreReceiptOpensTheUngroupedMachineSettings() throws {
+        guard let id = ProcessInfo.processInfo.environment["FT_UI_UNGROUPED_MACHINE_ID"], !id.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_FT_UI_UNGROUPED_MACHINE_ID to a blocked machine outside every group.")
+        }
+        let inputs = try inputs(), app = launch()
+        restore(app, inputs)
+        let settings = app.buttons["restore.settings.\(id)"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 15))
+        settings.tap()
+        let routeChoice = app.buttons["machine.route-choice.\(id)"]
+        XCTAssertTrue(routeChoice.waitForExistence(timeout: 10))
+        XCTAssertTrue(routeChoice.isHittable, "The requested machine must be the active settings page.")
+        XCTAssertFalse(app.switches["machine.autoconnect.\(id)"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["Terminal output"].exists)
     }
 
     @MainActor

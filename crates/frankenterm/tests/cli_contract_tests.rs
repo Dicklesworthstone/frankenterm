@@ -17,6 +17,131 @@
 
 use assert_cmd::Command;
 
+#[cfg(all(unix, feature = "distributed"))]
+#[test]
+fn distributed_agent_sigterm_closes_an_unanswered_handshake() {
+    use anyhow::{Context, ensure};
+    use std::io::{BufRead, BufReader, Read as _};
+    use std::net::TcpListener;
+    use std::process::Command as ProcessCommand;
+    use std::time::{Duration, Instant};
+
+    let sandbox = tempfile::tempdir().expect("create private agent workspace");
+    let config = sandbox.path().join("ft.toml");
+    std::fs::write(
+        &config,
+        "[distributed]\nenabled = true\ntoken_env = \"FT_TEST_AGENT_TOKEN\"\n",
+    )
+    .expect("write agent config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+        .expect("secure agent config");
+    let output = sandbox.path().join("agent.log");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind owned loopback peer");
+    listener.set_nonblocking(true).expect("bound accept wait");
+    let addr = listener.local_addr().expect("loopback address").to_string();
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_ft"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", sandbox.path())
+        .env("XDG_RUNTIME_DIR", sandbox.path())
+        .env(
+            "FRANKENTERM_UNIX_SOCKET",
+            sandbox.path().join("no-mux.sock"),
+        )
+        .env("WEZTERM_UNIX_SOCKET", sandbox.path().join("no-mux.sock"))
+        .env("FT_WEZTERM_CLI", sandbox.path().join("no-wezterm"))
+        .env("FT_TEST_AGENT_TOKEN", "disposable-loopback-token")
+        .env("RUST_LOG", "info")
+        .current_dir(sandbox.path())
+        .arg("--workspace")
+        .arg(sandbox.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "distributed",
+            "agent",
+            "--connect",
+            &addr,
+            "--agent-id",
+            "shutdown-test",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&output).expect("retain agent log"))
+        .spawn()
+        .expect("launch the real ft agent");
+
+    let result = (|| -> anyhow::Result<Duration> {
+        let connect_deadline = Instant::now() + Duration::from_secs(20);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(
+                        child.try_wait()?.is_none(),
+                        "agent exited before connecting"
+                    );
+                    ensure!(Instant::now() < connect_deadline, "agent never connected");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("accept agent socket"),
+            }
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let mut peer = BufReader::new(socket.take(4096));
+        let mut line = String::new();
+        peer.read_line(&mut line).context("read agent handshake")?;
+        let handshake: serde_json::Value = serde_json::from_str(&line)?;
+        ensure!(
+            handshake["agent_id"] == "shutdown-test",
+            "unexpected peer handshake"
+        );
+
+        let before_signal = Instant::now();
+        ensure!(
+            ProcessCommand::new("/bin/kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()?
+                .success(),
+            "signal the owned agent process"
+        );
+        // Keep the socket open and withhold the acknowledgment. The agent's
+        // normal handshake timeout is ten seconds, so it cannot pass that way.
+        while child.try_wait()?.is_none() {
+            ensure!(
+                before_signal.elapsed() < Duration::from_secs(5),
+                "agent stuck in handshake after SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = child.wait()?;
+        ensure!(
+            status.success(),
+            "expected a clean exit after SIGTERM, got {status}"
+        );
+        line.clear();
+        ensure!(
+            peer.read_line(&mut line)? == 0,
+            "the agent did not close its transport"
+        );
+        Ok(before_signal.elapsed())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let elapsed = result.unwrap_or_else(|error| {
+        panic!(
+            "{error:#}\n{}",
+            std::fs::read_to_string(&output).unwrap_or_default()
+        )
+    });
+    eprintln!(
+        "distributed_agent_sigterm transport_eof=true elapsed_ms={}",
+        elapsed.as_millis()
+    );
+}
+
 #[cfg(unix)]
 mod mobile_attach_contract {
     use super::Command;

@@ -72,6 +72,35 @@ printf '{"targets":[{"cargo_fuzz_target":"safe_target","seed_corpus":"fuzz/missi
 expect_exit 1 missing-fuzz-corpus --cargo --only 'asupersync test-only doctrine' --fuzz-campaign 1
 [[ $(wc -l <"$FIXTURE/ran-gate") -eq 2 ]] || { echo 'invalid fuzz request executed a gate' >&2; exit 1; }
 
+# Cargo's successful exit does not prove that the selected test ran.
+(
+  mkdir "$FIXTURE/bin"
+  cat >"$FIXTURE/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$FT_CARGO_FIXTURE_ARGS"
+case "$FT_CARGO_FIXTURE_CASE" in
+  empty)
+    printf 'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 42 filtered out\n'
+    ;;
+  wrong|named)
+    name=web_framework::tests::server_started_after_runtime_clock_skew_answers_requests
+    [[ "$FT_CARGO_FIXTURE_CASE" == named ]] || name=an_unrelated_test
+    printf 'running 1 test\ntest %s ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 41 filtered out\n' "$name"
+    ;;
+  *) exit 2 ;;
+esac
+SH
+  chmod +x "$FIXTURE/bin/cargo"
+  export PATH="$FIXTURE/bin:$PATH" FT_CARGO_FIXTURE_ARGS="$RUN_DIR/cargo-args"
+  export FT_CARGO_FIXTURE_CASE=empty
+  expect_exit 1 web-liveness-empty --cargo --only 'web api liveness after clock skew'
+  export FT_CARGO_FIXTURE_CASE=wrong
+  expect_exit 1 web-liveness-wrong-test --cargo --only 'web api liveness after clock skew'
+  export FT_CARGO_FIXTURE_CASE=named
+  expect_exit 0 web-liveness-named --cargo --only 'web api liveness after clock skew'
+  grep -Fxq -- '--exact' "$FT_CARGO_FIXTURE_ARGS"
+)
+
 # A production static gate is the positive control, beyond selector fixtures.
 bash "$ROOT/scripts/release-gates.sh" --only 'release panic contract (profiles)' >"$RUN_DIR/production.log" 2>&1
 rg -q '^PASS release panic contract' "$RUN_DIR/production.log"

@@ -138,7 +138,7 @@ cargo_gate "Robot/MCP Contract Doctor cargo verdict" "bash scripts/check-contrac
 # the 50 ms accept interval every accept future was born expired. This test
 # starts the real FrameworkWebRuntime after the runtime clock has advanced
 # past that interval and requires an HTTP 200 over a plain TCP socket.
-cargo_gate "web api liveness after clock skew"  "cargo test -p frankenterm-core --lib web_framework::tests::server_started_after_runtime_clock_skew_answers_requests"
+cargo_gate "web api liveness after clock skew"  "doctor_cargo_test web_framework::tests::server_started_after_runtime_clock_skew_answers_requests 1 -p frankenterm-core --lib web_framework::tests::server_started_after_runtime_clock_skew_answers_requests -- --exact"
 
 selected() {
   [[ ${#ONLY[@]} -eq 0 ]] && return 0
