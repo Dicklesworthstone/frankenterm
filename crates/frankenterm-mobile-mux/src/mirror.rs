@@ -183,6 +183,9 @@ pub struct PaneMirror {
     metadata: Option<Box<PaneRenderMetadata>>,
     metadata_verified: bool,
     metadata_request: Option<u64>,
+    /// Changes of render mode or visit, not ordinary cursor/scroll progress.
+    /// An intervening mode change cannot be hidden by changing back before a
+    /// metadata reply arrives.
     publication: u64,
     shown_palette: Option<Box<[termwiz::color::SrgbaTuple; 265]>>,
     /// One geometry-only event lets the native owner fit an oversized pane
@@ -258,8 +261,9 @@ impl PaneMirror {
             .flatten()
     }
 
-    /// One bounded request brackets each candidate's row reads. The first
-    /// captures the full publication; the second must return that exact value.
+    /// One bounded request brackets each candidate's row reads. The second
+    /// must confirm the same render policy and palette; ordinary output may
+    /// advance its sequence, cursor, and retained row bounds in the meantime.
     pub fn metadata_check(&self) -> Option<(u64, Option<Box<PaneRenderMetadata>>)> {
         if !self.metadata_required
             || self.metadata_request.is_some()
@@ -304,18 +308,24 @@ impl PaneMirror {
         self.metadata_request = None;
         let matches = self.publication == publication
             && self.observation.is_some_and(|layout| {
-                layout.seqno == facts.seqno && layout.dimensions == facts.dimensions
+                facts.seqno >= layout.seqno
+                    && layout.dimensions.same_line_layout(&facts.dimensions)
             })
             && self.target.as_ref().is_some_and(|target| {
-                (target.dims, target.cursor, target.alt, target.mouse_grabbed)
-                    == (
-                        facts.dimensions,
-                        facts.cursor,
-                        facts.alt_screen_active,
-                        facts.mouse_grabbed,
-                    )
+                target.dims.same_line_layout(&facts.dimensions)
+                    && target.alt == facts.alt_screen_active
+                    && target.mouse_grabbed == facts.mouse_grabbed
             })
-            && before.is_none_or(|previous| previous == facts.as_ref());
+            && before.is_none_or(|previous| {
+                facts.seqno >= previous.seqno
+                    && previous.dimensions.same_line_layout(&facts.dimensions)
+                    && previous.alt_screen_active == facts.alt_screen_active
+                    && previous.mouse_grabbed == facts.mouse_grabbed
+                    && previous.bracketed_paste == facts.bracketed_paste
+                    && previous.focus_tracking == facts.focus_tracking
+                    && previous.palette_generation == facts.palette_generation
+                    && previous.palette == facts.palette
+            });
         if !matches {
             return false;
         }
@@ -413,12 +423,19 @@ impl PaneMirror {
             mouse_grabbed: head.mouse_grabbed,
             title: head.title,
         };
-        self.publication = self
-            .publication
-            .checked_add(1)
-            .ok_or(crate::Error::Frame("pane publication epoch exhausted"))?;
-        self.metadata = None;
-        self.metadata_verified = false;
+        let same_render_mode = self.target.as_ref().is_some_and(|previous| {
+            previous.dims.same_line_layout(&target.dims)
+                && previous.alt == target.alt
+                && previous.mouse_grabbed == target.mouse_grabbed
+        });
+        if !same_render_mode {
+            self.publication = self
+                .publication
+                .checked_add(1)
+                .ok_or(crate::Error::Frame("pane publication epoch exhausted"))?;
+            self.metadata = None;
+            self.metadata_verified = false;
+        }
         let changed_hidden = !self.visible
             && self.target.as_ref().is_none_or(|previous| {
                 previous.title == target.title

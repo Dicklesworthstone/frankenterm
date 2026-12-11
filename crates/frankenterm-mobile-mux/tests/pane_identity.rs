@@ -4,7 +4,10 @@
 mod support;
 
 use codec::{MuxWireDecodedPayload, MuxWireDialect, Pdu};
-use frankenterm_mobile_mux::session::{IDENTITY_QUERY_DEADLINE_NS, MAX_IDENTITY_QUERIES};
+use frankenterm_mobile_mux::session::{
+    IDENTITY_QUERY_DEADLINE_NS, MAX_IDENTITY_QUERIES, MIN_RENDER_RETRY_DELAY_NS,
+    WAITING_AFTER_REFUSALS,
+};
 use frankenterm_mobile_mux::{Event, wire};
 use support::{Harness, V46PaneEntry, V46PaneNode, server_frame, v46_pane_list};
 
@@ -156,6 +159,334 @@ fn awaiting_coherent_confirmation_with_mouse(grabbed: bool) -> (Harness, u64) {
     assert_eq!(pending.len(), 1);
     assert!(matches!(pending[0].1, Pdu::GetPaneIdentityV1(_)));
     (harness, pending[0].0)
+}
+
+/// Answer a scheduled fresh render observation and its first metadata read,
+/// leaving the independent final confirmation in flight again.
+fn confirmation_after_refresh(harness: &mut Harness, now_ns: u64) -> u64 {
+    assert!(harness.session.advance_time(now_ns));
+    for expected in ["GetPaneRenderStateV1", "GetPaneIdentityV1"] {
+        let bytes = harness.session.take_outgoing();
+        assert_eq!(requests(&bytes).len(), 1, "expected {expected}");
+        harness.server.receive(&bytes);
+        assert_eq!(harness.server.requests.last(), Some(&expected));
+        harness
+            .session
+            .receive(&std::mem::take(&mut harness.server.to_phone));
+    }
+    let pending = requests(&harness.session.take_outgoing());
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(pending[0].1, Pdu::GetPaneIdentityV1(_)));
+    pending[0].0
+}
+
+#[test]
+fn streaming_progress_can_complete_an_in_flight_coherent_confirmation() {
+    let (mut harness, serial) = awaiting_coherent_confirmation();
+    let before = harness.server.render_metadata();
+    harness.server.requests.clear();
+    for line in 1..=4 {
+        harness.output(format!("\r\nstreaming line {line}").as_bytes());
+        assert_eq!(harness.outputs, 0, "confirmation is still in flight");
+    }
+    let current = harness.server.render_metadata();
+    assert!(current.seqno > before.seqno);
+    assert!(current.dimensions.physical_top > before.dimensions.physical_top);
+    let reply = metadata_reply(&harness, serial, current, harness.server.registration);
+    harness.session.receive(&reply);
+    harness.pump();
+    support::assert_mirrored(&mut harness);
+    assert!(harness.outputs > 0);
+    assert!(harness.session.is_ready());
+    assert_eq!(harness.session.next_input_wake_ns(), None);
+    assert!(
+        !harness.server.requests.contains(&"GetPaneIdentityV1"),
+        "normal sequence and scroll progress must not restart the metadata bracket"
+    );
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PaneWaiting { .. })),
+        "a streaming pane is responsive"
+    );
+    assert!(harness.server.written.is_empty() && harness.server.keys.is_empty());
+}
+
+#[test]
+fn coherent_streaming_pushes_keep_drawing_without_new_identity_queries() {
+    let mut harness = connected(75);
+    harness.server.coherent_render = true;
+    assert!(harness.session.advance_time(0));
+    harness.attach();
+    support::assert_mirrored(&mut harness);
+    harness.server.requests.clear();
+    harness.events.clear();
+    for line in 1..=5 {
+        let previous_outputs = harness.outputs;
+        harness.output(format!("\r\nlive output {line}").as_bytes());
+        support::assert_mirrored(&mut harness);
+        assert!(
+            harness.outputs > previous_outputs,
+            "push {line} must reach the phone"
+        );
+    }
+    assert!(
+        !harness.server.requests.contains(&"GetPaneIdentityV1"),
+        "a verified render policy survives ordinary output"
+    );
+    assert_eq!(harness.session.next_input_wake_ns(), None);
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PaneWaiting { .. }))
+    );
+    assert!(harness.server.written.is_empty() && harness.server.keys.is_empty());
+}
+
+#[test]
+fn repeated_metadata_refreshes_never_accumulate_resource_busy_backoff() {
+    for backend_failure in [false, true] {
+        let (mut harness, mut serial) = awaiting_coherent_confirmation();
+        let mut now_ns = 0;
+        for attempt in 0..WAITING_AFTER_REFUSALS + 2 {
+            let reply = if backend_failure {
+                server_frame(
+                    wire::ident::ERROR_RESPONSE,
+                    serial,
+                    &varbincode::serialize(&codec::ErrorResponse::backend_failure(
+                        wire::ident::GET_PANE_IDENTITY,
+                    ))
+                    .unwrap(),
+                    false,
+                )
+            } else {
+                let mut facts = harness.server.render_metadata();
+                facts.palette_generation += 1;
+                metadata_reply(&harness, serial, facts, harness.server.registration)
+            };
+            harness.session.receive(&reply);
+            harness.pump();
+            assert_eq!(harness.outputs, 0);
+            assert!(harness.session.is_ready());
+            let due = now_ns + MIN_RENDER_RETRY_DELAY_NS;
+            assert_eq!(
+                harness.session.next_input_wake_ns(),
+                Some(due),
+                "attempt {attempt}, backend_failure={backend_failure} must refresh promptly"
+            );
+            assert!(
+                !harness
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::PaneWaiting { .. })),
+                "metadata changes and nonbusy failures cannot declare the pane busy"
+            );
+            now_ns = due;
+            if attempt + 1 < WAITING_AFTER_REFUSALS + 2 {
+                serial = confirmation_after_refresh(&mut harness, now_ns);
+            }
+        }
+        assert!(harness.session.advance_time(now_ns));
+        harness.pump();
+        support::assert_mirrored(&mut harness);
+        assert_eq!(harness.session.next_input_wake_ns(), None);
+        assert!(harness.server.written.is_empty() && harness.server.keys.is_empty());
+    }
+}
+
+#[test]
+fn nonbusy_render_refusals_keep_a_fixed_refresh_delay_without_waiting() {
+    let mut harness = connected(75);
+    harness.server.coherent_render = true;
+    assert!(harness.session.advance_time(0));
+    for _ in 0..WAITING_AFTER_REFUSALS + 2 {
+        harness
+            .server
+            .refuse_render
+            .push_back(Some(codec::ErrorResponse::backend_failure(
+                wire::ident::GET_PANE_RENDER_STATE,
+            )));
+    }
+    harness.attach();
+    for refusal in 0..WAITING_AFTER_REFUSALS + 2 {
+        assert_eq!(harness.outputs, 0);
+        assert!(harness.session.is_ready());
+        let due = u64::from(refusal + 1) * MIN_RENDER_RETRY_DELAY_NS;
+        assert_eq!(harness.session.next_input_wake_ns(), Some(due));
+        assert!(
+            !harness
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PaneWaiting { .. }))
+        );
+        assert!(harness.session.advance_time(due));
+        harness.pump();
+    }
+    support::assert_mirrored(&mut harness);
+    assert!(harness.outputs > 0);
+    assert_eq!(harness.session.next_input_wake_ns(), None);
+    assert!(harness.server.written.is_empty() && harness.server.keys.is_empty());
+}
+
+#[test]
+fn real_metadata_resource_busy_escalates_until_an_answered_refresh_clears_waiting() {
+    let (mut harness, mut serial) = awaiting_coherent_confirmation();
+    let mut now_ns = 0;
+    for refusal in 0..WAITING_AFTER_REFUSALS {
+        let reply = server_frame(
+            wire::ident::ERROR_RESPONSE,
+            serial,
+            &varbincode::serialize(&codec::ErrorResponse::resource_busy(
+                wire::ident::GET_PANE_IDENTITY,
+            ))
+            .unwrap(),
+            false,
+        );
+        harness.session.receive(&reply);
+        harness.pump();
+        let due = now_ns + MIN_RENDER_RETRY_DELAY_NS * (1 << refusal);
+        assert_eq!(harness.session.next_input_wake_ns(), Some(due));
+        assert_eq!(harness.outputs, 0);
+        assert_eq!(
+            harness.events.iter().any(|event| matches!(
+                event,
+                Event::PaneWaiting { waiting: true, .. }
+            )),
+            refusal + 1 >= WAITING_AFTER_REFUSALS
+        );
+        now_ns = due;
+        if refusal + 1 < WAITING_AFTER_REFUSALS {
+            serial = confirmation_after_refresh(&mut harness, now_ns);
+        }
+    }
+
+    // A notice is not a successful reply and must not erase real contention.
+    harness.server.palette_changed();
+    harness.pump();
+    assert_eq!(harness.session.next_input_wake_ns(), Some(now_ns));
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PaneWaiting { waiting: false, .. }))
+    );
+
+    serial = confirmation_after_refresh(&mut harness, now_ns);
+    let reply = server_frame(
+        wire::ident::ERROR_RESPONSE,
+        serial,
+        &varbincode::serialize(&codec::ErrorResponse::backend_failure(
+            wire::ident::GET_PANE_IDENTITY,
+        ))
+        .unwrap(),
+        false,
+    );
+    harness.session.receive(&reply);
+    harness.pump();
+    now_ns += MIN_RENDER_RETRY_DELAY_NS;
+    assert_eq!(harness.session.next_input_wake_ns(), Some(now_ns));
+    assert_eq!(
+        harness
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PaneWaiting { waiting, .. } => Some(*waiting),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert!(harness.session.advance_time(now_ns));
+    harness.pump();
+    support::assert_mirrored(&mut harness);
+    assert_eq!(harness.session.next_input_wake_ns(), None);
+}
+
+#[test]
+fn render_mode_and_screen_aba_cannot_complete_the_old_metadata_bracket() {
+    for mode in ["alternate screen", "reverse video", "mouse grab"] {
+        let (mut harness, serial) = awaiting_coherent_confirmation();
+        let before = harness.server.render_metadata();
+        for enabled in [true, false] {
+            let bytes: &[u8] = match (mode, enabled) {
+                ("alternate screen", true) => b"\x1b[?1049h",
+                ("alternate screen", false) => b"\x1b[?1049l",
+                ("reverse video", true) => b"\x1b[?5h",
+                ("reverse video", false) => b"\x1b[?5l",
+                ("mouse grab", _) => {
+                    harness.server.mouse_grabbed = enabled;
+                    b"\r\nmouse policy change"
+                }
+                _ => unreachable!(),
+            };
+            harness.output(bytes);
+            assert_eq!(harness.outputs, 0, "{mode} transition is unconfirmed");
+        }
+        let current = harness.server.render_metadata();
+        assert_eq!(current.alt_screen_active, before.alt_screen_active);
+        assert_eq!(
+            current.dimensions.reverse_video,
+            before.dimensions.reverse_video
+        );
+        assert_eq!(current.mouse_grabbed, before.mouse_grabbed);
+        assert!(current.seqno >= before.seqno);
+        let reply = metadata_reply(&harness, serial, current, harness.server.registration);
+        harness.session.receive(&reply);
+        harness.pump();
+        assert_eq!(
+            harness.outputs, 0,
+            "{mode} ABA must invalidate the old bracket"
+        );
+        assert!(harness.session.is_ready());
+        assert_eq!(
+            harness.session.next_input_wake_ns(),
+            Some(MIN_RENDER_RETRY_DELAY_NS)
+        );
+        assert!(harness.session.advance_time(MIN_RENDER_RETRY_DELAY_NS));
+        harness.pump();
+        support::assert_mirrored(&mut harness);
+        assert!(harness.server.written.is_empty() && harness.server.keys.is_empty());
+    }
+}
+
+#[test]
+fn input_flags_still_require_matching_metadata_before_cells_are_published() {
+    for mode in [b"\x1b[?2004h".as_slice(), b"\x1b[?1004h".as_slice()] {
+        let (mut harness, serial) = awaiting_coherent_confirmation();
+        let before = harness.server.render_metadata();
+        harness.server.term.advance_bytes(mode);
+        let current = harness.server.render_metadata();
+        assert_ne!(
+            (current.bracketed_paste, current.focus_tracking),
+            (before.bracketed_paste, before.focus_tracking)
+        );
+        let reply = metadata_reply(&harness, serial, current, harness.server.registration);
+        harness.session.receive(&reply);
+        harness.pump();
+        assert_eq!(harness.outputs, 0);
+        assert!(
+            !harness
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Palette { .. } | Event::MouseGrab { .. }))
+        );
+        assert!(harness.session.is_ready());
+        assert_eq!(
+            harness.session.next_input_wake_ns(),
+            Some(MIN_RENDER_RETRY_DELAY_NS)
+        );
+        assert!(harness.session.advance_time(MIN_RENDER_RETRY_DELAY_NS));
+        harness.pump();
+        support::assert_mirrored(&mut harness);
+        assert!(
+            harness.server.written.is_empty()
+                && harness.server.keys.is_empty()
+                && harness.server.pastes.is_empty()
+                && harness.server.mouse.is_empty()
+        );
+    }
 }
 
 #[test]
