@@ -49281,9 +49281,9 @@ async fn run_watcher(
     disable_lock: bool,
     dangerous_bind_any: bool,
 ) -> anyhow::Result<()> {
-    use frankenterm_core::events::{Event, EventBus, NotifyDecision};
+    use frankenterm_core::events::{Event, EventBus};
     use frankenterm_core::lock::WatcherLock;
-    use frankenterm_core::notifications::NotificationPipeline;
+    use frankenterm_core::notifications::NotificationService;
     use frankenterm_core::patterns::PatternEngine;
     use frankenterm_core::policy::PolicyGatedInjector;
     use frankenterm_core::runtime::{ObservationRuntime, RuntimeConfig};
@@ -49589,154 +49589,20 @@ async fn run_watcher(
             let mute_storage = Arc::new(frankenterm_core::runtime_async::RwLock::new(
                 storage.clone(),
             ));
-            let mut pipeline = NotificationPipeline::with_mute_store(
-                config.notifications.to_notification_gate(),
+            // Subscribe before observation starts. Each sender owns its own
+            // bounded backlog and gate state, so a slow relay cannot prevent
+            // healthy channels from receiving later detections.
+            let service = NotificationService::new(
+                || config.notifications.to_notification_gate(),
                 senders,
-                mute_storage,
+                Some(mute_storage),
+                &event_bus,
             );
-            let mut subscriber = event_bus.subscribe_detections();
-            // ft-xbnl0.2.3 tick 225: notification pipeline event loop
-            // routes through cx-first entry points. Uses
-            // `Cx::current().unwrap_or_else(for_request)` — matches
-            // tick 224's workflow runner spawn pattern.
-            //
-            // A cx-cancel on the outer runtime cx now cleanly aborts:
-            // - the subscriber.recv_cx wait via broadcast_recv_with_cx
-            // - the pipeline.handle_detection_with_cx mute-check read
-            //   (tick 198) AND the downstream send_with_cx dispatch
-            //   into each configured sender (tick 211/212 overrides
-            //   on NotificationSender impls).
             let handle = frankenterm_core::runtime_async::task::spawn(async move {
                 tracing::info!("Notification pipeline started, listening for detection events");
                 let cx = frankenterm_core::cx::Cx::current()
                     .unwrap_or_else(frankenterm_core::cx::for_request);
-                loop {
-                    if cx.checkpoint().is_err() {
-                        tracing::info!("Notification pipeline cancelled via Cx, stopping");
-                        break;
-                    }
-                    match subscriber.recv_cx(&cx).await {
-                        Ok(Event::PatternDetected {
-                            pane_id,
-                            pane_uuid,
-                            detection,
-                            event_id,
-                        }) => {
-                            let outcome = match pipeline
-                                .handle_detection_with_cx(
-                                    &cx,
-                                    &detection,
-                                    pane_id,
-                                    pane_uuid.as_deref(),
-                                    event_id,
-                                )
-                                .await
-                            {
-                                Ok(outcome) => outcome,
-                                Err(error) => {
-                                    let cancelled = matches!(
-                                        &error,
-                                        frankenterm_core::Error::Cancelled(_)
-                                            | frankenterm_core::Error::RuntimeOperation {
-                                                source: frankenterm_core::error::RuntimeOperationSource::Cancelled(_),
-                                                ..
-                                            }
-                                    );
-                                    if cancelled {
-                                        tracing::info!(
-                                            pane_id,
-                                            rule_id = %detection.rule_id,
-                                            error = %error,
-                                            "Notification pipeline cancelled during mute check"
-                                        );
-                                        break;
-                                    }
-                                    tracing::warn!(
-                                        pane_id,
-                                        rule_id = %detection.rule_id,
-                                        error = %error,
-                                        "Notification pipeline mute check failed"
-                                    );
-                                    continue;
-                                }
-                            };
-                            match &outcome.decision {
-                                NotifyDecision::Send {
-                                    suppressed_since_last,
-                                } => {
-                                    if outcome.deliveries.is_empty() {
-                                        tracing::warn!(
-                                            pane_id,
-                                            rule_id = %detection.rule_id,
-                                            "Notification send requested but no deliveries occurred"
-                                        );
-                                    } else {
-                                        for delivery in &outcome.deliveries {
-                                            if delivery.success {
-                                                tracing::info!(
-                                                    pane_id,
-                                                    rule_id = %detection.rule_id,
-                                                    sender = %delivery.sender,
-                                                    suppressed_since_last,
-                                                    "Notification delivered"
-                                                );
-                                            } else if delivery.rate_limited {
-                                                tracing::debug!(
-                                                    pane_id,
-                                                    rule_id = %detection.rule_id,
-                                                    sender = %delivery.sender,
-                                                    "Notification rate limited"
-                                                );
-                                            } else {
-                                                tracing::warn!(
-                                                    pane_id,
-                                                    rule_id = %detection.rule_id,
-                                                    sender = %delivery.sender,
-                                                    error = ?delivery.error,
-                                                    "Notification delivery failed"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                NotifyDecision::Filtered => {
-                                    tracing::debug!(
-                                        pane_id,
-                                        rule_id = %detection.rule_id,
-                                        "Notification filtered"
-                                    );
-                                }
-                                NotifyDecision::Deduplicated { suppressed_count } => {
-                                    tracing::debug!(
-                                        pane_id,
-                                        rule_id = %detection.rule_id,
-                                        suppressed = suppressed_count,
-                                        "Notification deduplicated"
-                                    );
-                                }
-                                NotifyDecision::Throttled { total_suppressed } => {
-                                    tracing::debug!(
-                                        pane_id,
-                                        rule_id = %detection.rule_id,
-                                        suppressed = total_suppressed,
-                                        "Notification throttled"
-                                    );
-                                }
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(frankenterm_core::events::RecvError::Lagged { missed_count }) => {
-                            tracing::warn!(missed = missed_count, "Notification subscriber lagged");
-                        }
-                        Err(frankenterm_core::events::RecvError::Closed) => {
-                            break;
-                        }
-                        Err(frankenterm_core::events::RecvError::Cancelled) => {
-                            tracing::info!("Notification subscriber cancelled");
-                            break;
-                        }
-                    }
-                }
+                service.run_with_cx(&cx).await;
                 tracing::info!("Notification pipeline stopped");
             });
 

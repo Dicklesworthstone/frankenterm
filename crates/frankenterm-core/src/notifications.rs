@@ -62,7 +62,10 @@ fn record_notifications_clock_anomaly() {
 }
 
 use crate::event_templates::{RenderedEvent, render_event};
-use crate::events::{NotificationGate, NotifyDecision, event_identity_key};
+use crate::events::{
+    Event, EventBus, EventSubscriber, NotificationGate, NotifyDecision, RecvError,
+    event_identity_key,
+};
 use crate::patterns::Detection;
 use crate::policy::Redactor;
 use crate::runtime_async::LockAcquireError;
@@ -533,15 +536,204 @@ impl NotificationPipeline {
     ) -> Vec<NotificationDelivery> {
         // Channels are independent. Deliver to all of them at once so one
         // stalled transport (an unreachable SMTP relay or webhook waiting out
-        // its timeout) cannot hold back desktop or webhook delivery, nor make
-        // the detection subscriber lag and drop later events. Results keep
-        // sender order.
+        // its timeout) cannot hold back another channel for this payload.
+        // Watcher subscriptions additionally use NotificationService to isolate
+        // subsequent events. Results keep sender order.
         futures::future::join_all(
             self.senders
                 .iter()
                 .map(|sender| sender.send_with_cx(cx, payload)),
         )
         .await
+    }
+}
+
+/// Owns one bounded detection subscription and delivery loop per sender.
+///
+/// A slow transport can exhaust only its own `EventBus` backlog. Other channels
+/// continue receiving later detections without waiting for that transport's
+/// timeout. Every channel uses the same filtering, deduplication and cooldown
+/// policy, with independent counters and delivery clocks. Persistent mutes and
+/// configured redaction are checked by each pipeline immediately before send.
+///
+/// Subscriptions are created synchronously, before the watcher starts capture.
+/// The service polls a fixed number of owned futures, never a detached task per
+/// event. Cancellation or dropping the service drops all in-flight deliveries
+/// and subscriptions; it does not retry possibly completed external effects.
+pub struct NotificationService {
+    channels: Vec<NotificationChannel>,
+}
+
+struct NotificationChannel {
+    name: &'static str,
+    pipeline: NotificationPipeline,
+    subscriber: EventSubscriber,
+}
+
+impl NotificationService {
+    /// Subscribe every sender using a fresh gate with the same operator policy.
+    #[must_use]
+    pub fn new(
+        mut gate_factory: impl FnMut() -> NotificationGate,
+        senders: Vec<Box<dyn NotificationSender>>,
+        mute_store: Option<Arc<crate::runtime_async::RwLock<StorageHandle>>>,
+        event_bus: &EventBus,
+    ) -> Self {
+        let channels = senders
+            .into_iter()
+            .map(|sender| {
+                let name = sender.name();
+                let pipeline = if let Some(storage) = &mute_store {
+                    NotificationPipeline::with_mute_store(
+                        gate_factory(),
+                        vec![sender],
+                        Arc::clone(storage),
+                    )
+                } else {
+                    NotificationPipeline::new(gate_factory(), vec![sender])
+                };
+                NotificationChannel {
+                    name,
+                    pipeline,
+                    subscriber: event_bus.subscribe_detections(),
+                }
+            })
+            .collect();
+        Self { channels }
+    }
+
+    /// Deliver until the bus closes or the caller cancels the service.
+    ///
+    /// Each channel retains at most one in-flight send, plus the existing
+    /// bounded `EventBus` backlog. A full backlog reports that channel's exact
+    /// missed count; it never produces a fabricated delivery acknowledgement.
+    pub async fn run_with_cx(self, cx: &crate::cx::Cx) {
+        let channels = self
+            .channels
+            .into_iter()
+            .map(|channel| channel.run_with_cx(cx));
+        // This outer owner also interrupts a custom sender whose default
+        // send_with_cx implementation does not itself observe cancellation.
+        let _ = crate::runtime_async::until_cancelled(cx, futures::future::join_all(channels))
+            .await;
+    }
+}
+
+impl NotificationChannel {
+    async fn run_with_cx(mut self, cx: &crate::cx::Cx) {
+        tracing::info!(sender = self.name, "Notification channel started");
+        loop {
+            // Ready backlogs and fast senders must yield so every channel,
+            // including cancellation and delayed deliveries, gets polled.
+            if crate::runtime_async::task::yield_now_with_cx(cx)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match self.subscriber.recv_cx(cx).await {
+                Ok(Event::PatternDetected {
+                    pane_id,
+                    pane_uuid,
+                    detection,
+                    event_id,
+                }) => {
+                    let outcome = match self
+                        .pipeline
+                        .handle_detection_with_cx(
+                            cx,
+                            &detection,
+                            pane_id,
+                            pane_uuid.as_deref(),
+                            event_id,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if matches!(
+                                &error,
+                                crate::Error::Cancelled(_)
+                                    | crate::Error::RuntimeOperation {
+                                        source: crate::error::RuntimeOperationSource::Cancelled(_),
+                                        ..
+                                    }
+                            ) {
+                                break;
+                            }
+                            tracing::warn!(
+                                sender = self.name,
+                                pane_id,
+                                rule_id = %detection.rule_id,
+                                %error,
+                                "Notification channel mute check failed"
+                            );
+                            continue;
+                        }
+                    };
+                    match outcome.decision {
+                        NotifyDecision::Send {
+                            suppressed_since_last,
+                        } => {
+                            for delivery in outcome.deliveries {
+                                if delivery.success {
+                                    tracing::info!(
+                                        sender = self.name,
+                                        pane_id,
+                                        rule_id = %detection.rule_id,
+                                        suppressed_since_last,
+                                        "Notification delivered"
+                                    );
+                                } else if delivery.rate_limited {
+                                    tracing::debug!(
+                                        sender = self.name,
+                                        pane_id,
+                                        rule_id = %detection.rule_id,
+                                        "Notification rate limited"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        sender = self.name,
+                                        pane_id,
+                                        rule_id = %detection.rule_id,
+                                        error = ?delivery.error,
+                                        "Notification delivery failed"
+                                    );
+                                }
+                            }
+                        }
+                        NotifyDecision::Filtered => tracing::debug!(
+                            sender = self.name,
+                            pane_id,
+                            rule_id = %detection.rule_id,
+                            "Notification filtered"
+                        ),
+                        NotifyDecision::Deduplicated { suppressed_count } => tracing::debug!(
+                            sender = self.name,
+                            pane_id,
+                            rule_id = %detection.rule_id,
+                            suppressed = suppressed_count,
+                            "Notification deduplicated"
+                        ),
+                        NotifyDecision::Throttled { total_suppressed } => tracing::debug!(
+                            sender = self.name,
+                            pane_id,
+                            rule_id = %detection.rule_id,
+                            suppressed = total_suppressed,
+                            "Notification throttled"
+                        ),
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged { missed_count }) => tracing::warn!(
+                    sender = self.name,
+                    missed = missed_count,
+                    "Notification channel lagged; detections were not delivered"
+                ),
+                Err(RecvError::Closed | RecvError::Cancelled) => break,
+            }
+        }
+        tracing::info!(sender = self.name, "Notification channel stopped");
     }
 }
 
@@ -953,6 +1145,252 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[derive(Default)]
+    struct HeldDeliveryState {
+        released: std::sync::atomic::AtomicBool,
+        active: std::sync::atomic::AtomicUsize,
+        dropped: AtomicU64,
+        sent: Mutex<Vec<u64>>,
+        waker: Mutex<Option<std::task::Waker>>,
+    }
+
+    impl HeldDeliveryState {
+        fn release(&self) {
+            self.released.store(true, Ordering::Release);
+            if let Some(waker) = self.waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct ActiveDelivery(Arc<HeldDeliveryState>);
+
+    impl Drop for ActiveDelivery {
+        fn drop(&mut self) {
+            self.0.active.fetch_sub(1, Ordering::AcqRel);
+            self.0.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Deliberately ignores `Cx`, so the service must own cancellation of its
+    /// in-flight future even for a sender using the trait's default method.
+    struct HeldSender(Arc<HeldDeliveryState>);
+
+    impl NotificationSender for HeldSender {
+        fn name(&self) -> &'static str {
+            "held"
+        }
+
+        fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a> {
+            Box::pin(async move {
+                self.0.active.fetch_add(1, Ordering::AcqRel);
+                let _active = ActiveDelivery(Arc::clone(&self.0));
+                futures::future::poll_fn(|task| {
+                    let mut waker = self.0.waker.lock().unwrap();
+                    if self.0.released.load(Ordering::Acquire) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        *waker = Some(task.waker().clone());
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                self.0.sent.lock().unwrap().push(payload.pane_id);
+                NotificationDelivery {
+                    sender: self.name().to_string(),
+                    success: true,
+                    rate_limited: false,
+                    error: None,
+                    records: Vec::new(),
+                }
+            })
+        }
+    }
+
+    fn service_gate() -> NotificationGate {
+        NotificationGate::from_config(
+            EventFilter::allow_all(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+    }
+
+    fn service_detection(pane_id: u64) -> Event {
+        Event::PatternDetected {
+            pane_id,
+            pane_uuid: Some(format!("capture-{pane_id}")),
+            detection: test_detection(),
+            event_id: None,
+        }
+    }
+
+    async fn wait_service_turns(mut condition: impl FnMut() -> bool) {
+        for _ in 0..128 {
+            if condition() {
+                return;
+            }
+            crate::runtime_async::yield_now().await;
+        }
+        assert!(condition(), "notification service did not make bounded progress");
+    }
+
+    #[test]
+    fn service_delivers_later_events_while_another_channel_is_stalled() {
+        run_async_test(async {
+            let bus = EventBus::new(8);
+            let held = Arc::new(HeldDeliveryState::default());
+            let fast_sent = Arc::new(Mutex::new(Vec::new()));
+            let service = NotificationService::new(
+                service_gate,
+                vec![
+                    Box::new(HeldSender(Arc::clone(&held))),
+                    Box::new(MockSender::new("fast", Arc::clone(&fast_sent))),
+                ],
+                None,
+                &bus,
+            );
+            // Subscriptions must exist before the service is first polled.
+            assert_eq!(bus.subscriber_count(), 2);
+            assert_eq!(bus.publish(service_detection(7)), 2);
+            let cx = crate::cx::for_testing();
+            futures::join!(service.run_with_cx(&cx), async {
+                wait_service_turns(|| {
+                    held.active.load(Ordering::Acquire) == 1
+                        && fast_sent.lock().unwrap().len() == 1
+                })
+                .await;
+                // A duplicate remains suppressed independently for both
+                // channels; a distinct later event must reach the fast one.
+                assert_eq!(bus.publish(service_detection(7)), 2);
+                assert_eq!(bus.publish(service_detection(8)), 2);
+                wait_service_turns(|| fast_sent.lock().unwrap().len() == 2).await;
+                assert!(held.sent.lock().unwrap().is_empty());
+                assert_eq!(held.active.load(Ordering::Acquire), 1);
+                held.release();
+                wait_service_turns(|| held.sent.lock().unwrap().len() == 2).await;
+                cx.cancel_with(crate::outcome::CancelKind::User, Some("service test complete"));
+            });
+            assert_eq!(*held.sent.lock().unwrap(), [7, 8]);
+            assert_eq!(
+                fast_sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|payload| payload.pane_id)
+                    .collect::<Vec<_>>(),
+                [7, 8]
+            );
+            assert_eq!(held.active.load(Ordering::Acquire), 0);
+            assert_eq!(bus.subscriber_count(), 0);
+        });
+    }
+
+    #[test]
+    fn service_slow_channel_overflow_does_not_drop_healthy_channel_events() {
+        run_async_test(async {
+            let bus = EventBus::new(2);
+            let held = Arc::new(HeldDeliveryState::default());
+            let fast_sent = Arc::new(Mutex::new(Vec::new()));
+            let service = NotificationService::new(
+                service_gate,
+                vec![
+                    Box::new(HeldSender(Arc::clone(&held))),
+                    Box::new(MockSender::new("fast", Arc::clone(&fast_sent))),
+                ],
+                None,
+                &bus,
+            );
+            let cx = crate::cx::for_testing();
+            assert_eq!(bus.publish(service_detection(1)), 2);
+            futures::join!(service.run_with_cx(&cx), async {
+                wait_service_turns(|| {
+                    held.active.load(Ordering::Acquire) == 1
+                        && fast_sent.lock().unwrap().len() == 1
+                })
+                .await;
+                for pane_id in 2..=6 {
+                    assert_eq!(bus.publish(service_detection(pane_id)), 2);
+                    wait_service_turns(|| {
+                        fast_sent.lock().unwrap().len() == usize::try_from(pane_id).unwrap()
+                    })
+                    .await;
+                }
+                assert!(held.sent.lock().unwrap().is_empty());
+                held.release();
+                wait_service_turns(|| held.sent.lock().unwrap().len() == 3).await;
+                cx.cancel_with(crate::outcome::CancelKind::User, Some("overflow test complete"));
+            });
+            assert_eq!(*held.sent.lock().unwrap(), [1, 5, 6]);
+            assert_eq!(
+                fast_sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|payload| payload.pane_id)
+                    .collect::<Vec<_>>(),
+                [1, 2, 3, 4, 5, 6]
+            );
+            assert!(bus.metrics().snapshot().subscriber_lag_events >= 3);
+            assert_eq!(bus.subscriber_count(), 0);
+        });
+    }
+
+    #[test]
+    fn service_cancellation_and_owner_drop_retire_every_in_flight_send() {
+        run_async_test(async {
+            for cancel in [true, false] {
+                let bus = EventBus::new(2);
+                let first = Arc::new(HeldDeliveryState::default());
+                let second = Arc::new(HeldDeliveryState::default());
+                let service = NotificationService::new(
+                    service_gate,
+                    vec![
+                        Box::new(HeldSender(Arc::clone(&first))),
+                        Box::new(HeldSender(Arc::clone(&second))),
+                    ],
+                    None,
+                    &bus,
+                );
+                let cx = crate::cx::for_testing();
+                assert_eq!(bus.publish(service_detection(7)), 2);
+                let owner = Box::pin(service.run_with_cx(&cx));
+                let started = Box::pin(wait_service_turns(|| {
+                    first.active.load(Ordering::Acquire) == 1
+                        && second.active.load(Ordering::Acquire) == 1
+                }));
+                let owner = match futures::future::select(owner, started).await {
+                    futures::future::Either::Right(((), owner)) => owner,
+                    futures::future::Either::Left(_) => {
+                        panic!("live channels must remain owned while their sends are pending")
+                    }
+                };
+                if cancel {
+                    cx.cancel_with(crate::outcome::CancelKind::User, Some("cancel held sends"));
+                    let deadline = Box::pin(async {
+                        for _ in 0..128 {
+                            crate::runtime_async::yield_now().await;
+                        }
+                    });
+                    assert!(
+                        matches!(
+                            futures::future::select(owner, deadline).await,
+                            futures::future::Either::Left(((), _))
+                        ),
+                        "cancellation must retire Cx-ignoring senders within bounded turns"
+                    );
+                } else {
+                    drop(owner);
+                }
+                for state in [&first, &second] {
+                    assert_eq!(state.active.load(Ordering::Acquire), 0);
+                    assert_eq!(state.dropped.load(Ordering::Relaxed), 1);
+                    assert!(state.sent.lock().unwrap().is_empty());
+                }
+                assert_eq!(bus.subscriber_count(), 0);
+            }
+        });
     }
 
     #[test]
