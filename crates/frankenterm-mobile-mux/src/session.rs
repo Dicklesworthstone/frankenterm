@@ -2975,7 +2975,7 @@ impl Session {
                     "a render read lost its original pane identity",
                 ));
             }
-            let accepted = match frame.ident {
+            let (accepted, resource_busy) = match frame.ident {
                 ident::GET_PANE_IDENTITY_RESPONSE => {
                     let response = wire::decode_pane_identity(&frame.body)?;
                     if response.pane_id != pane_id {
@@ -2985,11 +2985,12 @@ impl Session {
                         wire::PaneIdentityOutcome::Available {
                             identity: actual,
                             render_facts: Some(facts),
-                        } if actual == *identity => {
+                        } if actual == *identity => (
                             self.mirrors.get_mut(&pane_id).is_some_and(|mirror| {
                                 mirror.accept_metadata(*publication, facts, before.as_deref())
-                            })
-                        }
+                            }),
+                            false,
+                        ),
                         wire::PaneIdentityOutcome::PaneGone => {
                             self.pane_gone(pane_id);
                             return Ok(());
@@ -3011,7 +3012,7 @@ impl Session {
                             "the mux refused coherent render metadata",
                         ));
                     }
-                    false
+                    (false, error.is_resource_busy())
                 }
                 _ => return Err(crate::Error::Schema),
             };
@@ -3020,7 +3021,11 @@ impl Session {
             } else if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
                 mirror.reject_metadata();
                 if mirror.is_visible() {
-                    self.schedule_render_retry(pane_id, false);
+                    if resource_busy {
+                        self.schedule_render_retry(pane_id, false);
+                    } else {
+                        self.schedule_render_refresh(pane_id, false, true);
+                    }
                 }
             }
             // Opening several native scenes cannot exhaust the metadata lane
@@ -3648,7 +3653,7 @@ impl Session {
             ident::SET_PALETTE => {
                 // Never apply an unsolicited palette independently of rows.
                 // Its bounded pane prefix merely invalidates the candidate;
-                // PDU71 reads establish the exact complete publication.
+                // PDU71 reads pair the complete palette with the render policy.
                 let PanePrefix { pane_id } = wire::decode(&frame.body)?;
                 self.requests.retain(|_, request| {
                     !matches!(request, Request::RenderMetadata { pane_id: old, .. } if *old == pane_id)
@@ -3658,7 +3663,7 @@ impl Session {
                 {
                     mirror.reject_metadata();
                     if mirror.is_visible() {
-                        self.schedule_render_retry(pane_id, false);
+                        self.schedule_render_refresh(pane_id, false, false);
                     }
                 }
             }
@@ -3894,19 +3899,49 @@ impl Session {
         }
     }
 
-    /// The server refused a render read. A current server that applied
-    /// nothing and allows a repeat (busy render metadata, a full scheduler)
-    /// is asked again after a growing delay; the pane stays. A gone pane is
-    /// answered by liveness, not here; any other refusal cannot be drawn.
+    /// Repeat a read only when the server applied nothing and permits it.
+    /// Resource contention uses growing backoff. An obsolete layout needs a
+    /// fresh observation without declaring a responsive pane busy.
     fn render_refused(&mut self, pane_id: usize, subscribe: bool, body: &[u8]) {
-        let repeatable = self.dialect == Dialect::Current
-            && wire::decode::<wire::ErrorResponse>(body)
-                .is_ok_and(|error| error.retry_after_backoff());
-        if !repeatable || !self.mirrors.contains_key(&pane_id) {
+        let error = wire::decode::<wire::ErrorResponse>(body)
+            .ok()
+            .filter(|error| self.dialect == Dialect::Current && error.retry_after_backoff());
+        let Some(error) = error.filter(|_| self.mirrors.contains_key(&pane_id)) else {
             self.pane_gone(pane_id);
             return;
+        };
+        if error.is_resource_busy() {
+            self.schedule_render_retry(pane_id, subscribe);
+        } else {
+            self.schedule_render_refresh(pane_id, subscribe, true);
         }
-        self.schedule_render_retry(pane_id, subscribe);
+    }
+
+    fn schedule_render_refresh(&mut self, pane_id: usize, subscribe: bool, server_answered: bool) {
+        let due = self
+            .monotonic_ns
+            .unwrap_or(0)
+            .saturating_add(MIN_RENDER_RETRY_DELAY_NS);
+        let retry = self.render_retries.entry(pane_id).or_default();
+        if server_answered {
+            if retry.refusals >= WAITING_AFTER_REFUSALS {
+                self.events.push_back(Event::PaneWaiting {
+                    pane_id,
+                    waiting: false,
+                });
+            }
+            retry.refusals = 0;
+        }
+        retry.subscribe |= subscribe;
+        retry.poll |= !subscribe;
+        // Repeated notices must not push a refresh indefinitely into the
+        // future. An unsolicited notice also cannot erase genuine contention
+        // or shorten an already scheduled resource-busy backoff.
+        retry.due_ns = Some(match retry.due_ns {
+            Some(previous) if !server_answered && retry.refusals != 0 => previous,
+            Some(previous) => previous.min(due),
+            None => due,
+        });
     }
 
     fn schedule_render_retry(&mut self, pane_id: usize, subscribe: bool) {

@@ -20934,6 +20934,268 @@ mod tests {
     }
 
     #[test]
+    fn topology_resync_burst_waits_for_one_trailing_coherent_snapshot() {
+        asupersync_block_on(async {
+            let scope = MuxTestScope::enter();
+            let executor = promise::spawn::SimpleExecutor::new();
+            let mux = Arc::new(Mux::new(None));
+            scope.set_mux(&mux);
+            let domain_id = 91_150;
+            let (client, peer) = Client::new_test_client_with_rpc_peer(
+                Some(domain_id),
+                ClientDomainConfig::Unix(UnixDomain::default()),
+            );
+            let inner = Arc::new(ClientInner::new(domain_id, client, None, None, false));
+            let domain = ClientDomain::register_attached_for_test(&mux, &inner);
+            let rpc = inner.client.rpc_scope();
+            let mut owner = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &rpc,
+            ));
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(owner.as_mut().poll(&mut context).is_pending());
+            assert_eq!(peer.queued_len(), 1);
+            let mut waiters = (0..32)
+                .map(|_| {
+                    Box::pin(domain.resync_if_current(
+                        Arc::clone(&mux),
+                        Arc::clone(&inner),
+                        &rpc,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            for waiter in &mut waiters {
+                assert!(waiter.as_mut().poll(&mut context).is_pending());
+            }
+            assert_eq!(peer.queued_len(), 1, "burst must share the initial census");
+
+            let identity = TEST_RENDER_CONNECTION_IDENTITY;
+            for revision in [7, 8] {
+                for (request_ident, response) in [
+                    (
+                        ListPanesCoherent::IDENT,
+                        coherent_snapshot_response(
+                            identity.stream_id,
+                            identity.session_incarnation,
+                            revision,
+                        ),
+                    ),
+                    (
+                        ListPanesWithDomainsV1::IDENT,
+                        Pdu::ListPanesWithDomainsV1Response(ListPanesWithDomainsV1Response {
+                            outcome: ListPanesWithDomainsOutcomeV1::Snapshot {
+                                session_incarnation: identity.session_incarnation,
+                                snapshot_revision: TopologyRevision::new(revision),
+                                panes: Vec::new(),
+                            },
+                        }),
+                    ),
+                ] {
+                    let ReaderMessage::SendPdu {
+                        binding,
+                        lease,
+                        promise,
+                    } = peer.receiver.recv().await.unwrap()
+                    else {
+                        panic!("expected a coherent topology read");
+                    };
+                    assert!(lease.matches(binding));
+                    let prepared = lease.claim_for_reader().unwrap().unwrap();
+                    assert_eq!(
+                        prepared.pdu().wire_spec().map(|spec| spec.ident),
+                        Some(request_ident),
+                    );
+                    promise
+                        .send(Ok(PendingRpcReply::pdu(response)))
+                        .await
+                        .unwrap();
+                    assert!(owner.as_mut().poll(&mut context).is_pending());
+                }
+                let ReaderMessage::CommitTopologySnapshot {
+                    authority,
+                    promise,
+                    ..
+                } = peer.receiver.recv().await.unwrap()
+                else {
+                    panic!("resync must commit its exact topology fence");
+                };
+                assert_eq!(authority.snapshot_revision, TopologyRevision::new(revision));
+                for waiter in &mut waiters {
+                    assert!(
+                        waiter.as_mut().poll(&mut context).is_pending(),
+                        "coalesced callers must await trailing snapshot application"
+                    );
+                }
+                promise
+                    .send(Ok(TopologySnapshotDecisionAck::CommittedLive))
+                    .await
+                    .unwrap();
+                if revision == 7 {
+                    assert!(owner.as_mut().poll(&mut context).is_pending());
+                    assert_eq!(peer.queued_len(), 1, "burst requires one trailing census");
+                } else {
+                    assert!(matches!(
+                        owner.as_mut().poll(&mut context),
+                        std::task::Poll::Ready(Ok(true))
+                    ));
+                }
+            }
+            for waiter in &mut waiters {
+                assert!(matches!(
+                    waiter.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Ok(true))
+                ));
+            }
+            while executor.try_tick().unwrap() {}
+            assert!(peer.is_empty(), "32 events must not leave 32 serialized censuses");
+            assert!(inner.client.rpc_scope().is_ready());
+        });
+    }
+
+    #[test]
+    fn cancelled_topology_resync_wakes_waiters_without_retiring_a_successor_run() {
+        asupersync_block_on(async {
+            let scope = MuxTestScope::enter();
+            let mux = Arc::new(Mux::new(None));
+            scope.set_mux(&mux);
+            let domain_id = 91_151;
+            let (client, peer) = Client::new_test_client_with_rpc_peer(
+                Some(domain_id),
+                ClientDomainConfig::Unix(UnixDomain::default()),
+            );
+            let inner = Arc::new(ClientInner::new(domain_id, client, None, None, false));
+            let domain = ClientDomain::register_attached_for_test(&mux, &inner);
+            let old_rpc = inner.client.rpc_scope();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            let mut old_owner = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &old_rpc,
+            ));
+            let mut old_waiter = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &old_rpc,
+            ));
+            assert!(old_owner.as_mut().poll(&mut context).is_pending());
+            assert!(old_waiter.as_mut().poll(&mut context).is_pending());
+            let held_request = peer.receiver.recv().await.unwrap();
+            peer.replace_ready_generation(&inner.client, CODEC_VERSION)
+                .unwrap();
+            let new_rpc = inner.client.rpc_scope();
+            let mut new_owner = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &new_rpc,
+            ));
+            let mut new_waiter = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &new_rpc,
+            ));
+            assert!(new_owner.as_mut().poll(&mut context).is_pending());
+            assert!(new_waiter.as_mut().poll(&mut context).is_pending());
+            assert!(matches!(
+                Box::pin(domain.resync_if_current(
+                    Arc::clone(&mux),
+                    Arc::clone(&inner),
+                    &old_rpc,
+                ))
+                .as_mut()
+                .poll(&mut context),
+                std::task::Poll::Ready(Ok(false))
+            ));
+
+            drop(old_owner);
+            drop(held_request);
+            assert!(matches!(
+                old_waiter.as_mut().poll(&mut context),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(new_rpc.is_ready(), "old cancellation must not abort the successor");
+            assert!(new_owner.as_mut().poll(&mut context).is_pending());
+            assert_eq!(peer.queued_len(), 1, "the successor owns its own census");
+            assert!(new_waiter.as_mut().poll(&mut context).is_pending());
+            drop(new_owner);
+            assert!(matches!(
+                new_waiter.as_mut().poll(&mut context),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(!new_rpc.is_ready(), "abandoned current convergence must retire its owner");
+        });
+    }
+
+    #[test]
+    fn failed_topology_resync_releases_waiters_and_allows_a_fresh_census() {
+        asupersync_block_on(async {
+            let scope = MuxTestScope::enter();
+            let mux = Arc::new(Mux::new(None));
+            scope.set_mux(&mux);
+            let domain_id = 91_152;
+            let (client, peer) = Client::new_test_client_with_rpc_peer(
+                Some(domain_id),
+                ClientDomainConfig::Unix(UnixDomain::default()),
+            );
+            let inner = Arc::new(ClientInner::new(domain_id, client, None, None, false));
+            let domain = ClientDomain::register_attached_for_test(&mux, &inner);
+            let rpc = inner.client.rpc_scope();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            let mut owner = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &rpc,
+            ));
+            let mut waiter = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &rpc,
+            ));
+            assert!(owner.as_mut().poll(&mut context).is_pending());
+            assert!(waiter.as_mut().poll(&mut context).is_pending());
+            let ReaderMessage::SendPdu { lease, promise, .. } =
+                peer.receiver.recv().await.unwrap()
+            else {
+                panic!("expected an initial coherent snapshot request");
+            };
+            let _prepared = lease.claim_for_reader().unwrap().unwrap();
+            promise
+                .send(Ok(PendingRpcReply::pdu(Pdu::ListPanesCoherentResponse(
+                    ListPanesCoherentResponse {
+                        negotiated: TopologyCapabilities::FENCED_SNAPSHOT_V1,
+                        stream_id: TEST_RENDER_CONNECTION_IDENTITY.stream_id,
+                        outcome: ListPanesCoherentOutcome::Contended {
+                            attempts: 3,
+                            first_revision: TopologyRevision::new(7),
+                            last_revision: TopologyRevision::new(8),
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            assert!(matches!(
+                owner.as_mut().poll(&mut context),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(matches!(
+                waiter.as_mut().poll(&mut context),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(rpc.is_ready(), "explicit contention preserves the normal error policy");
+            let mut retry = Box::pin(domain.resync_if_current(
+                Arc::clone(&mux),
+                Arc::clone(&inner),
+                &rpc,
+            ));
+            assert!(retry.as_mut().poll(&mut context).is_pending());
+            assert_eq!(peer.queued_len(), 1, "failed run must release the next census");
+        });
+    }
+
+    #[test]
     fn current_topology_joins_input_census_before_publication_without_blocking_view_on_mismatch() {
         for mismatched_revision in [false, true] {
             asupersync_block_on(async {

@@ -1116,6 +1116,8 @@ pub struct ErrorObject {
 }
 
 impl ErrorResponse {
+    /// codec's `MuxErrorCode::RESOURCE_BUSY`.
+    pub const RESOURCE_BUSY: u16 = 12;
     /// codec's `MuxErrorEffect::NOT_APPLIED`.
     pub const NOT_APPLIED: u8 = 1;
     /// codec's `MuxErrorRetry::SAFE_AFTER_BACKOFF`.
@@ -1126,6 +1128,13 @@ impl ErrorResponse {
     #[must_use]
     pub fn retry_after_backoff(&self) -> bool {
         self.effect == Self::NOT_APPLIED && self.retry == Self::SAFE_AFTER_BACKOFF
+    }
+
+    /// Identifies explicit contention. A caller must also check whether the
+    /// server permits repeating the request before scheduling another read.
+    #[must_use]
+    pub fn is_resource_busy(&self) -> bool {
+        self.code == Self::RESOURCE_BUSY
     }
 }
 
