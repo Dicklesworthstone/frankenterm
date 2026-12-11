@@ -45014,6 +45014,20 @@ struct DistributedHandshake {
 }
 
 #[cfg(feature = "distributed")]
+#[derive(serde::Deserialize, serde::Serialize)]
+struct DistributedHandshakeOffer {
+    #[serde(flatten)]
+    handshake: DistributedHandshake,
+    source_epoch: Option<String>,
+}
+
+#[cfg(feature = "distributed")]
+#[derive(serde::Deserialize)]
+struct DistributedDeltaPosition {
+    source_segment_id: i64,
+}
+
+#[cfg(feature = "distributed")]
 const DISTRIBUTED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "distributed")]
@@ -45674,22 +45688,33 @@ async fn distributed_publish_wire_error<S>(
 }
 
 #[cfg(feature = "distributed")]
-async fn distributed_publish_handshake_ok<S>(reader: &mut runtime_io::BufReader<S>)
+async fn distributed_publish_handshake_ok<S>(
+    reader: &mut runtime_io::BufReader<S>,
+    segment_cursors: Option<std::collections::HashMap<u64, i64>>,
+    max_message_size: usize,
+) -> anyhow::Result<()>
 where
     S: runtime_io::AsyncRead + runtime_io::AsyncWrite + Unpin,
 {
     use runtime_io::AsyncWriteExt;
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "ok": true,
         "protocol_version": frankenterm_core::wire_protocol::PROTOCOL_VERSION,
         "server_version": frankenterm_core::VERSION,
     });
-    if let Ok(encoded) = serde_json::to_string(&payload) {
-        let _ = reader.get_mut().write_all(encoded.as_bytes()).await;
-        let _ = reader.get_mut().write_all(b"\n").await;
-        let _ = reader.get_mut().flush().await;
+    if let Some(segment_cursors) = segment_cursors {
+        payload["segment_cursors"] = serde_json::to_value(segment_cursors)?;
     }
+    let encoded = serde_json::to_vec(&payload)?;
+    anyhow::ensure!(
+        encoded.len() < max_message_size,
+        "Distributed handshake response exceeds wire limit"
+    );
+    reader.get_mut().write_all(&encoded).await?;
+    reader.get_mut().write_all(b"\n").await?;
+    reader.get_mut().flush().await?;
+    Ok(())
 }
 
 #[cfg(feature = "distributed")]
@@ -45753,10 +45778,7 @@ where
 }
 
 #[cfg(feature = "distributed")]
-// Network callers retain the exact sequence-scope OwnedMutexGuard from
-// admission through this await and any rollback. That ordering prevents an
-// older failed write from restoring replay, aggregator, or pane-sequence state
-// over a newer admission for the same scope.
+#[cfg(test)]
 async fn distributed_persist_payload(
     sender: &str,
     sequence_scope: Option<&str>,
@@ -45764,6 +45786,32 @@ async fn distributed_persist_payload(
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
     event_bus: &Arc<frankenterm_core::events::EventBus>,
     ingest_state: &DistributedIngestState,
+) -> anyhow::Result<()> {
+    distributed_persist_payload_at(
+        sender,
+        sequence_scope,
+        payload,
+        storage,
+        event_bus,
+        ingest_state,
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "distributed")]
+// Network callers retain the exact sequence-scope OwnedMutexGuard from
+// admission through this await and any rollback. That ordering prevents an
+// older failed write from restoring replay, aggregator, or pane-sequence state
+// over a newer admission for the same scope.
+async fn distributed_persist_payload_at(
+    sender: &str,
+    sequence_scope: Option<&str>,
+    payload: frankenterm_core::wire_protocol::WirePayload,
+    storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
+    event_bus: &Arc<frankenterm_core::events::EventBus>,
+    ingest_state: &DistributedIngestState,
+    source_position: Option<(&str, i64)>,
 ) -> anyhow::Result<()> {
     use frankenterm_core::events::Event;
     use frankenterm_core::wire_protocol::WirePayload;
@@ -45796,9 +45844,11 @@ async fn distributed_persist_payload(
             let seq_key = (sequence_scope.clone(), delta.pane_id);
             let mut drop_due_to_reorder = false;
             let mut gap_reason: Option<String> = None;
-            let previous_seq;
+            let mut previous_seq = None;
 
-            {
+            // A resumed stream orders by the source's durable segment IDs. Its
+            // retained first segment need not have pane sequence zero.
+            if source_position.is_none() {
                 let mut shared = ingest_state.shared.lock().await;
                 previous_seq = shared.pane_seq_by_sender.get(&seq_key).copied();
                 let expected = shared
@@ -45875,8 +45925,16 @@ async fn distributed_persist_payload(
                 // output). Read paths also apply the current workspace policy
                 // so newly configured patterns protect retained content.
                 let redacted_content = redact_for_output(&delta.content);
+                let delivery = source_position.map(|(epoch, segment_id)| {
+                    frankenterm_core::storage::DistributedSegmentPosition {
+                        sender: canonical_sender.clone(),
+                        source_epoch: epoch.to_owned(),
+                        source_pane_id: delta.pane_id,
+                        segment_id,
+                    }
+                });
                 let segment = storage_handle
-                    .append_distributed_segment_with_cx(
+                    .append_distributed_segment_at_with_cx(
                         &persist_cx,
                         remote_pane_id,
                         &redacted_content,
@@ -45885,6 +45943,7 @@ async fn distributed_persist_payload(
                             delta.seq
                         )),
                         capture,
+                        delivery,
                     )
                     .await?;
                 drop(storage_handle);
@@ -45898,7 +45957,7 @@ async fn distributed_persist_payload(
             }
             .await;
 
-            if persist_result.is_err() && !drop_due_to_reorder {
+            if persist_result.is_err() && source_position.is_none() && !drop_due_to_reorder {
                 let mut shared = ingest_state.shared.lock().await;
                 match previous_seq {
                     Some(previous_seq) => {
@@ -46170,8 +46229,11 @@ async fn distributed_handle_connection<S>(
         return;
     }
 
-    let handshake = match serde_json::from_str::<DistributedHandshake>(handshake_line.trim()) {
-        Ok(handshake) => handshake,
+    let DistributedHandshakeOffer {
+        handshake,
+        source_epoch,
+    } = match serde_json::from_str(handshake_line.trim()) {
+        Ok(offer) => offer,
         Err(err) => {
             tracing::warn!(peer = %peer_addr, error = %err, "Invalid distributed handshake payload");
             distributed_publish_security_error(
@@ -46236,7 +46298,41 @@ async fn distributed_handle_connection<S>(
         return;
     }
 
-    distributed_publish_handshake_ok(&mut reader).await;
+    let segment_cursors = if let Some(epoch) = source_epoch.as_deref() {
+        let Some(sender) = normalized_handshake_agent.as_deref() else {
+            distributed_publish_security_error(
+                &mut reader,
+                frankenterm_core::distributed::DistributedSecurityError::AuthFailed,
+            )
+            .await;
+            return;
+        };
+        let storage_handle = storage.lock().await.clone(); // ubs:ignore
+        match storage_handle
+            .get_distributed_segment_delivery_with_cx(
+                &handshake_cx,
+                sender,
+                epoch,
+                wire_limits.max_message_size / 6,
+            )
+            .await
+        {
+            Ok(cursors) => Some(cursors),
+            Err(err) => {
+                tracing::warn!(peer = %peer_addr, error = %err, "Cannot resume distributed segment delivery");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(err) =
+        distributed_publish_handshake_ok(&mut reader, segment_cursors, wire_limits.max_message_size)
+            .await
+    {
+        tracing::warn!(peer = %peer_addr, error = %err, "Distributed handshake response failed");
+        return;
+    }
 
     let session_id = distributed_resolve_session_id(
         validated_session_id.as_deref(),
@@ -46276,7 +46372,10 @@ async fn distributed_handle_connection<S>(
                         frankenterm_core::distributed::DistributedSecurityError::MessageTooLarge,
                     )
                     .await;
-                    continue;
+                    if source_epoch.is_none() {
+                        continue;
+                    }
+                    break;
                 }
                 tracing::warn!(peer = %peer_addr, error = %err, "Distributed stream read failed");
                 break;
@@ -46302,10 +46401,16 @@ async fn distributed_handle_connection<S>(
 
         if let Err(err) = message_size_limit.check(trimmed.len()) {
             distributed_publish_security_error(&mut reader, err).await;
+            if source_epoch.is_some() {
+                break;
+            }
             continue;
         }
         if let Err(err) = rate_limiter.allow(now_ms()) {
             distributed_publish_security_error(&mut reader, err).await;
+            if source_epoch.is_some() {
+                break;
+            }
             continue;
         }
 
@@ -46318,6 +46423,9 @@ async fn distributed_handle_connection<S>(
                 Err(err) => {
                     tracing::warn!(peer = %peer_addr, error = %err, "Invalid distributed wire envelope");
                     distributed_publish_wire_error(&mut reader, &err).await;
+                    if source_epoch.is_some() {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -46338,6 +46446,20 @@ async fn distributed_handle_connection<S>(
             }
         }
 
+        let source_position = match (source_epoch.as_deref(), &envelope.payload) {
+            (Some(epoch), frankenterm_core::wire_protocol::WirePayload::PaneDelta(_)) => {
+                match serde_json::from_str::<DistributedDeltaPosition>(trimmed) {
+                    Ok(position) if position.source_segment_id > 0 => {
+                        Some((epoch, position.source_segment_id))
+                    }
+                    _ => {
+                        tracing::warn!(peer = %peer_addr, "Missing or invalid distributed source segment ID");
+                        break;
+                    }
+                }
+            }
+            _ => None,
+        };
         let sender = canonical_sender;
         let replay_id = distributed_replay_session_key(&session_id, &sender);
         let session_scope =
@@ -46381,6 +46503,9 @@ async fn distributed_handle_connection<S>(
                 )
                 .await;
                 distributed_publish_security_error(&mut reader, err).await;
+                if source_epoch.is_some() {
+                    break;
+                }
                 continue;
             }
             Ok(DistributedAdmission {
@@ -46399,13 +46524,14 @@ async fn distributed_handle_connection<S>(
                 tracing::debug!(peer = %peer_addr, sender = %sender, seq, "Duplicate distributed envelope skipped");
             }
             Ok(frankenterm_core::wire_protocol::IngestResult::Accepted(payload)) => {
-                if let Err(err) = distributed_persist_payload(
+                if let Err(err) = distributed_persist_payload_at(
                     &sender,
                     Some(&session_scope),
                     payload,
                     &storage,
                     &event_bus,
                     &ingest_state,
+                    source_position,
                 )
                 .await
                 {
@@ -46423,6 +46549,11 @@ async fn distributed_handle_connection<S>(
                         error = %err,
                         "Failed to persist distributed payload; rolled back distributed admission state"
                     );
+                    // A higher source ID cannot advance past a failed append.
+                    // The next connection starts from the last real commit.
+                    if source_epoch.is_some() {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -46436,6 +46567,9 @@ async fn distributed_handle_connection<S>(
                 .await;
                 distributed_publish_wire_error(&mut reader, &err).await;
                 tracing::warn!(peer = %peer_addr, error = %err, "Distributed ingest rejected envelope");
+                if source_epoch.is_some() {
+                    break;
+                }
             }
         }
     }
@@ -46655,23 +46789,23 @@ impl<T> DistributedIo for T where T: runtime_io::AsyncRead + runtime_io::AsyncWr
 type DistributedIoStream = Box<dyn DistributedIo>;
 
 #[cfg(feature = "distributed")]
-fn distributed_agent_default_id() -> String {
-    let from_env = std::env::var("FT_AGENT_ID")
-        .ok()
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-
-    from_env.unwrap_or_else(|| format!("agent-{}", std::process::id()))
+fn distributed_agent_default_id() -> Option<String> {
+    ["FT_AGENT_ID", "HOSTNAME", "COMPUTERNAME"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name).ok().and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        })
 }
 
 #[cfg(feature = "distributed")]
-fn distributed_agent_resolve_id(explicit_agent_id: Option<String>) -> String {
+fn distributed_agent_resolve_id(explicit_agent_id: Option<String>) -> Option<String> {
     explicit_agent_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(distributed_agent_default_id)
+        .or_else(distributed_agent_default_id)
 }
 
 #[cfg(feature = "distributed")]
@@ -46780,14 +46914,46 @@ enum DistributedEnvelopeSendOutcome {
 }
 
 #[cfg(feature = "distributed")]
+#[derive(Default)]
+struct DistributedSegmentCursors {
+    positions: std::collections::HashMap<u64, i64>,
+    source_epoch: Option<String>,
+}
+
+#[cfg(feature = "distributed")]
 async fn distributed_agent_send_envelope(
     stream: &mut runtime_io::BufReader<DistributedIoStream>,
     envelope: &frankenterm_core::wire_protocol::WireEnvelope,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
 ) -> anyhow::Result<DistributedEnvelopeSendOutcome> {
+    distributed_agent_send_envelope_at(stream, envelope, wire_limits, None).await
+}
+
+#[cfg(feature = "distributed")]
+async fn distributed_agent_send_envelope_at(
+    stream: &mut runtime_io::BufReader<DistributedIoStream>,
+    envelope: &frankenterm_core::wire_protocol::WireEnvelope,
+    wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
+    source_segment_id: Option<i64>,
+) -> anyhow::Result<DistributedEnvelopeSendOutcome> {
     use runtime_io::AsyncWriteExt;
 
-    let bytes = envelope.to_json()?;
+    #[derive(serde::Serialize)]
+    struct ResumableDelta<'a> {
+        #[serde(flatten)]
+        envelope: &'a frankenterm_core::wire_protocol::WireEnvelope,
+        source_segment_id: i64,
+    }
+
+    let mut bytes = if let Some(source_segment_id) = source_segment_id {
+        serde_json::to_vec(&ResumableDelta {
+            envelope,
+            source_segment_id,
+        })?
+    } else {
+        envelope.to_json()?
+    };
+    bytes.push(b'\n');
     if bytes.len() > wire_limits.max_message_size {
         tracing::warn!(
             sender = %envelope.sender,
@@ -46803,7 +46969,6 @@ async fn distributed_agent_send_envelope(
     }
 
     stream.get_mut().write_all(&bytes).await?;
-    stream.get_mut().write_all(b"\n").await?;
     stream.get_mut().flush().await?;
     Ok(DistributedEnvelopeSendOutcome::Sent)
 }
@@ -47197,6 +47362,7 @@ async fn distributed_agent_segment_page(
     pane_id: u64,
     after_id: Option<i64>,
     limit: usize,
+    source_epoch: Option<&str>,
 ) -> anyhow::Result<frankenterm_core::storage::SegmentStreamPage> {
     use frankenterm_core::storage::SegmentScanQuery;
 
@@ -47204,7 +47370,7 @@ async fn distributed_agent_segment_page(
     let storage_handle = storage.lock().await.clone(); // ubs:ignore
     // Read bytes and producer identity in one snapshot. A failed lookup must
     // leave the cursor retryable, even if the connection itself is healthy.
-    Ok(storage_handle
+    let page = storage_handle
         .get_segments_stream_page_with_cx(
             &cx,
             SegmentScanQuery {
@@ -47214,7 +47380,12 @@ async fn distributed_agent_segment_page(
                 ..Default::default()
             },
         )
-        .await?)
+        .await?;
+    anyhow::ensure!(
+        source_epoch.is_none_or(|epoch| epoch == page.snapshot.cursor_epoch),
+        "Distributed source database changed during delivery"
+    );
+    Ok(page)
 }
 
 #[cfg(feature = "distributed")]
@@ -47222,7 +47393,7 @@ async fn distributed_agent_flush_pane_deltas(
     pane_id: u64,
     streamer: &mut frankenterm_core::wire_protocol::AgentStreamer,
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
-    segment_cursors: &mut std::collections::HashMap<u64, i64>,
+    segment_cursors: &mut DistributedSegmentCursors,
     stream: &mut runtime_io::BufReader<DistributedIoStream>,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
 ) -> anyhow::Result<usize> {
@@ -47231,11 +47402,17 @@ async fn distributed_agent_flush_pane_deltas(
 
     const BATCH_LIMIT: usize = 256;
     let mut total_sent = 0usize;
-    let mut after_id = segment_cursors.get(&pane_id).copied();
+    let mut after_id = segment_cursors.positions.get(&pane_id).copied();
 
     loop {
-        let mut page =
-            distributed_agent_segment_page(storage, pane_id, after_id, BATCH_LIMIT).await?;
+        let mut page = distributed_agent_segment_page(
+            storage,
+            pane_id,
+            after_id,
+            BATCH_LIMIT,
+            segment_cursors.source_epoch.as_deref(),
+        )
+        .await?;
 
         if page.segments.is_empty() {
             break;
@@ -47258,8 +47435,13 @@ async fn distributed_agent_flush_pane_deltas(
                 delta.content_len = segment.content_len;
                 delta.captured_at_ms = segment.captured_at;
             }
-            let send_outcome =
-                distributed_agent_send_envelope(stream, &envelope, wire_limits).await?;
+            let send_outcome = distributed_agent_send_envelope_at(
+                stream,
+                &envelope,
+                wire_limits,
+                segment_cursors.source_epoch.as_ref().map(|_| segment.id),
+            )
+            .await?;
             if let DistributedEnvelopeSendOutcome::Oversized { size, max } = send_outcome {
                 distributed_agent_send_oversized_delta_gap(
                     streamer,
@@ -47276,7 +47458,7 @@ async fn distributed_agent_flush_pane_deltas(
 
             total_sent += 1;
             after_id = Some(segment.id);
-            segment_cursors.insert(pane_id, segment.id);
+            segment_cursors.positions.insert(pane_id, segment.id);
         }
 
         if batch_len < BATCH_LIMIT {
@@ -47296,14 +47478,12 @@ enum DistributedReplayItem {
 
 #[cfg(feature = "distributed")]
 impl DistributedReplayItem {
-    fn sort_key(&self) -> (i64, u64, u8, i64) {
+    fn sort_key(&self) -> (u64, u8, i64) {
         match self {
-            // Replay order is primarily chronological, but equal-millisecond ties
-            // must still preserve the local sequence narrative for a pane:
-            // segments before a gap if they precede it, then the gap, then the
-            // next segment(s) that follow the gap.
-            Self::Segment(segment) => (segment.captured_at, segment.seq, 1, segment.id),
-            Self::Gap(gap) => (gap.detected_at, gap.seq_after, 0, gap.id),
+            // Keep segments in SQLite append order even when the clock moves
+            // backward. A gap belongs before the segment at its upper bound.
+            Self::Segment(segment) => (segment.seq, 1, segment.id),
+            Self::Gap(gap) => (gap.seq_after, 0, gap.id),
         }
     }
 }
@@ -47335,7 +47515,7 @@ async fn distributed_agent_flush_pane_history(
     pane_id: u64,
     streamer: &mut frankenterm_core::wire_protocol::AgentStreamer,
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
-    segment_cursors: &mut std::collections::HashMap<u64, i64>,
+    segment_cursors: &mut DistributedSegmentCursors,
     gap_cursors: &mut std::collections::HashMap<u64, i64>,
     stream: &mut runtime_io::BufReader<DistributedIoStream>,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
@@ -47345,12 +47525,18 @@ async fn distributed_agent_flush_pane_history(
 
     const BATCH_LIMIT: usize = 256;
     let mut total_sent = 0usize;
-    let mut after_segment_id = segment_cursors.get(&pane_id).copied();
+    let mut after_segment_id = segment_cursors.positions.get(&pane_id).copied();
     let mut after_gap_id = gap_cursors.get(&pane_id).copied();
 
     loop {
-        let mut page =
-            distributed_agent_segment_page(storage, pane_id, after_segment_id, BATCH_LIMIT).await?;
+        let mut page = distributed_agent_segment_page(
+            storage,
+            pane_id,
+            after_segment_id,
+            BATCH_LIMIT,
+            segment_cursors.source_epoch.as_deref(),
+        )
+        .await?;
         let pending_gaps =
             distributed_agent_collect_pending_gaps(storage, pane_id, after_gap_id, BATCH_LIMIT)
                 .await?;
@@ -47389,8 +47575,13 @@ async fn distributed_agent_flush_pane_history(
                         delta.content_len = segment.content_len;
                         delta.captured_at_ms = segment.captured_at;
                     }
-                    let send_outcome =
-                        distributed_agent_send_envelope(stream, &envelope, wire_limits).await?;
+                    let send_outcome = distributed_agent_send_envelope_at(
+                        stream,
+                        &envelope,
+                        wire_limits,
+                        segment_cursors.source_epoch.as_ref().map(|_| segment.id),
+                    )
+                    .await?;
                     if let DistributedEnvelopeSendOutcome::Oversized { size, max } = send_outcome {
                         distributed_agent_send_oversized_delta_gap(
                             streamer,
@@ -47407,7 +47598,7 @@ async fn distributed_agent_flush_pane_history(
 
                     total_sent += 1;
                     after_segment_id = Some(segment.id);
-                    segment_cursors.insert(pane_id, segment.id);
+                    segment_cursors.positions.insert(pane_id, segment.id);
                 }
                 DistributedReplayItem::Gap(gap) => {
                     let Some(mut envelope) = streamer.event_to_envelope(&Event::GapDetected {
@@ -47454,7 +47645,7 @@ async fn distributed_agent_flush_pane_history(
 async fn distributed_agent_flush_all_panes(
     streamer: &mut frankenterm_core::wire_protocol::AgentStreamer,
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
-    segment_cursors: &mut std::collections::HashMap<u64, i64>,
+    segment_cursors: &mut DistributedSegmentCursors,
     gap_cursors: &mut std::collections::HashMap<u64, i64>,
     stream: &mut runtime_io::BufReader<DistributedIoStream>,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
@@ -47492,7 +47683,7 @@ async fn distributed_agent_stream_event(
     event: frankenterm_core::events::Event,
     streamer: &mut frankenterm_core::wire_protocol::AgentStreamer,
     storage: &Arc<frankenterm_core::runtime_async::Mutex<frankenterm_core::storage::StorageHandle>>,
-    segment_cursors: &mut std::collections::HashMap<u64, i64>,
+    segment_cursors: &mut DistributedSegmentCursors,
     gap_cursors: &mut std::collections::HashMap<u64, i64>,
     stream: &mut runtime_io::BufReader<DistributedIoStream>,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
@@ -47632,19 +47823,28 @@ async fn distributed_agent_stream_session(
     token: Option<&str>,
     agent_id: &str,
     session_id: &str,
-    segment_cursors: &mut std::collections::HashMap<u64, i64>,
+    segment_cursors: &mut DistributedSegmentCursors,
     gap_cursors: &mut std::collections::HashMap<u64, i64>,
     shutdown_flag: &Arc<ShutdownSignal>,
     wire_limits: frankenterm_core::wire_protocol::WireProtocolLimits,
 ) -> anyhow::Result<()> {
-    use runtime_io::AsyncWriteExt;
+    use runtime_io::{AsyncReadExt, AsyncWriteExt};
 
+    let agent_handshake_cx =
+        frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
+    let storage_handle = storage.lock().await.clone(); // ubs:ignore
+    let source = storage_handle
+        .get_segment_stream_snapshot_with_cx(&agent_handshake_cx, None)
+        .await?;
     let mut stream = runtime_io::BufReader::new(io);
-    let handshake = DistributedHandshake {
-        protocol_version: Some(frankenterm_core::wire_protocol::PROTOCOL_VERSION),
-        token: token.map(ToOwned::to_owned),
-        agent_id: Some(agent_id.to_string()),
-        session_id: Some(session_id.to_string()),
+    let handshake = DistributedHandshakeOffer {
+        handshake: DistributedHandshake {
+            protocol_version: Some(frankenterm_core::wire_protocol::PROTOCOL_VERSION),
+            token: token.map(ToOwned::to_owned),
+            agent_id: Some(agent_id.to_string()),
+            session_id: Some(session_id.to_string()),
+        },
+        source_epoch: Some(source.cursor_epoch.clone()),
     };
     let handshake_json = serde_json::to_string(&handshake)?;
     stream
@@ -47656,8 +47856,6 @@ async fn distributed_agent_stream_session(
 
     let mut handshake_response = String::new();
     // ft-xbnl0.2.3 tick 287: cx-first agent handshake response read timeout.
-    let agent_handshake_cx =
-        frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
     match frankenterm_core::runtime_async::timeout_with_cx(
         &agent_handshake_cx,
         DISTRIBUTED_HANDSHAKE_TIMEOUT,
@@ -47710,6 +47908,20 @@ async fn distributed_agent_stream_session(
                     frankenterm_core::wire_protocol::PROTOCOL_VERSION,
                     protocol_version
                 );
+            }
+            if let Some(value) = value.get("segment_cursors") {
+                let positions: std::collections::HashMap<u64, i64> =
+                    serde_json::from_value(value.clone())?;
+                anyhow::ensure!(
+                    positions.iter().all(|(&pane_id, &id)| {
+                        i64::try_from(pane_id).is_ok() && (1..=source.max_segment_id).contains(&id)
+                    }),
+                    "Distributed aggregator returned an invalid segment position"
+                );
+                segment_cursors.positions = positions;
+                segment_cursors.source_epoch = Some(source.cursor_epoch);
+            } else {
+                segment_cursors.source_epoch = None;
             }
             distributed_agent_mark_session_established(streamer);
             tracing::info!(
@@ -47775,13 +47987,26 @@ async fn distributed_agent_stream_session(
         // ft-xbnl0.2.3 tick 286: cx-first heartbeat timeout wait.
         let heartbeat_cx =
             frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
-        match frankenterm_core::runtime_async::timeout_with_cx(
+        let event = frankenterm_core::runtime_async::timeout_with_cx(
             &heartbeat_cx,
             wait_duration,
             subscriber.recv(),
-        )
-        .await
-        {
+        );
+        let next_event = if segment_cursors.source_epoch.is_some() {
+            let mut response = [0; 1];
+            frankenterm_core::runtime_async::select! {
+                result = event => result,
+                result = stream.read(&mut response) => {
+                    result?;
+                    // Resumable collectors only write on rejection after the
+                    // handshake. Reconnect on that response or on EOF.
+                    anyhow::bail!("Distributed aggregator ended segment delivery");
+                }
+            }
+        } else {
+            event.await
+        };
+        match next_event {
             Ok(event_result) => match event_result {
                 Ok(event) => {
                     distributed_agent_stream_event(
@@ -47934,9 +48159,11 @@ async fn distributed_agent_stream_forever(
     token: Option<String>,
 ) -> anyhow::Result<()> {
     let mut streamer = frankenterm_core::wire_protocol::AgentStreamer::new(agent_id.clone());
-    let mut segment_cursors: std::collections::HashMap<u64, i64> = std::collections::HashMap::new();
+    let mut segment_cursors = DistributedSegmentCursors::default();
     let mut gap_cursors: std::collections::HashMap<u64, i64> = std::collections::HashMap::new();
-    distributed_agent_seed_segment_cursors(&storage, &mut segment_cursors).await?;
+    // The seed is only the compatibility path for collectors that predate
+    // durable delivery. A capable collector replaces it with real commits.
+    distributed_agent_seed_segment_cursors(&storage, &mut segment_cursors.positions).await?;
     distributed_agent_seed_gap_cursors(&storage, &mut gap_cursors).await?;
 
     loop {
@@ -47948,7 +48175,7 @@ async fn distributed_agent_stream_forever(
             connect = %connect_addr,
             agent_id = %agent_id,
             session_id = %session_id,
-            segment_cursor_count = segment_cursors.len(),
+            segment_cursor_count = segment_cursors.positions.len(),
             gap_cursor_count = gap_cursors.len(),
             seq = streamer.seq(),
             messages_sent = streamer.messages_sent(),
@@ -47961,7 +48188,7 @@ async fn distributed_agent_stream_forever(
                     connect = %connect_addr,
                     agent_id = %agent_id,
                     session_id = %session_id,
-                    segment_cursor_count = segment_cursors.len(),
+                    segment_cursor_count = segment_cursors.positions.len(),
                     gap_cursor_count = gap_cursors.len(),
                     seq = streamer.seq(),
                     messages_sent = streamer.messages_sent(),
@@ -48099,8 +48326,9 @@ async fn run_distributed_agent(
     let agent_id = distributed_agent_resolve_id(explicit_agent_id);
     let wire_limits =
         frankenterm_core::wire_protocol::resolve_limits(Some(&config.tuning.wire_protocol));
-    distributed_agent_validate_id(&agent_id, wire_limits)?;
-    let session_id = format!("{agent_id}-{}-{}", std::process::id(), now_ms());
+    if let Some(agent_id) = &agent_id {
+        distributed_agent_validate_id(agent_id, wire_limits)?;
+    }
     let token = frankenterm_core::distributed::resolve_expected_token(&config.distributed)
         .map_err(|err| anyhow::anyhow!("Failed to resolve distributed token: {err}"))?;
 
@@ -48130,6 +48358,18 @@ async fn run_distributed_agent(
         frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
     let storage =
         StorageHandle::with_config_with_cx(&storage_open_cx, &db_path, storage_config).await?;
+    let agent_id = match agent_id {
+        Some(agent_id) => agent_id,
+        None => {
+            let source = storage
+                .get_segment_stream_snapshot_with_cx(&storage_open_cx, None)
+                .await?;
+            let agent_id = format!("agent-{}", source.cursor_epoch);
+            distributed_agent_validate_id(&agent_id, wire_limits)?;
+            agent_id
+        }
+    };
+    let session_id = format!("{agent_id}-{}-{}", std::process::id(), now_ms());
     tracing::info!(db_path = %db_path, "Distributed agent storage initialized");
 
     let patterns_root = config_path
@@ -123599,8 +123839,10 @@ recorder_backend = "rusqlite"
                     runtime_io::BufReader::new(Box::new(client) as DistributedIoStream);
                 let mut reader = runtime_io::BufReader::new(server);
                 let mut streamer = AgentStreamer::new("agent-replay-gap");
-                let mut segment_cursors =
-                    std::collections::HashMap::from([(pane_id, first_segment.id)]);
+                let mut segment_cursors = DistributedSegmentCursors {
+                    positions: std::collections::HashMap::from([(pane_id, first_segment.id)]),
+                    ..Default::default()
+                };
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 let sent = distributed_agent_flush_pane_history(
@@ -123658,7 +123900,7 @@ recorder_backend = "rusqlite"
                     other => panic!("expected pane delta replay second, got {other:?}"),
                 }
 
-                assert_eq!(segment_cursors.get(&pane_id), Some(&second_segment.id));
+                assert_eq!(segment_cursors.positions.get(&pane_id), Some(&second_segment.id));
                 assert_eq!(gap_cursors.get(&pane_id), Some(&recorded_gap.id));
                 // A storage fault must not turn identified output into a legacy
                 // delta or advance its cursor. The same live flush can retry.
@@ -123667,7 +123909,7 @@ recorder_backend = "rusqlite"
                     "ALTER TABLE output_segment_captures RENAME TO unavailable_captures",
                 )
                 .unwrap();
-                segment_cursors.insert(pane_id, first_segment.id);
+                segment_cursors.positions.insert(pane_id, first_segment.id);
                 let failed = distributed_agent_flush_pane_deltas(
                     pane_id,
                     &mut streamer,
@@ -123678,7 +123920,7 @@ recorder_backend = "rusqlite"
                 )
                 .await;
                 assert!(failed.is_err());
-                assert_eq!(segment_cursors.get(&pane_id), Some(&first_segment.id));
+                assert_eq!(segment_cursors.positions.get(&pane_id), Some(&first_segment.id));
                 conn.execute_batch(
                     "ALTER TABLE unavailable_captures RENAME TO output_segment_captures",
                 )
@@ -123703,7 +123945,7 @@ recorder_backend = "rusqlite"
                 };
                 assert_eq!(delta.capture_uuid.as_deref(), Some(capture));
                 assert_eq!(delta.content, "after-gap");
-                assert_eq!(segment_cursors.get(&pane_id), Some(&second_segment.id));
+                assert_eq!(segment_cursors.positions.get(&pane_id), Some(&second_segment.id));
                 drop(stream);
 
                 let storage_handle = storage.lock().await.clone(); // ubs:ignore
@@ -123795,8 +124037,10 @@ recorder_backend = "rusqlite"
                     runtime_io::BufReader::new(Box::new(client) as DistributedIoStream);
                 let mut reader = runtime_io::BufReader::new(server);
                 let mut streamer = AgentStreamer::new("agent-replay-gap-equal-ts");
-                let mut segment_cursors =
-                    std::collections::HashMap::from([(pane_id, first_segment.id)]);
+                let mut segment_cursors = DistributedSegmentCursors {
+                    positions: std::collections::HashMap::from([(pane_id, first_segment.id)]),
+                    ..Default::default()
+                };
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 let sent = distributed_agent_flush_pane_history(
@@ -123993,7 +124237,7 @@ recorder_backend = "rusqlite"
                 let (mut stream, written) = distributed_captured_test_stream();
                 let mut streamer =
                     frankenterm_core::wire_protocol::AgentStreamer::new("agent-skip-remote");
-                let mut segment_cursors = std::collections::HashMap::new();
+                let mut segment_cursors = DistributedSegmentCursors::default();
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 distributed_agent_stream_event(
@@ -124051,7 +124295,7 @@ recorder_backend = "rusqlite"
                     "remote pane events should not write frames"
                 );
                 assert_eq!(streamer.messages_sent(), 0);
-                assert!(segment_cursors.is_empty());
+                assert!(segment_cursors.positions.is_empty());
                 assert!(gap_cursors.is_empty());
 
                 let storage_handle = storage.lock().await.clone(); // ubs:ignore
@@ -124116,7 +124360,7 @@ recorder_backend = "rusqlite"
                 let (mut stream, written) = distributed_captured_test_stream();
                 let mut streamer =
                     frankenterm_core::wire_protocol::AgentStreamer::new("agent-local-stream");
-                let mut segment_cursors = std::collections::HashMap::new();
+                let mut segment_cursors = DistributedSegmentCursors::default();
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 distributed_agent_stream_event(
@@ -124177,7 +124421,7 @@ recorder_backend = "rusqlite"
                 }
 
                 assert_eq!(streamer.messages_sent(), 2);
-                assert_eq!(segment_cursors.get(&pane_id), Some(&segment.id));
+                assert_eq!(segment_cursors.positions.get(&pane_id), Some(&segment.id));
 
                 let storage_handle = storage.lock().await.clone(); // ubs:ignore
                 cleanup_storage(storage_handle, &db_path).await;
@@ -124245,7 +124489,7 @@ recorder_backend = "rusqlite"
                 };
                 let (mut stream, written) = distributed_captured_test_stream();
                 let mut streamer = AgentStreamer::new("agent-oversized-delta");
-                let mut segment_cursors = std::collections::HashMap::new();
+                let mut segment_cursors = DistributedSegmentCursors::default();
 
                 let sent = distributed_agent_flush_pane_deltas(
                     pane_id,
@@ -124258,7 +124502,7 @@ recorder_backend = "rusqlite"
                 .await
                 .expect("oversized pane delta should be reported as a gap");
                 assert_eq!(sent, 1);
-                assert_eq!(segment_cursors.get(&pane_id), Some(&segment.id));
+                assert_eq!(segment_cursors.positions.get(&pane_id), Some(&segment.id));
 
                 let lines = distributed_captured_test_lines(&written);
                 assert_eq!(lines.len(), 1, "expected only an inferred gap frame");
@@ -124320,7 +124564,7 @@ recorder_backend = "rusqlite"
                 let (mut stream, written) = distributed_captured_test_stream();
                 let mut streamer =
                     frankenterm_core::wire_protocol::AgentStreamer::new("agent-remote-domain");
-                let mut segment_cursors = std::collections::HashMap::new();
+                let mut segment_cursors = DistributedSegmentCursors::default();
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 distributed_agent_stream_event(
@@ -124344,7 +124588,7 @@ recorder_backend = "rusqlite"
                     "remote discovered-domain event should not write frames"
                 );
                 assert_eq!(streamer.messages_sent(), 0);
-                assert!(segment_cursors.is_empty());
+                assert!(segment_cursors.positions.is_empty());
                 assert!(gap_cursors.is_empty());
 
                 let storage_handle = storage.lock().await.clone(); // ubs:ignore
@@ -146518,7 +146762,7 @@ printf x > "$MINISIGN_MARKER"
                 let shutdown_flag = std::sync::Arc::new(ShutdownSignal::new());
                 let mut streamer =
                     frankenterm_core::wire_protocol::AgentStreamer::new("agent-handshake-reject");
-                let mut segment_cursors = std::collections::HashMap::new();
+                let mut segment_cursors = DistributedSegmentCursors::default();
                 let mut gap_cursors = std::collections::HashMap::new();
 
                 let err = distributed_agent_stream_session(

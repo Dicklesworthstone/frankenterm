@@ -2600,6 +2600,8 @@ When a line is evicted from warm (under Critical/Emergency pressure or aged past
 
 Distributed mode lets remote hosts stream pane state into an aggregator. The wire protocol is designed defensively: every input is validated, dedup'd, and bounded.
 
+When both ends support durable segment delivery, the aggregator commits each pane's received source position with the stored output. After either process restarts, the agent sends the retained segments after that position in append order. Keep the agent's identity and source database stable across restarts. If the aggregator has no recorded position, the agent replays its retained output. That first replay can include rows previously sent by an older agent. Mixed-version pairs keep the older live-stream behavior until both ends are upgraded.
+
 ### Envelope schema
 
 Every message is wrapped in a versioned envelope (`crates/frankenterm-core/src/wire_protocol.rs`):

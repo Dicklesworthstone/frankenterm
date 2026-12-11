@@ -142,6 +142,218 @@ fn distributed_agent_sigterm_closes_an_unanswered_handshake() {
     );
 }
 
+#[cfg(all(unix, feature = "distributed"))]
+#[test]
+fn distributed_delivery_resumes_after_both_processes_restart() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use rusqlite::{Connection, OpenFlags, params};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::{Child, Command as ProcessCommand};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct Service(Child);
+    impl Service {
+        fn stop(&mut self) -> anyhow::Result<()> {
+            ensure!(
+                self.0.try_wait()?.is_none(),
+                "service exited before shutdown"
+            );
+            ensure!(
+                ProcessCommand::new("/bin/kill")
+                    .args(["-TERM", &self.0.id().to_string()])
+                    .status()?
+                    .success(),
+                "signal the owned service"
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(status) = self.0.try_wait()? {
+                    ensure!(status.success(), "service shutdown failed: {status}");
+                    return Ok(());
+                }
+                ensure!(Instant::now() < deadline, "service did not stop promptly");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    impl Drop for Service {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn start(root: &Path, args: &[&str], log: &Path) -> anyhow::Result<Service> {
+        let file = std::fs::File::create(log)?;
+        Ok(Service(
+            ProcessCommand::new(env!("CARGO_BIN_EXE_ft"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root)
+                .env("XDG_RUNTIME_DIR", root)
+                .env("WEZTERM_UNIX_SOCKET", root.join("no-mux.sock"))
+                .env("FT_WEZTERM_CLI", root.join("no-wezterm"))
+                .env("FT_TEST_AGENT_TOKEN", "disposable-restart-token")
+                .current_dir(root)
+                .arg("--workspace")
+                .arg(root)
+                .arg("--config")
+                .arg(root.join("ft.toml"))
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(file.try_clone()?)
+                .stderr(file)
+                .spawn()?,
+        ))
+    }
+
+    fn receiver_rows(path: &Path) -> anyhow::Result<Vec<(i64, String)>> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut statement = db.prepare("SELECT id, content FROM output_segments ORDER BY id")?;
+        Ok(statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn await_content(path: &Path, expected: &str) -> anyhow::Result<Vec<(i64, String)>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(rows) = receiver_rows(path)
+                && rows.iter().any(|(_, content)| content == expected)
+            {
+                return Ok(rows);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "receiver never committed {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let sandbox = tempfile::tempdir()?;
+    let source = sandbox.path().join("source");
+    let receiver = sandbox.path().join("receiver");
+    let reservation = TcpListener::bind("127.0.0.1:0")?;
+    let address = reservation.local_addr()?.to_string();
+    for root in [&source, &receiver] {
+        std::fs::create_dir_all(root.join(".ft"))?;
+        std::fs::set_permissions(root.join(".ft"), std::fs::Permissions::from_mode(0o700))?;
+        let config = root.join("ft.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[distributed]\nenabled = true\nbind_addr = {address:?}\ntoken_env = \"FT_TEST_AGENT_TOKEN\"\n",
+            ),
+        )?;
+        std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let source_path = source.join(".ft/ft.db");
+    let source_db = Connection::open(&source_path)?;
+    frankenterm_core::storage::initialize_schema(&source_db)?;
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o600))?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    source_db.execute(
+        "INSERT INTO panes (pane_id, domain, first_seen_at, last_seen_at, observed)
+         VALUES (42, 'local', ?1, ?1, 1)",
+        [now],
+    )?;
+    let append = |seq, content: &str, time| -> rusqlite::Result<()> {
+        source_db.execute(
+            "INSERT INTO output_segments (pane_id, seq, content, content_len, captured_at)
+             VALUES (42, ?1, ?2, length(?2), ?3)",
+            params![seq, content, time],
+        )?;
+        Ok(())
+    };
+    let receiver_db = receiver.join(".ft/ft.db");
+    let mut log_paths = Vec::new();
+    let proof = (|| -> anyhow::Result<()> {
+        let mut open_pair = |revision: &str| -> anyhow::Result<(Service, Service)> {
+            let receiver_log = sandbox.path().join(format!("receiver-{revision}.log"));
+            let agent_log = sandbox.path().join(format!("agent-{revision}.log"));
+            log_paths.extend([receiver_log.clone(), agent_log.clone()]);
+            let collector = start(&receiver, &["watch", "--foreground"], &receiver_log)?;
+            let agent = start(
+                &source,
+                &["distributed", "agent", "--connect", &address],
+                &agent_log,
+            )?;
+            Ok((collector, agent))
+        };
+
+        append(0_i64, "RESTART_DELIVERY_A", now)?;
+        drop(reservation);
+        let (mut old_receiver, mut old_agent) = open_pair("first")?;
+        let first = await_content(&receiver_db, "RESTART_DELIVERY_A")?;
+        ensure!(
+            first.len() == 1,
+            "unexpected initial receiver rows {first:?}"
+        );
+        old_receiver.stop()?;
+        old_agent.stop()?;
+
+        // Local commits made while the collector is unavailable. Include a
+        // backward clock jump to check replay follows append order.
+        append(1, "RESTART_DELIVERY_B", now + 100)?;
+        append(2, "RESTART_DELIVERY_C", now - 100)?;
+        let (mut new_receiver, mut new_agent) = open_pair("second")?;
+        let rows = await_content(&receiver_db, "RESTART_DELIVERY_C")?;
+        new_agent.stop()?;
+        new_receiver.stop()?;
+        let final_rows = receiver_rows(&receiver_db)?;
+        ensure!(
+            rows == final_rows,
+            "receiver appended unexpected rows during shutdown"
+        );
+        ensure!(rows[0] == first[0], "receiver rewrote its original row");
+        ensure!(
+            rows.iter().map(|(_, content)| content.as_str()).eq([
+                "RESTART_DELIVERY_A",
+                "RESTART_DELIVERY_B",
+                "RESTART_DELIVERY_C"
+            ]),
+            "wrong delivery order or duplicates: {rows:?}"
+        );
+
+        let db = Connection::open_with_flags(&receiver_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let position: (String, i64) = db.query_row(
+            "SELECT source_epoch, segment_id FROM distributed_segment_delivery WHERE source_pane_id = 42",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let source_position: (String, i64) = source_db.query_row(
+            "SELECT cursor_epoch, max_segment_id FROM segment_stream_state WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            position == source_position,
+            "receiver position disagrees with source"
+        );
+        eprintln!(
+            "distributed restart: 3 distinct rows, original receiver row retained, source position {}",
+            position.1
+        );
+        Ok(())
+    })();
+    proof.with_context(|| {
+        log_paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "{}\n{}",
+                    path.display(),
+                    std::fs::read_to_string(path).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 #[cfg(unix)]
 mod mobile_attach_contract {
     use super::Command;

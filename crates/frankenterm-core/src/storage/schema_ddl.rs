@@ -122,10 +122,26 @@
 /// high-water mark. Segment IDs never reuse deleted rows within this epoch.
 /// Bumped 53 -> 54 to maintain a transactional dirty-pane frontier for fair,
 /// resumable incremental FTS work without rescanning retained output history.
-pub const SCHEMA_VERSION: i32 = 54;
+/// Bumped 54 -> 55 to resume distributed output from receiver commits.
+pub const SCHEMA_VERSION: i32 = 55;
+
+macro_rules! distributed_segment_delivery_schema {
+    () => {
+        "CREATE TABLE IF NOT EXISTS distributed_segment_delivery (
+            sender TEXT NOT NULL,
+            source_epoch TEXT NOT NULL CHECK(length(source_epoch) = 32
+                AND source_epoch NOT GLOB '*[^0-9a-f]*'),
+            source_pane_id INTEGER NOT NULL CHECK(source_pane_id >= 0),
+            segment_id INTEGER NOT NULL CHECK(segment_id > 0),
+            PRIMARY KEY (sender, source_epoch, source_pane_id)
+        ) WITHOUT ROWID;"
+    };
+}
 
 pub(crate) const SEGMENT_STREAM_SCHEMA_SQL: &str = include_str!("segment_stream.sql");
 pub(crate) const FTS_DIRTY_PANES_SCHEMA_SQL: &str = include_str!("fts_dirty_panes.sql");
+pub(crate) const DISTRIBUTED_SEGMENT_DELIVERY_SCHEMA_SQL: &str =
+    distributed_segment_delivery_schema!();
 
 /// [ft-ih4tm] Idempotent re-creation of the three `output_segments` FTS
 /// triggers. Called when a database is opened with
@@ -2457,5 +2473,6 @@ LEFT JOIN action_undo u ON u.audit_action_id = a.id
 LEFT JOIN workflow_step_logs w ON w.audit_action_id = a.id;
 "#,
     include_str!("segment_stream.sql"),
-    include_str!("fts_dirty_panes.sql")
+    include_str!("fts_dirty_panes.sql"),
+    distributed_segment_delivery_schema!()
 );

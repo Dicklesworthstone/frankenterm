@@ -2319,6 +2319,12 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
              DROP TABLE IF EXISTS fts_dirty_panes;",
         ),
     },
+    Migration {
+        version: 55,
+        description: "Persist distributed output delivery positions with receiver commits",
+        up_sql: super::schema_ddl::DISTRIBUTED_SEGMENT_DELIVERY_SCHEMA_SQL,
+        down_sql: None,
+    },
 ];
 
 // =============================================================================
@@ -2402,6 +2408,7 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
         validate_fleet_mutation_claims_schema(conn)?;
         validate_capture_identity_schema(conn)?;
         validate_segment_stream_schema(conn)?;
+        validate_distributed_segment_delivery_schema(conn)?;
         let frontier_needs_repair = fts_dirty_frontier_needs_repair(conn)?;
         check_ft_version_compatibility(conn)?;
         // The overwhelmingly common reopen path is read-only and must not
@@ -2576,6 +2583,18 @@ fn validate_fleet_mutation_claims_schema(conn: &Connection) -> Result<()> {
         return Err(StorageError::Corruption {
             details: "schema v50 fleet_mutation_claims has non-canonical execution authority"
                 .to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_distributed_segment_delivery_schema(conn: &Connection) -> Result<()> {
+    let actual = load_schema_object_sql(conn, "table", "distributed_segment_delivery")?;
+    let expected = super::schema_ddl::DISTRIBUTED_SEGMENT_DELIVERY_SCHEMA_SQL;
+    if !actual.is_some_and(|sql| compact_schema_sql(&sql) == compact_schema_sql(expected)) {
+        return Err(StorageError::Corruption {
+            details: "schema v55 has non-canonical distributed delivery authority".into(),
         }
         .into());
     }

@@ -1075,7 +1075,6 @@ private final class MacExportModel {
     var message: String?
     var busy = false
     var playing = false
-    var emitted = 0
     private(set) var rate = 5
     private(set) var repairPage = -1
     private(set) var repairRequest: OpticalRepairRequest?
@@ -1135,10 +1134,10 @@ private final class MacExportModel {
         document = result.source; selection = result.selection; identityDecisions = result.decisions
         includedFingerprints = result.loadedFingerprints; exportReview = result.review
         identityReferences = result.identityReferences; sendPreview = result.sendPreview
-        prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
+        prepared = nil; repairPage = -1; repairRequest = nil
     }
     private func invalidatePrepared() {
-        pause(); prepared = nil; emitted = 0; repairPage = -1; repairRequest = nil
+        pause(); prepared = nil; repairPage = -1; repairRequest = nil
     }
     private func retireSourceKeyPrompt() {
         sourceKeyOperation = nil; keyUnlockRequest = nil; sendAfterUnlock = false
@@ -1720,7 +1719,7 @@ private final class MacExportModel {
             guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
                 await engine.invalidateExport(); throw CancellationError()
             }
-            prepared = result; emitted = 0; repairPage = -1; repairRequest = nil
+            prepared = result; repairPage = -1; repairRequest = nil
         } catch let error as FTError where mode == .recipient && error == .authentication {
             guard !Task.isCancelled, workOperationID == operation, foreground, generation == token else {
                 await engine.invalidateExport(); throw CancellationError()
@@ -1863,7 +1862,6 @@ private final class MacExportModel {
                         // SwiftUI may still be mounting the QR view. Give the phone
                         // the full unlock interval starting at the first real draw.
                         if let unlock { try await unlock.waitForDraw() }
-                        self.emitted += 1
                         try await Task.sleep(for: .milliseconds(frame.displayMilliseconds))
                     }
                 } catch {
@@ -2441,7 +2439,6 @@ private struct MacExportView: View {
                             if model.playing { model.pause() } else { model.play() }
                         }.buttonStyle(.borderedProminent)
                         Spacer()
-                        Text("\(model.emitted) symbols displayed").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }.disabled(model.busy)
                     HStack(spacing: 24) {
                         Picker("Speed", selection: Binding(get: { model.rate }, set: { model.selectRate($0) })) {

@@ -978,10 +978,52 @@ fn action_plan_record_from_plan(
 // Writer Command Types
 // =============================================================================
 
+/// The original durable position of a received segment, before assigning its
+/// local row ID and sequence. It remains valid after receiver-side retention.
+pub struct DistributedSegmentPosition {
+    pub sender: String,
+    pub source_epoch: String,
+    pub source_pane_id: u64,
+    pub segment_id: i64,
+}
+
+impl DistributedSegmentPosition {
+    fn advance(&self, backend: &dyn StorageBackend) -> Result<()> {
+        validate_capture_uuid(&self.source_epoch)?;
+        let source_pane_id = u64_to_i64(self.source_pane_id, "distributed source pane id")?;
+        let advanced = backend
+            .query_row_cells(
+                "INSERT INTO distributed_segment_delivery
+                    (sender, source_epoch, source_pane_id, segment_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (sender, source_epoch, source_pane_id) DO UPDATE
+                 SET segment_id = excluded.segment_id
+                 WHERE excluded.segment_id > distributed_segment_delivery.segment_id
+                 RETURNING segment_id",
+                &[
+                    ToSqlValue::Text(&self.sender),
+                    ToSqlValue::Text(&self.source_epoch),
+                    ToSqlValue::Integer(source_pane_id),
+                    ToSqlValue::Integer(self.segment_id),
+                ],
+            )
+            .map_err(|err| storage_backend_error("Advance distributed delivery", err))?;
+        if advanced.is_none() {
+            return Err(
+                StorageError::Database("distributed segment already delivered".into()).into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Only the distributed receiver may prepare a source-attested binding on append.
 enum SegmentCapture {
     Local(String),
-    Distributed(Option<DistributedCaptureIdentity>),
+    Distributed {
+        source: Option<DistributedCaptureIdentity>,
+        delivery: Option<DistributedSegmentPosition>,
+    },
 }
 
 impl SegmentCapture {
@@ -995,7 +1037,10 @@ impl SegmentCapture {
         match capture {
             None => Ok(None),
             Some(Self::Local(uuid)) => Ok(Some(uuid)),
-            Some(Self::Distributed(source)) => {
+            Some(Self::Distributed { source, delivery }) => {
+                if let Some(position) = delivery {
+                    position.advance(backend)?;
+                }
                 let uuid = source.as_ref().map(DistributedCaptureIdentity::as_str);
                 if capture_identity::prepare_distributed_segment_backend(backend, pane_id, uuid)? {
                     redactors.panes.remove(&pane_id);
@@ -4654,6 +4699,28 @@ impl StorageHandle {
         content_hash: Option<String>,
         capture: Option<DistributedCaptureIdentity>,
     ) -> Result<Segment> {
+        self.append_distributed_segment_at_with_cx(
+            cx,
+            pane_id,
+            content,
+            content_hash,
+            capture,
+            None,
+        )
+        .await
+    }
+
+    /// Commit the receiver's resume position in the same transaction as the
+    /// redacted output and immutable capture binding.
+    pub async fn append_distributed_segment_at_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: u64,
+        content: &str,
+        content_hash: Option<String>,
+        capture: Option<DistributedCaptureIdentity>,
+        delivery: Option<DistributedSegmentPosition>,
+    ) -> Result<Segment> {
         Self::checkpoint_storage_operation(cx, "append_distributed_segment")?;
         self.enqueue_segment_with_cx(
             cx,
@@ -4663,7 +4730,10 @@ impl StorageHandle {
             None,
             None,
             None,
-            Some(SegmentCapture::Distributed(capture)),
+            Some(SegmentCapture::Distributed {
+                source: capture,
+                delivery,
+            }),
         )
         .await
     }
@@ -10709,6 +10779,64 @@ impl StorageHandle {
             // replacing a live writer's database safe.
             with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
                 query_segment_stream_snapshot_backend(backend, pane_id)
+            })
+        })
+        .await
+    }
+
+    /// Read the positions actually committed for a sender's exact source DB.
+    pub async fn get_distributed_segment_delivery_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        sender: &str,
+        source_epoch: &str,
+        max_panes: usize,
+    ) -> Result<HashMap<u64, i64>> {
+        Self::checkpoint_storage_operation(cx, "get_distributed_segment_delivery")?;
+        validate_capture_uuid(source_epoch)?;
+        let db_path = Arc::clone(&self.db_path);
+        let provider = Arc::clone(&self.backend_provider);
+        let sender = sender.to_owned();
+        let source_epoch = source_epoch.to_owned();
+        Self::spawn_blocking_storage_with_cx_with_join_error(cx, "Task join error", move || {
+            with_provider_fresh_read_backend(provider.as_ref(), db_path.as_str(), |backend| {
+                let rows = backend
+                    .query_map_cells(
+                        "SELECT source_pane_id, segment_id FROM distributed_segment_delivery
+                     WHERE sender = ?1 AND source_epoch = ?2 LIMIT ?3",
+                        &[
+                            ToSqlValue::Text(&sender),
+                            ToSqlValue::Text(&source_epoch),
+                            ToSqlValue::Integer(usize_to_i64(
+                                max_panes.saturating_add(1),
+                                "delivery limit",
+                            )?),
+                        ],
+                    )
+                    .map_err(|err| storage_backend_error("Read distributed delivery", err))?;
+                if rows.len() > max_panes {
+                    return Err(StorageError::Database(
+                        "distributed delivery exceeds pane limit".into(),
+                    )
+                    .into());
+                }
+                rows.iter()
+                    .map(|row| {
+                        let reader = CellRowReader::new(row);
+                        let (pane_id, segment_id) = reader
+                            .i64(0)
+                            .and_then(|pane_id| {
+                                reader.i64(1).map(|segment_id| (pane_id, segment_id))
+                            })
+                            .map_err(|err| {
+                                storage_backend_error("Decode distributed delivery", err)
+                            })?;
+                        let pane_id = u64::try_from(pane_id).map_err(|_| {
+                            StorageError::Database("invalid distributed source pane id".into())
+                        })?;
+                        Ok((pane_id, segment_id))
+                    })
+                    .collect()
             })
         })
         .await

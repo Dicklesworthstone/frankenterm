@@ -10,7 +10,7 @@
 # accept timeouts born expired), and then the first SSE client aborted the
 # process (handler spawn from fastapi's own connection task). Both are fixed
 # and regression-tested in frankenterm-core::web_framework; on the dev build
-# this script passes with the ready frame plus the live detection frame.
+# this test checks both readiness frames before releasing the PTY payload.
 #
 # Usage: tests/e2e/test_web_sse_live_events.sh [BIN_DIR] [PORT]
 #   BIN_DIR defaults to target/debug (needs ft + frankenterm-mux-server, built
@@ -40,9 +40,14 @@ PRODUCER_JOB=$!
 WEB=""; CURL=""; CURL_DELTAS=""
 cleanup() {
   local pid
-  for pid in ${CURL:-} ${CURL_DELTAS:-} ${WEB:-} ${PRODUCER_JOB:-}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+  for pid in $(jobs -pr); do
+    case "$pid" in
+      "$CURL"|"$CURL_DELTAS"|"$WEB"|"$PRODUCER_JOB")
+        if kill "$pid" 2>/dev/null; then
+          wait "$pid" 2>/dev/null || true
+        fi
+        ;;
+    esac
   done
 }
 trap cleanup EXIT
@@ -78,11 +83,13 @@ from pathlib import Path
 harness, workspace = map(Path, sys.argv[1:3])
 marker = sys.argv[3]
 rule = "codex.usage.reached"
-pane = json.loads((workspace / "list.json").read_text())[0]["pane_id"]
 
 
 def frames(name):
-    raw = (harness / name).read_bytes().replace(b"\r\n", b"\n")
+    try:
+        raw = (harness / name).read_bytes().replace(b"\r\n", b"\n")
+    except FileNotFoundError:
+        return []
     messages = []
     for block in raw.split(b"\n\n")[:-1]:
         fields = block.splitlines()
@@ -129,15 +136,20 @@ def payloads():
     return (events, deltas) if det_ids(events) and delta_ids(deltas, marker) else None
 
 
-def persisted():
+def read_cli_result(name):
     try:
-        events = json.loads((workspace / "events.json").read_text())
+        return json.loads((workspace / name).read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+
+
+def persisted():
+    events = read_cli_result("events.json") or []
     return [event["id"] for event in events if event["pane_id"] == pane and event["rule_id"] == rule]
 
 
 wait_for(25, ready_pair, "both complete SSE ready frames")
+pane = wait_for(20, lambda: read_cli_result("list.json"), "owned pane listing")[0]["pane_id"]
 if det_ids(frames("stream.txt")) or delta_ids(frames("deltas.txt"), marker):
     raise RuntimeError("fixture payload observed before the release barrier")
 start = time.monotonic()
@@ -171,12 +183,15 @@ then
   exit 1
 fi
 
-wait "$PRODUCER_JOB" || { tail -n 8 "$D/producer.log" >&2; exit 1; }
+producer_status=0
+wait "$PRODUCER_JOB" || producer_status=$?
 PRODUCER_JOB=""
-jq --arg generated_at "$(date -u +%FT%TZ)" \
-  --arg commit "$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-  --arg cli_version "$("$FT" --version 2>/dev/null | head -1)" \
-  '. + {schema:"ft.e2e.web-sse-live-events.v3",generated_at:$generated_at,commit:$commit,cli_version:$cli_version,status:"pass",producer_exit:0}' \
+(( producer_status == 0 )) || { tail -n 8 "$D/producer.log" >&2; exit 1; }
+jq -e --arg generated_at "$(date -u +%FT%TZ)" --slurpfile producer "$W/receipt.json" \
+  '($producer | first | select(.status == "pass")) as $p |
+   . + {schema:"ft.e2e.web-sse-live-events.v3",generated_at:$generated_at,
+        commit:$p.commit,source_authority:$p.source_authority,cli_version:$p.cli_version,
+        cli_sha256:$p.cli_sha256,mux_sha256:$p.mux_sha256,status:"pass",producer_exit:0}' \
   "$D/proof.json" \
   > "$D/receipt.json"
 echo "receipt: $D/receipt.json"
