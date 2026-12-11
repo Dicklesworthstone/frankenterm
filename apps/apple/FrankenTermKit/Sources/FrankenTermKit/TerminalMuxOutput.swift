@@ -63,14 +63,17 @@ public struct TerminalMuxOutputBuffer: Sendable {
 
     /// Same-cell pixel changes need no remote redraw. Keep one latest value
     /// AFTER the pending event; thousands of layout callbacks cannot append
-    /// thousands of empty segments. A cell-count change needs server output.
-    public mutating func requestPixelGeometry(_ geometry: TerminalSessionGeometry) throws {
+    /// thousands of empty segments. Return whether the tail changes geometry.
+    @discardableResult
+    public mutating func requestPixelGeometry(_ geometry: TerminalSessionGeometry) throws -> Bool {
         guard !isRetired else { throw TerminalInputError.unavailable }
         guard geometry.rows == queuedGeometry.rows, geometry.columns == queuedGeometry.columns else {
             throw TerminalInputError.invalidLimits
         }
-        pixelGeometry = geometry
+        let changed = geometry != (event?.geometry ?? emittedGeometry)
+        pixelGeometry = changed ? geometry : nil
         queuedGeometry = geometry
+        return changed
     }
 
     /// Only the first chunk carries the event's geometry change and only the
@@ -93,9 +96,8 @@ public struct TerminalMuxOutputBuffer: Sendable {
         }
         if let geometry = pixelGeometry {
             pixelGeometry = nil
-            let resize = geometry == emittedGeometry ? nil : geometry
             emittedGeometry = geometry
-            return TerminalSessionUpdate(output: Data(), resized: resize)
+            return TerminalSessionUpdate(output: Data(), resized: geometry)
         }
         return nil
     }

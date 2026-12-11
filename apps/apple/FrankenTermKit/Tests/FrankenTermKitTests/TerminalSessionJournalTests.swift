@@ -106,6 +106,22 @@ final class TerminalSessionJournalTests: XCTestCase {
         XCTAssertEqual(shellRequests, 0)
     }
 
+    func testInterruptedMarkerRetryWaitsForDurablePublication() async throws {
+        let disk = StoreTestPersistence(), journal = try TerminalSessionJournal(persistence: disk)
+        let epoch = try await journal.beginCreation(scope: scope())
+        disk.configureWriteAndRecoveryFailure()
+        await expect(.recoveryRequired) { try await journal.markInterrupted(epoch: epoch) }
+        let rows = try await journal.records()
+        XCTAssertEqual(rows.first?.state, .interrupted)
+        await expect(.recoveryRequired) { try await journal.markInterrupted(epoch: epoch) }
+        disk.configure(nil)
+        try await journal.markInterrupted(epoch: epoch)
+        let durable = try await journal.records()
+        XCTAssertEqual(durable, rows)
+        disk.configure(.before(.catalog))
+        try await journal.markInterrupted(epoch: epoch)
+    }
+
     func testUncertaintyBlocksAcrossRouteAndWorkspaceRevisionChanges() async throws {
         let journal = try TerminalSessionJournal(persistence: StoreTestPersistence())
         let workspace = UUID(), first = try scope(workspace: workspace)

@@ -1956,8 +1956,7 @@ final class TerminalSessionController {
             let source = pump.source
             let resize = TerminalViewportResize(source: source, initial: geometry) { geometry in
                 do {
-                    try await connection.requestResize(geometry, source: source)
-                    return .queued
+                    return try await connection.requestResize(geometry, source: source)
                 } catch NativeSSHError.busy { return .busy }
             }
             self.resize = resize

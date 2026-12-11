@@ -348,6 +348,9 @@ final class TerminalInputJournalTests: XCTestCase {
             let uncertain = try await f.journal.records()
             XCTAssertTrue(uncertain[0].requiresReview)
             XCTAssertFalse(uncertain[0].canResolve)
+            f.disk.configure(.before(.catalog))
+            await expect(.recoveryRequired) { try await f.journal.recordInput(batch.outcomes, epoch: f.epoch) }
+            f.disk.configure(nil)
             try await f.journal.recordInput(batch.outcomes, epoch: f.epoch)
             let durable = f.disk.bytes(.catalog)
             try await f.journal.recordInput(batch.outcomes, epoch: f.epoch)
@@ -365,6 +368,9 @@ final class TerminalInputJournalTests: XCTestCase {
             XCTAssertTrue(recovery[0].requiresReview)
             XCTAssertTrue(recovery[0].canResolve)
             await expect(.reviewRequired) { _ = try await f.journal.beginCreation(scope: f.epoch.scope) }
+            f.disk.configure(.before(.catalog))
+            await expect(.recoveryRequired) { _ = try await f.journal.sealInput(epoch: f.epoch, boundary: seal) }
+            f.disk.configure(nil)
             let retried = try await f.journal.sealInput(epoch: f.epoch, boundary: seal)
             XCTAssertEqual(retried.state, .interrupted)
             try await f.journal.resolve(retried)

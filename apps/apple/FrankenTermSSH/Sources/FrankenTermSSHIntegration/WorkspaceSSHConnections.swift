@@ -589,7 +589,8 @@ public final class WorkspaceSSHConnection: Sendable {
         try await native.openFiles()
     }
 
-    public func requestResize(_ geometry: TerminalSessionGeometry, source: TerminalSource) async throws {
+    @discardableResult
+    public func requestResize(_ geometry: TerminalSessionGeometry, source: TerminalSource) async throws -> TerminalResizeAdmission {
         try await native.requestResize(NativeSSHGeometry(columns: geometry.columns, rows: geometry.rows,
             pixelWidth: geometry.pixelWidth, pixelHeight: geometry.pixelHeight), source: source)
     }

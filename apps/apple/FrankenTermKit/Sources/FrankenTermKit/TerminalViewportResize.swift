@@ -1,8 +1,8 @@
 import Foundation
 
-/// Queue admission is not a remote acknowledgement. Completion arrives through
-/// the source's ordered TerminalSessionUpdate.resized path after model.resize.
-public enum TerminalResizeAdmission: Sendable { case queued, busy }
+/// A queued change completes through the source's ordered model update. A
+/// skipped request has no new update to wait for.
+public enum TerminalResizeAdmission: Equatable, Sendable { case queued, busy, skipped }
 public enum TerminalViewportResizeError: Error, Equatable, Sendable { case staleSource, retired }
 
 /// One scene-owned, latest-value resize driver. Source can be the coordinator's
@@ -20,13 +20,14 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
 
     private struct Flight {
         let id: UUID, geometry: TerminalSessionGeometry, progress: UInt64
-        var admitted = false, completed = false
+        var started = false, admitted = false, completed = false
     }
     private let request: @Sendable (TerminalSessionGeometry) async throws -> TerminalResizeAdmission
     private var desired: TerminalSessionGeometry?
     private var flight: Flight?
     private var worker: Task<Void, Never>?
     private var waitingForProgress = false
+    private var needsRefocusLayout = false
     private var progress: UInt64 = 0
 
     public init(source: Source, initial: TerminalSessionGeometry,
@@ -38,7 +39,9 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
     public func propose(_ geometry: TerminalSessionGeometry, source: Source) throws {
         try validate(source)
         guard isActive else { return }
-        desired = geometry == (flight?.geometry ?? applied) ? nil : geometry
+        // Even a repeat of the in-flight size is the latest layout. A different
+        // mux size can settle that request before this layout has been applied.
+        desired = flight == nil && !needsRefocusLayout && geometry == applied ? nil : geometry
         drive()
     }
 
@@ -49,8 +52,12 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
         try validate(source)
         guard isActive != active else { return }
         isActive = active
-        if !active { desired = nil; flight = nil; waitingForProgress = false }
-        else { drive() }
+        if !active {
+            // The transport may still apply a request that started in the old
+            // focus interval. Recheck even an unchanged layout on return.
+            if let flight, flight.started, !flight.completed { needsRefocusLayout = true }
+            desired = nil; flight = nil; waitingForProgress = false
+        } else { drive() }
     }
 
     /// Call only after the canonical model has consumed the corresponding
@@ -61,9 +68,8 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
     public func didApply(_ geometry: TerminalSessionGeometry, source: Source) throws {
         try validate(source)
         applied = geometry
-        if flight != nil { flight?.completed = true }
+        if flight?.started == true { flight?.completed = true }
         if flight?.admitted == true, flight?.completed == true { flight = nil }
-        if desired == applied, flight == nil { desired = nil }
         signalProgress()
     }
 
@@ -90,16 +96,31 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
     private func drive() {
         guard !isRetired, isActive, worker == nil, flight == nil, !waitingForProgress,
               let geometry = desired else { return }
-        if geometry == applied { desired = nil; return }
+        if geometry == applied, !needsRefocusLayout { desired = nil; return }
         desired = nil
         let id = UUID(), capturedProgress = progress, request = self.request
         flight = Flight(id: id, geometry: geometry, progress: capturedProgress)
         worker = Task { [weak self] in
+            guard self?.startAdmission(id: id) == true else {
+                self?.settle(id: id, result: .success(.skipped))
+                return
+            }
             let result: Result<TerminalResizeAdmission, Error>
-            do { try Task.checkCancellation(); result = .success(try await request(geometry)) }
+            do { result = .success(try await request(geometry)) }
             catch { result = .failure(error) }
             self?.settle(id: id, result: result)
         }
+    }
+
+    private func startAdmission(id: UUID) -> Bool {
+        guard !Task.isCancelled, isActive, let flight, flight.id == id,
+              needsRefocusLayout || flight.geometry != applied else { return false }
+        if let desired {
+            guard desired == flight.geometry else { return false }
+            self.desired = nil
+        }
+        self.flight?.started = true
+        return true
     }
 
     private func settle(id: UUID, result: Result<TerminalResizeAdmission, Error>) {
@@ -108,6 +129,7 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
         guard let owned = flight, owned.id == id else { drive(); return }
         switch result {
         case .success(.queued):
+            needsRefocusLayout = false
             flight?.admitted = true
             if owned.completed { flight = nil }
         case .success(.busy):
@@ -116,6 +138,9 @@ public final class TerminalViewportResize<Source: Equatable & Sendable> {
             // only if no newer layout arrived, including a return to applied.
             if desired == nil { desired = owned.geometry }
             waitingForProgress = progress == owned.progress
+        case .success(.skipped):
+            flight = nil
+            if owned.started { needsRefocusLayout = false }
         case .failure(let error):
             isRetired = true; flight = nil; desired = nil
             onFailure?(error)

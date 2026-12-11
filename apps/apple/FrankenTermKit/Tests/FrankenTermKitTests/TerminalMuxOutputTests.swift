@@ -149,6 +149,21 @@ final class TerminalMuxOutputTests: XCTestCase {
         XCTAssertTrue(buffer.isEmpty); XCTAssertEqual(buffer.queuedGeometry, try geometry())
     }
 
+    func testReturningToTheQueuedFrameSizeCancelsThePixelOnlyTail() throws {
+        let initial = try geometry(), frame = try geometry(pixels: 400)
+        var buffer = TerminalMuxOutputBuffer(geometry: initial)
+        XCTAssertFalse(try buffer.requestPixelGeometry(initial))
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertNil(buffer.next())
+
+        try buffer.append(Data([1]), geometry: frame, destination: nil)
+        XCTAssertTrue(try buffer.requestPixelGeometry(geometry(pixels: 500)))
+        XCTAssertFalse(try buffer.requestPixelGeometry(frame))
+        XCTAssertEqual(buffer.next()?.resized, frame)
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertNil(buffer.next())
+    }
+
     func testPendingPixelChangeMustPrecedeNextOutput() throws {
         var buffer = TerminalMuxOutputBuffer(geometry: try geometry())
         let pixels = try geometry(pixels: 500)

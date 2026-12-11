@@ -172,6 +172,9 @@ public actor TerminalSessionJournal {
     private let process: UUID
     private let issuer = UUID()
     private var catalogID: UUID?
+    // An atomic replacement can be readable even when its synchronization
+    // failed. Idempotent retries still owe the caller a durable publication.
+    private var publicationUnconfirmed = false
     private var active: Set<UUID> = []
     private var boundSources: [UUID: TerminalSource] = [:]
     /// A genuine coordinator seal retires the owner even if its final catalog
@@ -258,12 +261,13 @@ public actor TerminalSessionJournal {
         try transaction {
             var catalog = try load()
             guard let index = catalog.entries.firstIndex(where: { $0.id == epoch.id }) else {
-                return // A previously acknowledged record may have been pruned.
+                // A previously acknowledged record may have been pruned.
+                return try confirmPublication(catalog)
             }
             let entry = catalog.entries[index]
             guard entry.owner == issuer, entry.process == process, entry.scope == epoch.scope
             else { throw TerminalSessionJournalError.invalidEpoch }
-            guard entry.state == .creationStarted else { return }
+            guard entry.state == .creationStarted else { return try confirmPublication(catalog) }
             catalog.entries[index].state = .interrupted
             catalog.entries[index].revision = UUID()
             try save(catalog)
@@ -314,7 +318,7 @@ public actor TerminalSessionJournal {
             guard entry.owner == issuer, entry.process == process, entry.scope == epoch.scope,
                   entry.state == .creationStarted else { throw TerminalSessionJournalError.invalidEpoch }
             let combined = entry.inputEvidence.union(evidence)
-            guard combined != entry.inputEvidence else { return }
+            guard combined != entry.inputEvidence else { return try confirmPublication(catalog) }
             catalog.entries[index].inputEvidence = combined
             catalog.entries[index].revision = UUID()
             try save(catalog)
@@ -342,6 +346,7 @@ public actor TerminalSessionJournal {
                 // Only acknowledged or clean continued entries can be pruned
                 // from this validated catalog. A failed final publication may outlive that pruning;
                 // it must not keep an already closed owner's source alive.
+                try confirmPublication(catalog)
                 let result = TerminalSessionRecord(id: epoch.id, scope: epoch.scope, state: .acknowledged,
                     inputEvidence: observed, canResolve: false, hasRecoveryNotice: false,
                     revision: UUID(), reviewer: issuer)
@@ -353,6 +358,7 @@ public actor TerminalSessionJournal {
                 throw TerminalSessionJournalError.invalidEpoch
             }
             if entry.state == .acknowledged || entry.state == .continued {
+                try confirmPublication(catalog)
                 let result = snapshot(entry); pendingSeals[epoch.id] = nil; return result
             }
             let evidence = entry.inputEvidence.union(observed)
@@ -362,7 +368,7 @@ public actor TerminalSessionJournal {
                 catalog.entries[index].inputEvidence = evidence
                 catalog.entries[index].revision = UUID()
                 try save(catalog)
-            }
+            } else { try confirmPublication(catalog) }
             let result = snapshot(catalog.entries[index])
             pendingSeals[epoch.id] = nil
             return result
@@ -606,6 +612,10 @@ public actor TerminalSessionJournal {
         return uuid
     }
 
+    private func confirmPublication(_ catalog: Catalog) throws {
+        if publicationUnconfirmed { try save(catalog) }
+    }
+
     private func save(_ catalog: Catalog) throws {
         let records = catalog.entries.map { entry -> JSONValue in
             .object([
@@ -629,7 +639,9 @@ public actor TerminalSessionJournal {
         guard bytes.count <= Self.maximumBytes else { throw TerminalSessionJournalError.capacity }
         // A thrown write can have published. Never mint an epoch or report
         // successful resolution merely because those bytes can be read back.
+        publicationUnconfirmed = true
         try persistence.write(bytes, to: .catalog)
+        publicationUnconfirmed = false
         catalogID = catalog.id
     }
 }

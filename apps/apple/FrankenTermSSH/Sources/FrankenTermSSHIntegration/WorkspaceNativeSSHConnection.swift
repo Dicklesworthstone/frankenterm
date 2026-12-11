@@ -605,11 +605,12 @@ public actor WorkspaceNativeSSHConnection {
         await transport.networkRouteChanged()
     }
 
-    public func requestResize(_ geometry: NativeSSHGeometry) async throws {
+    @discardableResult
+    public func requestResize(_ geometry: NativeSSHGeometry) async throws -> TerminalResizeAdmission {
         do {
             try await validateCurrent()
             guard attached != nil else { throw NativeSSHError.closed }
-            try await transport.requestResize(geometry)
+            return try await transport.requestResize(geometry)
         } catch NativeSSHError.busy {
             // One immutable resize is already pending. Its service completion
             // is the retry boundary; normal backpressure does not lose a shell.
@@ -619,9 +620,9 @@ public actor WorkspaceNativeSSHConnection {
 
     /// The manager facade preserves the exact coordinator-issued source witness
     /// without retaining a second attachment or exposing the native owner.
-    func requestResize(_ geometry: NativeSSHGeometry, source: TerminalSource) async throws {
+    func requestResize(_ geometry: NativeSSHGeometry, source: TerminalSource) async throws -> TerminalResizeAdmission {
         guard attached?.source == source else { throw TerminalInputError.stale }
-        try await requestResize(geometry)
+        return try await requestResize(geometry)
     }
 
     /// Persist only metadata from this exact source before the pump acknowledges
@@ -1166,9 +1167,8 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                     try state.client.show(pane: pane)
                     continue
                 }
-                // The cells the screen asked for come back with exactly the
-                // pixels it asked for: the resize driver completes only on an
-                // exact match, which whole-pixel cell arithmetic rarely gives.
+                // Output at the requested cell count carries the exact
+                // requested pixel geometry instead of rounded cell pixels.
                 let size: TerminalSessionGeometry
                 if UInt32(rows) == state.geometry.rows, UInt32(columns) == state.geometry.columns {
                     size = state.geometry
@@ -1641,33 +1641,41 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         }
     }
 
-    func requestResize(_ geometry: NativeSSHGeometry) async throws {
+    func requestResize(_ geometry: NativeSSHGeometry) async throws -> TerminalResizeAdmission {
         do {
             try await validateForeground()
             guard let driver else { throw NativeSSHError.closed }
             if let state = mux {
                 // The immutable observing connection never owns remote size.
                 // Its renderer fits the received grid locally instead.
-                guard state.control.controlsSize, state.control.current.visible else { return }
-                // A mux pane has no PTY here: the server resizes it, and the
-                // pane's next output arrives at the new size, which completes
-                // this request through the ordered update path.
+                guard state.control.controlsSize, state.control.current.visible else { return .skipped }
                 let size = try TerminalSessionGeometry(columns: geometry.columns, rows: geometry.rows,
                     pixelWidth: geometry.pixelWidth, pixelHeight: geometry.pixelHeight)
+                let cells = (size.rows, size.columns)
+                let sameOutputCells = cells == (state.output.queuedGeometry.rows, state.output.queuedGeometry.columns)
+                let changesRequestedCells = cells != (state.geometry.rows, state.geometry.columns)
                 if size != state.geometry { state.control.inputRouting.discardPointers() }
                 state.geometry = size
-                if (size.rows, size.columns) == (state.output.queuedGeometry.rows, state.output.queuedGeometry.columns) {
-                    // Same cells, new pixels: nothing for the server to redraw.
-                    try state.output.requestPixelGeometry(size)
-                } else if let pane = state.shown, state.showing {
+                var queued = false
+                if let pane = state.shown, state.showing,
+                   !sameOutputCells || (state.controllingSize && changesRequestedCells) {
+                    // A different requested size can still be in flight even
+                    // when the latest layout already matches queued output.
                     try state.client.resize(pane: pane, rows: Int(size.rows), columns: Int(size.columns))
                     state.controllingSize = true
+                    queued = !sameOutputCells
+                }
+                if sameOutputCells {
+                    // A matching grid may redraw no cells. Wait only for a
+                    // pixel change we can actually publish into the model.
+                    queued = try state.output.requestPixelGeometry(size)
                 }
                 try await flushMux(driver: driver)
                 try await session.wakeService(driver: driver)
-                return
+                return queued ? .queued : .skipped
             }
             try await session.requestResize(geometry, driver: driver)
+            return .queued
         } catch NativeSSHError.busy {
             throw NativeSSHError.busy
         } catch { await close(); throw error }

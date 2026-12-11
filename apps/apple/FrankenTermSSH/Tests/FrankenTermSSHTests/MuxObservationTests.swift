@@ -136,7 +136,10 @@ private final class ObservationMuxClient: TerminalMuxClient, @unchecked Sendable
     func write(pane: Int, bytes: Data) throws { lock.withLock { calls.append(.init(name: "write", pane: pane)) } }
     func paste(pane: Int, text: String) throws { lock.withLock { calls.append(.init(name: "paste", pane: pane)) } }
     func resize(pane: Int, rows: Int, columns: Int) throws {
-        lock.withLock { calls.append(.init(name: "resize", pane: pane)); sizes[pane] = (rows, columns) }
+        lock.withLock {
+            calls.append(.init(name: "resize", pane: pane, column: columns, row: rows))
+            sizes[pane] = (rows, columns)
+        }
     }
     func restoreSize(pane: Int) throws {
         lock.withLock {
@@ -658,6 +661,17 @@ final class MuxObservationTests: XCTestCase {
                 let reply = try await coordinator.reply(pump.source, encodedBytes: Data("answerback".utf8))
                 XCTAssertEqual(reply, .droppedWhole)
                 if controlsSize {
+                    // The mux accepts a resize before returning its frame.
+                    // Returning to the displayed grid replaces that command
+                    // without waiting for a frame at the already applied size.
+                    let requested = try await owner.requestResize(.init(columns: 54, rows: 40))
+                    XCTAssertEqual(requested, .queued)
+                    let restored = try await owner.requestResize(.init(columns: 80, rows: 24))
+                    XCTAssertEqual(restored, .skipped)
+                    XCTAssertEqual(Array(client.geometryEffects.suffix(2)), [
+                        .init(name: "resize", pane: 1, column: 54, row: 40),
+                        .init(name: "resize", pane: 1, column: 80, row: 24),
+                    ])
                     let effects = client.geometryEffects.count
                     let shows = client.recorded.filter { $0.name == "show" }.count
                     control.setSizeControlEnabled(false)
@@ -673,7 +687,8 @@ final class MuxObservationTests: XCTestCase {
                         "a companion keeps its subscription and output visit")
                     XCTAssertTrue(control.current.visible)
                     XCTAssertEqual(control.inputRouting.current.destination, first)
-                    try await owner.requestResize(.init(columns: 54, rows: 40))
+                    let lateResize = try await owner.requestResize(.init(columns: 54, rows: 40))
+                    XCTAssertEqual(lateResize, .skipped)
                     XCTAssertEqual(client.geometryEffects.count, effects,
                         "a late viewport cannot resize the unfocused companion")
                     control.setVisible(false)
@@ -692,7 +707,8 @@ final class MuxObservationTests: XCTestCase {
                     try await waitUntil { client.geometryEffects.count == effects + 2 }
                     XCTAssertEqual(client.geometryEffects.last?.name, "resize")
                 }
-                try await owner.requestResize(.init(columns: 54, rows: 40, pixelWidth: 540, pixelHeight: 800))
+                let admission = try await owner.requestResize(.init(columns: 54, rows: 40, pixelWidth: 540, pixelHeight: 800))
+                XCTAssertEqual(admission, controlsSize ? .queued : .skipped)
                 let shownBeforeHide = client.recorded.filter { $0 == .init(name: "show", pane: 1) }.count
                 let hiddenBeforeHide = client.recorded.filter { $0 == .init(name: "hide", pane: 1) }.count
                 control.setVisible(false)

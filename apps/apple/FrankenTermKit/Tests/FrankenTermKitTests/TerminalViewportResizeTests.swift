@@ -40,6 +40,82 @@ final class TerminalViewportResizeTests: XCTestCase {
         await owner.waitUntilSettled()
         let count = await probe.count(); XCTAssertEqual(count, 0); XCTAssertFalse(owner.isPending)
     }
+
+    func testFocusLossBeforeTheAdmissionTaskStartsDropsTheOldProposal() async throws {
+        let (owner, probe, source) = try setup()
+        try owner.propose(geometry(90), source: source)
+        try owner.setActive(false, source: source)
+        try owner.setActive(true, source: source)
+        try owner.propose(geometry(100), source: source)
+        await owner.waitUntilSettled(); await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(100)])
+    }
+
+    func testOnlyTheLatestUnsentLayoutReachesTheTransport() async throws {
+        let (owner, probe, source) = try setup()
+        try owner.propose(geometry(90), source: source)
+        try owner.propose(geometry(100), source: source)
+        try owner.propose(geometry(120), source: source)
+        await owner.waitUntilSettled(); await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(120)])
+    }
+
+    func testUpdateBeforeRequestStartsDoesNotCompleteTheNewRequest() async throws {
+        let (owner, probe, source) = try setup()
+        try owner.propose(geometry(90), source: source)
+        try owner.didApply(geometry(70), source: source)
+        await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(90)])
+        XCTAssertTrue(owner.isPending)
+        try owner.didApply(geometry(90), source: source)
+        XCTAssertFalse(owner.isPending)
+    }
+
+    func testRefocusKeepsTheOriginalSizeWhileAnEarlierResizeCanStillLand() async throws {
+        let (owner, probe, source) = try setup()
+        try owner.propose(geometry(90), source: source)
+        await owner.waitUntilSettled()
+        try owner.setActive(false, source: source)
+        try owner.setActive(true, source: source)
+        await probe.configure(.busy)
+        try owner.propose(geometry(80), source: source)
+        await owner.waitUntilSettled()
+        let busy = await probe.requested()
+        XCTAssertEqual(busy, try [geometry(90), geometry(80)])
+        await probe.configure()
+        try owner.didApply(geometry(90), source: source)
+        await owner.waitUntilSettled()
+        let settled = await probe.requested()
+        XCTAssertEqual(settled, try [geometry(90), geometry(80), geometry(80)])
+        try owner.didApply(geometry(80), source: source)
+        XCTAssertFalse(owner.isPending)
+    }
+
+    func testMatchingModelUpdateDoesNotDropTheLayoutWhileAnOldRequestIsOutstanding() async throws {
+        let (owner, probe, source) = try setup()
+        await probe.configure(paused: true)
+        try owner.propose(geometry(90), source: source)
+        try await waitForPark(probe)
+        try owner.setActive(false, source: source)
+        try owner.setActive(true, source: source)
+        try owner.propose(geometry(80), source: source)
+        // The model can publish the current size while the old call is still
+        // admitting a different one. This does not acknowledge the old call.
+        try owner.didApply(geometry(80), source: source)
+        await probe.configure()
+        await probe.release(.queued)
+        await owner.waitUntilSettled()
+        await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(90), geometry(80)])
+        try owner.didApply(geometry(90), source: source)
+        try owner.didApply(geometry(80), source: source)
+        XCTAssertFalse(owner.isPending)
+    }
+
     func testLosingFocusDiscardsHiddenLayoutsButStillObservesActualGeometry() async throws {
         let (owner, probe, source) = try setup()
         try owner.propose(geometry(90), source: source); await owner.waitUntilSettled()
@@ -82,6 +158,20 @@ final class TerminalViewportResizeTests: XCTestCase {
         XCTAssertEqual(owner.applied, try geometry(90))
         try owner.didApply(geometry(100), source: source); XCTAssertFalse(owner.isPending)
     }
+
+    func testSkippedAdmissionDoesNotWaitForAnUpdateOrReplayItself() async throws {
+        let (owner, probe, source) = try setup()
+        await probe.configure(.skipped)
+        try owner.propose(geometry(90), source: source)
+        await owner.waitUntilSettled()
+        XCTAssertEqual(owner.applied, try geometry(80))
+        XCTAssertFalse(owner.isPending)
+        await probe.configure()
+        try owner.propose(geometry(100), source: source)
+        await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(90), geometry(100)])
+    }
     func testLayoutStormRetainsOnlyTheLastProposal() async throws {
         let (owner, probe, source) = try setup()
         try owner.propose(geometry(81), source: source); await owner.waitUntilSettled()
@@ -106,6 +196,18 @@ final class TerminalViewportResizeTests: XCTestCase {
         try owner.propose(geometry(90), source: source)
         try owner.didApply(geometry(90), source: source); await owner.waitUntilSettled()
         let count = await probe.count(); XCTAssertEqual(count, 1); XCTAssertFalse(owner.isPending)
+    }
+
+    func testLatestLayoutMatchingTheFlightSurvivesADifferentAppliedSize() async throws {
+        let (owner, probe, source) = try setup()
+        try owner.propose(geometry(90), source: source)
+        await owner.waitUntilSettled()
+        try owner.propose(geometry(100), source: source)
+        try owner.propose(geometry(90), source: source)
+        try owner.didApply(geometry(70), source: source)
+        await owner.waitUntilSettled()
+        let requests = await probe.requested()
+        XCTAssertEqual(requests, try [geometry(90), geometry(90)])
     }
     /// A mux pane can take someone else's size before, or instead of, the one
     /// asked for. That settles the request, so the next layout is still sent.
