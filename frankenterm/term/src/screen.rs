@@ -139,6 +139,29 @@ pub struct ScreenCoordinateWitness {
     dpi: u32,
 }
 
+/// Structural layout authority is independent of the contents occupying each
+/// row. Scrolling a region moves those contents without resizing or rewrapping
+/// the screen, while coordinate witnesses must still reject that movement.
+#[derive(Debug, Default)]
+struct ScreenLayoutIdentity(Arc<()>);
+
+impl Clone for ScreenLayoutIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Screen-local layout generation. This permits resident reads across normal
+/// scrolling; it does not certify row contents, retention, selection positions,
+/// pane registration, or a cold-storage interval.
+#[derive(Debug, Clone)]
+pub struct ScreenLayoutWitness {
+    identity: Arc<()>,
+    rows: usize,
+    cols: usize,
+    dpi: u32,
+}
+
 /// A cell coordinate, or the boundary immediately before column zero.
 /// These are terminal coordinates, never pixels or retained selected text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2861,6 +2884,7 @@ impl MergeCandidate<'_> {
 #[derive(Debug, Clone)]
 pub struct Screen {
     coordinate_identity: ScreenCoordinateIdentity,
+    layout_identity: ScreenLayoutIdentity,
     selection_anchors: SelectionAnchorRegistry,
     #[cfg(feature = "use_serde")]
     cold_visual_layout: Option<Arc<ColdVisualLayout>>,
@@ -4704,7 +4728,7 @@ impl Screen {
         let previous = self.cold_row_fragments.replace(Arc::clone(replacement));
         prepared.previous = previous;
         prepared.retired_layout = self.cold_visual_layout.take();
-        self.invalidate_coordinate_witnesses();
+        self.invalidate_layout_witnesses();
         self.cold_visual_seqno = seqno;
         self.finish_selection_anchor_resize(anchors, seqno);
         Ok(true)
@@ -5649,6 +5673,25 @@ impl Screen {
             && self.dpi == witness.dpi
     }
 
+    /// Capture the structural layout without consulting storage or scanning
+    /// rows. Ordinary scrolling keeps this token valid even when it invalidates
+    /// a coordinate witness for selections or in-flight cold reads.
+    pub fn capture_layout_witness(&self) -> ScreenLayoutWitness {
+        ScreenLayoutWitness {
+            identity: Arc::clone(&self.layout_identity.0),
+            rows: self.physical_rows,
+            cols: self.physical_cols,
+            dpi: self.dpi,
+        }
+    }
+
+    pub fn matches_layout_witness(&self, witness: &ScreenLayoutWitness) -> bool {
+        Arc::ptr_eq(&self.layout_identity.0, &witness.identity)
+            && self.physical_rows == witness.rows
+            && self.physical_cols == witness.cols
+            && self.dpi == witness.dpi
+    }
+
     /// Capture a resident selection against a caller's atomic terminal source
     /// observation. The caller must hold terminal ownership and supply its
     /// current sequence. Cold rows and ambiguous gaps in wrapped rows require
@@ -6043,6 +6086,11 @@ impl Screen {
             self.cold_index_budget_exhausted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.stored_physical_layout = None;
         }
+    }
+
+    pub(crate) fn invalidate_layout_witnesses(&mut self) {
+        self.layout_identity = ScreenLayoutIdentity::default();
+        self.invalidate_coordinate_witnesses();
     }
 
     /// Validate and account only the resident screen model.
@@ -6585,6 +6633,7 @@ impl Screen {
             physical_cols,
             stable_row_index_offset: 0,
             coordinate_identity: ScreenCoordinateIdentity::default(),
+            layout_identity: ScreenLayoutIdentity::default(),
             selection_anchors: SelectionAnchorRegistry::default(),
             #[cfg(feature = "use_serde")]
             cold_visual_layout: None,
@@ -6695,7 +6744,7 @@ impl Screen {
         config: &Arc<dyn TerminalConfiguration>,
         resize_wrap_policy: ResizeWrapPolicy,
     ) {
-        self.invalidate_coordinate_witnesses();
+        self.invalidate_layout_witnesses();
         if self.resize_wrap_policy != resize_wrap_policy {
             // Width/DPI cache keys describe results under the previous policy.
             // Keep the logical content, but recompute wraps and quality evidence.
@@ -6862,6 +6911,7 @@ impl Screen {
         }
 
         let next_coordinate_identity = ScreenCoordinateIdentity::default();
+        let next_layout_identity = ScreenLayoutIdentity::default();
         if let Some(sink) = sink {
             // The prefix is the recovered rows after the evicted ones.
             let (first, second) = self.lines.legacy_mut().as_slices();
@@ -6944,6 +6994,7 @@ impl Screen {
             );
         }
         self.coordinate_identity = next_coordinate_identity;
+        self.layout_identity = next_layout_identity;
         self.lines.discard_prefix(evicted + cold_prefix_line_count);
         self.stable_row_index_offset = new_resident_oldest;
         self.scrollback_tiering.reset();
@@ -8725,7 +8776,7 @@ impl Screen {
     ) -> (usize, PhysRowIndex) {
         let (physical_cols, physical_rows) = physical_size;
         let (cursor_x, cursor_y) = cursor;
-        self.invalidate_coordinate_witnesses();
+        self.invalidate_layout_witnesses();
         let started = Instant::now();
         let old_cols = self.physical_cols;
         let original_len = self.lines.len();
@@ -9273,7 +9324,7 @@ impl Screen {
             "resize screen to {physical_cols}x{physical_rows} dpi={}",
             size.dpi
         );
-        self.invalidate_coordinate_witnesses();
+        self.invalidate_layout_witnesses();
         self.retain_last_good_frame(seqno, LastGoodFrameTransition::ResizeBegin);
         let prepared_matches = prepared
             .as_ref()
@@ -11098,10 +11149,12 @@ impl Screen {
         // all accounting untouched when it fails so callers can retry without
         // having created a split-brain history between memory and the sink.
         let next_coordinate_identity = ScreenCoordinateIdentity::default();
+        let next_layout_identity = ScreenLayoutIdentity::default();
         if let Some(sink) = self.config.scrollback_spill_sink() {
             let _commit = sink.clear_scrollback()?;
         }
         self.coordinate_identity = next_coordinate_identity;
+        self.layout_identity = next_layout_identity;
         #[cfg(feature = "use_serde")]
         {
             self.cold_row_fragments = None;
@@ -15484,6 +15537,73 @@ pub(crate) mod tests {
         }
         screen.scroll_down(&(0..3), 1, 65, CellAttributes::blank(), bidi_mode());
         assert!(!screen.matches_coordinate_witness(&witness));
+    }
+
+    #[test]
+    fn layout_witness_survives_full_screen_and_scroll_region_output() {
+        for engine in [GridEngine::Legacy, GridEngine::Page] {
+            for allow_scrollback in [true, false] {
+                for region in [0..4, 0..3, 1..3] {
+                    let config: Arc<dyn TerminalConfiguration> = Arc::new(TestTermConfig {
+                        grid_engine: Some(engine),
+                        ..TestTermConfig::default()
+                    });
+                    let mut screen = Screen::new(
+                        test_size(4, 8, 96),
+                        &config,
+                        allow_scrollback,
+                        0,
+                        bidi_mode(),
+                    );
+                    let layout = screen.capture_layout_witness();
+                    let coordinates = screen.capture_coordinate_witness();
+                    screen.scroll_up(&region, 1, 1, CellAttributes::blank(), bidi_mode());
+                    assert!(screen.matches_layout_witness(&layout));
+                    if !allow_scrollback || region != (0..4) {
+                        assert!(
+                            !screen.matches_coordinate_witness(&coordinates),
+                            "moving row contents must still invalidate coordinate witnesses"
+                        );
+                    }
+                    let coordinates = screen.capture_coordinate_witness();
+                    screen.scroll_down(&region, 1, 2, CellAttributes::blank(), bidi_mode());
+                    assert!(screen.matches_layout_witness(&layout));
+                    assert!(!screen.matches_coordinate_witness(&coordinates));
+                    assert_eq!(screen.grid_engine(), engine);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_witness_rejects_other_models_and_structural_aba() {
+        for engine in [GridEngine::Legacy, GridEngine::Page] {
+            let mut screen = test_screen_with_config(
+                3,
+                8,
+                96,
+                TestTermConfig {
+                    grid_engine: Some(engine),
+                    ..TestTermConfig::default()
+                },
+            );
+            let witness = screen.capture_layout_witness();
+            assert!(screen.matches_layout_witness(&witness.clone()));
+            assert!(!screen.clone().matches_layout_witness(&witness));
+            assert!(!test_screen(3, 8, 96).matches_layout_witness(&witness));
+            let cursor = screen.resize(test_size(3, 8, 96), test_cursor(0, 0, 1), 1, false);
+            assert!(screen.matches_layout_witness(&witness));
+            let cursor = screen.resize(test_size(3, 4, 96), cursor, 2, false);
+            screen.resize(test_size(3, 8, 96), cursor, 3, false);
+            assert!(!screen.matches_layout_witness(&witness));
+            let witness = screen.capture_layout_witness();
+            screen.erase_scrollback().unwrap();
+            assert!(!screen.matches_layout_witness(&witness));
+            let witness = screen.capture_layout_witness();
+            let config = Arc::clone(&screen.config);
+            screen.set_config(&config);
+            assert!(!screen.matches_layout_witness(&witness));
+        }
     }
 
     #[test]
