@@ -123509,7 +123509,7 @@ recorder_backend = "rusqlite"
                         result = session => { panic!("stream retired before handoff: {result:?}") }
                     }
                 };
-                frankenterm_core::runtime_async::timeout(Duration::from_secs(8), proof)
+                frankenterm_core::runtime_async::timeout(Duration::from_secs(8), Box::pin(proof))
                     .await
                     .expect("bounded capture handoff");
                 cleanup_storage(writer, &db_path).await;
