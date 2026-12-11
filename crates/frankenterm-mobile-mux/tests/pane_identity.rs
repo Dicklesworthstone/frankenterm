@@ -350,10 +350,10 @@ fn real_metadata_resource_busy_escalates_until_an_answered_refresh_clears_waitin
         assert_eq!(harness.session.next_input_wake_ns(), Some(due));
         assert_eq!(harness.outputs, 0);
         assert_eq!(
-            harness.events.iter().any(|event| matches!(
-                event,
-                Event::PaneWaiting { waiting: true, .. }
-            )),
+            harness
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PaneWaiting { waiting: true, .. })),
             refusal + 1 >= WAITING_AFTER_REFUSALS
         );
         now_ns = due;

@@ -20948,22 +20948,15 @@ mod tests {
             let inner = Arc::new(ClientInner::new(domain_id, client, None, None, false));
             let domain = ClientDomain::register_attached_for_test(&mux, &inner);
             let rpc = inner.client.rpc_scope();
-            let mut owner = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &rpc,
-            ));
+            let mut owner =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &rpc));
             let waker = futures::task::noop_waker();
             let mut context = std::task::Context::from_waker(&waker);
             assert!(owner.as_mut().poll(&mut context).is_pending());
             assert_eq!(peer.queued_len(), 1);
             let mut waiters = (0..32)
                 .map(|_| {
-                    Box::pin(domain.resync_if_current(
-                        Arc::clone(&mux),
-                        Arc::clone(&inner),
-                        &rpc,
-                    ))
+                    Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &rpc))
                 })
                 .collect::<Vec<_>>();
             for waiter in &mut waiters {
@@ -21014,9 +21007,7 @@ mod tests {
                     assert!(owner.as_mut().poll(&mut context).is_pending());
                 }
                 let ReaderMessage::CommitTopologySnapshot {
-                    authority,
-                    promise,
-                    ..
+                    authority, promise, ..
                 } = peer.receiver.recv().await.unwrap()
                 else {
                     panic!("resync must commit its exact topology fence");
@@ -21049,7 +21040,10 @@ mod tests {
                 ));
             }
             while executor.try_tick().unwrap() {}
-            assert!(peer.is_empty(), "32 events must not leave 32 serialized censuses");
+            assert!(
+                peer.is_empty(),
+                "32 events must not leave 32 serialized censuses"
+            );
             assert!(inner.client.rpc_scope().is_ready());
         });
     }
@@ -21070,42 +21064,26 @@ mod tests {
             let old_rpc = inner.client.rpc_scope();
             let waker = futures::task::noop_waker();
             let mut context = std::task::Context::from_waker(&waker);
-            let mut old_owner = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &old_rpc,
-            ));
-            let mut old_waiter = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &old_rpc,
-            ));
+            let mut old_owner =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &old_rpc));
+            let mut old_waiter =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &old_rpc));
             assert!(old_owner.as_mut().poll(&mut context).is_pending());
             assert!(old_waiter.as_mut().poll(&mut context).is_pending());
             let held_request = peer.receiver.recv().await.unwrap();
             peer.replace_ready_generation(&inner.client, CODEC_VERSION)
                 .unwrap();
             let new_rpc = inner.client.rpc_scope();
-            let mut new_owner = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &new_rpc,
-            ));
-            let mut new_waiter = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &new_rpc,
-            ));
+            let mut new_owner =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &new_rpc));
+            let mut new_waiter =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &new_rpc));
             assert!(new_owner.as_mut().poll(&mut context).is_pending());
             assert!(new_waiter.as_mut().poll(&mut context).is_pending());
             assert!(matches!(
-                Box::pin(domain.resync_if_current(
-                    Arc::clone(&mux),
-                    Arc::clone(&inner),
-                    &old_rpc,
-                ))
-                .as_mut()
-                .poll(&mut context),
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &old_rpc,))
+                    .as_mut()
+                    .poll(&mut context),
                 std::task::Poll::Ready(Ok(false))
             ));
 
@@ -21115,7 +21093,10 @@ mod tests {
                 old_waiter.as_mut().poll(&mut context),
                 std::task::Poll::Ready(Err(_))
             ));
-            assert!(new_rpc.is_ready(), "old cancellation must not abort the successor");
+            assert!(
+                new_rpc.is_ready(),
+                "old cancellation must not abort the successor"
+            );
             assert!(new_owner.as_mut().poll(&mut context).is_pending());
             assert_eq!(peer.queued_len(), 1, "the successor owns its own census");
             assert!(new_waiter.as_mut().poll(&mut context).is_pending());
@@ -21124,7 +21105,10 @@ mod tests {
                 new_waiter.as_mut().poll(&mut context),
                 std::task::Poll::Ready(Err(_))
             ));
-            assert!(!new_rpc.is_ready(), "abandoned current convergence must retire its owner");
+            assert!(
+                !new_rpc.is_ready(),
+                "abandoned current convergence must retire its owner"
+            );
         });
     }
 
@@ -21144,20 +21128,13 @@ mod tests {
             let rpc = inner.client.rpc_scope();
             let waker = futures::task::noop_waker();
             let mut context = std::task::Context::from_waker(&waker);
-            let mut owner = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &rpc,
-            ));
-            let mut waiter = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &rpc,
-            ));
+            let mut owner =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &rpc));
+            let mut waiter =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &rpc));
             assert!(owner.as_mut().poll(&mut context).is_pending());
             assert!(waiter.as_mut().poll(&mut context).is_pending());
-            let ReaderMessage::SendPdu { lease, promise, .. } =
-                peer.receiver.recv().await.unwrap()
+            let ReaderMessage::SendPdu { lease, promise, .. } = peer.receiver.recv().await.unwrap()
             else {
                 panic!("expected an initial coherent snapshot request");
             };
@@ -21184,14 +21161,18 @@ mod tests {
                 waiter.as_mut().poll(&mut context),
                 std::task::Poll::Ready(Err(_))
             ));
-            assert!(rpc.is_ready(), "explicit contention preserves the normal error policy");
-            let mut retry = Box::pin(domain.resync_if_current(
-                Arc::clone(&mux),
-                Arc::clone(&inner),
-                &rpc,
-            ));
+            assert!(
+                rpc.is_ready(),
+                "explicit contention preserves the normal error policy"
+            );
+            let mut retry =
+                Box::pin(domain.resync_if_current(Arc::clone(&mux), Arc::clone(&inner), &rpc));
             assert!(retry.as_mut().poll(&mut context).is_pending());
-            assert_eq!(peer.queued_len(), 1, "failed run must release the next census");
+            assert_eq!(
+                peer.queued_len(),
+                1,
+                "failed run must release the next census"
+            );
         });
     }
 

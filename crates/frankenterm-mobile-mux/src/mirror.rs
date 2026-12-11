@@ -308,8 +308,7 @@ impl PaneMirror {
         self.metadata_request = None;
         let matches = self.publication == publication
             && self.observation.is_some_and(|layout| {
-                facts.seqno >= layout.seqno
-                    && layout.dimensions.same_line_layout(&facts.dimensions)
+                facts.seqno >= layout.seqno && layout.dimensions.same_line_layout(&facts.dimensions)
             })
             && self.target.as_ref().is_some_and(|target| {
                 target.dims.same_line_layout(&facts.dimensions)
