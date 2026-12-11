@@ -1236,8 +1236,12 @@ mod tests {
                 0,
                 "the invalid call must not have advanced the clock to 10"
             );
-            assert_eq!((pending, wake), (0, 0));
+            // Creation queued GetCodecVersion. Its 15-second reply deadline
+            // starts on the first valid tick and later ticks cannot extend it.
+            assert_eq!((pending, wake), (1, 15_000_000_005));
             assert_eq!(ft_mux_v1_tick(session, 5, &mut pending, &mut wake), 0);
+            assert_eq!(ft_mux_v1_tick(session, 6, &mut pending, &mut wake), 0);
+            assert_eq!((pending, wake), (1, 15_000_000_005));
             assert_eq!(
                 ft_mux_v1_tick(session, 4, &mut pending, &mut wake),
                 Error::Closed as u32
@@ -1265,8 +1269,12 @@ mod tests {
         assert_eq!(take_outgoing(session), [2, 1, 26]);
         assert!(take_outgoing(session).is_empty());
 
-        // A reply from a server newer than this client: codec_vers 76, version "x".
-        let reply = [5u8, 1, 27, 76, 1, b'x'];
+        // A newer server can still interoperate if its minimum overlaps
+        // our window. Advertise a complete window strictly above ours.
+        let unsupported = *frankenterm_mobile_mux::wire::CURRENT_VERSIONS.end() + 1;
+        let window = (unsupported, "x", "", None::<String>, unsupported);
+        let version = frankenterm_mobile_mux::wire::encode(&window);
+        let reply = frankenterm_mobile_mux::frame::encode(27, 1, &version);
         // SAFETY: a live local buffer with its exact length.
         assert_eq!(
             unsafe { ft_mux_v1_receive(session, reply.as_ptr(), reply.len() as u32) },
@@ -1292,7 +1300,8 @@ mod tests {
             unsafe { ft_mux_v1_event_copy(session, 0, reason.as_mut_ptr(), length, &mut written) };
         assert_eq!((status, written), (0, length));
         let reason = String::from_utf8(reason).unwrap();
-        assert!(reason.contains("76"), "{}", reason);
+        let expected = format!("protocol {}", unsupported);
+        assert!(reason.contains(&expected), "{}", reason);
 
         // SAFETY: live local scalars.
         let status = unsafe {
