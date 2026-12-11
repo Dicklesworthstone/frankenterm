@@ -352,12 +352,8 @@ impl Drop for ColdSelectionCompletion {
     }
 }
 
-type LineLayoutObservation = Mutex<
-    Option<(
-        frankenterm_term::screen::ScreenLayoutWitness,
-        SequenceNo,
-    )>,
->;
+type LineLayoutObservation =
+    Mutex<Option<(frankenterm_term::screen::ScreenLayoutWitness, SequenceNo)>>;
 
 /// A scrolled viewport retains its logical insertion point across reflow.
 /// Resident rows use terminal anchors; closed cold groups use storage identity.
@@ -17864,11 +17860,7 @@ mod tests {
             }
         }
 
-        let setups: [&[u8]; 3] = [
-            b"\x1b[?1049h",
-            b"\x1b[1;3r",
-            b"\x1b[?1049h\x1b[1;3r",
-        ];
+        let setups: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[1;3r", b"\x1b[?1049h\x1b[1;3r"];
         for engine in [GridEngine::Legacy, GridEngine::Page] {
             for setup in setups {
                 let mut terminal = Terminal::new(

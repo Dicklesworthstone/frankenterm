@@ -2625,7 +2625,10 @@ impl RenderableInner {
         self.refresh_optimistic_resize();
         if self.optimistic_resize_pending.is_some()
             || self.seqno < layout.seqno
-            || !mux::renderable::same_line_layout_geometry(&self.server_dimensions, &layout.dimensions)
+            || !mux::renderable::same_line_layout_geometry(
+                &self.server_dimensions,
+                &layout.dimensions,
+            )
         {
             self.release_exact_fetch_reservations(to_fetch, fetch_token);
             return false;
@@ -4678,7 +4681,8 @@ impl RenderableState {
         // by the time a fetch arrives: the server refused each one and the
         // fetch budget for on-screen rows went to them (ft-2760r: ~50 refused
         // reads a second from a GUI attached to a flooding pane).
-        let [before, after] = if inner.screen_scrolling || inner.optimistic_resize_pending.is_some() {
+        let [before, after] = if inner.screen_scrolling || inner.optimistic_resize_pending.is_some()
+        {
             [0..0, 0..0]
         } else {
             prefetch_ranges(&lines, &inner.dimensions)
@@ -5024,9 +5028,8 @@ mod tests {
             pixel_height: 480,
             dpi: 96,
         };
-        let pane = Arc::new(
-            ClientPane::new(&client, 753, 757, 761, size, "resize", false).unwrap(),
-        );
+        let pane =
+            Arc::new(ClientPane::new(&client, 753, 757, 761, size, "resize", false).unwrap());
         let registered: Arc<dyn Pane> = pane.clone();
         mux.add_pane(&registered).unwrap();
         peer.answer_pane_registration(|| while executor.try_tick().unwrap() {});
@@ -5172,7 +5175,8 @@ mod tests {
             } else {
                 assert!(
                     inner.lines.is_empty(),
-                    "{replacement} must clear the old screen"
+                    "{} must clear the old screen",
+                    replacement
                 );
             }
         }

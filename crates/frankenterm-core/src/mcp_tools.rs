@@ -9918,39 +9918,41 @@ impl McpSubmitReadSource {
         }
     }
 
-    async fn observe(
+    fn observe(
         &self,
         timeout: std::time::Duration,
         observation: impl std::future::Future<Output = McpSubmitObservationOutcome>,
-    ) -> McpSubmitObservationOutcome {
-        let observe = async {
-            if self.revalidate().await.is_err() {
-                return McpSubmitObservationOutcome::Deferred;
-            }
-            let outcome = observation.await;
-            // Evidence is accepted at this last read-admission check. Durable
-            // receipt bookkeeping needs no further mux access and retains its
-            // existing cancellation-safe CAS, without an operator fence.
-            if self.revalidate().await.is_err() {
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = McpSubmitObservationOutcome>>> {
+        Box::pin(async move {
+            let observe = async {
+                if self.revalidate().await.is_err() {
+                    return McpSubmitObservationOutcome::Deferred;
+                }
+                let outcome = observation.await;
+                // Evidence is accepted at this last read-admission check. Durable
+                // receipt bookkeeping needs no further mux access and retains its
+                // existing cancellation-safe CAS, without an operator fence.
+                if self.revalidate().await.is_err() {
+                    McpSubmitObservationOutcome::Deferred
+                } else {
+                    outcome
+                }
+            };
+            let outcome = mcp_submit_observation_with_deadline(&self.request_cx, timeout, async {
+                crate::runtime_async::select! {
+                    outcome = observe => outcome,
+                    _error = self.interruption() => McpSubmitObservationOutcome::Deferred,
+                }
+            })
+            .await;
+            // A ready verdict must never beat an interruption that became ready
+            // in the same select poll, including a stop followed by a fast reset.
+            if self.check_interrupted().is_err() {
                 McpSubmitObservationOutcome::Deferred
             } else {
                 outcome
             }
-        };
-        let outcome = mcp_submit_observation_with_deadline(&self.request_cx, timeout, async {
-            crate::runtime_async::select! {
-                outcome = observe => outcome,
-                _error = self.interruption() => McpSubmitObservationOutcome::Deferred,
-            }
         })
-        .await;
-        // A ready verdict must never beat an interruption that became ready
-        // in the same select poll, including a stop followed by a fast reset.
-        if self.check_interrupted().is_err() {
-            McpSubmitObservationOutcome::Deferred
-        } else {
-            outcome
-        }
     }
 
     async fn read<T, F, Fut>(&self, pane_id: u64, read: F) -> crate::Result<T>
@@ -10036,11 +10038,7 @@ impl crate::wezterm::MuxInterface for McpSubmitReadSource {
         }))
     }
 
-    fn get_text(
-        &self,
-        pane_id: u64,
-        escapes: bool,
-    ) -> crate::wezterm::WeztermFuture<'_, String> {
+    fn get_text(&self, pane_id: u64, escapes: bool) -> crate::wezterm::WeztermFuture<'_, String> {
         Box::pin(async move {
             self.read(pane_id, move || {
                 self.source.get_text_tail_with_cx(
@@ -24863,7 +24861,10 @@ mod tests {
                 .await
                 .unwrap();
             inner
-                .inject(pane_id, crate::wezterm::MockEvent::SetTitle("Codex".to_string()))
+                .inject(
+                    pane_id,
+                    crate::wezterm::MockEvent::SetTitle("Codex".to_string()),
+                )
                 .await
                 .unwrap();
             let post_send_reads = Arc::new(AtomicUsize::new(0));
@@ -24898,9 +24899,8 @@ mod tests {
                 "submit_level": "submitted",
                 "idempotency_key": caller_key,
             });
-            let first = parse_json_content(
-                tool.call(&test_mcp_context(), request.clone()).unwrap(),
-            );
+            let first =
+                parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
             assert_eq!(first["ok"], true, "{first}");
             assert_eq!(first["data"]["injection"]["status"], "allowed");
             assert!(first["data"]["submit"].is_null());
@@ -24918,7 +24918,9 @@ mod tests {
                 );
                 match store::claim_observation(ft_dir, &binding).unwrap() {
                     ObservationClaimOutcome::Claimed {
-                        token, continuation, ..
+                        token,
+                        continuation,
+                        ..
                     } => {
                         assert_eq!(
                             store::release_observation(ft_dir, &binding, token),
@@ -24937,9 +24939,8 @@ mod tests {
             // resumes the retained baseline (read 3). Halt inside recovery.
             stop_on_read.store(3, Ordering::SeqCst);
             transition_mcp_test_kill_switch(&db, None);
-            let stopped_recovery = parse_json_content(
-                tool.call(&test_mcp_context(), request.clone()).unwrap(),
-            );
+            let stopped_recovery =
+                parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
             assert_eq!(
                 stopped_recovery["error_code"], MCP_ERR_POLICY,
                 "{stopped_recovery}"
@@ -24949,9 +24950,8 @@ mod tests {
 
             stop_on_read.store(0, Ordering::SeqCst);
             transition_mcp_test_kill_switch(&db, None);
-            let recovered = parse_json_content(
-                tool.call(&test_mcp_context(), request.clone()).unwrap(),
-            );
+            let recovered =
+                parse_json_content(tool.call(&test_mcp_context(), request.clone()).unwrap());
             assert_eq!(
                 recovered["data"]["submit"]["state"], "submitted",
                 "{recovered}"
@@ -26624,7 +26624,10 @@ mod tests {
                     .contains("Wait-for blocked by policy")
             );
             assert!(!envelope.to_string().contains(wait_pattern));
-            assert_eq!(envelope["data"]["submit"]["state"], "verification_unavailable");
+            assert_eq!(
+                envelope["data"]["submit"]["state"],
+                "verification_unavailable"
+            );
             assert_eq!(envelope["data"]["submit"]["guarantee_met"], false);
             assert_eq!(post_send_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
             assert_eq!(
@@ -30719,7 +30722,8 @@ exit 17",
                     "a reset must not resurrect evidence in an interrupted observer"
                 );
                 assert_eq!(
-                    mux.read_count(), 1,
+                    mux.read_count(),
+                    1,
                     "latched observers cannot begin another RPC"
                 );
                 assert!(
@@ -30800,12 +30804,8 @@ exit 17",
         let mux = Arc::new(fixture);
         let request = frozen_live_read_request_cx();
         let driver = request.timer_driver().expect("frozen request timer");
-        let mut source = submit_read_test_source(
-            mux.clone(),
-            &path,
-            request.clone(),
-            MCP_TAIL_TEST_PANE_ID,
-        );
+        let mut source =
+            submit_read_test_source(mux.clone(), &path, request.clone(), MCP_TAIL_TEST_PANE_ID);
         Arc::get_mut(&mut source).unwrap().read_timeout = std::time::Duration::from_millis(20);
         let profile = mcp_load_submit_profile(&Config::default(), AgentType::Codex).unwrap();
         let before = crate::verified_submit::VerifiedSubmitObservation {
@@ -30860,12 +30860,8 @@ exit 17",
         fixture.halt_on_read = Some(path.as_ref().clone());
         let mux = Arc::new(fixture);
         let request = frozen_live_read_request_cx();
-        let source = submit_read_test_source(
-            mux.clone(),
-            &path,
-            request.clone(),
-            MCP_TAIL_TEST_PANE_ID,
-        );
+        let source =
+            submit_read_test_source(mux.clone(), &path, request.clone(), MCP_TAIL_TEST_PANE_ID);
         let runtime = CompatRuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
             let owner = crate::cx::Cx::current().expect("handler runtime context");
