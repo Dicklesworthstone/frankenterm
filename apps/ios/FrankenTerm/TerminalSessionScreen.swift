@@ -251,7 +251,10 @@ struct MobileSSHKeyboardInteractiveSheet: View {
                 } header: {
                     Text("Server challenge · Round \(request.challenge.round)")
                 } footer: {
-                    Text("The challenge text comes from this verified server. Responses are sent only for this sign-in and are not saved. Continue also acknowledges an informational round with no fields.")
+                    Text("""
+                        This verified server supplied the challenge. Responses are used only for this sign-in and never saved. \
+                        With no fields, Continue acknowledges the message.
+                        """)
                 }
             }
             .navigationTitle("SSH Verification").navigationBarTitleDisplayMode(.inline)
@@ -331,13 +334,24 @@ final class MobileConnections {
     private let store: WorkspaceStore
     private var passwordLifecycle: Task<Void, Never>?
     private var terminalAuthenticationScope: MobileSSHPasswordPrompt.Scope?
-    private var terminalAuthenticationOwner: (id: UUID, workspaceID: UUID, revision: UUID, machineID: String)?
+    private struct TerminalAuthenticationOwner {
+        let id: UUID
+        let workspaceID: UUID
+        let revision: UUID
+        let machineID: String
+    }
+    private var terminalAuthenticationOwner: TerminalAuthenticationOwner?
     private var hostKeyScope: (id: UUID, cancel: () -> Void)?
     private enum FileAuthenticationTarget: Equatable {
         case terminal(TerminalRemoteFilesTarget)
         case selection(WorkspaceSSHConnectionSelection)
     }
-    private var fileAuthenticationScope: (id: UUID, ownerID: UUID, target: FileAuthenticationTarget, cancel: () -> Void)?
+    private struct FileAuthenticationScope {
+        let id: UUID
+        let ownerID: UUID
+        let target: FileAuthenticationTarget
+    }
+    private var fileAuthenticationScope: FileAuthenticationScope?
     // Failed cleanup retains its existing bounded connection/model owner even
     // after SwiftUI removes the screen. Never manufacture a replacement owner
     // or forget an unresolved protected-storage write to make room for a shell.
@@ -384,7 +398,8 @@ final class MobileConnections {
     /// supplies the reviewed route scope; it cannot redirect a delayed prompt.
     func selectTerminalAuthenticationOwner(_ controller: TerminalSessionController?) {
         terminalAuthenticationOwner = controller.map {
-            ($0.id, $0.target.workspaceID, $0.target.revision, $0.target.machineID)
+            TerminalAuthenticationOwner(id: $0.id, workspaceID: $0.target.workspaceID,
+                                        revision: $0.target.revision, machineID: $0.target.machineID)
         }
         if hostKeyScope == nil, fileAuthenticationScope == nil { applyTerminalAuthenticationScope() }
     }
@@ -522,7 +537,7 @@ final class MobileConnections {
             password: MobileFilesPasswordPrompt(prompt: passwordPrompt, ownerID: id),
             keyboardInteractive: MobileFilesInteractivePrompt(prompt: keyboardInteractivePrompt, ownerID: id))
         let task = Task { try await operation(prompts) }
-        fileAuthenticationScope = (id, ownerID, target, { task.cancel() })
+        fileAuthenticationScope = FileAuthenticationScope(id: id, ownerID: ownerID, target: target)
         defer {
             if fileAuthenticationScope?.id == id {
                 fileAuthenticationScope = nil
@@ -766,7 +781,14 @@ final class TerminalSessionController {
     /// The route being tried, then the one connected.
     private(set) var route: TerminalSessionRoute
     private(set) var credentialID: String?
-    private(set) var terminal: NativeTerminalView?
+    /// A paste payload may arrive after UIKit has freed the previous view
+    /// and reused its address. Each installation gets a distinct identity.
+    private(set) var terminal: NativeTerminalView? {
+        didSet {
+            if terminal !== oldValue { terminalViewID = terminal == nil ? nil : UUID() }
+        }
+    }
+    private(set) var terminalViewID: UUID?
     @ObservationIgnored private weak var previousScreenView: NativeTerminalView?
     /// True only after every owned cleanup operation actually succeeds.
     private(set) var settled = false { didSet { if settled != oldValue { onChange?() } } }
@@ -936,6 +958,7 @@ final class TerminalSessionController {
     @ObservationIgnored private var keyboardRecoveryObservation: (keyboard: TerminalKeyboardSession, token: UUID)?
     @ObservationIgnored private var localInputReset: Task<Void, Never>?
     @ObservationIgnored private var pasteActivation: Task<Void, Never>?
+    @ObservationIgnored private var tapActivation: Task<Void, Never>?
     @ObservationIgnored private var pointerFocusActivation: Task<Void, Never>?
     @ObservationIgnored private weak var focus: (any TerminalSessionFocus)?
     @ObservationIgnored private var attached = false
@@ -1029,6 +1052,10 @@ final class TerminalSessionController {
         }
     }
 
+}
+
+// MARK: - Presentation, clipboard and local input
+extension TerminalSessionController {
     /// "Machine · Route", for labels that leave the session.
     private var destination: String { "\(target.machineName) · Machine \(target.machineID) · Route \(route.id)" }
 
@@ -1068,8 +1095,7 @@ final class TerminalSessionController {
         guard overviewBlocking != blocked else { return }
         overviewBlocking = blocked
         if blocked {
-            pasteActivation?.cancel()
-            pointerFocusActivation?.cancel()
+            cancelInputActivations()
             localInputReset?.cancel()
             viewAttachment?.cancel()
             terminal?.input.retire(); keyboard?.suspend()
@@ -1127,7 +1153,7 @@ final class TerminalSessionController {
     /// already-active keyboard owns its paste synchronously, even during redraw.
     func paste(text: String) {
         guard !text.isEmpty, canPasteIntoSelection, pasteActivation == nil,
-              let view = terminal, let source = pump?.source,
+              let view = terminal, view.isSceneActive, let source = pump?.source,
               !view.input.isWaitingForPasteProjection else { return }
         connection?.muxControl?.inputRouting.discardPointers()
         interactionProblem = nil
@@ -1146,11 +1172,13 @@ final class TerminalSessionController {
             return
         }
         let destination = displayedMuxDestination
+        let activity = view.sceneActivityGeneration
         pasteActivation = Task { [weak self] in
             guard let self else { return }
             defer { self.pasteActivation = nil }
             @MainActor func stillSelected() -> Bool {
                 !Task.isCancelled && self.canPasteIntoSelection && self.terminal === view
+                    && view.isSceneActive && view.sceneActivityGeneration == activity
                     && self.pump?.source == source && self.displayedMuxDestination == destination
             }
             guard stillSelected() else { return }
@@ -1422,6 +1450,10 @@ final class TerminalSessionController {
         }
     }
 
+}
+
+// MARK: - Pane handoff and session selection
+extension TerminalSessionController {
     /// Settle the old responder's composition and releases locally before asking
     /// for another pane. Admitted bytes keep their old writer; this does not wait
     /// for network delivery. The new pane gets a fresh view and focus only after
@@ -1464,6 +1496,7 @@ final class TerminalSessionController {
               let control = connection?.muxControl else { throw TerminalInputError.unavailable }
         try control.inputRouting.validateNavigation(plan)
         guard paneID != control.current.shown || requestedMuxPane != nil else { return nil }
+        cancelInputActivations()
         requestedMuxPane = paneID
         requestedMuxNavigation = plan
         // A tab still opening from an earlier New Tab must not take over
@@ -1743,8 +1776,7 @@ final class TerminalSessionController {
             catch { fail(Self.describe(error)) }
         }
         if !focused {
-            pasteActivation?.cancel()
-            pointerFocusActivation?.cancel()
+            cancelInputActivations()
             // A delayed view/focus build must not navigate back to a machine
             // the user has already left. Its owner remains retained to join.
             viewAttachment?.cancel(); paneHandoff?.cancel()
@@ -1797,6 +1829,10 @@ final class TerminalSessionController {
         } catch { keyboard.suspend(); fail(Self.describe(error)) }
     }
 
+}
+
+// MARK: - Session startup
+extension TerminalSessionController {
     /// Authentication and terminal creation are separate admissions. A group
     /// can prepare an authenticated connection without creating a remote shell
     /// or running the mux command. Selection is checked again after prompts.
@@ -1875,42 +1911,14 @@ final class TerminalSessionController {
             // recovery notice; the route's own creation consent still applies.
             if let connection { prepared = connection }
             else { prepared = try await connectContinuingEarlierSessions() }
-            var attempt = prepared
-            self.connection = attempt
+            self.connection = prepared
             try checkStarting()
             guard shouldOpenTerminal else { phase = .ready; return }
             let geometry = try TerminalSessionGeometry(columns: 80, rows: 24)
-            let pump: TerminalSessionPump
-            do { pump = try await attempt.openTerminal(geometry: geometry) }
-            catch let failure as TerminalMuxError {
-                guard !requiresExistingMux else { throw failure }
-                // No mux answered, it speaks a protocol this app does not (a
-                // newer desktop's): the machine gets a
-                // shell of its own on one of its direct SSH routes instead, as
-                // before there was a mux. That shell opens only under the
-                // direct route's own creation policy (shouldOpenTerminal); an
-                // existing-only mux route grants nothing, and a machine with
-                // no direct route keeps the mux's answer.
-                guard target.routes.contains(where: { !$0.mux }) else { throw failure }
-                Self.log.info("no usable mux on \(self.target.machineID, privacy: .public) (\(String(describing: failure), privacy: .public)); opening a shell")
-                // A failed cleanup retains this exact owner; it may not be
-                // hidden by opening another key, route, or shell.
-                try await connections.manager.close(connectionID: attempt.id)
-                self.connection = nil
-                if rememberPasswordMuxFallback() {
-                    throw ConnectFailure(help: .init(title: "Couldn't attach to \(target.machineName)",
-                        message: "This machine's FrankenTerm mux is unavailable. Choose Retry to open its direct SSH route; you will sign in again. No new shell has been opened.",
-                        remedy: .none))
-                }
-                shellOnly = true
-                try checkStarting()
-                attempt = try await connectContinuingEarlierSessions()
-                self.connection = attempt
-                try checkStarting()
-                guard shouldOpenTerminal else { phase = .ready; return }
-                pump = try await attempt.openTerminal(geometry: geometry)
+            guard let (connection, pump) = try await openTerminal(on: prepared, geometry: geometry) else {
+                phase = .ready
+                return
             }
-            let connection = attempt
             self.pump = pump
             // An earlier launch ended, killed by iOS or the person, before
             // the machine answered input sent to it.
@@ -2014,6 +2022,35 @@ final class TerminalSessionController {
         }
     }
 
+    /// A missing or incompatible mux can fall back only under a direct
+    /// route's own creation policy. A prepared manual route stays unopened.
+    private func openTerminal(on prepared: WorkspaceSSHConnection, geometry: TerminalSessionGeometry)
+        async throws -> (WorkspaceSSHConnection, TerminalSessionPump)? {
+        do { return (prepared, try await prepared.openTerminal(geometry: geometry)) }
+        catch let failure as TerminalMuxError {
+            guard !requiresExistingMux, target.routes.contains(where: { !$0.mux }) else { throw failure }
+            Self.log.info("No usable mux on \(self.target.machineID, privacy: .public). Checking direct SSH.")
+            // Cleanup failure must retain this exact connection for retry.
+            try await connections.manager.close(connectionID: prepared.id)
+            self.connection = nil
+            try checkStarting()
+            if rememberPasswordMuxFallback() {
+                throw ConnectFailure(help: .init(title: "Couldn't attach to \(target.machineName)",
+                    message: "This machine's mux is unavailable. Choose Retry to sign in again over direct SSH. No new shell has been opened.",
+                    remedy: .none))
+            }
+            shellOnly = true
+            let direct = try await connectContinuingEarlierSessions()
+            self.connection = direct
+            try checkStarting()
+            guard shouldOpenTerminal else { return nil }
+            return (direct, try await direct.openTerminal(geometry: geometry))
+        }
+    }
+}
+
+// MARK: - Native view and input routing
+extension TerminalSessionController {
     /// Puts a live session on screen: the scene's keyboard, the Metal view and
     /// what follows the view. Idempotent; teardown joins it.
     func showView() {
@@ -2076,9 +2113,9 @@ final class TerminalSessionController {
                 return try await self.restoreCommandDraftFocus(view: view, source: source, destination: expectedMux)
             }
             view.onHistoryViewportRequest = { [weak self] top in self?.selectHistory(top) }
-            view.onKeyboardRequest = { [weak self] in
-                guard self?.isViewingOnly == false, let focus = self?.focus else { return }
-                Task { await focus.activateKeyboard() }
+            view.onKeyboardRequest = { [weak self, weak view] in
+                guard let view else { return }
+                self?.requestKeyboardFromTap(in: view)
             }
             view.onFontSizeChange = { [weak self] size in self?.focus?.fontSizeChanged(size) }
             view.onFontRevision = { [weak self] revision in self?.applyFontRevision(revision) }
@@ -2094,66 +2131,16 @@ final class TerminalSessionController {
                 self.viewportModeGeneration = UUID()
             }
             if let control = connection?.muxControl, let expectedMux {
-                // The immutable view/visit pair survives a delayed callback;
-                // it must never be replaced with the newly selected pane.
-                view.remoteMouseGrabbed = control.current.mouseGrabbed && control.accessMode.permitsInput
-                if control.accessMode.permitsInput {
-                    view.onRemotePointer = { [weak self, weak control, weak view] event, cancelled, _ in
-                        guard let control, case .button(let phase, let button, let gesture) = event.action else { return false }
-                        if phase == .up {
-                            if cancelled { control.cancelPointer(gesture: gesture, destination: expectedMux); return true }
-                            return (try? control.pointer(phase: .up, button: button, gesture: gesture,
-                                column: Int(event.column), row: Int(event.row), modifiers: event.modifiers,
-                                destination: expectedMux)) != nil
-                        }
-                        guard let self, let view, self.canSubmitHardwarePointer(view),
-                              self.connection?.muxControl === control, self.displayedMuxDestination == expectedMux,
-                              self.paneHandoff == nil else { return false }
-                        do {
-                            try control.pointer(phase: phase, button: button, gesture: gesture,
-                                column: Int(event.column), row: Int(event.row), modifiers: event.modifiers,
-                                destination: expectedMux)
-                            return true
-                        } catch { return false }
-                    }
-                    view.onRemoteScroll = { [weak self, weak control, weak view] steps, column, row in
-                        guard let self, let control, let view else { return }
-                        self.submitPointer(.wheel(steps: steps, column: column, row: row),
-                            destination: expectedMux, control: control, view: view)
-                    }
-                    view.onRemoteClick = { [weak self, weak control, weak view] column, row in
-                        guard let self, let control, let view else { return }
-                        self.submitPointer(.click(column: column, row: row),
-                            destination: expectedMux, control: control, view: view)
-                    }
-                }
+                configureMuxPointer(view, control: control, destination: expectedMux)
             } else {
-                view.onRemotePointer = { [weak self, weak view] event, cancelled, capturedKeyboard in
-                    guard case .button(let phase, _, let gesture) = event.action else { return false }
-                    if phase == .up {
-                        if cancelled { capturedKeyboard.cancelPointer(gesture: gesture); return true }
-                        return (try? capturedKeyboard.pointer(event)) != nil
-                    }
-                    guard let self, let view, self.canSubmitHardwarePointer(view),
-                          self.connection?.muxControl == nil, view.input.session === capturedKeyboard else { return false }
-                    do { try capturedKeyboard.pointer(event); return true }
-                    catch { return false }
-                }
-                view.onRemoteScroll = { [weak self, weak view] steps, column, row in
-                    guard let self, let view else { return }
-                    self.submitDirectPointer(.wheel(steps: steps), column: column, row: row, view: view)
-                }
-                view.onRemoteClick = { [weak self, weak view] column, row in
-                    guard let self, let view else { return }
-                    self.submitDirectPointer(.click, column: column, row: row, view: view)
-                }
+                configureDirectPointer(view)
             }
             view.onFailure = { [weak self, weak view] error in
                 guard let self, let view, self.terminal === view else { return }
                 self.inputFailed(error)
             }
-            view.onInputRetired = { [weak self] in
-                guard let self else { return }
+            view.onInputRetired = { [weak self, weak view] in
+                guard let self, let view, self.terminal === view else { return }
                 self.connection?.muxControl?.inputRouting.discardPointers()
                 self.clipboard?.inputRetired()
                 self.focus?.inputRetired(controllerID: self.id, machineID: self.target.machineID)
@@ -2176,6 +2163,58 @@ final class TerminalSessionController {
                 terminal?.retire(); terminal = nil; presenter.view = nil
                 keyboard?.suspend(); focus?.inputRetired(controllerID: id, machineID: target.machineID)
             } else { fail(Self.describe(error)) }
+        }
+    }
+
+    /// Releases go to the original gesture owner even after a pane switch.
+    /// New presses require the original view and visit to still be selected.
+    private func configureMuxPointer(_ view: NativeTerminalView, control: TerminalMuxControl,
+                                     destination: TerminalMuxInputRouting.Destination) {
+        view.remoteMouseGrabbed = control.current.mouseGrabbed && control.accessMode.permitsInput
+        guard control.accessMode.permitsInput else { return }
+        view.onRemotePointer = { [weak self, weak control, weak view] event, cancelled, _ in
+            guard let control, case .button(let phase, let button, let gesture) = event.action else { return false }
+            if phase == .up {
+                if cancelled { control.cancelPointer(gesture: gesture, destination: destination); return true }
+            } else {
+                guard let self, let view, self.canSubmitHardwarePointer(view),
+                      self.connection?.muxControl === control, self.displayedMuxDestination == destination,
+                      self.paneHandoff == nil else { return false }
+            }
+            return (try? control.pointer(phase: phase, button: button, gesture: gesture,
+                column: Int(event.column), row: Int(event.row), modifiers: event.modifiers,
+                destination: destination)) != nil
+        }
+        view.onRemoteScroll = { [weak self, weak control, weak view] steps, column, row in
+            guard let self, let control, let view else { return }
+            self.submitPointer(.wheel(steps: steps, column: column, row: row),
+                destination: destination, control: control, view: view)
+        }
+        view.onRemoteClick = { [weak self, weak control, weak view] column, row in
+            guard let self, let control, let view else { return }
+            self.submitPointer(.click(column: column, row: row),
+                destination: destination, control: control, view: view)
+        }
+    }
+
+    private func configureDirectPointer(_ view: NativeTerminalView) {
+        view.onRemotePointer = { [weak self, weak view] event, cancelled, capturedKeyboard in
+            guard case .button(let phase, _, let gesture) = event.action else { return false }
+            if phase == .up {
+                if cancelled { capturedKeyboard.cancelPointer(gesture: gesture); return true }
+            } else {
+                guard let self, let view, self.canSubmitHardwarePointer(view),
+                      self.connection?.muxControl == nil, view.input.session === capturedKeyboard else { return false }
+            }
+            return (try? capturedKeyboard.pointer(event)) != nil
+        }
+        view.onRemoteScroll = { [weak self, weak view] steps, column, row in
+            guard let self, let view else { return }
+            self.submitDirectPointer(.wheel(steps: steps), column: column, row: row, view: view)
+        }
+        view.onRemoteClick = { [weak self, weak view] column, row in
+            guard let self, let view else { return }
+            self.submitDirectPointer(.click, column: column, row: row, view: view)
         }
     }
 
@@ -2226,12 +2265,40 @@ final class TerminalSessionController {
         }
     }
 
+    private func cancelInputActivations() {
+        tapActivation?.cancel()
+        pasteActivation?.cancel()
+        pointerFocusActivation?.cancel()
+    }
+
+    /// A terminal tap belongs to the view that received it. It can arrive
+    /// while dismissal is still installing a pointer-only responder.
+    private func requestKeyboardFromTap(in view: NativeTerminalView) {
+        guard tapActivation == nil, terminal === view, view.isSceneActive,
+              !isViewingOnly, hasFocusedPresentation, !keyboardActivationBlocked else { return }
+        let activity = view.sceneActivityGeneration
+        let pointer = pointerFocusActivation
+        tapActivation = Task { [weak self, weak view] in
+            guard let self else { return }
+            defer { self.tapActivation = nil }
+            await pointer?.value
+            guard !Task.isCancelled, let view, self.terminal === view, view.isSceneActive,
+                  view.sceneActivityGeneration == activity, self.hasFocusedPresentation,
+                  !self.stopped, self.phase == .live, !self.isViewingOnly,
+                  !self.overviewBlocking, !self.keyboardActivationBlocked,
+                  self.pasteRoutingIsCurrent else { return }
+            await self.focus?.activateKeyboard(showKeyboard: true, source: view.source)
+        }
+    }
+
     /// Dismissing the software keyboard retires its IME callbacks and held
     /// keys first. One owned activation then publishes a new same-source focus
     /// for pointer input without making its responder first responder.
     private func restorePointerFocus(afterHiding view: NativeTerminalView) {
+        guard terminal === view else { return }
+        tapActivation?.cancel()
         guard pointerFocusActivation == nil, !stopped, phase == .live,
-              terminal === view, presentationVisible, view.isSceneActive,
+              presentationVisible, view.isSceneActive,
               !overviewBlocking, !keyboardActivationBlocked,
               focus?.shows(controllerID: id, machineID: target.machineID) == true else { return }
         let source = view.source, activity = view.sceneActivityGeneration
@@ -2246,6 +2313,10 @@ final class TerminalSessionController {
         }
     }
 
+}
+
+// MARK: - Route selection and authentication
+extension TerminalSessionController {
     /// Retire earlier owners so a new connection can start. An earlier
     /// session that ended with an unknown input outcome is acknowledged here
     /// rather than shown: the operator sees the live screen and has nothing to
@@ -2372,32 +2443,21 @@ final class TerminalSessionController {
                     }
                     Self.log.error("SSH host-key mismatch stopped a connection.")
                     throw ConnectFailure(help: .init(title: "Host Key Changed",
-                        message: "This peer presented a different host key. The connection stopped before signing into it. Verify its identity independently before updating the workspace.", remedy: .none))
+                        message: "The host key changed. Sign-in stopped. Verify this server’s identity independently before updating the workspace.",
+                        remedy: .none))
                 }
-                Self.log.error("route \(candidate.id, privacy: .public) sign-in failed: \(String(describing: error), privacy: .public)")
+                Self.log.error("route \(candidate.id, privacy: .public) sign-in failed: \(String(describing: error), privacy: .private)")
                 if error as? WorkspaceSSHConnectionError == .promptedHopRetryRequired {
-                    let message: String
-                    if candidate.selectedConnection == nil, case .publicKey = attempt.selection.authentication {
-                        let hasNext = try rememberPasswordHopRefusal(attempt, plan: &plan)
-                        message = hasNext
-                            ? "The destination refused this key. Choose Retry to try the next configured key; you will sign into the jump host again."
-                            : "The destination refused all available configured keys. Add the intended public key to ~/.ssh/authorized_keys on the destination, or open Choose Route and Sign-In on the machine page to choose another permitted method."
-                    } else {
-                        passwordHopRetryPlan = nil
-                        _ = try plan.failed(.terminal, attempt: attempt)
-                        message = "The destination refused the chosen sign-in method. Retry uses this same route and methods and asks you to sign into the jump hosts again. To choose another permitted method or path, open Choose Route and Sign-In on the machine page."
-                    }
-                    throw ConnectFailure(help: .init(title: "Couldn't connect to \(target.machineName)",
-                        message: message, remedy: .none))
+                    throw try promptedHopFailure(candidate, attempt: attempt, plan: &plan)
                 }
                 if let failure = error as? NativeSSHError, failure.isCredentialRefused {
                     let message: String
                     if candidate.selectedConnection == nil, case .publicKey = attempt.selection.authentication {
                         if try plan.failed(.credentialRefused, attempt: attempt) != nil { continue }
-                        message = "The machine refused all available configured keys for this route. Authorize the intended public key on the machine, or open Choose Route and Sign-In on the machine page to choose another permitted method."
+                        message = "The machine refused all keys for this route. Authorize your public key there or use Choose Route and Sign-In on the machine page."
                     } else {
                         _ = try plan.failed(.terminal, attempt: attempt)
-                        message = "Sign-in was refused on this path. Retry uses the same route and sign-in methods. To choose another permitted method or path, open Choose Route and Sign-In on the machine page."
+                        message = "Sign-in was refused. Retry uses the same route and methods. For alternatives, open Choose Route and Sign-In on the machine page."
                     }
                     throw ConnectFailure(help: .init(title: "Couldn't connect to \(target.machineName)",
                         message: message, remedy: .none))
@@ -2425,6 +2485,30 @@ final class TerminalSessionController {
         throw ConnectFailure(help: WorkspaceConnectionHelp.best(unreachable)
             ?? .init(title: "Couldn't connect to \(target.machineName)", message: "No route answered.", remedy: .none),
             answered: false)
+    }
+
+    /// A jump host that prompted for credentials must never be retried
+    /// automatically, even if another destination key is available.
+    private func promptedHopFailure(_ candidate: TerminalSessionRoute, attempt: TerminalRouteAttemptPlan.Attempt,
+                                    plan: inout TerminalRouteAttemptPlan) throws -> ConnectFailure {
+        let message: String
+        if candidate.selectedConnection == nil, case .publicKey = attempt.selection.authentication {
+            let hasNext = try rememberPasswordHopRefusal(attempt, plan: &plan)
+            message = hasNext
+                ? "The destination refused this key. Choose Retry to sign into the jump host again and try the next configured key."
+                : """
+                The destination refused all configured keys. Add your public key to ~/.ssh/authorized_keys there \
+                or use Choose Route and Sign-In on the machine page.
+                """
+        } else {
+            passwordHopRetryPlan = nil
+            _ = try plan.failed(.terminal, attempt: attempt)
+            message = """
+                The destination refused sign-in. Retry uses the same route and methods and prompts for jump host sign-in again. \
+                For alternatives, open Choose Route and Sign-In on the machine page.
+                """
+        }
+        return ConnectFailure(help: .init(title: "Couldn't connect to \(target.machineName)", message: message, remedy: .none))
     }
 
     func makeRouteAttemptPlan(candidates: [TerminalSessionRoute]) throws -> TerminalRouteAttemptPlan {
@@ -2468,6 +2552,10 @@ final class TerminalSessionController {
         return true
     }
 
+}
+
+// MARK: - Display configuration and teardown
+extension TerminalSessionController {
     /// A resolved installed face and the user's phone-local text size. Missing
     /// desktop fonts have a visible substitution in machine details.
     static var renderConfiguration: NativeTerminalRenderConfiguration {
@@ -2573,8 +2661,7 @@ final class TerminalSessionController {
     }
 
     private func sealLocalOwnership() {
-        pasteActivation?.cancel()
-        pointerFocusActivation?.cancel()
+        cancelInputActivations()
         presentationVisible = false
         retireKeyboardRecovery()
         muxObservation?.retire()
@@ -2682,8 +2769,9 @@ final class TerminalSessionController {
         if cleanup?.id == owned.id { cleanup = nil }
     }
 
-    private func performTeardown() async {
-        cleanupFailure = nil
+    /// No view, keyboard or clipboard worker may outlive its session.
+    /// Interrupt the native connection first so pending startup can unwind.
+    private func joinSessionWork() async {
         // Interrupt an already-published native connection promptly. Startup may
         // still be in openTerminal/view creation; it never joins this cleanup.
         if let connection { try? await connections.manager.close(connectionID: connection.id) }
@@ -2692,21 +2780,15 @@ final class TerminalSessionController {
         if let viewAttachment { await viewAttachment.value }
         if let inputNoticeDismissal { await inputNoticeDismissal.value }
         if let localInputReset { await localInputReset.value; self.localInputReset = nil }
+        if let pasteActivation { await pasteActivation.value }
+        if let tapActivation { await tapActivation.value }
         if let pointerFocusActivation { await pointerFocusActivation.value; self.pointerFocusActivation = nil }
         if let paneHandoff { await paneHandoff.value; self.paneHandoff = nil }
         sealLocalOwnership()
         if let muxObservation { await muxObservation.close(); self.muxObservation = nil }
-        var failure: Error?
-        if let connection {
-            // Native I/O stops now; a bound epoch deliberately refuses final
-            // publication until responders and outcome delivery have joined.
-            try? await connections.manager.close(connectionID: connection.id)
-        }
-        if let pump {
-            do { try await pump.disconnect() } catch { failure = failure ?? error }
-        }
-        if let run { _ = await run.result }
-        run = nil; runObserver = nil
+    }
+
+    private func joinPresentationWork() async {
         if let clipboard {
             await clipboard.waitUntilSettled()
             presenter?.clipboard = nil; self.clipboard = nil
@@ -2721,6 +2803,23 @@ final class TerminalSessionController {
         if let historyReturn { await historyReturn.value; self.historyReturn = nil; historyReturning = false }
         if let paletteChange { await paletteChange.value; self.paletteChange = nil }
         if let fontRevisionChange { await fontRevisionChange.value; self.fontRevisionChange = nil }
+    }
+
+    private func performTeardown() async {
+        cleanupFailure = nil
+        await joinSessionWork()
+        var failure: Error?
+        if let connection {
+            // Native I/O stops now; a bound epoch deliberately refuses final
+            // publication until responders and outcome delivery have joined.
+            try? await connections.manager.close(connectionID: connection.id)
+        }
+        if let pump {
+            do { try await pump.disconnect() } catch { failure = error }
+        }
+        if let run { _ = await run.result }
+        run = nil; runObserver = nil
+        await joinPresentationWork()
         if attached, let source = pump?.source {
             do {
                 // A live scene removes the exact binding and joins its sealed
@@ -2736,8 +2835,32 @@ final class TerminalSessionController {
             await keyboard.waitUntilSuspended()
             self.keyboard = nil
         }
+        if !attached, let error = await settleTerminalModel() { failure = failure ?? error }
+        if let model = unadoptedModel {
+            do { try model.close(); unadoptedModel = nil }
+            catch { failure = failure ?? error }
+        }
+        if let connection {
+            do { try await closeConnection(connection) }
+            catch { failure = failure ?? error }
+        }
+        if let failure {
+            cleanupFailure = Self.describe(failure)
+            connections.retainForCleanup(self)
+        } else {
+            presenter?.view = nil; presenter?.onUnavailable = nil; presenter?.onInterruptedInput = nil
+            presenter = nil
+            settled = true
+            connections.releaseCleanup(id)
+        }
+    }
+
+    /// Drain pending outcomes before closing the model. A failed retirement
+    /// retains the pump for retry, but still attempts to close the runtime.
+    private func settleTerminalModel() async -> Error? {
+        var failure: Error?
         let coordinator = connections.coordinator
-        if let pump, !attached {
+        if let pump {
             let presenter = self.presenter
             do {
                 try await pump.reconcileStoppedOutcomes { records, source in
@@ -2750,7 +2873,7 @@ final class TerminalSessionController {
                 self.pump = nil
             } catch { failure = failure ?? error }
         }
-        if let runtime, !attached {
+        if let runtime {
             if retainEndedOutput, !retainedCaptureAttempted {
                 retainedCaptureAttempted = true
                 do {
@@ -2774,16 +2897,11 @@ final class TerminalSessionController {
                 unansweredInput.set(false)
             } catch { failure = failure ?? error }
         }
-        if let model = unadoptedModel {
-            do { try model.close(); unadoptedModel = nil }
-            catch { failure = failure ?? error }
-        }
-        if let connection {
-            // A cached seal survives source retirement. A protected-storage
-            // error keeps this exact owner for retry, without recreating a shell
-            // or retaining an otherwise settled coordinator source.
-            do { try await connections.manager.close(connectionID: connection.id); self.connection = nil }
-            catch { failure = failure ?? error }
+        return failure
+    }
+
+    private func closeConnection(_ connection: WorkspaceSSHConnection) async throws {
+        defer {
             if let control = connection.muxControl {
                 // Close may drain a final correlated creation receipt after
                 // observation retired. Carry that final fact to any reconnect.
@@ -2797,14 +2915,8 @@ final class TerminalSessionController {
                 inputDelivery.endedUnanswered()
             }
         }
-        if let failure {
-            cleanupFailure = Self.describe(failure)
-            connections.retainForCleanup(self)
-        } else {
-            presenter?.view = nil; presenter?.onUnavailable = nil; presenter?.onInterruptedInput = nil
-            presenter = nil
-            settled = true
-            connections.releaseCleanup(id)
-        }
+        // Keep this exact owner for retry if protected storage refuses the seal.
+        try await connections.manager.close(connectionID: connection.id)
+        self.connection = nil
     }
 }

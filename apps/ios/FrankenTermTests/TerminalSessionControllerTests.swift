@@ -343,7 +343,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         }
         return session
     }
+}
 
+// MARK: - Remote files
+extension TerminalSessionControllerTests {
     private func openRemoteFiles(_ live: LiveScene) async throws -> TerminalRemoteFilesController {
         guard NativeSSHSession.supportsSFTP else { throw XCTSkip("Rebuild the patched native SSH component to run SFTP tests") }
         live.connections.setAuthenticationForeground(true)
@@ -553,6 +556,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         await scene.close()
     }
 
+}
+
+// MARK: - Connection policy and native input
+extension TerminalSessionControllerTests {
     func testPreparedBackgroundConnectionOpensOnlyAfterCommittedSelection() async throws {
         let live = try await liveScene(), scene = live.scene
         scene.connect("beta")
@@ -917,6 +924,61 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(record.inputEvidence.mayHaveRemoteEffect)
     }
 
+    func testKeyboardTapCannotFollowSelectionOrSurviveSceneDeactivation() async throws {
+        let live = try await liveScene(), scene = live.scene
+        defer { Task { await scene.close() } }
+        let first = try await connect(scene, "alpha")
+        let alpha = try shown(first)
+        defer { alpha.removeFromSuperview() }
+        let oldTap = try XCTUnwrap(alpha.onKeyboardRequest)
+        let oldPaste = try XCTUnwrap(scene.toolbarPasteTarget)
+        let second = try await connect(scene, "beta")
+        let beta = try await shownAfterSelecting(scene, "beta", connected: second)
+        defer { beta.removeFromSuperview() }
+        let tap = try XCTUnwrap(beta.onKeyboardRequest)
+        let currentPaste = try XCTUnwrap(scene.toolbarPasteTarget)
+        XCTAssertNotEqual(oldPaste.view, currentPaste.view)
+        let original = beta.input
+        original.hideKeyboard()
+        for _ in 0..<200 where beta.input === original || !beta.input.session.acceptsPointer {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(beta.input === original)
+        XCTAssertTrue(beta.input.session.acceptsPointer)
+        XCTAssertFalse(beta.input.isFirstResponder)
+
+        oldTap()
+        scene.deliverToolbarPaste(["echo WRONG-"], to: oldPaste)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(beta.input.isFirstResponder, "Alpha's delayed tap must not open Beta's keyboard")
+
+        // Queue a paste while the responder is being replaced, then leave
+        // before either activation can run on the main actor.
+        beta.input.hideKeyboard()
+        XCTAssertFalse(beta.input.canRequestPaste)
+        second.paste(text: "echo STALE-")
+        tap()
+        beta.setSceneActive(false)
+        beta.setSceneActive(true)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(beta.input.isFirstResponder, "A queued tap expires with the scene activity")
+
+        tap()
+        for _ in 0..<200 where !beta.input.isFirstResponder || !beta.input.isEditable {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(beta.input.isFirstResponder)
+        XCTAssertTrue(beta.input.isEditable)
+        XCTAssertEqual(scene.toolbarPasteTarget, currentPaste, "replacing the responder keeps the same terminal view")
+        let marker = "FRESH-\(UUID().uuidString.prefix(8))"
+        try await type("echo \(marker) > \(live.outPath)", into: beta)
+        let result = try await hostFile(live.outPath, containing: marker)
+        XCTAssertEqual(result.split(separator: "\n"), [Substring(marker)])
+        await scene.close()
+        await assertReleased(first, connections: live.connections)
+        await assertReleased(second, connections: live.connections)
+    }
+
     func testDirectSSHMouseUsesCanonicalBytesWithKeyboardHiddenAndCannotReviveAfterDeactivation() async throws {
         let live = try await liveScene()
         let session = try await connect(live.scene, "alpha")
@@ -1183,6 +1245,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+}
+
+// MARK: - Local terminal tabs
+extension TerminalSessionControllerTests {
     func testDirectTerminalTabsKeepSeparateShellsFocusAndExactCloseOwnership() async throws {
         let live = try await liveScene(), scene = live.scene
         let primary = try await connect(scene, "alpha")
@@ -1271,6 +1337,16 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertTrue(scene.earlierTerminals("alpha").isEmpty)
         XCTAssertEqual(records.filter { $0.state == .creationStarted }.count, 3, "Releasing history cannot retire live siblings")
 
+        try await verifyEndedTabAndRouteChange(live, primary: primary, survivor: survivor, next: extras[2])
+        await scene.close()
+        let remaining = await live.connections.manager.connections()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    private func verifyEndedTabAndRouteChange(_ live: LiveScene, primary: TerminalSessionController,
+                                              survivor: TerminalSessionController, next: TerminalSessionController) async throws {
+        let scene = live.scene
+        let survivorView = try XCTUnwrap(survivor.terminal)
         let endedID = survivor.id, slotID = survivor.terminalSessionID
         try await type("exit", into: survivorView)
         for _ in 0..<400 where !survivor.settled { try await Task.sleep(for: .milliseconds(25)) }
@@ -1281,8 +1357,8 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertEqual(scene.navigation.navigation.selection?.paneID, .init(id: survivor.id, incarnation: survivor.id))
         XCTAssertNil(scene.owner.keyboard, "An ended tab is an inert focus placeholder")
         scene.stepPane(forward: true)
-        for _ in 0..<400 where scene.selectedSession !== extras[2] { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(scene.selectedSession === extras[2], "Pane-next starts from the ended tab's ring position")
+        for _ in 0..<400 where scene.selectedSession !== next { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(scene.selectedSession === next, "Pane-next starts from the ended tab's ring position")
         scene.selectTerminal(survivor)
         for _ in 0..<400 where scene.selectedSession !== survivor { try await Task.sleep(for: .milliseconds(10)) }
         scene.select("beta")
@@ -1310,9 +1386,6 @@ final class TerminalSessionControllerTests: XCTestCase {
         let afterRouteChange = await live.connections.manager.connections()
         XCTAssertEqual(afterRouteChange.map(\.scope), [betaScope],
                        "Changing Alpha's route retires its old slots and preserves Beta's live shell")
-        await scene.close()
-        let remaining = await live.connections.manager.connections()
-        XCTAssertTrue(remaining.isEmpty)
     }
 
     /// Open Terminal on a machine that is not on screen makes its shell live
@@ -1452,6 +1525,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         try await subview(UIButton.self, in: root) { $0.configuration?.title == title }.sendActions(for: .touchUpInside)
     }
 
+}
+
+// MARK: - Clipboard and history
+extension TerminalSessionControllerTests {
     /// Select Output freezes the received viewport the shell drew, copies it
     /// from the panel, and returning to the terminal gives it a working keyboard.
     func testSelectOutputShowsTheShellsOutputAndCopiesIt() async throws {
@@ -1952,6 +2029,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+}
+
+// MARK: - Split terminals
+extension TerminalSessionControllerTests {
     /// Two real SSH channels and canonical Rust models remain independently
     /// visible. Only the committed focus can type or resize; a narrow window
     /// releases the companion drawable without ending its shell.
@@ -2045,6 +2126,17 @@ final class TerminalSessionControllerTests: XCTestCase {
         recorded = try await hostFile(typed, containing: "ALPHA")
         XCTAssertEqual(recorded, "BETA\nALPHA\n")
 
+        try await verifySplitFocusAfterDismissal(live, canvas: canvas, gate: gate, show: show)
+        await scene.close()
+        await assertReleased(first, connections: live.connections)
+        await assertReleased(second, connections: live.connections)
+    }
+
+    private func verifySplitFocusAfterDismissal(_ live: LiveScene, canvas: WorkspaceCanvasView,
+                                                gate: String, show: () -> Void) async throws {
+        let scene = live.scene, typed = gate + ".typed"
+        let first = try XCTUnwrap(scene.sessions["alpha"]), second = try XCTUnwrap(scene.sessions["beta"])
+        let alpha = try XCTUnwrap(first.terminal), beta = try XCTUnwrap(second.terminal)
         // Device keyboard settings use the same focus fence with both slots
         // visible. Dismissal restores only the selected terminal's input; both
         // shells and the explicitly chosen pair keep their identities.
@@ -2067,7 +2159,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertFalse(beta.input.canBecomeFirstResponder)
         XCTAssertTrue(scene.sessions["alpha"] === first); XCTAssertTrue(scene.sessions["beta"] === second)
         try await type("echo SETTINGS-$((40+2)) >> \(typed)", into: alpha)
-        recorded = try await hostFile(typed, containing: "SETTINGS-42")
+        let recorded = try await hostFile(typed, containing: "SETTINGS-42")
         XCTAssertEqual(recorded, "BETA\nALPHA\nSETTINGS-42\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: typed + ".settings-stale"))
 
@@ -2098,8 +2190,6 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertEqual(scene.displayedMachineIDs, ["alpha"])
         XCTAssertNil(beta.window)
         XCTAssertEqual(second.phase, .live, "closing the split does not close its shell")
-        await scene.close()
-        for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
     /// An interactive split companion whose desktop pane is too large for the
@@ -2244,6 +2334,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+}
+
+// MARK: - Connectivity, retries and host identity
+extension TerminalSessionControllerTests {
     /// A server that stops answering (its sshd frozen, as a hung host or a dead
     /// network looks to the phone) is reported lost within the liveness window,
     /// and an explicit new session works once it answers again. An idle server
@@ -2532,6 +2626,17 @@ final class TerminalSessionControllerTests: XCTestCase {
         for _ in 0..<400 where !last.settled { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertTrue(last.settled, "the failed transport closes before its identity review")
         let mismatch = try XCTUnwrap(scene.hostKeyMismatch(for: last))
+        try await verifyMismatchEvidence(mismatch, from: last, live: live, port: relay.port)
+        try await verifyMismatchRetirement(mismatch, from: last, live: live)
+        await scene.close()
+        await assertReleased(first, connections: live.connections)
+        await assertReleased(last, connections: live.connections)
+        for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
+    }
+
+    private func verifyMismatchEvidence(_ mismatch: WorkspaceSSHConnectionHostKeyMismatch,
+                                        from last: TerminalSessionController, live: LiveScene, port: UInt16) async throws {
+        let scene = live.scene, environment = ProcessInfo.processInfo.environment
         XCTAssertEqual(mismatch.workspaceID, scene.workspaceID)
         XCTAssertEqual(mismatch.expectedRevision, scene.revision)
         XCTAssertEqual(mismatch.machineID, "alpha")
@@ -2539,7 +2644,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertEqual(mismatch.routeID, "route-alpha")
         XCTAssertNil(mismatch.hopIndex)
         XCTAssertEqual(mismatch.host, "127.0.0.1")
-        XCTAssertEqual(mismatch.port, relay.port)
+        XCTAssertEqual(mismatch.port, port)
         XCTAssertEqual(mismatch.user, environment["FT_LIVE_SSH_USER"])
         XCTAssertNil(mismatch.hostKeyAlias)
         let trustedHost = try SSHPublicIdentity(blob: XCTUnwrap(
@@ -2568,7 +2673,11 @@ final class TerminalSessionControllerTests: XCTestCase {
         try await Task.sleep(for: .seconds(4))
         XCTAssertTrue(scene.sessions["alpha"] === last, "nor does a network change retry it")
         XCTAssertEqual(scene.hostKeyMismatch(for: last), mismatch, "settled cleanup must not erase the review")
+    }
 
+    private func verifyMismatchRetirement(_ mismatch: WorkspaceSSHConnectionHostKeyMismatch,
+                                          from last: TerminalSessionController, live: LiveScene) async throws {
+        let scene = live.scene
         UIPasteboard.general.string = "unchanged by stale host identity actions"
         let otherMachine = try WorkspaceSSHConnectionHostKeyMismatch(mismatch.mismatch, machineID: "other",
             destinationRouteID: mismatch.destinationRouteID)
@@ -2633,8 +2742,6 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertNil(beforeStop.hostKeyMismatch)
         XCTAssertFalse(scene.copyHostKeyFingerprint(stopEvidence.presentedKey, from: beforeStop, expected: stopEvidence))
         XCTAssertEqual(UIPasteboard.general.string, "unchanged by stale host identity actions")
-        await scene.close()
-        for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
     /// A retry that reaches the machine but is reset before sign-in finishes
@@ -2732,6 +2839,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+}
+
+// MARK: - Shared terminals and pane navigation
+extension TerminalSessionControllerTests {
     /// Supply a separate, newly started mux with a single idle 24-by-80 shell.
     /// Its first reader must see the prompt before any input or resize can wake it.
     func testViewOnlyDrawsAnIdleStartupPaneBeforeAnyoneTypesOrResizesIt() async throws {
@@ -2765,6 +2876,22 @@ final class TerminalSessionControllerTests: XCTestCase {
         let drawn = try await screen(observed, containing: marker + "-42")
         XCTAssertTrue(drawn.contains(marker + "-42"), "The observer must receive the other client's shell output")
         XCTAssertTrue(observed.input.isReadOnly)
+    }
+
+    /// A session goes live before the selected machine gets its view.
+    /// Require both the new owner and its drawable before testing input.
+    private func shownReplacement(of old: TerminalSessionController, in scene: WorkspaceTerminalScene)
+        async throws -> TerminalSessionController {
+        let machine = old.target.machineID
+        for _ in 0..<400 where scene.sessions[machine] === old || scene.sessions[machine]?.phase != .live
+            || scene.sessions[machine]?.terminal == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let current = try XCTUnwrap(scene.sessions[machine])
+        XCTAssertNotIdentical(current, old)
+        XCTAssertEqual(current.phase, .live)
+        XCTAssertNotNil(current.terminal)
+        return current
     }
 
     func testSharedMuxViewOnlyCanEnableInputWithoutTakingSharedSize() async throws {
@@ -2810,15 +2937,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         original.removeFromSuperview()
 
         scene.reconnectMux(.inputOnly, machineID: "alpha", controllerID: observer.id)
-        for _ in 0..<400 where scene.sessions["alpha"] === observer || scene.sessions["alpha"]?.phase != .live {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        let interactive = try XCTUnwrap(scene.sessions["alpha"])
-        // A session goes live before the machine on screen gets its view.
-        for _ in 0..<400 where interactive.phase == .live && interactive.terminal == nil
-            && scene.shows(machineID: "alpha") {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        let interactive = try await shownReplacement(of: observer, in: scene)
         XCTAssertTrue(observer.settled, "The old native owner settled before mode authority changed")
         XCTAssertTrue(observer.requiresExistingMux, "Stop preserves the successful existing-mux intent")
         XCTAssertNotEqual(interactive.id, observer.id)
@@ -3296,6 +3415,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         await assertReleased(session, connections: live.connections)
     }
 
+}
+
+// MARK: - Background output and reconnects
+extension TerminalSessionControllerTests {
     /// Unread marks: a machine whose shell prints while another machine is on
     /// screen is marked until it is on screen again; the one on screen never is.
     func testAMachineWhoseShellPrintsWhileAwayIsMarkedUntilShownAgain() async throws {
@@ -4079,16 +4202,9 @@ final class TerminalSessionControllerTests: XCTestCase {
         }
         let live = try await liveScene(muxCommand: command, machineIDs: ["alpha"], initialMuxAccessMode: .viewOnly)
         let scene = live.scene, sizesPath = live.outPath + "-large", run = UUID().uuidString.prefix(8)
-        func replacement(of old: TerminalSessionController) async throws -> TerminalSessionController {
-            for _ in 0..<400 where scene.sessions["alpha"] === old || scene.sessions["alpha"]?.phase != .live
-                || scene.sessions["alpha"]?.terminal == nil {
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            return try XCTUnwrap(scene.sessions["alpha"])
-        }
         // Started in View Only without choosing it: fitted with no question.
         let observer = try await connect(scene, "alpha")
-        let fitted = try await replacement(of: observer)
+        let fitted = try await shownReplacement(of: observer, in: scene)
         XCTAssertNotIdentical(fitted, observer)
         XCTAssertTrue(observer.settled)
         XCTAssertFalse(observer.dropped, "a pane too large to view is not a drop to retry")
@@ -4164,7 +4280,7 @@ final class TerminalSessionControllerTests: XCTestCase {
         // Fit to Phone from the oversized pane's live attachment.
         scene.takePaneAtPhoneSize("alpha", from: viewer)
         XCTAssertEqual(scene.changingMuxMode("alpha"), .interactive)
-        let taken = try await replacement(of: viewer)
+        let taken = try await shownReplacement(of: viewer, in: scene)
         XCTAssertEqual(taken.muxAccessMode, .interactive)
         let again = try shown(taken)
         try await type("trap - WINCH; echo UNTRAP-\(run)-$((6*7)) >> \(sizesPath)", into: again)
@@ -4186,6 +4302,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         for session in [observer, fitted, viewer, taken] { await assertReleased(session, connections: live.connections) }
     }
 
+}
+
+// MARK: - Session cleanup and recovery
+extension TerminalSessionControllerTests {
     /// A direct route first tries the machine's mux. The loopback host has none,
     /// so that attempt leaves a clean continued record with no input before
     /// the shell's own record. Preserve every input-bearing or recovery record.
@@ -4465,6 +4585,10 @@ final class TerminalSessionControllerTests: XCTestCase {
         throw SSHAuthenticationError.unavailable
     }
 
+}
+
+// MARK: - Authentication prompt ownership
+extension TerminalSessionControllerTests {
     func testPasswordEditorSubmitsOnceAndClearsItsSecret() async throws {
         let (broker, selected, prompt) = try await passwordPromptFixture()
         let task = Task { try await broker.password(for: selected, transportID: UUID(), prompter: prompt) }

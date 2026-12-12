@@ -524,8 +524,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         guard hostKeyMismatch(for: controller) == mismatch,
               key == mismatch.presentedKey || mismatch.expectedKeys.contains(key)
                 || mismatch.expectedCertificateAuthorities.contains(key) || certificateIdentity else { return false }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: key.fingerprint]],
-            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+        TerminalPasteboard.copyLocalText(key.fingerprint)
         return true
     }
 
@@ -1487,14 +1486,14 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     struct ToolbarPasteTarget: Hashable {
         let generation: UUID
         let controller: UUID
-        let view: ObjectIdentifier
+        let view: UUID
         let pane: TerminalMuxInputRouting.Destination?
     }
 
     var toolbarPasteTarget: ToolbarPasteTarget? {
         guard permitsTerminalCreation, onScreen, let session = selectedSession,
-              session.phase == .live, let view = session.terminal else { return nil }
-        return .init(generation: canvasGeneration, controller: session.id, view: ObjectIdentifier(view),
+              session.phase == .live, let viewID = session.terminalViewID else { return nil }
+        return .init(generation: canvasGeneration, controller: session.id, view: viewID,
                      pane: session.muxControl?.inputRouting.current.destination)
     }
 
@@ -2004,27 +2003,31 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// Re-establishes the keyboard after its input generation ended (dismissed
     /// keyboard, an alert, scene deactivation). Never reconnects anything.
     func activateKeyboard(showKeyboard: Bool = true, source: TerminalSource? = nil) async {
+        // A tap, paste or pointer request expires with its native view.
+        // The toolbar's explicit Keyboard action can start a fresh focus.
+        let requiresActiveView = source != nil || !showKeyboard
+        let view = selectedSession?.terminal
         guard !Task.isCancelled, !closed, onScreen, foreground, !overviewBlocksInput, !groupAppearanceBlocksInput,
               selectedSession?.keyboardActivationBlocked != true,
               let selection = navigation.navigation.selection, selection.paneID != nil,
               selectedSession?.phase == .live,
               source == nil || selectedBinding?.source == source,
-              showKeyboard || selectedSession?.terminal?.isSceneActive == true else { return }
+              !requiresActiveView || view?.isSceneActive == true else { return }
         let displayKeyboard = showKeyboard && selectedSession?.isViewingOnly != true
         if navigation.phase == .ready, owner.keyboard?.acceptsInput == true {
             if displayKeyboard { selectedSession?.terminal?.requestKeyboard(true) }
             return
         }
         guard navigation.phase == .inactive else { return }
-        let generation = canvasGeneration, activity = selectedSession?.terminal?.sceneActivityGeneration
+        let generation = canvasGeneration, activity = view?.sceneActivityGeneration
         await owner.joinSealed()
         guard !Task.isCancelled, !closed, onScreen, foreground, canvasGeneration == generation,
               !overviewBlocksInput, !groupAppearanceBlocksInput,
               navigation.navigation.selection == selection,
               selectedSession?.keyboardActivationBlocked != true,
               source == nil || selectedBinding?.source == source,
-              showKeyboard || (selectedSession?.terminal?.isSceneActive == true
-                  && selectedSession?.terminal?.sceneActivityGeneration == activity) else { return }
+              !requiresActiveView || (selectedSession?.terminal === view && view?.isSceneActive == true
+                  && view?.sceneActivityGeneration == activity) else { return }
         let request = UUID()
         keyboardPresentation = (request, selection, displayKeyboard)
         defer { if keyboardPresentation?.id == request { keyboardPresentation = nil } }

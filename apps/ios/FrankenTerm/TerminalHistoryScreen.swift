@@ -1,6 +1,15 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import FrankenTermKit
+
+@MainActor
+enum TerminalPasteboard {
+    static func copyLocalText(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+    }
+}
 
 /// Volatile, bounded received output. It carries no model or SSH authority and
 /// is discarded when its scene closes or its machine starts a new session.
@@ -113,7 +122,7 @@ struct TerminalRetainedOutputScreen: View {
             ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text(verbatim: output.destination).font(.caption)
-                Text("The last received live viewport, kept only in memory. This session is closed. This is not the full transcript; later remote output may be missing. Screen-row breaks are preserved.")
+                Text("This session is closed. Only the last screen received is kept in memory. Later output may be missing. Screen-row breaks are preserved.")
                     .font(.callout).foregroundStyle(.secondary)
                 Text("Select text to copy. Copies stay on this device and expire after two minutes.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -296,7 +305,7 @@ struct MuxSearchHit: Hashable, Identifiable {
     let match: TerminalMuxSearchMatch
     let query: TerminalMuxControl.SearchQuery
     var id: String { "\(searchID):\(pane):\(match.id)" }
-    static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
@@ -469,8 +478,7 @@ private struct MuxSearchContextScreen: View {
     /// expires after two minutes.
     private func copy() {
         let text = verifiedLines?.map(\.text).joined(separator: "\n") ?? hit.match.text
-        UIPasteboard.general.setItems([["public.utf8-plain-text": text]],
-            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+        TerminalPasteboard.copyLocalText(text)
         copied = true
     }
 }
@@ -598,7 +606,11 @@ struct TerminalFleetHistorySearchScreen: View {
                     } label: {
                         Text(coverageLabel(search)).font(.callout)
                     }
-                    Text("At most 3 machines run at once. Results stop at 512 matches or 512 KiB of text, with per-machine and overall deadlines. Rows reflect each server's retained history when it answered, not a synchronized workspace snapshot.")
+                    Text("""
+                        Search runs on up to 3 machines at once and stops at 512 matches or 512 KiB of text. \
+                        Each machine and the whole search have time limits. \
+                        Results reflect each server’s history when it answered.
+                        """)
                         .font(.caption).foregroundStyle(.secondary)
                 } header: { Text("Search Coverage") }
             }
@@ -651,8 +663,7 @@ struct TerminalFleetHistorySearchScreen: View {
                     }.frame(height: min(240, CGFloat(lines.count) * 24 + 16))
                     Button("Copy Context", systemImage: "doc.on.doc") {
                         guard case let .available(current)? = owner.context(for: id) else { return }
-                        UIPasteboard.general.setItems([["public.utf8-plain-text": current.map(\.text).joined(separator: "\n")]],
-                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                        TerminalPasteboard.copyLocalText(current.map(\.text).joined(separator: "\n"))
                     }
                 }
             } else if hit.canNavigate {
@@ -665,8 +676,7 @@ struct TerminalFleetHistorySearchScreen: View {
             HStack {
                 Button("Copy Match", systemImage: "doc.on.doc") {
                     guard let current = owner.hit(id) else { return }
-                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: current.match.text]],
-                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                    TerminalPasteboard.copyLocalText(current.match.text)
                 }.buttonStyle(.bordered)
                 Button("Show Pane", systemImage: "terminal") {
                     do { try scene.chooseFleetHistoryHit(id, in: owner, visit: visit) }
