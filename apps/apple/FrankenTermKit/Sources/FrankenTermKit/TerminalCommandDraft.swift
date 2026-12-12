@@ -43,7 +43,7 @@ public final class TerminalCommandDraft<Destination: Equatable & Sendable>: Cust
     public private(set) var text = ""
     public private(set) var phase: Phase = .editing
     public var utf8Bytes: Int { text.utf8.count }
-    public var containsLineBreaks: Bool { text.contains("\n") || text.contains("\r") }
+    public var containsLineBreaks: Bool { TerminalPasteReview.containsLineBreaks(in: text) }
     public nonisolated var debugDescription: String { "TerminalCommandDraft([redacted])" }
 
     public init(destination: Destination) { self.destination = destination }

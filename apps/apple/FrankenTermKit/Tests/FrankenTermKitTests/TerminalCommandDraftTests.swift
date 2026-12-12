@@ -103,6 +103,26 @@ final class TerminalCommandDraftTests: XCTestCase {
         XCTAssertEqual(draft.text, "")
     }
 
+    func testReviewRecognizesTerminalLineBreaksWithoutChangingTheDraft() async throws {
+        let coordinator = try TerminalInputCoordinator()
+        let source = try await coordinator.attach(CommandDraftTestTransport())
+        let stream = try await coordinator.makeStream(sceneID: UUID())
+        let focus = try await coordinator.changeFocus(stream, to: source)
+        for separator in ["", "\t", "\r", "\n", "\r\n", "\r\n\r\n"] {
+            let text = "one" + separator + "界"
+            let multiline = !separator.isEmpty && separator != "\t"
+            let draft = TerminalCommandDraft(destination: source)
+            try draft.update(text)
+            XCTAssertEqual(draft.containsLineBreaks, multiline)
+            try draft.prepareReview(destination: source)
+            try draft.offerReview(destination: source) { offered in
+                let review = try TerminalPasteReview(text: offered, keyboardID: UUID(), focus: focus)
+                XCTAssertEqual(review.containsLineBreaks, multiline)
+                XCTAssertEqual(Data(review.text.utf8), Data(text.utf8))
+            }
+        }
+    }
+
     func testEmptyDraftCanBeEditedButCannotBeginReview() async throws {
         let draft = TerminalCommandDraft(destination: 7)
         try draft.update("")

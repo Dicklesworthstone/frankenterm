@@ -181,6 +181,19 @@ final class NativeTerminalModelTests: XCTestCase {
         XCTAssertEqual(prepared.text, "ls -la")
     }
 
+    func testClipboardItemsOnlySendTheIntendedReturnsToTheNativeTerminal() async throws {
+        let (model, _) = try await makeModel()
+        defer { try? model.close() }
+        let text = try TerminalPasteReview.joinedText(["", "one\r\ntwo", "", "界", ""])
+        let plain = try model.preparePaste(text, maximumBytes: 1024)
+        XCTAssertFalse(plain.bracketed)
+        XCTAssertEqual(Data(plain.text.utf8), Data("one\rtwo\r界".utf8))
+        try model.feed(Data("\u{1b}[?2004h".utf8))
+        let bracketed = try model.preparePaste(text, maximumBytes: 1024)
+        XCTAssertTrue(bracketed.bracketed)
+        XCTAssertEqual(Data(bracketed.text.utf8), Data("one\r\ntwo\n界".utf8))
+    }
+
     func testResizeChangesTheCapturedGeometry() async throws {
         let (model, source) = try await makeModel()
         defer { try? model.close() }

@@ -1563,6 +1563,21 @@ final class TerminalSessionControllerTests: XCTestCase {
         try await submit()
         let menu = try await hostFile(path, containing: "MENU-\(run)-42")
         XCTAssertEqual(menu.split(separator: "\n"), ["PASTE-\(run)-42", "MENU-\(run)-42"])
+
+        // A newline inside a quoted argument must survive item joining. The
+        // empty final item must not act as the Return that submits the command.
+        UIPasteboard.general.strings = ["echo 'FIRST-\(run)", "SECOND-\(run)' >> \(path)", ""]
+        session.paste()
+        let preview = try await rows(of: terminal) {
+            $0.joined().contains("SECOND-\(run)") || session.interactionProblem != nil
+        }
+        XCTAssertNil(session.interactionProblem)
+        XCTAssertTrue(preview.joined().contains("SECOND-\(run)"))
+        XCTAssertFalse(session.clipboardIsPresenting)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), menu)
+        try await submit()
+        let multi = try await hostFile(path, containing: "SECOND-\(run)")
+        XCTAssertEqual(multi, menu + "FIRST-\(run)\nSECOND-\(run)\n")
         await scene.close()
         await assertReleased(session, connections: live.connections)
     }

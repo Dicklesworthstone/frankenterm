@@ -3,6 +3,24 @@ import XCTest
 @testable import FrankenTermKit
 
 final class TerminalHardwareRoutingTests: XCTestCase {
+    func testEmptyPasteItemsCannotSupplyReturnOrConsumeTheByteBudget() throws {
+        for items in [[], [""], ["", ""]] {
+            XCTAssertThrowsError(try TerminalPasteReview.joinedText(items)) {
+                XCTAssertEqual($0 as? TerminalInputError, .emptyInput)
+            }
+        }
+        XCTAssertEqual(try TerminalPasteReview.joinedText(["", "pwd", ""]), "pwd")
+        XCTAssertEqual(try TerminalPasteReview.joinedText([" ", "", "\t", "x\r\n"]), " \n\t\nx\r\n")
+        let limit = TerminalPasteReview.defaultMaximumUTF8Bytes
+        let full = String(repeating: "é", count: limit / 2)
+        XCTAssertEqual(try TerminalPasteReview.joinedText(["", full, ""]), full)
+        for items in [[full, "", "x"], Array(repeating: "", count: limit + 2)] {
+            XCTAssertThrowsError(try TerminalPasteReview.joinedText(items)) {
+                XCTAssertEqual($0 as? TerminalInputError, .capacity)
+            }
+        }
+    }
+
     func testPrintablePhysicalKeysHaveOnlyTheNativeTextPath() {
         for usage in UInt16(0x04)...0x27 {
             XCTAssertEqual(TerminalHardwareRouting.destination(usage: usage, modifiers: [], hasMarkedText: false), .textSystem)

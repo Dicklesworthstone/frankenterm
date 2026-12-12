@@ -668,11 +668,21 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     }
     public override func copy(_ sender: Any?) { copySelection?() }
     public override func paste(_ sender: Any?) {
-        guard canRequestPaste, pasteboard.numberOfItems == 1, pasteboard.hasStrings else { return }
-        // UIPasteboard has no length-only text read. Inspect immediately after
-        // this deliberate read; never copy/retain an oversized value locally.
-        guard let text = pasteboard.string else { return }
-        requestPaste(text: text)
+        guard canRequestPaste, pasteboard.hasStrings else { return }
+        // Read only on the user's action. Never send a subset of a mixed
+        // pasteboard or combine items from different clipboard revisions.
+        let revision = pasteboard.changeCount
+        let count = pasteboard.numberOfItems
+        guard count <= TerminalPasteReview.maximumItems else {
+            onFailure?(TerminalInputError.capacity)
+            return
+        }
+        guard let items = pasteboard.strings, items.count == count, pasteboard.changeCount == revision else {
+            onFailure?(TerminalClipboardError.unavailable)
+            return
+        }
+        do { requestPaste(text: try TerminalPasteReview.joinedText(items)) }
+        catch { onFailure?(error) }
     }
     /// A deliberate user paste owns at most one bounded value while its live
     /// screen is redrawn. Capture text once, keep later keys behind it, and

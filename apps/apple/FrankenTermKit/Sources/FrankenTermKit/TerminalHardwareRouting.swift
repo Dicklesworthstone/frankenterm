@@ -194,24 +194,33 @@ public struct TerminalPasteReview: Sendable, CustomDebugStringConvertible {
     public let focus: TerminalFocus
     public let text: String
     public var debugDescription: String { "TerminalPasteReview([redacted])" }
-    public var containsLineBreaks: Bool { text.contains("\n") || text.contains("\r") }
+    public var containsLineBreaks: Bool { Self.containsLineBreaks(in: text) }
+    // Swift treats CRLF as one Character. Inspect the terminal control bytes
+    // without normalizing the text before the native paste mode is known.
+    static func containsLineBreaks(in text: String) -> Bool {
+        text.utf8.contains { $0 == 10 || $0 == 13 }
+    }
     public var utf8Bytes: Int { text.utf8.count }
 
     public static let defaultMaximumUTF8Bytes = 32_768
 
-    /// The system paste control can deliver several items. Account for their
-    /// UTF-8 bytes and the separating newlines before allocating a joined copy.
+    static let maximumItems = defaultMaximumUTF8Bytes + 1
+
+    /// Only separate actual text. An empty item must never generate a Return,
+    /// especially after a command. Preserve explicit whitespace within items.
     public static func joinedText(_ items: [String]) throws -> String {
-        guard !items.isEmpty else { throw TerminalInputError.emptyInput }
-        var bytes = items.count - 1
-        guard bytes <= defaultMaximumUTF8Bytes else { throw TerminalInputError.capacity }
-        for item in items {
-            let count = item.utf8.count
-            guard count <= defaultMaximumUTF8Bytes - bytes else { throw TerminalInputError.capacity }
-            bytes += count
+        guard items.count <= maximumItems else { throw TerminalInputError.capacity }
+        let nonempty = items.lazy.filter { !$0.isEmpty }
+        var bytes = 0
+        for item in nonempty {
+            let separator = bytes == 0 ? 0 : 1
+            guard item.utf8.count <= defaultMaximumUTF8Bytes - bytes - separator else {
+                throw TerminalInputError.capacity
+            }
+            bytes += separator + item.utf8.count
         }
         guard bytes > 0 else { throw TerminalInputError.emptyInput }
-        return items.joined(separator: "\n")
+        return nonempty.joined(separator: "\n")
     }
 
     public init(text: String, keyboardID: UUID, focus: TerminalFocus,

@@ -426,6 +426,30 @@ final class NativeTerminalInputTests: XCTestCase {
         view.retire(); await view.session.waitUntilSuspended()
     }
 
+    func testEditMenuPastesAllTextItemsOnceAndRejectsMixedOrUnsafeInput() async throws {
+        let pasteboard = UIPasteboard.withUniqueName()
+        let (coordinator, transport, source, view) = try await setup(pasteboard: pasteboard)
+        var offered: [TerminalPasteReview] = []
+        view.onPasteReview = { offered.append($0) }
+        pasteboard.setItems([["public.utf8-plain-text": "partial"], ["public.data": Data([0])]])
+        view.paste(nil)
+        pasteboard.strings = ["partial", "\u{1B}"]
+        view.paste(nil)
+        XCTAssertTrue(offered.isEmpty)
+        XCTAssertNil(view.pendingPaste)
+
+        pasteboard.strings = ["one", "界", ""]
+        XCTAssertTrue(view.canPerformAction(#selector(NativeTerminalInputView.paste(_:)), withSender: nil))
+        view.paste(nil)
+        XCTAssertEqual(offered.map(\.text), ["one\n界"])
+        let review = try XCTUnwrap(offered.first)
+        try view.confirmPaste(id: review.id)
+        await view.session.waitUntilSettled(); try await drain(coordinator, source)
+        let sent = await transport.bytes()
+        XCTAssertEqual(sent, Data("\u{1B}[200~one\n界\u{1B}[201~".utf8))
+        view.retire(); await view.session.waitUntilSuspended()
+    }
+
     func testEditMenuPasteDuringRedrawCapturesOnceAndWaitsForTheSameCaret() async throws {
         let pasteboard = UIPasteboard.withUniqueName()
         pasteboard.string = "echo one\necho two"
