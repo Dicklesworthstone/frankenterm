@@ -1734,10 +1734,31 @@ final class TerminalSessionControllerTests: XCTestCase {
         let selected = try await rows(of: terminal) { $0.contains("HIST-3") }
         XCTAssertTrue(selected.contains("HIST-3"))
 
-        await inspection.close(restoreViewport: false)
+        await inspection.showInTerminal(previewID: try XCTUnwrap(inspection.previewID))
         XCTAssertNil(session.historyInspection)
         XCTAssertNotNil(session.historyReturnBookmark)
         XCTAssertFalse(terminal.input.isEditable, "Show in Terminal does not automatically grant a keyboard")
+        let firstTop = match.row
+        let dismissed = try XCTUnwrap(session.inspectHistory())
+        await dismissed.close()
+        XCTAssertNotNil(session.historyReturnBookmark, "Done without a jump must preserve Return to Previous View")
+
+        let followUp = try XCTUnwrap(session.inspectHistory())
+        followUp.query = "HIST-40"
+        followUp.search()
+        await followUp.waitUntilSettled()
+        followUp.reveal(try XCTUnwrap(followUp.result?.matches.first))
+        await followUp.waitUntilSettled()
+        XCTAssertTrue(try XCTUnwrap(followUp.preview).text.contains("HIST-40"))
+        let previewRows = try await rows(of: terminal) { $0.contains("HIST-40") }
+        XCTAssertTrue(previewRows.contains("HIST-40"))
+        await followUp.close()
+        XCTAssertNil(session.interactionProblem)
+        let restoredRows = try await rows(of: terminal) { $0.contains("HIST-3") }
+        XCTAssertTrue(restoredRows.contains("HIST-3"))
+        XCTAssertEqual(terminal.renderer.admittedFrame?.viewportFirst, firstTop)
+        XCTAssertNotNil(session.historyReturnBookmark, "Dismissing a preview must preserve the original return destination")
+        XCTAssertFalse(terminal.input.isEditable)
         session.returnFromHistorySearch()
         for _ in 0..<200 where session.historyReturning { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertFalse(session.historyReturning)
@@ -1750,6 +1771,61 @@ final class TerminalSessionControllerTests: XCTestCase {
         XCTAssertEqual(output, "SEARCHED-42\n", "explicit keyboard activation still targets the original source")
         await scene.close()
         XCTAssertNil(session.retainedOutput, "closing a workspace drops volatile output")
+        await assertReleased(session, connections: live.connections)
+    }
+
+    func testHistoryJumpUsesOnlyTheDisplayedPreviewAndReplacesTheReturnTarget() async throws {
+        let live = try await liveScene(), scene = live.scene
+        defer { Task { await scene.close() } }
+        let session = try await connect(scene, "alpha")
+        let terminal = try shown(session)
+        defer { terminal.removeFromSuperview() }
+        try await printHistory(into: terminal, count: 80)
+
+        func preview(_ text: String, in inspection: TerminalHistoryInspection) async throws -> UUID {
+            inspection.query = text
+            inspection.search()
+            await inspection.waitUntilSettled()
+            inspection.reveal(try XCTUnwrap(inspection.result?.matches.first))
+            await inspection.waitUntilSettled()
+            XCTAssertTrue(try XCTUnwrap(inspection.preview).text.contains(text))
+            return try XCTUnwrap(inspection.previewID)
+        }
+
+        let first = try XCTUnwrap(session.inspectHistory())
+        let original = try await preview("HIST-12", in: first)
+        let firstTop = try XCTUnwrap(first.result?.matches.first?.row)
+        await first.showInTerminal(previewID: original)
+        let firstRows = try await rows(of: terminal) { $0.contains("HIST-12") }
+        XCTAssertTrue(firstRows.contains("HIST-12"))
+        XCTAssertEqual(terminal.renderer.admittedFrame?.viewportFirst, firstTop)
+        XCTAssertNil(try XCTUnwrap(session.historyReturnBookmark).viewportTop)
+
+        let second = try XCTUnwrap(session.inspectHistory())
+        let stale = try await preview("HIST-30", in: second)
+        let current = try await preview("HIST-50", in: second)
+        let secondTop = try XCTUnwrap(second.result?.matches.first?.row)
+        XCTAssertNotEqual(firstTop, secondTop)
+        await second.showInTerminal(previewID: stale)
+        XCTAssertTrue(session.historyInspection === second)
+        XCTAssertEqual(second.previewID, current)
+        XCTAssertFalse(terminal.input.isEditable)
+        await second.showInTerminal(previewID: current)
+        XCTAssertNil(session.historyInspection)
+        let secondRows = try await rows(of: terminal) { $0.contains("HIST-50") }
+        XCTAssertTrue(secondRows.contains("HIST-50"))
+        XCTAssertEqual(terminal.renderer.admittedFrame?.viewportFirst, secondTop)
+        XCTAssertEqual(session.historyReturnBookmark?.viewportTop, firstTop)
+        session.returnFromHistorySearch()
+        for _ in 0..<200 where session.historyReturning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(session.historyReturning)
+        XCTAssertNil(session.historyReturnBookmark)
+        XCTAssertNil(session.interactionProblem)
+        let returned = try await rows(of: terminal) { $0.contains("HIST-12") }
+        XCTAssertTrue(returned.contains("HIST-12"))
+        XCTAssertEqual(terminal.renderer.admittedFrame?.viewportFirst, firstTop)
+        XCTAssertFalse(terminal.input.isEditable)
+        await scene.close()
         await assertReleased(session, connections: live.connections)
     }
 

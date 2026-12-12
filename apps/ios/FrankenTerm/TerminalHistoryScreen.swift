@@ -11,6 +11,15 @@ struct TerminalRetainedOutput: Identifiable {
     let document: TerminalCopyDocument
 }
 
+extension TerminalHistoryInspection {
+    /// A queued button action belongs to the displayed preview, even if
+    /// another result was selected before its main-actor task started.
+    func showInTerminal(previewID: UUID) async {
+        guard self.previewID == previewID else { return }
+        await close(restoreViewport: false)
+    }
+}
+
 struct TerminalHistoryScreen: View {
     @Bindable var inspection: TerminalHistoryInspection
     @Environment(\.dismiss) private var dismiss
@@ -63,7 +72,7 @@ struct TerminalHistoryScreen: View {
                         .id("selected-preview")
                     TerminalReadOnlyOutput(document: preview).id(previewID).frame(height: 220)
                     Button("Show in Terminal", systemImage: "terminal") {
-                        Task { await inspection.close(restoreViewport: false) }
+                        Task { [inspection] in await inspection.showInTerminal(previewID: previewID) }
                     }.buttonStyle(.borderedProminent).disabled(inspection.isBusy || inspection.isClosing)
                 }
             }.padding()

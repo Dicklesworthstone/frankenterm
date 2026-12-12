@@ -1221,7 +1221,9 @@ final class TerminalSessionController {
                 guard let self, self.historyInspection?.id == id else { return }
                 self.historyInspection = nil
                 if !self.stopped, self.presentationVisible {
-                    self.historyReturnBookmark = bookmark
+                    // Done returns to the view where this inspection began.
+                    // Only Show in Terminal replaces an earlier return target.
+                    if let bookmark { self.historyReturnBookmark = bookmark }
                     if let failure { self.interactionProblem = "The earlier viewing position could not be restored: \(failure)" }
                 }
             }
