@@ -54,6 +54,7 @@ private final class HardwareKey: UIKey {
 }
 private final class HardwarePress: UIPress {
     private let hardwareKey: UIKey
+    @MainActor
     init(_ usage: UIKeyboardHIDUsage, modifiers: UIKeyModifierFlags = [], text: String = "") {
         hardwareKey = HardwareKey(usage, modifiers: modifiers, text: text); super.init()
     }
@@ -230,8 +231,7 @@ final class NativeTerminalInputTests: XCTestCase {
     /// history shown nothing is sent, composition included.
     func testTypingWhileTheLiveScreenIsRedrawnIsSent() async throws {
         let (coordinator, transport, source, view) = try await setup()
-        var live = true
-        view.onInputWithoutProjection = { live }
+        view.onInputWithoutProjection = { true }
         try view.updateCaret(NativeTerminalCaret(source: source, revision: 2,
                                                   rect: CGRect(x: 30, y: 40, width: 2, height: 20)))
         try view.invalidateRenderedCaret(source: source)
@@ -254,7 +254,7 @@ final class NativeTerminalInputTests: XCTestCase {
         XCTAssertEqual(String(decoding: sent, as: UTF8.self), "lsx<key:42><key:40><key:80>漢ü")
         XCTAssertFalse(view.session.document.isMarked)
 
-        live = false
+        view.onInputWithoutProjection = { false }
         view.insertText("pwd\n"); left.sendActions(for: .touchUpInside)
         view.setMarkedText("ä", selectedRange: NSRange(location: 1, length: 0)); view.unmarkText()
         await view.session.waitUntilSettled(); try await drain(coordinator, source)
@@ -310,7 +310,7 @@ final class NativeTerminalInputTests: XCTestCase {
     }
     func testIntentionalKeyboardHideSealsCompositionBeforeOneReactivationRequest() async throws {
         let (coordinator, transport, source, view) = try await setup()
-        let (window, holder) = keyboardWindow(view)
+        let (window, holder) = try keyboardWindow(view)
         defer { window.isHidden = true }
         var events: [String] = []
         view.onRetired = { events.append("retired") }
@@ -520,14 +520,14 @@ final class NativeTerminalInputTests: XCTestCase {
 
     func testDeferredPasteIsDiscardedWhenTheViewLeavesLiveOutput() async throws {
         let (coordinator, transport, source, view) = try await setup()
-        var live = true, offered = 0
-        view.onPasteAwaitingProjection = { live }
+        var offered = 0
+        view.onPasteAwaitingProjection = { true }
         view.onPasteReview = { _ in offered += 1 }
         try view.invalidateRenderedCaret(source: source)
         view.requestPaste(text: "must not follow a history visit")
-        live = false
+        view.onPasteAwaitingProjection = { false }
         try view.invalidateRenderedCaret(source: source)
-        live = true
+        view.onPasteAwaitingProjection = { true }
         try view.updateCaret(.init(source: source, revision: 2,
                                    rect: CGRect(x: 20, y: 20, width: 2, height: 20)))
         XCTAssertEqual(offered, 0)
@@ -613,8 +613,17 @@ final class NativeTerminalInputTests: XCTestCase {
 
     /// One window holding the terminal that has the keyboard and a holder.
     private func keyboardWindow(_ view: NativeTerminalInputView,
-                                deadline: Duration = .seconds(5)) -> (UIWindow, TerminalKeyboardHolder) {
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+                                deadline: Duration = .seconds(5)) throws -> (UIWindow, TerminalKeyboardHolder) {
+        #if SWIFT_PACKAGE
+        // Unhosted package tests have no UIApplication or window scene.
+        let window = UIWindow(frame: .zero)
+        #else
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        #endif
+        window.frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+        window.rootViewController = UIViewController()
         window.makeKeyAndVisible()
         let holder = TerminalKeyboardHolder(deadline: deadline)
         window.addSubview(holder); window.addSubview(view)
@@ -625,7 +634,7 @@ final class NativeTerminalInputTests: XCTestCase {
 
     func testAHandoffKeepsTheKeyboardUpUntilTheNextTerminalTakesIt() async throws {
         let (coordinator, transport, source, first) = try await setup()
-        let (window, holder) = keyboardWindow(first)
+        let (window, holder) = try keyboardWindow(first)
         defer { window.isHidden = true }
         let between = try await first.session.handoff(to: nil)
         XCTAssertTrue(holder.isHolding, "between terminals the keyboard stays up")
@@ -653,7 +662,7 @@ final class NativeTerminalInputTests: XCTestCase {
 
     func testASuspendedTerminalLetsTheKeyboardGoAndAnUnclaimedHoldEnds() async throws {
         let (_, _, _, first) = try await setup()
-        let (window, holder) = keyboardWindow(first)
+        let (window, holder) = try keyboardWindow(first)
         defer { window.isHidden = true }
         first.session.suspend()
         await first.session.waitUntilSuspended()
@@ -661,7 +670,7 @@ final class NativeTerminalInputTests: XCTestCase {
         XCTAssertFalse(first.isFirstResponder)
 
         let (_, _, _, other) = try await setup()
-        let (otherWindow, shortHolder) = keyboardWindow(other, deadline: .milliseconds(100))
+        let (otherWindow, shortHolder) = try keyboardWindow(other, deadline: .milliseconds(100))
         defer { otherWindow.isHidden = true }
         _ = try await other.session.handoff(to: nil)
         XCTAssertTrue(shortHolder.isHolding)
