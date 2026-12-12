@@ -11,9 +11,33 @@ public struct WorkspaceFileTransferReceipt: Sendable, Equatable {
     public let direction: Direction
     public let remotePath: String
     public let transferredBytes: UInt64
+    private let remoteAttributes: NativeSFTPFileAttributes?
 
-    public init(direction: Direction, remotePath: String, transferredBytes: UInt64) {
+    public init(direction: Direction, remotePath: String, transferredBytes: UInt64,
+                remoteAttributes: NativeSFTPFileAttributes? = nil) {
         self.direction = direction; self.remotePath = remotePath; self.transferredBytes = transferredBytes
+        self.remoteAttributes = remoteAttributes
+    }
+
+    /// Reflect the acknowledged create without issuing a second network request.
+    /// Only a direct child of this exact directory can change its snapshot.
+    public func applyingUpload(to listing: NativeSFTPDirectoryListing) -> NativeSFTPDirectoryListing {
+        let prefix = listing.path == "/" ? "/" : listing.path + "/"
+        guard direction == .upload, remotePath.utf8.starts(with: prefix.utf8) else { return listing }
+        let bytes = remotePath.utf8.dropFirst(prefix.utf8.count)
+        guard !bytes.isEmpty, bytes.count <= 1_024, !bytes.contains(47), !bytes.contains(0),
+              !bytes.elementsEqual(".".utf8), !bytes.elementsEqual("..".utf8) else { return listing }
+        let name = String(decoding: bytes, as: UTF8.self)
+        let entry = NativeSFTPDirectoryEntry(name: name, attributes: remoteAttributes
+            ?? .init(size: nil, permissions: nil, modificationTime: nil))
+        let id = entry.id
+        var entries = listing.entries.filter { $0.id != id }
+        // Keep the new row even at the limit. A refresh still returns the
+        // server's own ordering. Never grow beyond the native listing budget.
+        let truncated = listing.isTruncated || entries.count >= 512
+        if entries.count >= 512 { entries.removeLast(entries.count - 511) }
+        entries.insert(entry, at: 0)
+        return .init(path: listing.path, entries: entries, isTruncated: truncated)
     }
 }
 
@@ -193,7 +217,8 @@ public actor WorkspaceSFTPClient {
                   finalRemote.size.map({ $0 == count }) ?? true else { throw Failure.changedDuringTransfer }
             try await session.closeSFTPFile(timeout: try remaining(deadline))
             try await check()
-            return .init(direction: .upload, remotePath: path, transferredBytes: count)
+            return .init(direction: .upload, remotePath: path, transferredBytes: count,
+                         remoteAttributes: finalRemote)
         } catch {
             await close()
             throw failure(error, count: count, remoteFileMayRemain: remoteMayRemain)

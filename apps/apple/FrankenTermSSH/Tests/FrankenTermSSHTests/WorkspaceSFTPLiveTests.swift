@@ -50,9 +50,10 @@ final class WorkspaceSFTPLiveTests: XCTestCase {
             hostname: mode == "jump" ? "target.internal.invalid" : "127.0.0.1",
             port: target.port, hostBlob: targetHost
         ) { workspace in
-            var routes = workspace["routes"] as! [[String: Any]]
-            var trusts = workspace["host_trust"] as! [[String: Any]]
-            let template = routes[0]
+            guard var routes = workspace["routes"] as? [[String: Any]], let template = routes.first,
+                  var trusts = workspace["host_trust"] as? [[String: Any]] else {
+                return XCTFail("The SFTP fixture requires a route and host trust records")
+            }
             for peer in peers where peer.id != "target" {
                 var route = template
                 route["id"] = peer.id
@@ -67,19 +68,21 @@ final class WorkspaceSFTPLiveTests: XCTestCase {
                     routes[0]["jump_routes"] = ["hop"]
                 }
                 routes.append(route)
-                let identity = identities[peer.id]!
+                guard let identity = identities[peer.id] else { return XCTFail("Missing fixture host identity") }
                 trusts.append(["id": "trust-\(peer.id)", "host": "127.0.0.1", "port": Int(peer.port),
                     "revoked_keys": [], "pins": [["algorithm": identity.algorithm, "fingerprint": identity.fingerprint]]])
             }
             if mode == "ownership" {
-                var machines = workspace["machines"] as! [[String: Any]]
+                guard var machines = workspace["machines"] as? [[String: Any]], !machines.isEmpty,
+                      var groups = workspace["groups"] as? [[String: Any]], !groups.isEmpty else {
+                    return XCTFail("The ownership fixture requires a machine and group")
+                }
                 machines[0]["route_refs"] = ["route", "terminal"]
                 for routeID in ["second", "third"] {
                     machines.append(["id": "machine-\(routeID)", "name": routeID,
                         "theme_ref": "theme", "route_refs": [routeID],
                         "preferred_route_ref": routeID, "auto_connect": false])
                 }
-                var groups = workspace["groups"] as! [[String: Any]]
                 groups[0]["machine_order"] = ["machine", "machine-second", "machine-third"]
                 workspace["groups"] = groups
                 workspace["machines"] = machines
@@ -169,10 +172,30 @@ final class WorkspaceSFTPLiveTests: XCTestCase {
                 XCTAssertEqual(reported.last?.0, 131_113)
                 XCTAssertTrue(reported.allSatisfy { $0.1 == 131_113 })
                 XCTAssertTrue(zip(reported, reported.dropFirst()).allSatisfy { $0.0.0 <= $0.1.0 })
-                let upload = try await files.upload(from: root.appendingPathComponent("local/upload-source.bin"),
-                    to: remote.appendingPathComponent("uploaded.bin").path)
+                let staging = root.appendingPathComponent("local/staging", isDirectory: true)
+                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                let staged = staging.appendingPathComponent("reviewed.bin")
+                try FileManager.default.copyItem(at: root.appendingPathComponent("local/upload-source.bin"), to: staged)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+                let selected = try WorkspaceFilesUploadSource(takingOwnershipOfStagedFile: staged,
+                    name: "reviewed.bin", storageRoot: staging)
+                let beforeCreate = browser.listingID
+                let create = try browser.prepareUpload(source: selected, remoteName: "uploaded.bin", listingID: beforeCreate)
+                await browser.confirm(reviewID: create.id)
+                let upload = try XCTUnwrap(browser.completion?.receipt)
                 XCTAssertEqual(upload.direction, .upload)
                 XCTAssertEqual(upload.transferredBytes, 98_327)
+                XCTAssertNotEqual(browser.listingID, beforeCreate)
+                let created = try XCTUnwrap(browser.listing?.entries.first { $0.name == "uploaded.bin" })
+                XCTAssertEqual(created.attributes.kind, .regularFile)
+                XCTAssertEqual(created.attributes.size, upload.transferredBytes)
+                XCTAssertThrowsError(try browser.prepareDownload(entryID: created.id, listingID: beforeCreate))
+                XCTAssertThrowsError(try browser.prepareUpload(source: selected, remoteName: created.name,
+                                                               listingID: browser.listingID)) {
+                    XCTAssertEqual($0 as? WorkspaceFilesControllerError, .destinationExists)
+                }
+                XCTAssertFalse(browser.isClosed)
                 do {
                     _ = try await files.upload(from: root.appendingPathComponent("local/upload-source.bin"),
                         to: remote.appendingPathComponent("existing.bin").path)
@@ -212,7 +235,7 @@ final class WorkspaceSFTPLiveTests: XCTestCase {
                 } else {
                     var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture.installed.manifest) as? [String: Any])
                     manifest["bundle_id"] = "sftp-reviewed-replacement"
-                    var document = manifest["workspace"] as! [String: Any]
+                    var document = try XCTUnwrap(manifest["workspace"] as? [String: Any])
                     document["name"] = "Reviewed replacement"
                     manifest["workspace"] = document
                     let replacement = try AirGapArchive(workspace: WorkspaceDocument(data:

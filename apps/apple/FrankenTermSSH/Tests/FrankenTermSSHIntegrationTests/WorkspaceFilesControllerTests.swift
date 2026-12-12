@@ -191,7 +191,7 @@ final class WorkspaceFilesControllerTests: XCTestCase, @unchecked Sendable {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let invalid = [directory("relative"), directory("/a/../b"), directory(entries: [entry("../x")]),
-                       directory(entries: [entry(), entry()]),
+                       directory(entries: [entry(), entry()]), directory(entries: [entry(String(repeating: "x", count: 1025))]),
                        directory(entries: (0..<513).map { entry("file-\($0)") })]
         for listing in invalid {
             let client = FilesControllerClient(listings: [listing])
@@ -226,6 +226,27 @@ final class WorkspaceFilesControllerTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testCreatedEntryKeepsExactServerMetadataAndBoundedByteIdentity() throws {
+        let original = entry("caf\u{e9}")
+        let name = "cafe\u{301}"
+        let snapshot = directory("/", entries: [original] + (0..<511).map { entry("file-\($0)") })
+        let metadata = NativeSFTPFileAttributes(size: 0, permissions: 0o100640, modificationTime: 123)
+        let receipt = WorkspaceFileTransferReceipt(direction: .upload, remotePath: "/" + name,
+                                                   transferredBytes: 0, remoteAttributes: metadata)
+        let updated = receipt.applyingUpload(to: snapshot)
+        XCTAssertEqual(updated.entries.count, 512)
+        XCTAssertTrue(updated.isTruncated)
+        XCTAssertEqual(updated.entries.first?.id, Data(name.utf8))
+        XCTAssertEqual(updated.entries.first?.attributes, metadata)
+        XCTAssertTrue(updated.entries.contains { $0.id == original.id })
+        XCTAssertEqual(receipt.applyingUpload(to: updated), updated)
+        XCTAssertEqual(receipt.applyingUpload(to: directory()), directory())
+        let nested = WorkspaceFileTransferReceipt(direction: .upload, remotePath: "/nested/name", transferredBytes: 0)
+        XCTAssertEqual(nested.applyingUpload(to: snapshot), snapshot)
+        let download = WorkspaceFileTransferReceipt(direction: .download, remotePath: "/file", transferredBytes: 0)
+        XCTAssertEqual(download.applyingUpload(to: snapshot), snapshot)
+    }
+
     @MainActor
     func testUploadLeaseFreezesBytesAcrossPriorPathReplacementAndConfirmationSuspension() async throws {
         let root = try temporaryDirectory()
@@ -248,6 +269,12 @@ final class WorkspaceFilesControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sent, Data([1, 2, 3])); XCTAssertEqual(source.byteCount, 3)
         XCTAssertEqual(files.completion?.receipt.remotePath, "/home/user/new.txt")
         XCTAssertNil(files.completion?.downloadURL)
+        XCTAssertEqual(files.listing?.entries.map(\.name), ["new.txt", "report.txt"])
+        let requested = await client.requestedDirectories
+        XCTAssertEqual(requested, ["."], "Creating a file must not depend on a second directory read")
+        XCTAssertThrowsError(try files.prepareUpload(source: source, remoteName: "new.txt", listingID: files.listingID)) {
+            XCTAssertEqual($0 as? WorkspaceFilesControllerError, .destinationExists)
+        }
         await files.close()
     }
 

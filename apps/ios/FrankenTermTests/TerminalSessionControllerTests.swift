@@ -487,6 +487,72 @@ final class TerminalSessionControllerTests: XCTestCase {
         await scene.close()
     }
 
+    func testRemoteFilesStagesInterruptedPickerOnceAndShowsCreatedFileWithoutRefresh() async throws {
+        let live = try await liveScene(), scene = live.scene
+        defer { Task { await scene.close() } }
+        _ = try await connect(scene, "alpha")
+        let files = try await openRemoteFiles(live)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let source = folder.appendingPathComponent("selected.bin")
+        let bytes = Data("Files selection after authentication".utf8)
+        try bytes.write(to: source, options: .withoutOverwriting)
+        // The loopback server and Simulator share this private fixture directory.
+        files.browse(folder.path)
+        try await waitForFileBrowser(files)
+        guard let directory = files.listing,
+              directory.path.utf8.elementsEqual(folder.resolvingSymlinksInPath().path.utf8),
+              directory.entries.contains(where: { $0.id == Data(source.lastPathComponent.utf8) }) else {
+            XCTFail("The SFTP fixture did not open the private test directory")
+            return
+        }
+        let previous = files.listingID
+        let request = try XCTUnwrap(files.beginImport())
+        scene.setForeground(false)
+        files.prepareUpload(source, request: request)
+        files.prepareUpload(folder.appendingPathComponent("wrong.bin"), request: request)
+        XCTAssertNil(files.workID)
+        XCTAssertNil(files.uploadReview)
+        scene.setForeground(true)
+        for _ in 0..<400 where files.phase == .staging { try await Task.sleep(for: .milliseconds(10)) }
+        let review = try XCTUnwrap(files.uploadReview, files.message ?? "Return the selection to the same Files visit")
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: review.file.storage.url.path, andPath: source.path))
+        let name = "created.bin"
+        let destination = folder.appendingPathComponent(name)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        files.createFile(name, reviewID: review.id)
+        for _ in 0..<400 where files.phase == .uploading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitForFileBrowser(files)
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: destination.path, andPath: source.path))
+        XCTAssertNotEqual(files.listingID, previous)
+        XCTAssertNil(files.beginImport(listingID: previous))
+        let entry = try XCTUnwrap(files.listing?.entries.first { $0.id == Data(name.utf8) })
+        XCTAssertEqual(entry.attributes.size, UInt64(bytes.count))
+        files.download(entry, listingID: previous)
+        XCTAssertNil(files.workID, "An old row must not act on a later listing")
+        let next = try XCTUnwrap(files.beginImport())
+        files.prepareUpload(source, request: next)
+        scene.setForeground(false)
+        for _ in 0..<400 where files.phase == .staging { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(files.uploadReview)
+        scene.setForeground(true)
+        for _ in 0..<400 where files.phase == .staging { try await Task.sleep(for: .milliseconds(10)) }
+        let second = try XCTUnwrap(files.uploadReview)
+        files.createFile(name, reviewID: second.id)
+        XCTAssertEqual(files.uploadReview?.id, second.id, "Duplicate rejection must leave the review editable")
+        XCTAssertNil(files.workID)
+        files.cancelUploadReview(second.id)
+        let last = try XCTUnwrap(files.beginImport())
+        scene.setForeground(false)
+        files.prepareUpload(source, request: last)
+        scene.enteredBackground()
+        scene.setForeground(true)
+        await files.retryCleanup()
+        XCTAssertNil(files.uploadReview)
+        XCTAssertTrue(files.settled)
+        await scene.close()
+    }
+
     func testPreparedBackgroundConnectionOpensOnlyAfterCommittedSelection() async throws {
         let live = try await liveScene(), scene = live.scene
         scene.connect("beta")

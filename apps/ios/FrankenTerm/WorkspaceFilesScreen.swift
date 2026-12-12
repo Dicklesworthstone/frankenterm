@@ -208,7 +208,7 @@ struct WorkspaceFilesScreen: View {
                 }
             }
             if listing.isTruncated {
-                Text("Showing the first \(listing.entries.count) entries. More exist on the server. Enter a known directory path to browse another location.")
+                Text("Showing \(listing.entries.count) entries. More exist on the server. Enter a known directory path to browse another location.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .accessibilityIdentifier("workspace.files.truncated")
             }

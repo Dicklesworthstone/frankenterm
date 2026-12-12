@@ -3295,6 +3295,8 @@ final class TerminalRemoteFilesController {
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var openingPending = false
     @ObservationIgnored private var importRequest: (id: UUID, directory: String, listingID: UUID)?
+    private typealias Selection = (directory: String, listingID: UUID, url: URL)
+    @ObservationIgnored private var pendingSelection: Selection?
     @ObservationIgnored private var activeUploadPath: String?
 
     init(target: TerminalRemoteFilesTarget, source: TerminalSessionController,
@@ -3330,7 +3332,10 @@ final class TerminalRemoteFilesController {
 
     func foregroundChanged(_ active: Bool) {
         foreground = active
-        if !active { importRequest = nil }
+        if active, let selection = pendingSelection {
+            pendingSelection = nil
+            stageSelection(selection)
+        }
         guard active, openingPending, !retired, work == nil, let connection, visible else { return }
         openingPending = false
         perform(.connecting) { owner, _ in try await owner.openAndList(connection) }
@@ -3357,6 +3362,7 @@ final class TerminalRemoteFilesController {
         do {
             let result = try await client.listDirectory(path: path, limit: 512)
             try checkCurrent()
+            importRequest = nil; pendingSelection = nil
             listing = result; listingID = UUID()
             message = scene?.fileTransferNotice(for: target)
         } catch let error as NativeSFTPError where error.isDirectoryLookupRefusal {
@@ -3404,27 +3410,42 @@ final class TerminalRemoteFilesController {
         } catch { message = error.localizedDescription }
     }
 
-    func beginImport() -> UUID? {
-        guard canBrowse, let listing else { return nil }
+    func beginImport(listingID expected: UUID? = nil) -> UUID? {
+        guard canBrowse, let listing, expected == nil || expected == listingID else { return nil }
         let request = UUID()
         importRequest = (request, listing.path, listingID)
         return request
     }
 
     func importFailed(_ error: any Error, request: UUID) {
-        guard visible, importRequest?.id == request else { return }
+        guard !retired, importRequest?.id == request else { return }
         importRequest = nil
         if (error as NSError).code != NSUserCancelledError { message = "The selected file could not be opened from Files." }
     }
 
     func prepareUpload(_ url: URL, request: UUID) {
-        guard canBrowse, let selected = importRequest, selected.id == request,
+        guard let selected = importRequest, selected.id == request else { return }
+        importRequest = nil
+        stageSelection((selected.directory, selected.listingID, url))
+    }
+
+    private func stageSelection(_ selected: Selection) {
+        guard !retired, phase == .browsing, work == nil, uploadReview == nil,
+              scene?.remoteFilesAreCurrent(self, requireForeground: false) == true,
               selected.listingID == listingID, let listing,
               TerminalRemoteFilesPath.same(selected.directory, listing.path) else { return }
-        importRequest = nil; transferPath = nil
+        // Files or Face ID can return a URL before the scene is active again.
+        // Consume the ticket once and defer even the local read until then.
+        guard visible else { pendingSelection = selected; return }
+        transferPath = nil
         perform(.staging, retireOnFailure: false) { owner, workID in
+            guard owner.visible else {
+                owner.pendingSelection = selected
+                owner.phase = .browsing
+                return
+            }
             let task = Task.detached(priority: .userInitiated) { [weak owner] in
-                try await TerminalFileStaging.copy(url) { [weak owner] bytes, total in
+                try await TerminalFileStaging.copy(selected.url) { [weak owner] bytes, total in
                     await owner?.progress(bytes, total: total, workID: workID)
                 }
             }
@@ -3466,6 +3487,8 @@ final class TerminalRemoteFilesController {
                 try owner.checkCurrent()
                 owner.activeUploadPath = nil
                 owner.scene?.recordFileTransferNotice(nil, for: owner.target)
+                owner.listing = receipt.applyingUpload(to: listing)
+                owner.listingID = UUID()
                 owner.message = "Created \(receipt.remotePath) · \(Self.formatBytes(receipt.transferredBytes))."
                 owner.phase = .browsing
                 // Refresh is a separate deliberate action; a successful create
@@ -3487,7 +3510,7 @@ final class TerminalRemoteFilesController {
 
     func retire() {
         guard !retired else { return }
-        retired = true; settled = false; openingPending = false; importRequest = nil
+        retired = true; settled = false; openingPending = false; importRequest = nil; pendingSelection = nil
         uploadReview = nil; completedDownload = nil
         phase = .closing
         work?.task.cancel()
@@ -3519,7 +3542,9 @@ final class TerminalRemoteFilesController {
             do {
                 // The scene can change after the button callback schedules
                 // this task, before it starts any file or network operation.
-                try checkCurrent(requireForeground: true)
+                // Staging rechecks visibility before reading the URL so it
+                // can defer a selection interrupted in this scheduling gap.
+                try checkCurrent(requireForeground: phase != .staging)
                 try await operation(self, workID)
             }
             catch {
@@ -3734,7 +3759,7 @@ private struct TerminalRemoteFilesScreen: View {
             if let listing { Text(verbatim: listing.path).font(.body.monospaced()) }
             TextField("Remote directory path", text: $path)
                 .font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .submitLabel(.go).onSubmit { files.browse(path) }
+                .submitLabel(.go).onSubmit { files.browse(path, listingID: listingID) }
                 .accessibilityIdentifier("terminal.files.path")
             HStack {
                 if let listing {
@@ -3743,14 +3768,14 @@ private struct TerminalRemoteFilesScreen: View {
                     }.disabled(listing.path == "/")
                 }
                 Spacer()
-                Button("Go") { files.browse(path) }
+                Button("Go") { files.browse(path, listingID: listingID) }
                 Button("Refresh", systemImage: "arrow.clockwise") {
                     files.browse(listing?.path ?? ".", listingID: listingID)
                 }
             }.buttonStyle(.borderless).disabled(!files.canBrowse)
             if listing != nil {
                 Button("Upload from Files", systemImage: "square.and.arrow.up") {
-                    guard let request = files.beginImport() else { return }
+                    guard let request = files.beginImport(listingID: listingID) else { return }
                     importRequestID = request
                 }.disabled(!files.canBrowse).accessibilityIdentifier("terminal.files.upload.pick")
                 Text("Regular files up to 256 MiB. Uploads create a new filename and never overwrite. Symbolic links are not opened.")
@@ -3792,7 +3817,7 @@ private struct TerminalRemoteFilesScreen: View {
                 }
             }
             if listing.isTruncated {
-                Text("Showing the first 512 entries. Other entries may exist. Enter a directory path above to navigate directly.")
+                Text("Showing \(listing.entries.count) entries. More exist on the server. Enter a directory path above to navigate directly.")
                     .font(.footnote).accessibilityIdentifier("terminal.files.truncated")
             }
         }

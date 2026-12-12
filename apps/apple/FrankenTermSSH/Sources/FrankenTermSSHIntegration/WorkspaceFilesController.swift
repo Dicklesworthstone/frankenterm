@@ -321,6 +321,9 @@ public final class WorkspaceFilesController {
                 if let storage = selected.download {
                     let local = try WorkspaceFilesLocalIdentity.read(storage.file)
                     guard local.size == receipt.transferredBytes else { throw NativeSFTPError.malformedResponse }
+                } else if let listing = self.listing {
+                    self.listing = try Self.checkedListing(receipt.applyingUpload(to: listing))
+                    self.listingID = UUID()
                 }
                 self.progress = .init(transferredBytes: receipt.transferredBytes, totalBytes: receipt.transferredBytes)
                 self.completion = .init(receipt: receipt, download: selected.download)
@@ -438,7 +441,8 @@ public final class WorkspaceFilesController {
     }
 
     private static func child(_ name: String, in directory: String) -> String? {
-        guard !name.isEmpty, name != ".", name != "..", !name.utf8.contains(0), !name.utf8.contains(47) else { return nil }
+        guard !name.isEmpty, name.utf8.count <= 1_024, name != ".", name != "..",
+              !name.utf8.contains(0), !name.utf8.contains(47) else { return nil }
         let path = directory == "/" ? "/" + name : directory + "/" + name
         return validPath(path) ? path : nil
     }

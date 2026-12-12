@@ -107,6 +107,8 @@ copy before showing its exact byte count, destination directory and editable new
 filename. The confirmation uploads those staged bytes even if the provider's
 original changes. Progress and cancellation stay attached to the admitted owner,
 and an interrupted create warns that a remote partial file may remain. Completed
+uploads appear immediately in the current directory using the metadata the server
+returned for the new file. **Refresh** still requests a fresh listing. Completed
 downloads offer **Save to Files** and **Share**, retaining their local file until
 the system presentation finishes. Incomplete downloads are never exported.
 
