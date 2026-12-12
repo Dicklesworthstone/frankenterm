@@ -957,6 +957,39 @@ For the saved package journey, use the following setup.
 
 **Hosted live-test runner notes.** The live tests in `FrankenTermTests` skip unless `TEST_RUNNER_FT_LIVE_SSH_{PORT,USER,KEY_PEM_B64,HOST_KEY_B64,OUT}` describe the loopback sshd above: its port and user, the base64 PEM client key, the base64 host key blob, and a host file that the remote shells write. The host-key test also needs `TEST_RUNNER_FT_LIVE_SSH_IMPOSTOR_PORT`, a second loopback sshd with its own scratch host key; set `PerSourcePenalties no` there, since none of its connections authenticate. The mux tests also need `TEST_RUNNER_FT_LIVE_MUX_COMMAND`, a command the loopback shell runs to reach a disposable mux server (`nc -U <socket>`). The restart test also needs `TEST_RUNNER_FT_LIVE_MUX_RESTART`, a script that restarts that server from one of its own panes. It takes the server's pid, a file and a marker; it writes `STOPPING-<marker>` to the file at once, ends the server 2 s later, starts it again with the same config, and writes `RESTARTED-<marker>` once the new server holds the socket. When `TEST_RUNNER_FT_LIVE_SSH_DEFAULT_MUX_PORT` is set, the reconnect test also drops and returns a plain SSH route through it: a third loopback sshd with the first one's host key, whose `ForceCommand` recognizes the app's default mux command (`ft mobile attach --stdio --no-auto-start`) and executes the updated `ft` with `--socket <disposable-socket>`; other commands run as usual. Earlier recorded qualification used the previous `nc` default and does not qualify this new attachment command. Never point it at your own mux: these tests type into its panes, stop and resume its server, and kill the processes running that command. Start the server with its own `HOME`, `FRANKENTERM_LUA_CONFIG=1`, and a config whose `mux-startup` opens one window split into two panes. Restart it before each run. One test ends a pane, and on a one-pane mux the tests that need a second pane skip.
 
+**Hosted Remote Files checks.** Export the five loopback SSH variables above
+and enable `Subsystem sftp internal-sftp -d <absolute scratch directory>` on
+that disposable server. The three live cases use a Simulator on the same Mac
+so they can check the files written by SFTP. The other six cover picker and
+prompt ownership. Set `XCTESTRUN` to the arm64 Simulator build's `.xctestrun`,
+`UDID` to the test Simulator and `RESULT` to a new private `.xcresult` path.
+Complete the host's Simulator audio safety check before running this block.
+
+```sh
+set -eu
+suite=FrankenTermTests/TerminalSessionControllerTests
+xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+  -destination "platform=iOS Simulator,id=$UDID" -parallel-testing-enabled NO \
+  -only-testing:FrankenTermTests/WorkspaceFilesScreenTests \
+  -only-testing:"$suite/testRemoteFilesStagesInterruptedPickerOnceAndShowsCreatedFileWithoutRefresh" \
+  -only-testing:"$suite/testRemoteFilesFreezesUploadBytesAndRejectsStalePickerAndReviewCallbacks" \
+  -only-testing:"$suite/testRemoteFilesKeepsASeparateOwnerAcrossTemporaryInactivityAndClosesOnBackground" \
+  -only-testing:"$suite/testFilesPasswordOwnerRejectsSameRouteTerminalRequestsAndRestoresOrdinaryPrompt" \
+  -only-testing:"$suite/testFilesInteractiveOwnerRejectsSameRouteTerminalRequestsAndClearsOnRotation" \
+  -resultBundlePath "$RESULT"
+xcrun xcresulttool get test-results summary --path "$RESULT" |
+  jq -e 'select(.result == "Passed" and .totalTestCount == 9 and
+                .passedTests == 9 and .skippedTests == 0 and .failedTests == 0)'
+```
+
+If no cases start, check the Xcode session log for `Installed app`,
+`AcquiredPID` and `ReportedReady` in order. A long gap after `AcquiredPID`
+means the test host launched but Xcode is still waiting for XCTest. Compare
+the app PID with the Simulator's `testmanagerd` session connection timestamp.
+Once Simulator services respond again, rerun the same build with a fresh
+result path. The count check catches skipped live cases even if Xcode exits
+successfully.
+
 **Device fleet probe.** `DeviceFleetProbeUITests` runs on a real iPhone against the FrankenTerm already installed there. It reads every machine chip's accessibility label ("Super Server, connected") and waits until all say connected, up to `TEST_RUNNER_FT_DEVICE_PROBE_WAIT` seconds (default 120). It then attaches the timeline of each machine's states and a screenshot. It never taps a terminal or types, since the panes are the operator's, and it skips unless `TEST_RUNNER_FT_DEVICE_PROBE=1`. Run it in three steps, with the phone unlocked:
 1. `xcodebuild build-for-testing -scheme FrankenTerm -destination id=<udid> CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=<team>`.
 2. In the generated `.xctestrun`, remove each test target's `UITargetAppPath`, `UITargetAppBundleIdentifier` and the `FrankenTerm.app` entry of `DependentProductPaths`. Keep the edited copy beside the original, because its paths are relative to `__TESTROOT__`.
