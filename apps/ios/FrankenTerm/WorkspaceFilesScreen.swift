@@ -40,11 +40,11 @@ struct WorkspaceFilesScreen: View {
             }
         }
         .background {
-            if let request = native.importRequest {
-                RemoteFilesImportPicker(requestID: request.id,
+            if let ticket = native.importRequest {
+                RemoteFilesImportPicker(requestID: ticket.id,
                     selected: { id, result in native.receiveImport(result, requestID: id) },
                     cancelled: { id in native.cancelImport(requestID: id) })
-                    .id(request.id)
+                    .id(ticket.id)
             }
         }
         .sheet(item: $saveFile) { file in TerminalFileSavePicker(file: file) }
@@ -313,7 +313,7 @@ final class WorkspaceFilesNativeState {
     private(set) var message: String?
     private(set) var active = true
     private var retired = false
-    private var pendingImport: (request: ImportRequest, source: URL)?
+    private var pendingImport: (listingID: UUID, source: URL)?
     @ObservationIgnored private var upload: WorkspaceFilesUploadSource?
     @ObservationIgnored private var uploadListingID: UUID?
     @ObservationIgnored private var work: (id: UUID, task: Task<Void, Never>)?
@@ -332,7 +332,7 @@ final class WorkspaceFilesNativeState {
         active = value
         if value, !retired, let pending = pendingImport {
             pendingImport = nil
-            prepareSelection(pending.source, request: pending.request)
+            prepareSelection(pending.source, listingID: pending.listingID)
         }
     }
 
@@ -344,10 +344,10 @@ final class WorkspaceFilesNativeState {
         if importRequest?.id == requestID { importRequest = nil }
     }
     func receiveImport(_ result: Result<[URL], any Error>, requestID: UUID) {
-        guard !retired, let request = importRequest, request.id == requestID else { return }
+        guard !retired, let ticket = importRequest, ticket.id == requestID else { return }
         importRequest = nil
         guard !controller.isClosed, !controller.isBusy, !hasWork, upload == nil,
-              controller.review == nil, request.listingID == controller.listingID else { return }
+              controller.review == nil, ticket.listingID == controller.listingID else { return }
         let source: URL
         switch result {
         case let .success(urls):
@@ -358,17 +358,15 @@ final class WorkspaceFilesNativeState {
             return
         }
         if !active {
-            // The matching system callback is consumed even during a transient
-            // interruption. Its exact URL/ticket may prepare on foregrounding;
-            // it cannot borrow another picker or start a remote operation.
-            pendingImport = (request, source)
+            // The picker ticket is spent. Resume only in the original listing.
+            pendingImport = (ticket.listingID, source)
             return
         }
-        prepareSelection(source, request: request)
+        prepareSelection(source, listingID: ticket.listingID)
     }
 
-    private func prepareSelection(_ source: URL, request: ImportRequest) {
-        guard canBrowse, request.listingID == controller.listingID else { return }
+    private func prepareSelection(_ source: URL, listingID: UUID) {
+        guard canBrowse, listingID == controller.listingID else { return }
         isStaging = true; stagedBytes = 0; stagedTotal = nil; message = nil
         let id = UUID()
         let task = Task { [weak self] in
@@ -376,9 +374,9 @@ final class WorkspaceFilesNativeState {
             defer { self.finishWork(id) }
             do {
                 try Task.checkCancellation()
-                guard !self.retired, self.controller.listingID == request.listingID else { return }
+                guard !self.retired, self.controller.listingID == listingID else { return }
                 if !self.active {
-                    self.pendingImport = (request, source)
+                    self.pendingImport = (listingID, source)
                     return
                 }
                 let copying = Task.detached(priority: .userInitiated) { [weak self] in
@@ -388,9 +386,9 @@ final class WorkspaceFilesNativeState {
                 }
                 let file = try await withTaskCancellationHandler { try await copying.value } onCancel: { copying.cancel() }
                 try Task.checkCancellation()
-                guard !self.retired, self.controller.listingID == request.listingID, !self.controller.isClosed else { return }
+                guard !self.retired, self.controller.listingID == listingID, !self.controller.isClosed else { return }
                 self.upload = try WorkspaceFilesUploadSource(takingOwnershipOfStagedFile: file.storage.url, name: file.name)
-                self.uploadListingID = request.listingID
+                self.uploadListingID = listingID
                 self.sourceName = file.name; self.sourceBytes = file.bytes; self.uploadName = file.name
                 self.updateUploadReview()
             } catch {
@@ -402,8 +400,13 @@ final class WorkspaceFilesNativeState {
 
     func editUploadName(_ value: String) {
         guard !retired, active, !hasWork, !controller.isBusy, upload != nil else { return }
-        // Editing remains bounded even before the portable path validator runs.
-        guard value.utf8.count <= 1_024 else { return }
+        // Reject the whole edit. Truncating it could name a different file.
+        guard value.utf8.count <= 1_024 else {
+            controller.dismissReview()
+            uploadName = ""
+            message = "The filename is too long. Enter a shorter name."
+            return
+        }
         uploadName = value
         updateUploadReview()
     }
