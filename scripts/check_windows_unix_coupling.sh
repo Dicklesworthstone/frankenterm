@@ -39,7 +39,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-cd "${REPO_ROOT}"
+cd "${REPO_ROOT}" || exit 2
 
 BASELINE="scripts/windows-unix-coupling-baseline.txt"
 
@@ -56,15 +56,14 @@ UNIX_ONLY_DEPS='nix|signal-hook|signal-hook-registry|signal-hook-mio|signal-hook
 # A source occurrence is "gated" when a `#[cfg(...)]` attribute mentioning
 # unix / target_os / target_family appears within a bounded lookback window of
 # non-blank lines above it (covers `#[cfg(unix)]\nuse ...`, `#[cfg(unix)] { use
-# ... }`, and small gated fns). Anything outside that window is reported and, on
-# first sight, absorbed into the baseline — so heuristic misses never block, but
-# brand-new top-level couplings do.
+# ... }`, and small gated fns). A directly Unix-gated test can also contain
+# longer setup before it opens a socket. Keep that scope local to its body.
 collect_current() {
   # --- source paths ---
   # Tracked .rs files only; never touch target/ or vendored checkouts.
   git ls-files -z --format='./%(path)' -- '*.rs' ':(exclude,glob)**/target/**' \
     | xargs -0 awk '
-          FNR == 1 { file=substr(FILENAME, 3); seen_item=0; skip_file=0; win_n=0 }
+          FNR == 1 { file=substr(FILENAME, 3); seen_item=0; skip_file=0; win_n=0; in_test=0; prev=prior="" }
           skip_file { next }
           # Track a sliding window of recent lines for gate detection.
           {
@@ -78,6 +77,22 @@ collect_current() {
                      (line ~ /unix/ || line ~ /target_os/ || line ~ /target_family/)
             # cfg_if! macro arms also gate; treat the macro line as a gate marker.
             if (line ~ /cfg_if *!/ || line ~ /cfg_if::cfg_if/) is_cfg = 1
+
+            # Only extend an adjacent positive cfg, #[test], fn sequence.
+            # A blank inside the body is harmless. Dedent, including the
+            # closing brace, ends the scope before examining the next item.
+            if (in_test && line ~ /[^ \t]/ && line !~ ("^" test_indent "[ \t]")) {
+              in_test=0
+              win_n=0
+            }
+            if (prev ~ /#\[test\]$/ && line ~ /^[ \t]*fn [A-Za-z_][A-Za-z0-9_]*\(\) \{[ \t]*$/ &&
+                prior ~ /^[ \t]*#\[cfg\((unix|all\(unix, feature = "[A-Za-z0-9_-]+"\))\)\]$/) {
+              match(line, /^[ \t]*/)
+              test_indent=substr(line, 1, RLENGTH)
+              in_test=(prev == test_indent "#[test]" && index(prior, test_indent "#[cfg(") == 1)
+            }
+            prior=prev
+            prev=line
           }
           # Does the target pattern appear (and not in a line comment)?
           {
@@ -85,7 +100,7 @@ collect_current() {
             sub(/\/\/.*/, "", stripped)   # drop trailing line comments for the hit test
           }
           stripped ~ /std::os::(unix|fd)/ {
-            gated = (line ~ /#\[ *cfg/ && (line ~ /unix/ || line ~ /target_os/ || line ~ /target_family/))
+            gated = in_test || (line ~ /#\[ *cfg/ && (line ~ /unix/ || line ~ /target_os/ || line ~ /target_family/))
             # look back through the recent window
             for (i = 1; i <= win_n; i++) {
               if (win_cfg[i]) { gated = 1; break }
@@ -108,7 +123,7 @@ collect_current() {
             if (line ~ /^[ \t]*$/) { for (i=1;i<=win_max;i++) win_cfg[i]=0; win_n=0 }
           }
           BEGIN { win_max = 8; win_n = 0 }
-        '
+        ' || return 2
 
   # --- unix-only crate deps in Cargo.toml ---
   # Flag a unix-only dep ONLY when it is declared outside a
@@ -141,10 +156,10 @@ collect_current() {
               }
             }
           }
-        '
+        ' || return 2
 }
 
-CURRENT="$(collect_current | LC_ALL=C sort -u)"
+CURRENT="$(collect_current | LC_ALL=C sort -u)" || exit 2
 
 # ── Bless mode: rewrite the baseline ─────────────────────────────────────────
 if [[ "${BLESS:-0}" == "1" || "${1:-}" == "--update-baseline" ]]; then
@@ -165,11 +180,10 @@ if [[ ! -f "${BASELINE}" ]]; then
 fi
 
 # Accepted set = non-comment, non-blank baseline lines.
-ACCEPTED="$(grep -vE '^[[:space:]]*#' "${BASELINE}" | grep -vE '^[[:space:]]*$' | LC_ALL=C sort -u || true)"
+ACCEPTED="$(awk '!/^[[:space:]]*(#|$)/' "${BASELINE}" | LC_ALL=C sort -u)" || exit 2
 
 # New violations = current entries not present in the accepted baseline.
-NEW="$(LC_ALL=C comm -23 <(printf '%s\n' "${CURRENT}" | grep -vE '^[[:space:]]*$' || true) \
-                          <(printf '%s\n' "${ACCEPTED}") || true)"
+NEW="$(LC_ALL=C comm -23 <(printf '%s\n' "${CURRENT}") <(printf '%s\n' "${ACCEPTED}"))" || exit 2
 
 if [[ -z "${NEW}" ]]; then
   n=$(printf '%s\n' "${CURRENT}" | grep -c . || true)

@@ -155,6 +155,7 @@ expect_guard_exit() {
     }
     git() {
       if [[ ( "$1" == grep && "$FT_GUARD_FAILURE_MODE" == git-grep-error ) ||
+            ( "$1" == ls-files && "$*" == *"*.rs"* && "$FT_GUARD_FAILURE_MODE" == rust-enumeration-error ) ||
             ( "$1" == ls-files && "$FT_GUARD_FAILURE_MODE" == enumeration-error ) ]]; then
         echo "planted git scanner/enumeration failure" >&2
         return 2
@@ -185,6 +186,33 @@ expect_guard_exit 0 mux-allowlisted real check_mux_interface_imports.sh
 expect_guard_exit 2 asupersync-enumeration-fails enumeration-error check_asupersync_test_only.sh
 expect_guard_exit 2 asupersync-grep-fails grep-error check_asupersync_test_only.sh
 expect_guard_exit 2 mux-allowlist-filter-fails grep-error check_mux_interface_imports.sh
+
+# The Unix guard must cover a long test body without exempting its siblings.
+cp "$ROOT/scripts/check_windows_unix_coupling.sh" "$GUARD_FIXTURE/scripts/"
+printf '# no accepted couplings\n' >"$GUARD_FIXTURE/scripts/windows-unix-coupling-baseline.txt"
+socket_test="$GUARD_FIXTURE/crates/frankenterm-core/tests/socket.rs"
+cat >"$socket_test" <<'RS'
+#[cfg(all(unix, feature = "distributed"))]
+#[test]
+fn replay() {
+    let size = 4096;
+
+    let _ = std::os::unix::net::UnixStream::pair();
+}
+RS
+git -C "$GUARD_FIXTURE" add "$socket_test"
+expect_guard_exit 0 unix-test-guard real check_windows_unix_coupling.sh
+expect_guard_exit 2 unix-source-scan-failed rust-enumeration-error check_windows_unix_coupling.sh
+printf 'fn sibling() {\n    use std::os::unix::net::UnixListener;\n}\n' >>"$socket_test"
+expect_guard_exit 1 unix-test-sibling real check_windows_unix_coupling.sh
+grep -q 'UnixListener' "$RUN_DIR/$count.log"
+printf '#[test]\nfn replay() {\n\n    let _ = std::os::unix::net::UnixStream::pair();\n}\n' >"$socket_test"
+expect_guard_exit 1 unix-test-without-guard real check_windows_unix_coupling.sh
+grep -q 'UnixStream::pair' "$RUN_DIR/$count.log"
+printf '#[cfg(not(unix))]\n#[test]\nfn other() {\n\n    use std::os::unix::net::UnixStream;\n}\n' >"$socket_test"
+expect_guard_exit 1 unix-test-inverted-guard real check_windows_unix_coupling.sh
+grep -q 'use std::os::unix::net::UnixStream' "$RUN_DIR/$count.log"
+
 for gate in check_runtime_compat_residuals.sh check_mux_interface_imports.sh; do
   expect_guard_exit 0 "$gate-fallback-clean" git-fallback "$gate"
   expect_guard_exit 2 "$gate-rg-fails" rg-error "$gate"
