@@ -844,4 +844,78 @@ final class NativeTerminalRenderTests: XCTestCase {
         let top = profile[first] + profile[first + 1], bottom = profile[last] + profile[last - 1]
         XCTAssertGreaterThan(top, 2 * bottom, "a T's bar must be at the top of its ink, not the bottom (profile \(profile))")
     }
+
+    func testEditMenuOffersPasteWithAndWithoutSelection() async throws {
+        let coordinator = try TerminalInputCoordinator()
+        let transport = try InertTransport()
+        let source = try await coordinator.attach(transport)
+        let model = try NativeTerminalModel(source: source, geometry: .init(columns: 40, rows: 12), scrollbackRows: 16)
+        self.model = model
+        let delivery = RenderFrameDelivery()
+        let runtime = TerminalModelRuntime(model: model, coordinator: coordinator, delivery: delivery)
+        let stream = try await coordinator.makeStream(sceneID: UUID())
+        let focus = try await coordinator.changeFocus(stream, to: source)
+        let keyboard = try TerminalKeyboardSession(focus: focus, coordinator: coordinator, encoder: runtime)
+        let pasteboard = UIPasteboard.withUniqueName()
+        pasteboard.string = "echo pasted"
+        var configuration = NativeTerminalRenderConfiguration()
+        configuration.cursorBlink = false
+        let terminal = try await NativeTerminalView(session: keyboard, bundle: .main,
+            configuration: configuration, readOnly: false, drawables: NativeTerminalDrawables(),
+            pasteboard: pasteboard)
+        self.view = terminal.renderer
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = try XCTUnwrap(scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first)
+        terminal.frame = CGRect(x: 0, y: 0, width: min(window.bounds.width, 402), height: 260)
+        window.addSubview(terminal)
+        terminal.setSceneActive(true)
+        terminal.layoutIfNeeded()
+        defer { terminal.retire(); terminal.removeFromSuperview() }
+
+        var offered: [TerminalPasteReview] = []
+        terminal.onPasteReview = { offered.append($0) }
+        try await runtime.receive(.init(output: Data("Ready\r\n".utf8)), source: source)
+        try terminal.submit(try await delivery.latestFrame(), source: source)
+        try await waitFor("rendered frame must enable input") { terminal.input.isEditable }
+
+        let interaction = UIEditMenuInteraction(delegate: terminal)
+        let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: 40, y: 40))
+        let systemPaste = UICommand(title: "Paste", action: #selector(UIResponderStandardEditActions.paste(_:)))
+        let suggested = [UIMenu(title: "", options: .displayInline, children: [systemPaste])]
+
+        // Without selection: Paste + Select All, no Copy.
+        XCTAssertNil(terminal.selection)
+        XCTAssertFalse(terminal.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil))
+        XCTAssertTrue(terminal.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        XCTAssertTrue(terminal.canPerformAction(#selector(UIResponderStandardEditActions.selectAll(_:)), withSender: nil))
+
+        let emptySelectionMenu = try XCTUnwrap(
+            terminal.editMenuInteraction(interaction, menuFor: config, suggestedActions: suggested))
+        XCTAssertFalse(emptySelectionMenu.children.contains { ($0 as? UIAction)?.title == "Copy" })
+        XCTAssertTrue(emptySelectionMenu.children.contains { ($0 as? UICommand) === systemPaste })
+        XCTAssertTrue(emptySelectionMenu.children.contains { ($0 as? UIAction)?.title == "Select All" })
+
+        let fallbackMenu = try XCTUnwrap(
+            terminal.editMenuInteraction(interaction, menuFor: config, suggestedActions: []))
+        XCTAssertTrue(fallbackMenu.children.contains { ($0 as? UIAction)?.title == "Paste" })
+
+        // With selection: Copy + system Paste + Select All.
+        terminal.selectScreen()
+        XCTAssertNotNil(terminal.selection)
+        XCTAssertTrue(terminal.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil))
+        let selectedMenu = try XCTUnwrap(
+            terminal.editMenuInteraction(interaction, menuFor: config, suggestedActions: suggested))
+        XCTAssertTrue(selectedMenu.children.contains { ($0 as? UIAction)?.title == "Copy" })
+        XCTAssertTrue(selectedMenu.children.contains { ($0 as? UICommand) === systemPaste })
+        XCTAssertTrue(selectedMenu.children.contains { ($0 as? UIAction)?.title == "Select All" })
+
+        // Invoking paste clears selection and routes through review.
+        terminal.paste(nil)
+        XCTAssertNil(terminal.selection)
+        XCTAssertEqual(offered.map(\.text), ["echo pasted"])
+
+        terminal.retire()
+        XCTAssertFalse(terminal.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        XCTAssertNil(terminal.editMenuInteraction(interaction, menuFor: config, suggestedActions: suggested))
+    }
 }

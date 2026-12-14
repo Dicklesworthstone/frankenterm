@@ -1137,6 +1137,9 @@ public final class NativeTerminalView: UIView {
     private let sizeBadge = UILabel()
     private lazy var editMenu = UIEditMenuInteraction(delegate: self)
     private let feedback = UISelectionFeedbackGenerator()
+    private let pasteboard: UIPasteboard?
+    /// Press location used to anchor the edit menu when long-pressing without an active selection.
+    private var editMenuAnchor: CGPoint?
     /// Rows the selection has covered while on screen, so it copies whole
     /// even after they scroll away. Bounded by TerminalTextSelection.maximumRows.
     private var selectionRows: [Int64: TerminalRenderRow] = [:]
@@ -1171,7 +1174,8 @@ public final class NativeTerminalView: UIView {
 
     init(session: TerminalKeyboardSession, bundle: Bundle,
          configuration: NativeTerminalRenderConfiguration, readOnly: Bool,
-         drawables: any NativeTerminalDrawableProviding) async throws {
+         drawables: any NativeTerminalDrawableProviding,
+         pasteboard: UIPasteboard? = nil) async throws {
         guard let source = session.originalFocus.source, session.acceptsInput else {
             throw TerminalKeyboardError.unavailable
         }
@@ -1182,9 +1186,9 @@ public final class NativeTerminalView: UIView {
             throw TerminalKeyboardError.unavailable
         }
         let input: NativeTerminalInputView
-        do { input = try NativeTerminalInputView(session: session, readOnly: readOnly) }
+        do { input = try NativeTerminalInputView(session: session, readOnly: readOnly, pasteboard: pasteboard) }
         catch { renderer.retire(); throw error }
-        self.source = source; self.renderer = renderer; self.input = input
+        self.source = source; self.renderer = renderer; self.input = input; self.pasteboard = pasteboard
         super.init(frame: .zero)
         clipsToBounds = true
         renderer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1378,6 +1382,8 @@ public final class NativeTerminalView: UIView {
         switch pan.state {
         case .began:
             stopMomentum()
+            editMenuAnchor = nil
+            editMenu.dismissMenu()
             lastHistoryRequest = nil
             panAnchor = nil; remoteScroll = nil
             guard let frame = renderer.admittedFrame else { return }
@@ -1580,6 +1586,10 @@ public final class NativeTerminalView: UIView {
         guard isSceneActive else { return }
         stopMomentum()
         if selection != nil { clearSelection(); return }
+        if editMenuAnchor != nil {
+            editMenuAnchor = nil
+            editMenu.dismissMenu()
+        }
         // A program that asked for the mouse takes the tap as a click; the
         // keyboard has its own button then.
         if remoteMouseGrabbed, renderer.admittedFrame?.isLive == true, let onRemoteClick {
@@ -1715,9 +1725,15 @@ public final class NativeTerminalView: UIView {
         switch press.state {
         case .began:
             stopMomentum()
-            guard let grid = gridPoint(at: point), let frame = renderer.admittedFrame,
-                  let row = frame.lines.first(where: { $0.stableIndex == grid.row }) else { return }
             editMenu.dismissMenu()
+            editMenuAnchor = point
+            guard let grid = gridPoint(at: point), let frame = renderer.admittedFrame,
+                  let row = frame.lines.first(where: { $0.stableIndex == grid.row }) else {
+                drag = nil
+                setSelection(nil)
+                feedback.selectionChanged()
+                return
+            }
             dragOrigin = point
             let word = TerminalTextSelection.word(at: grid.column, in: row, columns: frame.columns)
             drag = .word(word)
@@ -1727,9 +1743,19 @@ public final class NativeTerminalView: UIView {
         case .changed:
             extendDrag()
         case .ended:
-            finishDrag()
+            if drag != nil {
+                finishDrag()
+            } else {
+                editMenuAnchor = point
+                showEditMenu()
+            }
         default:
-            finishDrag()
+            autoScroll?.invalidate(); autoScroll = nil
+            if drag != nil {
+                finishDrag()
+            } else {
+                editMenuAnchor = nil
+            }
         }
     }
 
@@ -1813,8 +1839,8 @@ public final class NativeTerminalView: UIView {
     }
 
     public func clearSelection() {
-        guard selection != nil || drag != nil else { return }
-        drag = nil; autoScroll?.invalidate(); autoScroll = nil
+        guard selection != nil || drag != nil || editMenuAnchor != nil else { return }
+        drag = nil; editMenuAnchor = nil; autoScroll?.invalidate(); autoScroll = nil
         editMenu.dismissMenu()
         setSelection(nil)
     }
@@ -1898,10 +1924,56 @@ public final class NativeTerminalView: UIView {
         return sheet
     }
 
+    private var canSelectScreen: Bool {
+        guard !retired, let frame = renderer.admittedFrame, frame.flags & 8 == 0 else { return false }
+        return !frame.lines.isEmpty
+    }
+
+    private var canOfferPaste: Bool {
+        !retired && input.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil)
+    }
+
+    public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            return !retired && input.canPerformAction(action, withSender: sender)
+        }
+        if action == #selector(UIResponderStandardEditActions.copy(_:)) {
+            return !retired && selection != nil
+        }
+        if action == #selector(UIResponderStandardEditActions.selectAll(_:)) {
+            return canSelectScreen
+        }
+        return false
+    }
+
+    public override func copy(_ sender: Any?) {
+        guard !retired else { return }
+        copySelection()
+    }
+
+    public override func paste(_ sender: Any?) {
+        guard !retired else { return }
+        clearSelection()
+        input.paste(sender)
+    }
+
+    public override func selectAll(_ sender: Any?) {
+        guard !retired else { return }
+        selectScreen()
+    }
+
     private func showEditMenu() {
-        guard selection != nil, let bounds = selectionOverlay.selectionBounds else { return }
-        let visible = bounds.intersection(self.bounds)
-        let anchor = visible.isNull ? CGPoint(x: self.bounds.midX, y: self.bounds.midY) : CGPoint(x: visible.midX, y: visible.minY)
+        guard !retired, selection != nil || canOfferPaste || canSelectScreen else { return }
+        let anchor: CGPoint
+        if selection != nil, let bounds = selectionOverlay.selectionBounds {
+            let visible = bounds.intersection(self.bounds)
+            anchor = visible.isNull ? CGPoint(x: self.bounds.midX, y: self.bounds.midY) : CGPoint(x: visible.midX, y: visible.minY)
+        } else if let point = editMenuAnchor {
+            anchor = CGPoint(x: min(max(point.x, bounds.minX), bounds.maxX),
+                             y: min(max(point.y, bounds.minY), bounds.maxY))
+        } else {
+            return
+        }
         editMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: anchor))
     }
 
@@ -1983,6 +2055,7 @@ public final class NativeTerminalView: UIView {
         if active { hasActivated = true }
         else if hasActivated {
             panAnchor = nil; remoteScroll = nil; localPan = nil; stopMomentum()
+            editMenuAnchor = nil; editMenu.dismissMenu()
             wantsKeyboard = false; input.retire()
         }
     }
@@ -2004,7 +2077,7 @@ public final class NativeTerminalView: UIView {
         guard session.originalFocus.source == source else { throw TerminalInputError.stale }
         guard input.session.phase == .retired else { throw TerminalKeyboardError.transitionInProgress }
         cancelHardwarePointer()
-        let replacement = try NativeTerminalInputView(session: session, readOnly: input.isReadOnly)
+        let replacement = try NativeTerminalInputView(session: session, readOnly: input.isReadOnly, pasteboard: pasteboard)
         if let appearance = lastAppearance {
             replacement.updateAppearance(font: appearance.font, foreground: appearance.foreground)
         }
@@ -2102,21 +2175,66 @@ final class NativeTerminalPointerRecognizer: UIGestureRecognizer {
     }
 }
 
-/// The selection's menu: Copy, or select the whole screen.
+/// The terminal canvas edit menu: Copy (when text is selected), Paste (when editable
+/// with clipboard text, preferring UIKit's system `paste:` command), and Select All.
 extension NativeTerminalView: @preconcurrency UIEditMenuInteractionDelegate {
+    static func systemPasteCommand(in elements: [UIMenuElement]) -> UICommand? {
+        for element in elements {
+            if let command = element as? UICommand,
+               command.action == #selector(UIResponderStandardEditActions.paste(_:)) {
+                return command
+            }
+            if let menu = element as? UIMenu, let found = systemPasteCommand(in: menu.children) {
+                return found
+            }
+        }
+        return nil
+    }
+
     public func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
                                     suggestedActions: [UIMenuElement]) -> UIMenu? {
-        guard selection != nil else { return nil }
-        return UIMenu(children: [
-            UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in self?.copySelection() },
-            UIAction(title: "Select All", image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
-                self?.selectScreen()
+        guard !retired else { return nil }
+        var actions: [UIMenuElement] = []
+        if selection != nil {
+            actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+                self?.copySelection()
+            })
+        }
+        if canOfferPaste {
+            if let pasteCommand = Self.systemPasteCommand(in: suggestedActions) {
+                actions.append(pasteCommand)
+            } else {
+                actions.append(UIAction(title: "Paste", image: UIImage(systemName: "doc.on.clipboard")) { [weak self] _ in
+                    self?.paste(nil)
+                })
             }
-        ])
+        }
+        if canSelectScreen {
+            actions.append(UIAction(title: "Select All", image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
+                self?.selectScreen()
+            })
+        }
+        guard !actions.isEmpty else { return nil }
+        return UIMenu(children: actions)
     }
+
     public func editMenuInteraction(_ interaction: UIEditMenuInteraction,
                                     targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
-        selectionOverlay.selectionBounds?.intersection(bounds) ?? .null
+        if selection != nil, let selectionBounds = selectionOverlay.selectionBounds {
+            let visible = selectionBounds.intersection(bounds)
+            if !visible.isNull { return visible }
+        }
+        if let anchor = editMenuAnchor {
+            let rect = CGRect(x: anchor.x, y: anchor.y, width: 1, height: 1).intersection(bounds)
+            return rect.isNull ? .null : rect
+        }
+        return .null
+    }
+
+    public func editMenuInteraction(_ interaction: UIEditMenuInteraction,
+                                    willDismissMenuFor configuration: UIEditMenuConfiguration,
+                                    animator: any UIEditMenuInteractionAnimating) {
+        editMenuAnchor = nil
     }
 }
 
