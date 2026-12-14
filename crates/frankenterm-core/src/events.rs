@@ -2438,7 +2438,7 @@ impl Default for EventFilter {
 /// ```text
 /// if gate.should_notify(&detection, pane_id, None) == NotifyDecision::Send { … }
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NotificationGate {
     filter: EventFilter,
     dedup: EventDeduplicator,
@@ -2507,15 +2507,27 @@ impl NotificationGate {
         pane_id: u64,
         pane_uuid: Option<&str>,
     ) -> NotifyDecision {
+        let identity_key = event_identity_key(detection, pane_id, pane_uuid);
+        self.should_notify_with_identity(detection, &identity_key)
+    }
+
+    /// Gate a persisted detection using its original capture identity.
+    ///
+    /// Replay must not derive a new identity from already-redacted fields or a
+    /// pane identifier that may now belong to another capture. Callers obtain
+    /// this key from the canonical persisted event, never a bus wake hint.
+    pub(crate) fn should_notify_with_identity(
+        &mut self,
+        detection: &Detection,
+        identity_key: &str,
+    ) -> NotifyDecision {
         // Step 1: apply filter
         if !self.filter.matches(detection) {
             return NotifyDecision::Filtered;
         }
 
-        let identity_key = event_identity_key(detection, pane_id, pane_uuid);
-
         // Step 2: dedup
-        match self.dedup.check(&identity_key) {
+        match self.dedup.check(identity_key) {
             DedupeVerdict::Duplicate { suppressed_count } => {
                 return NotifyDecision::Deduplicated { suppressed_count };
             }
@@ -2523,7 +2535,7 @@ impl NotificationGate {
         }
 
         // Step 3: cooldown
-        match self.cooldown.check(&identity_key) {
+        match self.cooldown.check(identity_key) {
             CooldownVerdict::Suppress { total_suppressed } => {
                 NotifyDecision::Throttled { total_suppressed }
             }
@@ -2533,6 +2545,47 @@ impl NotificationGate {
                 suppressed_since_last,
             },
         }
+    }
+
+    /// Stable digest of operator policy, excluding mutable delivery counters.
+    ///
+    /// A changed policy starts a new durable notification route at the current
+    /// event tail; it cannot reinterpret an earlier route's pending backlog.
+    #[must_use]
+    pub(crate) fn policy_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"frankenterm.notification.gate.v1\0");
+        for mut values in [
+            self.filter.include.clone(),
+            self.filter.exclude.clone(),
+            self.filter
+                .agent_types
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        ] {
+            values.sort();
+            values.dedup();
+            hasher.update((values.len() as u64).to_be_bytes());
+            for value in values {
+                hasher.update((value.len() as u64).to_be_bytes());
+                hasher.update(value.as_bytes());
+            }
+        }
+        hasher.update([
+            self.filter
+                .min_severity
+                .map_or(u8::MAX, severity_level),
+        ]);
+        for (period, capacity) in [
+            (self.dedup.window, self.dedup.max_capacity),
+            (self.cooldown.cooldown, self.cooldown.max_capacity),
+        ] {
+            hasher.update(period.as_secs().to_be_bytes());
+            hasher.update(period.subsec_nanos().to_be_bytes());
+            hasher.update((capacity as u64).to_be_bytes());
+        }
+        format!("{:x}", hasher.finalize())
     }
 
     /// Access the inner filter (e.g., for status output).
@@ -5177,6 +5230,77 @@ mod tests {
     // ========================================================================
     // NotificationGate tests (wa-psm.3)
     // ========================================================================
+
+    #[test]
+    fn gate_policy_fingerprint_tracks_configuration_but_not_delivery_state() {
+        let make_gate = |filter, dedup, cooldown| {
+            NotificationGate::from_config(filter, dedup, cooldown)
+        };
+        let mut baseline = make_gate(
+            EventFilter::allow_all(),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        let expected = baseline.policy_fingerprint();
+        assert_eq!(expected.len(), 64);
+        let detection = make_detection(
+            "codex.usage_reached",
+            crate::patterns::Severity::Warning,
+            crate::patterns::AgentType::Codex,
+        );
+        baseline.should_notify(&detection, 7, Some("capture"));
+        baseline.should_notify(&detection, 7, Some("capture"));
+        assert_eq!(baseline.policy_fingerprint(), expected);
+        for filter in [
+            EventFilter::from_config(&["codex.*".to_string()], &[], None, &[]),
+            EventFilter::from_config(&[], &["codex.*".to_string()], None, &[]),
+            EventFilter::from_config(&[], &[], Some("critical"), &[]),
+            EventFilter::from_config(&[], &[], None, &["codex".to_string()]),
+        ] {
+            assert_ne!(
+                make_gate(filter, Duration::from_secs(60), Duration::from_secs(30))
+                    .policy_fingerprint(),
+                expected,
+            );
+        }
+        for (dedup, cooldown) in [
+            (Duration::from_secs(61), Duration::from_secs(30)),
+            (Duration::from_secs(60), Duration::from_secs(31)),
+        ] {
+            assert_ne!(make_gate(EventFilter::allow_all(), dedup, cooldown).policy_fingerprint(), expected);
+        }
+        let bounded = |capacity| {
+            NotificationGate::new(
+                EventFilter::allow_all(),
+                EventDeduplicator::with_config(Duration::from_secs(60), capacity),
+                NotificationCooldown::with_config(Duration::from_secs(30), capacity),
+            )
+            .policy_fingerprint()
+        };
+        assert_ne!(bounded(1), bounded(2));
+    }
+
+    #[test]
+    fn gate_policy_fingerprint_canonicalizes_equivalent_filter_order() {
+        let first = EventFilter::from_config(
+            &["codex.*".to_string(), "gemini.*".to_string()],
+            &["*.ignored".to_string()],
+            Some("warning"),
+            &["codex".to_string(), "gemini".to_string()],
+        );
+        let second = EventFilter::from_config(
+            &["gemini.*".to_string(), "codex.*".to_string(), "codex.*".to_string()],
+            &["*.ignored".to_string()],
+            Some("WARNING"),
+            &["gemini".to_string(), "codex".to_string()],
+        );
+        assert_eq!(
+            NotificationGate::from_config(first, Duration::from_secs(60), Duration::from_secs(30))
+                .policy_fingerprint(),
+            NotificationGate::from_config(second, Duration::from_secs(60), Duration::from_secs(30))
+                .policy_fingerprint(),
+        );
+    }
 
     #[test]
     fn gate_first_event_sends() {

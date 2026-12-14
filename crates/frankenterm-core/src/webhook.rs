@@ -25,6 +25,7 @@
 //! use [`AsupersyncWebhookTransport`] over the canonical runtime HTTP client.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -1145,6 +1146,54 @@ impl NotificationSender for WebhookDispatcher {
         "webhook"
     }
 
+    fn routing_fingerprint(&self) -> Option<String> {
+        // URLs and headers can carry both credentials and tenant selection.
+        // Hash their complete values, exposing only the digest. Sorting header
+        // pairs removes HashMap iteration order from the durable route identity;
+        // endpoint order remains significant because fanout can be interrupted.
+        let endpoints: Vec<_> = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.enabled)
+            .map(|endpoint| {
+                let mut headers: Vec<_> = endpoint.headers.iter().collect();
+                headers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                (
+                    &endpoint.name,
+                    &endpoint.url,
+                    endpoint.template,
+                    &endpoint.events,
+                    headers,
+                )
+            })
+            .collect();
+        let retry = self.retry.map(|policy| {
+            (
+                policy.max_attempts,
+                policy.initial_delay.as_secs(),
+                policy.initial_delay.subsec_nanos(),
+                policy.max_delay.as_secs(),
+                policy.max_delay.subsec_nanos(),
+            )
+        });
+        let breaker = self.breaker_config.as_ref().map(|config| {
+            (
+                config.failure_threshold(),
+                config.success_threshold(),
+                config.open_cooldown().as_secs(),
+                config.open_cooldown().subsec_nanos(),
+            )
+        });
+        let encoded = serde_json::to_vec(&(
+            "frankenterm.notifications.webhook.route.v1",
+            endpoints,
+            retry,
+            breaker,
+        ))
+        .ok()?;
+        Some(hex::encode(Sha256::digest(encoded)))
+    }
+
     fn send_with_cx<'a>(
         &'a self,
         cx: &'a crate::cx::Cx,
@@ -1625,6 +1674,110 @@ mod tests {
             headers: HashMap::new(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn webhook_routing_fingerprint_is_stable_across_header_insertion_order() {
+        let mut first = test_endpoint(
+            "ops",
+            "https://example.com/private-route-token",
+            WebhookTemplate::Generic,
+        );
+        first.headers.insert(
+            "Authorization".to_string(),
+            "Bearer private-auth-token".to_string(),
+        );
+        first
+            .headers
+            .insert("X-Workspace".to_string(), "private-tenant".to_string());
+        let mut reordered = first.clone();
+        reordered.headers = [
+            ("X-Workspace".to_string(), "private-tenant".to_string()),
+            (
+                "Authorization".to_string(),
+                "Bearer private-auth-token".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let fingerprint = |endpoint| {
+            WebhookDispatcher::new(vec![endpoint], Box::new(MockTransport::success()))
+                .routing_fingerprint()
+                .expect("webhooks support durable routing")
+        };
+        let expected = fingerprint(first.clone());
+        assert_eq!(expected.len(), 64);
+        assert!(expected.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!expected.contains("private"));
+        assert_eq!(fingerprint(reordered), expected);
+
+        let mut different_header = first.clone();
+        different_header
+            .headers
+            .insert("X-Workspace".to_string(), "different-tenant".to_string());
+        assert_ne!(fingerprint(different_header), expected);
+        let mut different_auth = first.clone();
+        different_auth.headers.insert(
+            "Authorization".to_string(),
+            "Bearer different-auth-token".to_string(),
+        );
+        assert_ne!(fingerprint(different_auth), expected);
+        let mut different_destination = first.clone();
+        different_destination.url = "https://different.example.com/notify".to_string();
+        assert_ne!(fingerprint(different_destination), expected);
+        let mut different_template = first.clone();
+        different_template.template = WebhookTemplate::Slack;
+        assert_ne!(fingerprint(different_template), expected);
+        let mut different_filter = first;
+        different_filter.events = vec!["core.codex:*".to_string()];
+        assert_ne!(fingerprint(different_filter), expected);
+    }
+
+    #[test]
+    fn webhook_routing_fingerprint_binds_active_fanout_and_delivery_policy() {
+        let first = test_endpoint(
+            "first",
+            "https://first.example.com",
+            WebhookTemplate::Generic,
+        );
+        let second = test_endpoint(
+            "second",
+            "https://second.example.com",
+            WebhookTemplate::Slack,
+        );
+        let dispatcher =
+            |endpoints| WebhookDispatcher::new(endpoints, Box::new(MockTransport::success()));
+        let expected = dispatcher(vec![first.clone()]).routing_fingerprint();
+        let mut disabled = second.clone();
+        disabled.enabled = false;
+        assert_eq!(
+            dispatcher(vec![first.clone(), disabled]).routing_fingerprint(),
+            expected,
+        );
+        assert_ne!(
+            dispatcher(vec![first.clone(), second.clone()]).routing_fingerprint(),
+            expected,
+        );
+        assert_ne!(
+            dispatcher(vec![first.clone(), second.clone()]).routing_fingerprint(),
+            dispatcher(vec![second, first.clone()]).routing_fingerprint(),
+        );
+        assert_ne!(
+            dispatcher(vec![first.clone()])
+                .with_retry_policy(WebhookRetryPolicy::production())
+                .routing_fingerprint(),
+            expected,
+        );
+        assert_ne!(
+            dispatcher(vec![first])
+                .with_circuit_breaker(crate::circuit_breaker::CircuitBreakerConfig::new(
+                    5,
+                    1,
+                    std::time::Duration::from_secs(300),
+                ))
+                .routing_fingerprint(),
+            expected,
+        );
     }
 
     // ---- WebhookPayload tests ----

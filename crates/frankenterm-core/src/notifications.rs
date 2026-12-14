@@ -4,6 +4,7 @@
 //! delivery backends (webhook, desktop, etc.).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +63,9 @@ fn record_notifications_clock_anomaly() {
 }
 
 use crate::event_templates::{RenderedEvent, render_event};
+use crate::event_stream::{
+    DurableFilteredEventStream, DurableStreamCursor, DurableStreamError, DurableStreamItem,
+};
 use crate::events::{
     Event, EventBus, EventSubscriber, NotificationGate, NotifyDecision, RecvError,
     event_identity_key,
@@ -69,7 +73,10 @@ use crate::events::{
 use crate::patterns::Detection;
 use crate::policy::Redactor;
 use crate::runtime_async::LockAcquireError;
-use crate::storage::{StorageHandle, StoredEvent};
+use crate::storage::{
+    NotificationDeliveryCursor, NotificationHistoryRecord, NotificationStatus, StorageHandle,
+    StoredEvent,
+};
 
 fn notification_lock_error(error: LockAcquireError) -> crate::Error {
     use crate::error::RuntimeOperationSource;
@@ -256,6 +263,16 @@ pub trait NotificationSender: Send + Sync {
     /// Sender identifier used in logs and delivery records.
     fn name(&self) -> &'static str;
 
+    /// Digest of the complete destination and delivery configuration.
+    ///
+    /// Only a stable SHA-256 digest may leave the sender; URLs, recipient
+    /// addresses, credentials and headers must never enter the delivery ledger.
+    /// Storage-backed services reject a sender without this identity during
+    /// preparation, before any event producer starts.
+    fn routing_fingerprint(&self) -> Option<String> {
+        None
+    }
+
     /// Send the notification payload.
     fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a>;
 
@@ -314,6 +331,17 @@ where
 {
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+
+    fn routing_fingerprint(&self) -> Option<String> {
+        self.inner.routing_fingerprint().map(|inner| {
+            notification_fingerprint(&[
+                "rate-limited-sender-v1",
+                &inner,
+                &self.min_interval.as_secs().to_string(),
+                &self.min_interval.subsec_nanos().to_string(),
+            ])
+        })
     }
 
     fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a> {
@@ -548,18 +576,18 @@ impl NotificationPipeline {
     }
 }
 
-/// Owns one bounded detection subscription and delivery loop per sender.
+/// Owns an independent delivery loop for every configured sender.
 ///
-/// A slow transport can exhaust only its own `EventBus` backlog. Other channels
-/// continue receiving later detections without waiting for that transport's
-/// timeout. Every channel uses the same filtering, deduplication and cooldown
-/// policy, with independent counters and delivery clocks. Persistent mutes and
-/// configured redaction are checked by each pipeline immediately before send.
+/// Storage-backed channels replay canonical events through a persisted cursor.
+/// Bus messages are wake hints; lag, a missing publish, and a watcher restart
+/// cannot discard an unadmitted event. Admission records an indeterminate
+/// attempt and advances the cursor before transport I/O. A lost acknowledgement
+/// or interrupted transport never authorizes an automatic resend.
 ///
-/// Subscriptions are created synchronously, before the watcher starts capture.
-/// The service polls a fixed number of owned futures, never a detached task per
-/// event. Cancellation or dropping the service drops all in-flight deliveries
-/// and subscriptions; it does not retry possibly completed external effects.
+/// Call [`Self::prepare_with_cx`] before starting event producers. Standalone
+/// services without storage retain their bounded best-effort subscriptions.
+/// Every channel owns at most one delivery future, so a slow sender cannot
+/// block other channels and cancellation drops all owned work.
 pub struct NotificationService {
     channels: Vec<NotificationChannel>,
 }
@@ -567,7 +595,15 @@ pub struct NotificationService {
 struct NotificationChannel {
     name: &'static str,
     pipeline: NotificationPipeline,
-    subscriber: EventSubscriber,
+    subscriber: Option<EventSubscriber>,
+    routing_fingerprint: Option<String>,
+    durable: Option<DurableNotificationChannel>,
+}
+
+struct DurableNotificationChannel {
+    storage: Arc<StorageHandle>,
+    stream: DurableFilteredEventStream,
+    cursor: NotificationDeliveryCursor,
 }
 
 impl NotificationService {
@@ -583,6 +619,7 @@ impl NotificationService {
             .into_iter()
             .map(|sender| {
                 let name = sender.name();
+                let routing_fingerprint = sender.routing_fingerprint();
                 let pipeline = if let Some(storage) = &mute_store {
                     NotificationPipeline::with_mute_store(
                         gate_factory(),
@@ -595,18 +632,89 @@ impl NotificationService {
                 NotificationChannel {
                     name,
                     pipeline,
-                    subscriber: event_bus.subscribe_detections(),
+                    subscriber: Some(event_bus.subscribe_detections()),
+                    routing_fingerprint,
+                    durable: None,
                 }
             })
             .collect();
         Self { channels }
     }
 
+    /// Establish each route's durable baseline before capture starts.
+    ///
+    /// New destinations begin at the current persisted tail. Existing routes
+    /// resume their committed cursor, including events persisted while the
+    /// watcher was stopped. A changed destination or gating policy is a new
+    /// route and cannot inherit another recipient's backlog.
+    pub async fn prepare_with_cx(
+        &mut self,
+        cx: &crate::cx::Cx,
+        event_bus: &EventBus,
+    ) -> crate::Result<()> {
+        for channel in &mut self.channels {
+            if channel.durable.is_some() {
+                continue;
+            }
+            let Some(storage) = &channel.pipeline.mute_store else {
+                continue;
+            };
+            if channel.name.is_empty() || channel.name.len() > 128 {
+                return Err(crate::error::ConfigError::ValidationError(
+                    "notification sender has an invalid channel identifier".to_string(),
+                )
+                .into());
+            }
+            let fingerprint = channel.routing_fingerprint.as_deref().filter(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+            let Some(fingerprint) = fingerprint else {
+                return Err(crate::error::ConfigError::ValidationError(format!(
+                    "notification sender {} has no durable routing fingerprint",
+                    channel.name
+                ))
+                .into());
+            };
+            let storage = Arc::new(
+                storage
+                    .read_with_cx(cx)
+                    .await
+                    .map_err(notification_lock_error)?
+                    .clone(),
+            );
+            let route_key = notification_fingerprint(&[
+                "notification-route-v1",
+                channel.name,
+                fingerprint,
+                &channel.pipeline.gate.policy_fingerprint(),
+            ]);
+            let cursor = storage
+                .prepare_notification_delivery_cursor_with_cx(cx, &route_key)
+                .await?;
+            let stream = DurableFilteredEventStream::new(
+                event_bus,
+                Arc::clone(&storage),
+                Some(cursor.cursor.clone()),
+            );
+            channel.durable = Some(DurableNotificationChannel {
+                storage,
+                stream,
+                cursor,
+            });
+            channel.subscriber = None;
+        }
+        Ok(())
+    }
+
     /// Deliver until the bus closes or the caller cancels the service.
     ///
-    /// Each channel retains at most one in-flight send, plus the existing
-    /// bounded `EventBus` backlog. A full backlog reports that channel's exact
-    /// missed count; it never produces a fabricated delivery acknowledgement.
+    /// Each durable channel retains one bounded storage page and at most one
+    /// in-flight send. Missing preparation is an explicit stopped-channel
+    /// error; a storage-backed service never silently falls back to live-only
+    /// delivery.
     pub async fn run_with_cx(self, cx: &crate::cx::Cx) {
         let channels = self
             .channels
@@ -621,6 +729,24 @@ impl NotificationService {
 
 impl NotificationChannel {
     async fn run_with_cx(mut self, cx: &crate::cx::Cx) {
+        if let Some(durable) = self.durable.take() {
+            self.run_durable_with_cx(cx, durable).await;
+            return;
+        }
+        if self.pipeline.mute_store.is_some() {
+            tracing::error!(
+                sender = self.name,
+                "Notification channel was not prepared; delivery stopped"
+            );
+            return;
+        }
+        self.run_live_with_cx(cx).await;
+    }
+
+    async fn run_live_with_cx(mut self, cx: &crate::cx::Cx) {
+        let Some(mut subscriber) = self.subscriber.take() else {
+            return;
+        };
         tracing::info!(sender = self.name, "Notification channel started");
         loop {
             // Ready backlogs and fast senders must yield so every channel,
@@ -631,7 +757,7 @@ impl NotificationChannel {
             {
                 break;
             }
-            match self.subscriber.recv_cx(cx).await {
+            match subscriber.recv_cx(cx).await {
                 Ok(Event::PatternDetected {
                     pane_id,
                     pane_uuid,
@@ -734,6 +860,463 @@ impl NotificationChannel {
             }
         }
         tracing::info!(sender = self.name, "Notification channel stopped");
+    }
+
+    async fn run_durable_with_cx(
+        mut self,
+        cx: &crate::cx::Cx,
+        mut durable: DurableNotificationChannel,
+    ) {
+        tracing::info!(sender = self.name, "Durable notification channel started");
+        loop {
+            if crate::runtime_async::task::yield_now_with_cx(cx)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match durable
+                .stream
+                .next_item_cx(cx, Duration::from_millis(250))
+                .await
+            {
+                Ok(Some(DurableStreamItem::Stored(event))) => {
+                    if !self.deliver_stored_with_cx(cx, &mut durable, &event).await {
+                        break;
+                    }
+                }
+                Ok(Some(DurableStreamItem::Gap { missed_count })) => {
+                    tracing::warn!(
+                        sender = self.name,
+                        missed = missed_count,
+                        "Notification wake hints lagged; replaying persisted events"
+                    );
+                }
+                Ok(Some(DurableStreamItem::Checkpoint(next))) => {
+                    if !self.checkpoint_with_cx(cx, &mut durable, &next).await {
+                        break;
+                    }
+                }
+                Ok(Some(DurableStreamItem::Idle | DurableStreamItem::Live(_))) => {
+                    // Live messages have no delivery authority. A stale or
+                    // forged bus payload cannot replace a canonical row.
+                    if let Some(next) = durable.stream.acknowledged_page_cursor().cloned() {
+                        if !self.checkpoint_with_cx(cx, &mut durable, &next).await {
+                            break;
+                        }
+                    }
+                }
+                Ok(None) | Err(DurableStreamError::Cancelled) => break,
+                Err(DurableStreamError::Storage(_)) => {
+                    tracing::warn!(sender = self.name, "Notification replay read failed; retrying");
+                    if !notification_retry_with_cx(cx).await {
+                        break;
+                    }
+                }
+                Err(DurableStreamError::CursorExpired(_)) => {
+                    tracing::error!(
+                        sender = self.name,
+                        "Notification history is incomplete; delivery stopped without resetting its cursor"
+                    );
+                    break;
+                }
+                Err(_) => {
+                    tracing::error!(sender = self.name, "Notification replay acknowledgement failed");
+                    break;
+                }
+            }
+        }
+        tracing::info!(sender = self.name, "Durable notification channel stopped");
+    }
+
+    async fn deliver_stored_with_cx(
+        &mut self,
+        cx: &crate::cx::Cx,
+        durable: &mut DurableNotificationChannel,
+        event: &StoredEvent,
+    ) -> bool {
+        if event.id <= 0 || event.detected_at < 0 {
+            tracing::error!(sender = self.name, "Notification event metadata is invalid; delivery stopped");
+            return false;
+        }
+        let detection = stored_notification_detection(event);
+        let identity_key = stored_notification_identity(event, &detection);
+        loop {
+            if cx.checkpoint().is_err() {
+                return false;
+            }
+            if event.id <= durable.cursor.cursor.after_id {
+                // Another owner, or a commit whose reply was lost, already
+                // crossed this boundary. Existing state never recreates
+                // permission to perform the external effect.
+                return durable.stream.acknowledge(event.id).is_ok();
+            }
+            let muted = match durable
+                .storage
+                .is_event_muted_with_cx(cx, &identity_key, now_epoch_ms())
+                .await
+            {
+                Ok(muted) => muted,
+                Err(_) => {
+                    tracing::warn!(sender = self.name, "Notification mute read failed; retrying");
+                    if !notification_retry_with_cx(cx).await {
+                        return false;
+                    }
+                    continue;
+                }
+            };
+            // Planning changes dedup queues, counters and cooldown clocks.
+            // Commit them only after storage commits the cursor: a failed
+            // admission must leave this unsent event eligible for retry.
+            let mut planned_gate = None;
+            let decision = if muted || !self.pipeline.gate.filter().matches(&detection) {
+                NotifyDecision::Filtered
+            } else {
+                let mut gate = self.pipeline.gate.clone();
+                let decision = gate.should_notify_with_identity(&detection, &identity_key);
+                planned_gate = Some(gate);
+                decision
+            };
+            let payload = match decision {
+                NotifyDecision::Send {
+                    suppressed_since_last,
+                } => Some(stored_notification_payload(
+                    event,
+                    &detection,
+                    suppressed_since_last,
+                    durable.storage.redactor(),
+                )),
+                _ => None,
+            };
+            let history = payload.as_ref().map(|payload| {
+                notification_history_record(self.name, &durable.cursor.route_key, event, payload)
+            });
+            let next = DurableStreamCursor {
+                after_id: event.id,
+                epoch: durable.cursor.cursor.epoch.clone(),
+            };
+            let admission = durable
+                .storage
+                .admit_notification_delivery_with_cx(cx, &durable.cursor, &next, history)
+                .await;
+            let admission = match admission {
+                Ok(Some(admission)) => admission,
+                Err(error) if notification_admission_is_permanent(&error) => {
+                    tracing::error!(
+                        sender = self.name,
+                        event_id = event.id,
+                        "Notification admission authority expired or is invalid; delivery stopped"
+                    );
+                    return false;
+                }
+                Ok(None) | Err(_) => {
+                    // Reloading can prove progress, but cannot authorize a
+                    // send. A committed attempt with a lost reply remains
+                    // indeterminate, so restarting cannot duplicate an email.
+                    if !self.reload_cursor_with_cx(cx, durable).await
+                        || !notification_retry_with_cx(cx).await
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+            };
+            durable.cursor = admission.cursor;
+            if let Some(gate) = planned_gate {
+                self.pipeline.gate = gate;
+            }
+            if durable.stream.acknowledge(event.id).is_err() {
+                return false;
+            }
+            let Some(claim) = admission.claim else {
+                return true;
+            };
+            let Some(payload) = payload else {
+                return false;
+            };
+            if cx.checkpoint().is_err() {
+                return false;
+            }
+            let deliveries = self.pipeline.dispatch_payload_with_cx(cx, &payload).await;
+            let (status, error_code) = notification_delivery_status(&deliveries);
+            let settled = durable
+                .storage
+                .settle_notification_delivery_with_cx(
+                    cx,
+                    &claim,
+                    status,
+                    error_code.map(str::to_string),
+                )
+                .await;
+            if matches!(settled, Ok(true)) {
+                tracing::info!(
+                    sender = self.name,
+                    event_id = event.id,
+                    status = status.as_str(),
+                    "Notification delivery outcome recorded"
+                );
+            } else {
+                tracing::warn!(
+                    sender = self.name,
+                    event_id = event.id,
+                    "Notification outcome could not be recorded; attempt remains indeterminate"
+                );
+            }
+            return true;
+        }
+    }
+
+    async fn reload_cursor_with_cx(
+        &mut self,
+        cx: &crate::cx::Cx,
+        durable: &mut DurableNotificationChannel,
+    ) -> bool {
+        loop {
+            if cx.checkpoint().is_err() {
+                return false;
+            }
+            match durable
+                .storage
+                .prepare_notification_delivery_cursor_with_cx(cx, &durable.cursor.route_key)
+                .await
+            {
+                Ok(cursor) => {
+                    let snapshot = match durable
+                        .storage
+                        .get_event_retention_snapshot_with_cx(cx)
+                        .await
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(_) => {
+                            if !notification_retry_with_cx(cx).await {
+                                return false;
+                            }
+                            continue;
+                        }
+                    };
+                    if cursor.cursor.epoch != durable.cursor.cursor.epoch
+                        || cursor.cursor.after_id < durable.cursor.cursor.after_id
+                        || cursor.cursor.epoch != snapshot.cursor_epoch
+                        || cursor.cursor.after_id > snapshot.max_event_id
+                    {
+                        tracing::error!(sender = self.name, "Notification cursor authority changed");
+                        return false;
+                    }
+                    durable.cursor = cursor;
+                    return true;
+                }
+                Err(_) => {
+                    tracing::warn!(sender = self.name, "Notification cursor reload failed; retrying");
+                    if !notification_retry_with_cx(cx).await {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn checkpoint_with_cx(
+        &mut self,
+        cx: &crate::cx::Cx,
+        durable: &mut DurableNotificationChannel,
+        next: &DurableStreamCursor,
+    ) -> bool {
+        loop {
+            if next.epoch != durable.cursor.cursor.epoch {
+                return false;
+            }
+            if next.after_id <= durable.cursor.cursor.after_id {
+                return true;
+            }
+            match durable
+                .storage
+                .admit_notification_delivery_with_cx(cx, &durable.cursor, next, None)
+                .await
+            {
+                Ok(Some(admission)) => {
+                    durable.cursor = admission.cursor;
+                    return admission.claim.is_none();
+                }
+                Err(error) if notification_admission_is_permanent(&error) => {
+                    tracing::error!(sender = self.name, "Notification checkpoint authority expired or is invalid");
+                    return false;
+                }
+                Ok(None) | Err(_) => {
+                    if !self.reload_cursor_with_cx(cx, durable).await
+                        || !notification_retry_with_cx(cx).await
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn notification_fingerprint(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn notification_admission_is_permanent(error: &crate::Error) -> bool {
+    // The writer uses these finite contract diagnostics for invalid cursors,
+    // stale epochs and pruned intervals. Reloading an unchanged cursor cannot
+    // repair them; doing so would pin the channel forever on one cached row.
+    matches!(
+        error,
+        crate::Error::Storage(crate::error::StorageError::Database(reason))
+            if reason.starts_with("notification_delivery_")
+    )
+}
+
+async fn notification_retry_with_cx(cx: &crate::cx::Cx) -> bool {
+    cx.checkpoint().is_ok()
+        && crate::runtime_async::sleep_with_cx(cx, Duration::from_millis(250))
+            .await
+            .is_ok()
+        && cx.checkpoint().is_ok()
+}
+
+fn stored_notification_detection(event: &StoredEvent) -> Detection {
+    Detection {
+        rule_id: event.rule_id.clone(),
+        agent_type: serde_json::from_value(serde_json::Value::String(event.agent_type.clone()))
+            .unwrap_or(crate::patterns::AgentType::Unknown),
+        event_type: event.event_type.clone(),
+        severity: serde_json::from_value(serde_json::Value::String(event.severity.clone()))
+            .unwrap_or(crate::patterns::Severity::Info),
+        confidence: event.confidence,
+        extracted: event.extracted.clone().unwrap_or(serde_json::Value::Null),
+        matched_text: event.matched_text.clone().unwrap_or_default(),
+        span: (0, 0),
+    }
+}
+
+fn stored_notification_identity(event: &StoredEvent, detection: &Detection) -> String {
+    if let Some(key) = event.dedupe_key.as_deref() {
+        if let Some(hash) = key.strip_prefix("evt:").and_then(|value| value.get(..64)) {
+            if hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && (key.len() == 68 || key.as_bytes().get(68) == Some(&b':'))
+            {
+                return format!("evt:{hash}");
+            }
+        }
+    }
+    // Synthetic producers use metric/window dedupe keys instead of capture
+    // identity. Use their stored fields and numeric pane; looking up today's
+    // pane UUID would falsely attach an old alert to a different incarnation.
+    event_identity_key(detection, event.pane_id, None)
+}
+
+fn stored_notification_payload(
+    event: &StoredEvent,
+    detection: &Detection,
+    suppressed_since_last: u64,
+    redactor: &Redactor,
+) -> NotificationPayload {
+    let rendered = render_event(&crate::export::redact_event(event.clone(), redactor));
+    let mut payload = NotificationPayload::from_detection_with_redactor(
+        detection,
+        event.pane_id,
+        &rendered,
+        suppressed_since_last,
+        redactor,
+    );
+    payload.timestamp = chrono::DateTime::from_timestamp_millis(event.detected_at)
+        .map(|timestamp| timestamp.to_rfc3339())
+        .unwrap_or_else(|| event.detected_at.to_string());
+    payload
+}
+
+fn notification_history_record(
+    channel: &str,
+    route_key: &str,
+    event: &StoredEvent,
+    payload: &NotificationPayload,
+) -> NotificationHistoryRecord {
+    NotificationHistoryRecord {
+        id: 0,
+        timestamp: event.detected_at,
+        event_id: Some(event.id),
+        channel: channel.to_string(),
+        title: bounded_notification_text(&payload.summary, 1024),
+        body: bounded_notification_text(&payload.description, 4096),
+        severity: payload.severity.clone(),
+        status: NotificationStatus::Indeterminate,
+        error_message: Some("notification.attempt_started".to_string()),
+        acknowledged_at: None,
+        acknowledged_by: None,
+        action_taken: None,
+        retry_count: 0,
+        metadata: Some(serde_json::json!({"version": 1, "route_key": route_key}).to_string()),
+        created_at: now_epoch_ms(),
+    }
+}
+
+fn bounded_notification_text(text: &str, limit: usize) -> String {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn notification_delivery_status(
+    deliveries: &[NotificationDelivery],
+) -> (NotificationStatus, Option<&'static str>) {
+    let [delivery] = deliveries else {
+        return (
+            NotificationStatus::Indeterminate,
+            Some("notification.invalid_delivery_outcome"),
+        );
+    };
+    if delivery.error.as_deref() == Some("email.delivery_indeterminate")
+        || delivery
+            .records
+            .iter()
+            .any(|record| record.error.as_deref() == Some("email.delivery_indeterminate"))
+    {
+        (
+            NotificationStatus::Indeterminate,
+            Some("notification.delivery_indeterminate"),
+        )
+    } else if delivery.success
+        && !delivery.rate_limited
+        && delivery.records.iter().all(|record| record.accepted)
+    {
+        (NotificationStatus::Sent, None)
+    } else if delivery.rate_limited
+        && !delivery.success
+        && delivery.records.iter().all(|record| !record.accepted)
+    {
+        (NotificationStatus::Throttled, Some("notification.rate_limited"))
+    } else if !delivery.success
+        && !delivery.rate_limited
+        && delivery.records.iter().all(|record| !record.accepted)
+        && ((delivery.sender == "email"
+            && delivery.error.as_deref().is_some_and(|error| error.starts_with("email.")))
+            || (!delivery.records.is_empty()
+                && delivery
+                    .records
+                    .iter()
+                    .all(|record| (400..=599).contains(&record.status_code))))
+    {
+        // SMTP explicitly distinguishes uncertainty after DATA. For HTTP,
+        // retain failed only when every target returned a negative reply.
+        (NotificationStatus::Failed, Some("notification.delivery_failed"))
+    } else {
+        // A transport timeout, interrupted child, partial fanout or opaque
+        // custom sender failure may already have performed an external effect.
+        (
+            NotificationStatus::Indeterminate,
+            Some("notification.delivery_indeterminate"),
+        )
     }
 }
 
@@ -1209,6 +1792,164 @@ mod tests {
         }
     }
 
+    struct DurableTestSender<S> {
+        route: &'static str,
+        inner: S,
+    }
+
+    impl<S: NotificationSender> NotificationSender for DurableTestSender<S> {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn routing_fingerprint(&self) -> Option<String> {
+            Some(notification_fingerprint(&["durable-test-route", self.route]))
+        }
+
+        fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a> {
+            self.inner.send(payload)
+        }
+
+        fn send_with_cx<'a>(
+            &'a self,
+            cx: &'a crate::cx::Cx,
+            payload: &'a NotificationPayload,
+        ) -> NotificationFuture<'a> {
+            self.inner.send_with_cx(cx, payload)
+        }
+    }
+
+    async fn durable_notification_fixture(
+        redaction_config: crate::config::RedactionConfig,
+    ) -> (tempfile::TempDir, StorageHandle) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StorageHandle::with_config(
+            &directory.path().join("notifications.db").to_string_lossy(),
+            crate::storage::StorageConfig {
+                redaction_config,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .upsert_pane(crate::storage::PaneRecord {
+                pane_id: 7,
+                pane_uuid: Some("capture-original".to_string()),
+                domain: "local".to_string(),
+                window_id: None,
+                tab_id: None,
+                title: None,
+                cwd: None,
+                tty_name: None,
+                first_seen_at: 1_700_000_000_000,
+                last_seen_at: 1_700_000_000_000,
+                observed: true,
+                ignore_reason: None,
+                last_decision_at: None,
+            })
+            .await
+            .unwrap();
+        (directory, storage)
+    }
+
+    fn durable_notification_event(sequence: i64) -> StoredEvent {
+        let detection = Detection {
+            rule_id: format!("core.codex:durable_{sequence}"),
+            extracted: serde_json::json!({"source": "stored", "sequence": sequence}),
+            ..test_detection()
+        };
+        let identity = event_identity_key(&detection, 7, Some("capture-original"));
+        StoredEvent {
+            id: 0,
+            pane_id: 7,
+            rule_id: detection.rule_id,
+            agent_type: "codex".to_string(),
+            event_type: detection.event_type,
+            severity: "warning".to_string(),
+            confidence: detection.confidence,
+            extracted: Some(detection.extracted),
+            matched_text: Some(detection.matched_text),
+            segment_id: None,
+            detected_at: 1_700_000_000_000 + sequence,
+            dedupe_key: Some(format!("{identity}:{sequence}")),
+            handled_at: None,
+            handled_by_workflow_id: None,
+            handled_status: None,
+        }
+    }
+
+    async fn wait_durable_notification(mut condition: impl FnMut() -> bool) {
+        let cx = crate::cx::for_request();
+        crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
+            while !condition() {
+                crate::runtime_async::sleep_with_cx(&cx, Duration::from_millis(2))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("durable notification made bounded progress");
+    }
+
+    async fn next_notification_row(
+        durable: &mut DurableNotificationChannel,
+        cx: &crate::cx::Cx,
+    ) -> StoredEvent {
+        match durable
+            .stream
+            .next_item_cx(cx, Duration::from_millis(10))
+            .await
+            .unwrap()
+        {
+            Some(DurableStreamItem::Stored(event)) => *event,
+            other => panic!("expected canonical stored notification, got {other:?}"),
+        }
+    }
+
+    fn durable_mock_service(
+        storage: &StorageHandle,
+        bus: &EventBus,
+        sent: &Arc<Mutex<Vec<NotificationPayload>>>,
+        route: &'static str,
+    ) -> NotificationService {
+        NotificationService::new(
+            service_gate,
+            vec![Box::new(DurableTestSender {
+                route,
+                inner: MockSender::new("mock", Arc::clone(sent)),
+            })],
+            Some(Arc::new(crate::runtime_async::RwLock::new(storage.clone()))),
+            bus,
+        )
+    }
+
+    async fn wait_sent_history(storage: &StorageHandle, count: usize) {
+        let cx = crate::cx::for_request();
+        crate::runtime_async::timeout_with_cx(&cx, Duration::from_secs(5), async {
+            loop {
+                let history = storage
+                    .query_notification_history_with_cx(
+                        &cx,
+                        crate::storage::NotificationHistoryQuery {
+                            status: Some(NotificationStatus::Sent),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if history.len() == count {
+                    break;
+                }
+                crate::runtime_async::sleep_with_cx(&cx, Duration::from_millis(2))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("notification outcomes settled");
+    }
+
     fn service_gate() -> NotificationGate {
         NotificationGate::from_config(
             EventFilter::allow_all(),
@@ -1237,6 +1978,485 @@ mod tests {
             condition(),
             "notification service did not make bounded progress"
         );
+    }
+
+    #[test]
+    fn durable_service_replays_storage_without_bus_publish_and_ignores_forged_payloads() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(2);
+            storage.record_event(durable_notification_event(0)).await.unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut service = durable_mock_service(&storage, &bus, &sent, "ops");
+            let cx = crate::cx::for_testing();
+            service.prepare_with_cx(&cx, &bus).await.unwrap();
+            let first = storage.record_event(durable_notification_event(1)).await.unwrap();
+            storage.record_event(durable_notification_event(2)).await.unwrap();
+            let mut forged = test_detection();
+            forged.rule_id = "forged.bus.payload".to_string();
+            bus.publish(Event::PatternDetected {
+                pane_id: 999,
+                pane_uuid: Some("wrong-capture".to_string()),
+                detection: forged,
+                event_id: Some(first),
+            });
+            bus.publish(service_detection(999));
+            futures::join!(service.run_with_cx(&cx), async {
+                wait_sent_history(&storage, 2).await;
+                cx.cancel_with(crate::outcome::CancelKind::User, Some("durable replay complete"));
+            });
+            let payloads = sent.lock().unwrap().clone();
+            assert_eq!(payloads.len(), 2);
+            assert_eq!(payloads[0].event_type, "core.codex:durable_1");
+            assert_eq!(payloads[1].event_type, "core.codex:durable_2");
+            assert!(payloads.iter().all(|payload| payload.pane_id == 7));
+            assert_eq!(
+                payloads[0].timestamp,
+                chrono::DateTime::from_timestamp_millis(1_700_000_000_001)
+                    .unwrap()
+                    .to_rfc3339(),
+            );
+            let history = storage
+                .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                .await
+                .unwrap();
+            assert!(history.iter().all(|record| record.status == NotificationStatus::Sent));
+            assert!(history.iter().any(|record| record.timestamp == 1_700_000_000_001));
+            assert!(history.iter().all(|record| record.retry_count == 0));
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_resumes_unadmitted_events_but_new_destinations_start_at_tail() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(4);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let cx = crate::cx::for_testing();
+            let mut first = durable_mock_service(&storage, &bus, &sent, "original");
+            first.prepare_with_cx(&cx, &bus).await.unwrap();
+            drop(first);
+            storage.record_event(durable_notification_event(1)).await.unwrap();
+            let mut resumed = durable_mock_service(&storage, &bus, &sent, "original");
+            resumed.prepare_with_cx(&cx, &bus).await.unwrap();
+            let mut channel = resumed.channels.pop().unwrap();
+            let mut durable = channel.durable.take().unwrap();
+            let event = next_notification_row(&mut durable, &cx).await;
+            assert!(channel.deliver_stored_with_cx(&cx, &mut durable, &event).await);
+            drop(channel);
+            drop(durable);
+            assert_eq!(sent.lock().unwrap().len(), 1);
+
+            storage.record_event(durable_notification_event(2)).await.unwrap();
+            let changed_sent = Arc::new(Mutex::new(Vec::new()));
+            let mut changed = durable_mock_service(&storage, &bus, &changed_sent, "new-recipient");
+            changed.prepare_with_cx(&cx, &bus).await.unwrap();
+            storage.record_event(durable_notification_event(3)).await.unwrap();
+            let mut changed_channel = changed.channels.pop().unwrap();
+            let mut changed_durable = changed_channel.durable.take().unwrap();
+            let event = next_notification_row(&mut changed_durable, &cx).await;
+            assert_eq!(event.rule_id, "core.codex:durable_3");
+            assert!(changed_channel
+                .deliver_stored_with_cx(&cx, &mut changed_durable, &event)
+                .await);
+
+            let mut original = durable_mock_service(&storage, &bus, &sent, "original");
+            original.prepare_with_cx(&cx, &bus).await.unwrap();
+            let mut channel = original.channels.pop().unwrap();
+            let mut durable = channel.durable.take().unwrap();
+            for sequence in 2..=3 {
+                let event = next_notification_row(&mut durable, &cx).await;
+                assert_eq!(event.rule_id, format!("core.codex:durable_{sequence}"));
+                assert!(channel.deliver_stored_with_cx(&cx, &mut durable, &event).await);
+            }
+            assert_eq!(sent.lock().unwrap().len(), 3);
+            assert_eq!(changed_sent.lock().unwrap().len(), 1);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_lost_admission_reply_never_resends_or_consumes_uncommitted_gate_state() {
+        run_async_test(async {
+            for admitted_elsewhere in [false, true] {
+                let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+                let bus = EventBus::new(4);
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                let cx = crate::cx::for_testing();
+                let mut service = durable_mock_service(&storage, &bus, &sent, "ops");
+                service.prepare_with_cx(&cx, &bus).await.unwrap();
+                let first = durable_notification_event(1);
+                let mut second = first.clone();
+                second.detected_at += 1;
+                second.dedupe_key = Some(format!("{}:next", first.dedupe_key.as_deref().unwrap()));
+                storage.record_event(first).await.unwrap();
+                storage.record_event(second).await.unwrap();
+                let mut channel = service.channels.pop().unwrap();
+                let mut durable = channel.durable.take().unwrap();
+                let event = next_notification_row(&mut durable, &cx).await;
+                let history = admitted_elsewhere.then(|| {
+                    let detection = stored_notification_detection(&event);
+                    let payload = stored_notification_payload(&event, &detection, 0, storage.redactor());
+                    notification_history_record("mock", &durable.cursor.route_key, &event, &payload)
+                });
+                let next = DurableStreamCursor {
+                    after_id: event.id,
+                    epoch: durable.cursor.cursor.epoch.clone(),
+                };
+                // Commit without giving the channel the returned claim. This
+                // is indistinguishable from an admission reply lost at crash.
+                let committed = storage
+                    .admit_notification_delivery_with_cx(&cx, &durable.cursor, &next, history)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(committed.claim.is_some(), admitted_elsewhere);
+                drop(committed);
+                assert!(channel.deliver_stored_with_cx(&cx, &mut durable, &event).await);
+                assert!(sent.lock().unwrap().is_empty());
+
+                let next = next_notification_row(&mut durable, &cx).await;
+                assert!(channel.deliver_stored_with_cx(&cx, &mut durable, &next).await);
+                assert_eq!(sent.lock().unwrap().len(), 1, "failed CAS must not consume the gate");
+                let history = storage
+                    .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                    .await
+                    .unwrap();
+                assert_eq!(history.len(), if admitted_elsewhere { 2 } else { 1 });
+                if admitted_elsewhere {
+                    assert!(history.iter().any(|record| {
+                        record.event_id == Some(event.id)
+                            && record.status == NotificationStatus::Indeterminate
+                    }));
+                }
+                storage.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn durable_service_interrupted_transport_stays_indeterminate_after_restart() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(2);
+            let held = Arc::new(HeldDeliveryState::default());
+            let mut service = NotificationService::new(
+                service_gate,
+                vec![Box::new(DurableTestSender {
+                    route: "held-route",
+                    inner: HeldSender(Arc::clone(&held)),
+                })],
+                Some(Arc::new(crate::runtime_async::RwLock::new(storage.clone()))),
+                &bus,
+            );
+            let cx = crate::cx::for_testing();
+            service.prepare_with_cx(&cx, &bus).await.unwrap();
+            let interrupted_id = storage.record_event(durable_notification_event(1)).await.unwrap();
+            futures::join!(service.run_with_cx(&cx), async {
+                wait_durable_notification(|| held.active.load(Ordering::Acquire) == 1).await;
+                let history = storage
+                    .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                    .await
+                    .unwrap();
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].status, NotificationStatus::Indeterminate);
+                cx.cancel_with(crate::outcome::CancelKind::User, Some("interrupt transport"));
+            });
+            assert_eq!(held.active.load(Ordering::Acquire), 0);
+            assert!(held.sent.lock().unwrap().is_empty());
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut resumed = NotificationService::new(
+                service_gate,
+                vec![Box::new(DurableTestSender {
+                    route: "held-route",
+                    inner: MockSender::new("held", Arc::clone(&sent)),
+                })],
+                Some(Arc::new(crate::runtime_async::RwLock::new(storage.clone()))),
+                &bus,
+            );
+            let resumed_cx = crate::cx::for_testing();
+            resumed.prepare_with_cx(&resumed_cx, &bus).await.unwrap();
+            storage.record_event(durable_notification_event(2)).await.unwrap();
+            futures::join!(resumed.run_with_cx(&resumed_cx), async {
+                wait_sent_history(&storage, 1).await;
+                resumed_cx.cancel_with(crate::outcome::CancelKind::User, Some("restart complete"));
+            });
+            assert_eq!(sent.lock().unwrap().len(), 1);
+            assert_eq!(sent.lock().unwrap()[0].event_type, "core.codex:durable_2");
+            let history = storage
+                .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                .await
+                .unwrap();
+            assert_eq!(history.len(), 2);
+            assert!(history.iter().any(|record| {
+                record.event_id == Some(interrupted_id)
+                    && record.status == NotificationStatus::Indeterminate
+                    && record.retry_count == 0
+            }));
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_uses_original_identity_for_custom_redaction_mutes() {
+        run_async_test(async {
+            let (_directory, storage) =
+                durable_notification_fixture(notification_policy("[PRIVATE]")).await;
+            let bus = EventBus::new(4);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let cx = crate::cx::for_testing();
+            let mut service = durable_mock_service(&storage, &bus, &sent, "ops");
+            service.prepare_with_cx(&cx, &bus).await.unwrap();
+            let detection = workspace_notification_detection();
+            let identity = event_identity_key(&detection, 7, Some("capture-original"));
+            storage
+                .add_event_mute(crate::storage::EventMuteRecord {
+                    identity_key: identity.clone(),
+                    scope: "workspace".to_string(),
+                    created_at: now_epoch_ms(),
+                    expires_at: None,
+                    created_by: None,
+                    reason: None,
+                })
+                .await
+                .unwrap();
+            let mut event = durable_notification_event(1);
+            event.rule_id = detection.rule_id;
+            event.event_type = detection.event_type;
+            event.extracted = Some(detection.extracted);
+            event.matched_text = Some(detection.matched_text);
+            event.dedupe_key = Some(format!("{identity}:1"));
+            storage.record_event(event).await.unwrap();
+            let mut channel = service.channels.pop().unwrap();
+            let mut durable = channel.durable.take().unwrap();
+            let event = next_notification_row(&mut durable, &cx).await;
+            let replayed = stored_notification_detection(&event);
+            assert_ne!(event_identity_key(&replayed, 7, Some("capture-original")), identity);
+            assert_eq!(stored_notification_identity(&event, &replayed), identity);
+            assert!(channel.deliver_stored_with_cx(&cx, &mut durable, &event).await);
+            assert!(sent.lock().unwrap().is_empty());
+            assert_eq!(durable.cursor.cursor.after_id, event.id);
+            assert!(storage
+                .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_recovers_slow_channel_backlog_after_bus_overflow() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(2);
+            let held = Arc::new(HeldDeliveryState::default());
+            let fast_sent = Arc::new(Mutex::new(Vec::new()));
+            let mut service = NotificationService::new(
+                service_gate,
+                vec![
+                    Box::new(DurableTestSender {
+                        route: "slow",
+                        inner: HeldSender(Arc::clone(&held)),
+                    }),
+                    Box::new(DurableTestSender {
+                        route: "fast",
+                        inner: MockSender::new("fast", Arc::clone(&fast_sent)),
+                    }),
+                ],
+                Some(Arc::new(crate::runtime_async::RwLock::new(storage.clone()))),
+                &bus,
+            );
+            let cx = crate::cx::for_testing();
+            service.prepare_with_cx(&cx, &bus).await.unwrap();
+            storage.record_event(durable_notification_event(1)).await.unwrap();
+            futures::join!(service.run_with_cx(&cx), async {
+                wait_durable_notification(|| {
+                    held.active.load(Ordering::Acquire) == 1 && fast_sent.lock().unwrap().len() == 1
+                })
+                .await;
+                for sequence in 2..=8 {
+                    let id = storage.record_event(durable_notification_event(sequence)).await.unwrap();
+                    bus.publish(Event::PatternDetected {
+                        pane_id: 7,
+                        pane_uuid: None,
+                        detection: test_detection(),
+                        event_id: Some(id),
+                    });
+                    wait_durable_notification(|| fast_sent.lock().unwrap().len() == sequence as usize)
+                        .await;
+                }
+                assert!(held.sent.lock().unwrap().is_empty());
+                held.release();
+                wait_sent_history(&storage, 16).await;
+                cx.cancel_with(crate::outcome::CancelKind::User, Some("backlog recovered"));
+            });
+            assert_eq!(held.sent.lock().unwrap().len(), 8);
+            assert_eq!(fast_sent.lock().unwrap().len(), 8);
+            assert!(bus.metrics().snapshot().subscriber_lag_events > 0);
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_rejects_missing_routing_identity_before_delivery() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(4);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut service = NotificationService::new(
+                service_gate,
+                vec![Box::new(MockSender::new("unknown", Arc::clone(&sent)))],
+                Some(Arc::new(crate::runtime_async::RwLock::new(storage.clone()))),
+                &bus,
+            );
+            let cx = crate::cx::for_testing();
+            assert!(service.prepare_with_cx(&cx, &bus).await.is_err());
+            bus.publish(service_detection(7));
+            service.run_with_cx(&cx).await;
+            assert!(sent.lock().unwrap().is_empty());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_service_stops_if_retention_prunes_a_row_after_replay_before_admission() {
+        run_async_test(async {
+            let (_directory, storage) = durable_notification_fixture(Default::default()).await;
+            let bus = EventBus::new(4);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let cx = crate::cx::for_testing();
+            let mut service = durable_mock_service(&storage, &bus, &sent, "ops");
+            service.prepare_with_cx(&cx, &bus).await.unwrap();
+            storage.record_event(durable_notification_event(1)).await.unwrap();
+            let mut channel = service.channels.pop().unwrap();
+            let mut durable = channel.durable.take().unwrap();
+            let before = durable.cursor.clone();
+            let event = next_notification_row(&mut durable, &cx).await;
+            assert_eq!(
+                storage
+                    .delete_events_by_retention_rule(i64::MAX, None, &[], 10)
+                    .await
+                    .unwrap(),
+                1,
+            );
+            let continued = crate::runtime_async::timeout_with_cx(
+                &cx,
+                Duration::from_secs(1),
+                channel.deliver_stored_with_cx(&cx, &mut durable, &event),
+            )
+            .await
+            .expect("permanent retention refusal must not retry forever");
+            assert!(!continued);
+            assert!(sent.lock().unwrap().is_empty());
+            assert_eq!(
+                storage
+                    .prepare_notification_delivery_cursor_with_cx(&cx, &before.route_key)
+                    .await
+                    .unwrap(),
+                before,
+            );
+            assert!(storage
+                .query_notification_history(crate::storage::NotificationHistoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn notification_delivery_history_preserves_uncertainty_without_transport_details() {
+        let delivery = |sender: &str, error: &str, status_code| NotificationDelivery {
+            sender: sender.to_string(),
+            success: false,
+            rate_limited: false,
+            error: Some(error.to_string()),
+            records: vec![NotificationDeliveryRecord {
+                target: "private-endpoint".to_string(),
+                accepted: false,
+                status_code,
+                error: Some(error.to_string()),
+            }],
+        };
+        for (sender, error, status_code, expected) in [
+            ("email", "email.delivery_indeterminate", 0, NotificationStatus::Indeterminate),
+            ("email", "email.authentication_failed", 535, NotificationStatus::Failed),
+            ("webhook", "private timeout detail", 0, NotificationStatus::Indeterminate),
+            ("webhook", "private response body", 403, NotificationStatus::Failed),
+            ("webhook", "invalid response status", 600, NotificationStatus::Indeterminate),
+            ("desktop", "private child stderr", 0, NotificationStatus::Indeterminate),
+        ] {
+            let (status, error_code) = notification_delivery_status(&[delivery(sender, error, status_code)]);
+            assert_eq!(status, expected);
+            assert!(error_code.unwrap().starts_with("notification."));
+            assert!(!error_code.unwrap().contains("private"));
+        }
+        let mut partial = delivery("webhook", "partial fanout", 503);
+        partial.records.push(NotificationDeliveryRecord {
+            target: "accepted-endpoint".to_string(),
+            accepted: true,
+            status_code: 200,
+            error: None,
+        });
+        assert_eq!(notification_delivery_status(&[partial]).0, NotificationStatus::Indeterminate);
+        assert_eq!(notification_delivery_status(&[]).0, NotificationStatus::Indeterminate);
+        let mut contradictory = delivery("webhook", "rejected despite success flag", 403);
+        contradictory.success = true;
+        assert_eq!(
+            notification_delivery_status(&[contradictory.clone()]).0,
+            NotificationStatus::Indeterminate,
+        );
+        contradictory.rate_limited = true;
+        assert_eq!(
+            notification_delivery_status(&[contradictory]).0,
+            NotificationStatus::Indeterminate,
+        );
+    }
+
+    #[test]
+    fn stored_notification_identity_rejects_malformed_capture_prefixes() {
+        let mut event = durable_notification_event(1);
+        let detection = stored_notification_detection(&event);
+        let fallback = event_identity_key(&detection, event.pane_id, None);
+        for malformed in [
+            "evt:short".to_string(),
+            format!("evt:{}x:suffix", "a".repeat(64)),
+            format!("evt:{}:suffix", "Z".repeat(64)),
+            "evt:é".to_string(),
+            "usage_alert:other-window".to_string(),
+        ] {
+            event.dedupe_key = Some(malformed);
+            assert_eq!(stored_notification_identity(&event, &detection), fallback);
+        }
+        event.dedupe_key = Some(format!("evt:{}:segment:5:span:0:10", "a".repeat(64)));
+        assert_eq!(stored_notification_identity(&event, &detection), format!("evt:{}", "a".repeat(64)));
+        assert_eq!(bounded_notification_text("éabc", 1), "");
+        assert_eq!(bounded_notification_text("éabc", 3), "éa");
+    }
+
+    #[test]
+    fn rate_limited_sender_preserves_route_identity_and_binds_its_interval() {
+        let fingerprint = |seconds| {
+            RateLimitedSender::new(
+                DurableTestSender {
+                    route: "ops",
+                    inner: MockSender::new("mock", Arc::new(Mutex::new(Vec::new()))),
+                },
+                Duration::from_secs(seconds),
+            )
+            .routing_fingerprint()
+            .unwrap()
+        };
+        assert_eq!(fingerprint(30), fingerprint(30));
+        assert_ne!(fingerprint(30), fingerprint(31));
+        let unsupported = RateLimitedSender::new(
+            MockSender::new("unknown", Arc::new(Mutex::new(Vec::new()))),
+            Duration::from_secs(30),
+        );
+        assert!(unsupported.routing_fingerprint().is_none());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::Duration;
 
@@ -854,6 +855,20 @@ impl NotificationSender for EmailNotifier {
         "email"
     }
 
+    fn routing_fingerprint(&self) -> Option<String> {
+        // Bind the normalized relay, recipients, rendering and authentication
+        // configuration. A changed principal must start a fresh durable route,
+        // rather than inherit the preceding principal's pending alerts. Only
+        // the digest leaves this method; never expose its credential-bearing
+        // input in history, diagnostics or logs.
+        let encoded = serde_json::to_vec(&(
+            "frankenterm.notifications.email.route.v1",
+            &self.config,
+        ))
+        .ok()?;
+        Some(hex::encode(Sha256::digest(encoded)))
+    }
+
     fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a> {
         Box::pin(async move {
             let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
@@ -873,6 +888,74 @@ impl NotificationSender for EmailNotifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_routing_fingerprint_binds_destination_and_credentials_without_exposing_them() {
+        let original = EmailNotifyConfig {
+            username: Some("smtp-private-user".to_string()),
+            password: Some("smtp-private-password".to_string()),
+            ..config(587, EmailTlsMode::StartTls)
+        };
+        let fingerprint = |config| {
+            EmailNotifier::new(config)
+                .expect("valid routing configuration")
+                .routing_fingerprint()
+                .expect("email supports durable routing")
+        };
+        let expected = fingerprint(original.clone());
+        assert_eq!(expected.len(), 64);
+        assert!(expected.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!expected.contains("smtp-private"));
+        assert_eq!(fingerprint(original.clone()), expected);
+
+        let mut variants = Vec::new();
+        let mut changed = original.clone();
+        changed.to = vec!["different@example.com".to_string()];
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.smtp_host = "different.example.com".to_string();
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.smtp_port = 465;
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.from = "different-sender@example.com".to_string();
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.subject_prefix = "[different]".to_string();
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.tls = EmailTlsMode::Tls;
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.timeout_secs += 1;
+        variants.push(changed);
+        let mut changed = original.clone();
+        changed.username = Some("different-user".to_string());
+        variants.push(changed);
+        let mut changed = original;
+        changed.password = Some("different-password".to_string());
+        variants.push(changed);
+        for changed in variants {
+            assert_ne!(fingerprint(changed), expected);
+        }
+    }
+
+    #[test]
+    fn email_routing_fingerprint_uses_normalized_mailboxes() {
+        let original = config(2525, EmailTlsMode::None);
+        let mut padded = original.clone();
+        padded.from = format!(" {} ", padded.from);
+        padded.to = padded
+            .to
+            .iter()
+            .map(|address| format!(" {address} "))
+            .collect();
+        assert_eq!(
+            EmailNotifier::new(original).unwrap().routing_fingerprint(),
+            EmailNotifier::new(padded).unwrap().routing_fingerprint(),
+        );
+    }
 
     #[test]
     fn email_config_disabled_is_ok() {

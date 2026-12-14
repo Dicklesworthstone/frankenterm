@@ -99,6 +99,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 mod mobile_attach;
+mod notification_history;
 
 /// Build metadata captured at compile time.
 mod build_meta {
@@ -3211,6 +3212,15 @@ enum ApprovalsCommands {
 
 #[derive(Subcommand)]
 enum NotifyCommands {
+    /// Inspect persisted notification delivery outcomes
+    #[command(after_help = r#"EXAMPLES:
+    ft notify history --channel email --status indeterminate
+    ft notify history --event-id 42 --format json
+
+NOTES:
+    Indeterminate delivery may have succeeded and is never automatically retried."#)]
+    History(notification_history::NotificationHistoryArgs),
+
     /// Send a test notification to a configured channel
     #[command(after_help = r#"EXAMPLES:
     ft notify test --channel desktop
@@ -49648,12 +49658,15 @@ async fn run_watcher(
             // Subscribe before observation starts. Each sender owns its own
             // bounded backlog and gate state, so a slow relay cannot prevent
             // healthy channels from receiving later detections.
-            let service = NotificationService::new(
+            let mut service = NotificationService::new(
                 || config.notifications.to_notification_gate(),
                 senders,
                 Some(mute_storage),
                 &event_bus,
             );
+            // Establish each route's durable cursor before observation can
+            // publish its first event. Restart resumes the existing cursor.
+            service.prepare_with_cx(cx, &event_bus).await?;
             let handle = frankenterm_core::runtime_async::task::spawn(async move {
                 tracing::info!("Notification pipeline started, listening for detection events");
                 let cx = frankenterm_core::cx::Cx::current()
@@ -70345,7 +70358,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
         }
 
         Some(Commands::Notify { command }) => {
-            handle_notify_command(command, &config).await?;
+            handle_notify_command(command, &config, &workspace_root).await?;
         }
 
         Some(Commands::Secrets { command }) => {
@@ -79226,8 +79239,12 @@ fn build_notify_test_rendered(
 async fn handle_notify_command(
     command: NotifyCommands,
     config: &frankenterm_core::config::Config,
+    workspace_root: &Path,
 ) -> anyhow::Result<()> {
     match command {
+        NotifyCommands::History(args) => {
+            notification_history::run(args, config, workspace_root).await?;
+        }
         NotifyCommands::Test { channel, format } => {
             use frankenterm_core::events::NotifyDecision;
             use frankenterm_core::notifications::{NotificationPayload, NotificationSender};
@@ -148603,8 +148620,41 @@ printf x > "$MINISIGN_MARKER"
                     assert_eq!(channel, "desktop");
                     assert_eq!(format, "auto");
                 }
+                _ => panic!("expected notification test"),
             },
             _ => panic!("expected Notify command"),
+        }
+    }
+
+    #[test]
+    fn cli_notify_history_parses_delivery_filters() {
+        let cli = Cli::try_parse_from([
+            "ft",
+            "notify",
+            "history",
+            "--channel",
+            "email",
+            "--status",
+            "indeterminate",
+            "--event-id",
+            "42",
+            "--limit",
+            "200",
+            "--format",
+            "json",
+        ])
+        .expect("notify history should parse");
+        match cli.command.map(|command| *command) {
+            Some(Commands::Notify {
+                command: NotifyCommands::History(args),
+            }) => {
+                assert_eq!(args.channel.as_deref(), Some("email"));
+                assert_eq!(args.status.as_deref(), Some("indeterminate"));
+                assert_eq!(args.event_id, Some(42));
+                assert_eq!(args.limit, 200);
+                assert_eq!(args.format, "json");
+            }
+            _ => panic!("expected notification history"),
         }
     }
 

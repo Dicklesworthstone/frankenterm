@@ -13,6 +13,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::event_templates::RenderedEvent;
 use crate::notifications::{
@@ -135,6 +136,27 @@ pub struct DesktopNotifyConfig {
 
     /// Play a sound with the notification (platform-dependent).
     pub sound: bool,
+}
+
+fn desktop_routing_fingerprint(
+    backend: NotifyBackend,
+    config: &DesktopNotifyConfig,
+    environment: &[(&str, Option<std::ffi::OsString>)],
+) -> Option<String> {
+    // Preserve non-Unicode environment values without lossy conversion: two
+    // different desktop bus addresses must not acquire the same route key.
+    let environment: Vec<_> = environment
+        .iter()
+        .map(|(name, value)| (*name, value.as_ref().map(|value| value.as_encoded_bytes())))
+        .collect();
+    let encoded = serde_json::to_vec(&(
+        "frankenterm.notifications.desktop.route.v1",
+        backend,
+        config,
+        environment,
+    ))
+    .ok()?;
+    Some(hex::encode(Sha256::digest(encoded)))
 }
 
 // ============================================================================
@@ -497,6 +519,26 @@ impl NotificationSender for DesktopNotifier {
         "desktop"
     }
 
+    fn routing_fingerprint(&self) -> Option<String> {
+        // Native tools inherit desktop selection from the process environment.
+        // Bind the available session, bus and display values so changes cannot
+        // inherit the preceding destination's backlog. Expose only their digest.
+        let environment = [
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_SESSION_ID",
+            "SESSIONNAME",
+            "USER",
+            "USERNAME",
+            "HOSTNAME",
+            "COMPUTERNAME",
+        ]
+        .map(|name| (name, std::env::var_os(name)));
+        desktop_routing_fingerprint(self.backend, &self.config, &environment)
+    }
+
     fn send<'a>(&'a self, payload: &'a NotificationPayload) -> NotificationFuture<'a> {
         Box::pin(async move {
             let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
@@ -525,6 +567,80 @@ impl NotificationSender for DesktopNotifier {
 mod tests {
     use super::*;
     use crate::patterns::{AgentType, Severity};
+
+    #[test]
+    fn desktop_routing_fingerprint_binds_backend_config_and_session() {
+        let config = DesktopNotifyConfig {
+            enabled: true,
+            sound: false,
+        };
+        let environment = [(
+            "DBUS_SESSION_BUS_ADDRESS",
+            Some(std::ffi::OsString::from("unix:path=/private/session-bus")),
+        )];
+        let expected = desktop_routing_fingerprint(NotifyBackend::Linux, &config, &environment)
+            .expect("desktop supports durable routing");
+        assert_eq!(expected.len(), 64);
+        assert!(expected.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!expected.contains("private"));
+        assert_eq!(
+            desktop_routing_fingerprint(NotifyBackend::Linux, &config, &environment),
+            Some(expected.clone()),
+        );
+        assert_ne!(
+            desktop_routing_fingerprint(NotifyBackend::MacOs, &config, &environment),
+            Some(expected.clone()),
+        );
+        assert_ne!(
+            desktop_routing_fingerprint(
+                NotifyBackend::Linux,
+                &DesktopNotifyConfig {
+                    sound: true,
+                    ..config.clone()
+                },
+                &environment,
+            ),
+            Some(expected.clone()),
+        );
+        assert_ne!(
+            desktop_routing_fingerprint(
+                NotifyBackend::Linux,
+                &config,
+                &[(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    Some(std::ffi::OsString::from("unix:path=/different/session-bus")),
+                )],
+            ),
+            Some(expected),
+        );
+    }
+
+    #[test]
+    fn desktop_routing_fingerprint_distinguishes_missing_and_empty_destinations() {
+        let config = DesktopNotifyConfig::default();
+        assert_ne!(
+            desktop_routing_fingerprint(NotifyBackend::Linux, &config, &[("DISPLAY", None)]),
+            desktop_routing_fingerprint(
+                NotifyBackend::Linux,
+                &config,
+                &[("DISPLAY", Some(std::ffi::OsString::new()))],
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_routing_fingerprint_preserves_non_unicode_destination_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let config = DesktopNotifyConfig::default();
+        let first = [("DISPLAY", Some(std::ffi::OsString::from_vec(vec![0xff])))];
+        let second = [("DISPLAY", Some(std::ffi::OsString::from_vec(vec![0xfe])))];
+        assert_ne!(
+            desktop_routing_fingerprint(NotifyBackend::Linux, &config, &first),
+            desktop_routing_fingerprint(NotifyBackend::Linux, &config, &second),
+        );
+    }
 
     fn test_detection() -> Detection {
         Detection {
