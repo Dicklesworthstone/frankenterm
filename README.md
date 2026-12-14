@@ -3920,7 +3920,7 @@ When something does go wrong, the policy_denied_audit table (schema v24+), the a
 
 ## Deep Dive: Sample Mission and Tx Contracts
 
-For operators writing their first mission or tx contract, the authoritative shapes are the Rust types in [`crates/frankenterm-core/src/plan.rs`](crates/frankenterm-core/src/plan.rs) — `pub struct Mission` (`MISSION_SCHEMA_VERSION = 2`) and `pub struct MissionTxContract` (`MISSION_TX_SCHEMA_VERSION = 1`). The skeletons below are illustrative; check the structs for the complete field list, defaults, and required vs `#[serde(default)]` fields before authoring a contract.
+For operators writing their first mission or tx contract, the authoritative shapes are the Rust types in [`crates/frankenterm-core/src/plan.rs`](crates/frankenterm-core/src/plan.rs) — `pub struct Mission` (`MISSION_SCHEMA_VERSION = 3`) and `pub struct MissionTxContract` (`MISSION_TX_SCHEMA_VERSION = 1`). The skeletons below are illustrative; check the structs for the complete field list, defaults, and required vs `#[serde(default)]` fields before authoring a contract.
 
 ### Mission contract (`.ft/mission/active.json`)
 
@@ -3928,7 +3928,7 @@ Shape per `pub struct Mission` in `plan.rs`:
 
 ```json
 {
-  "mission_version": 2,
+  "mission_version": 3,
   "mission_id": "mission-refactor-pricing-2026-05-16",
   "generation": "<storage incarnation, generated once at creation>",
   "revision": 0,
@@ -3989,6 +3989,26 @@ order through the existing transaction executor. A failed wait stops the
 drive before subsequent assignments. Dry-run retains the current token and
 writes no mission update.
 
+### Declare assignment dependencies and preconditions
+
+Use repeatable `--depends-on <assignment-id>` arguments when appending a send or wait to an unreviewed draft. Each ID must already exist in that mission. The checked graph compiler rejects duplicate, missing, self-referential and cyclic edges.
+
+The `create`, `add-assignment` and `add-wait` commands also accept `--preconditions-file <path>`, a JSON array limited to 64 KiB and 100 typed conditions per assignment. For example:
+
+```json
+[{"kind":{"target_reachable":{"target_id":"pane:7"}},"description":"The selected pane must be reachable","required":true}]
+```
+
+To append a join, pass both existing assignment IDs using `--depends-on "$left_assignment" --depends-on "$right_assignment"` alongside the current `--expected-token` and the new pane action. At most 100 dependencies are allowed. Human and robot authoring share validation; robot/MCP state preserves these fields.
+
+New missions use schema 3. Empty-requirement legacy missions keep their existing identity and hashes; checked append upgrades an eligible legacy draft when adding requirements. Requirement-bearing schema-1 or schema-2 input is refused, preventing older readers from silently discarding requirements in a schema-3 mission.
+
+A saved assignment transaction binds the immutable mission graph and actions, plus exact references to its full ancestor closure. Before a dependent effect, the executor locks the predecessor contracts and requires matching live durable Success records. Missing, failed, skipped, pending or contradictory evidence blocks execution. Mission outcomes and old receipts alone cannot release a dependency. Direct `ft tx run`, approval issuance and recovered success enforce the same proof.
+
+Changing an action or edge changes the approval binding while preserving the assignment's durable execution slot. Required typed conditions that the live evaluator cannot establish block admission, including unsupported context-freshness, reservation or named-approver conditions.
+
+Dependencies order pane effects. A successful send confirms input delivery; use an explicit wait when downstream work depends on observable agent progress. Neither a dependency nor an idle/stable-output wait certifies completion of the agent's task.
+
 ### Dispatch one assignment
 
 The mission's `workspace_id` must exactly match the canonical root of the workspace running the command. Set this when creating the mission. A copied mission from another workspace or a path alias such as `/project/.` is refused before preview, transaction publication or recovery; changing the spelling must not create a new retry identity for an existing assignment. Run an existing mission from its original workspace.
@@ -4046,7 +4066,7 @@ The response includes the decision, remaining approval barriers, actual revision
 
 ### Drive a stored assignment queue
 
-In default Linux and macOS builds, `ft mission drive` executes the next bounded batch of unresolved assignments in their stored array order. It uses the same real execution, stable transaction slots and durable recovery as single-assignment dispatch. The mission must already be running or executing.
+In default Linux and macOS builds, `ft mission drive` executes the next bounded batch of unresolved assignments in dependency order, choosing stored array order among ready assignments. Missions without dependencies retain their existing send → wait → send order. Drive uses the same real execution, stable transaction slots and durable recovery as single-assignment dispatch. The mission must already be running or executing.
 
 ```bash
 mission_file=".ft/mission/active.json"

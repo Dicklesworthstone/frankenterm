@@ -5677,6 +5677,487 @@ fn contract_mission_cli_process_race_has_one_revision_winner() {
     assert_eq!(final_mission.pause_resume_state.total_abort_count, 1);
 }
 
+#[cfg(all(
+    feature = "subprocess-bridge",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod mission_dependencies_contract {
+    use super::*;
+    use frankenterm_core::plan::{
+        AssignmentId, Mission, MissionLifecycleState, Outcome, TxPrecondition,
+    };
+    use frankenterm_core::tx_execution::{MissionMutationGuard, MissionRevisionToken};
+    use frankenterm_core::tx_plan_compiler::{Precondition, PreconditionKind};
+    use std::path::{Path, PathBuf};
+
+    struct MissionCli<'a> {
+        mux: &'a TxOwnedMux,
+        workspace: &'a str,
+        path: PathBuf,
+        token: String,
+    }
+
+    impl<'a> MissionCli<'a> {
+        fn create(
+            mux: &'a TxOwnedMux,
+            workspace: &'a str,
+            path: PathBuf,
+            preconditions_file: Option<&Path>,
+        ) -> (Self, String) {
+            let mut fixture = Self {
+                mux,
+                workspace,
+                path,
+                token: String::new(),
+            };
+            let mut args = vec![
+                "create", "--mission-id", "mission:cli-dependencies",
+                "--title", "Checked assignment dependencies", "--pane-id", "0",
+                "--text", "mission-dag:root", "--assignee", "agent-root",
+            ];
+            if let Some(path) = preconditions_file {
+                args.extend(["--preconditions-file", path.to_str().unwrap()]);
+            }
+            let created = fixture.invoke(&args, false);
+            fixture.token = created["data"]["revision_token"].to_string();
+            let id = created["data"]["assignment"]["assignment_id"]
+                .as_str().unwrap().to_string();
+            assert_eq!(created["data"]["runtime_policy_grant_created"], false);
+            assert_eq!(fixture.mission().mission_version, 3);
+            (fixture, id)
+        }
+
+        fn invoke(&self, args: &[&str], robot: bool) -> serde_json::Value {
+            let mut command = if robot {
+                vec!["robot", "--format", "json", "mission"]
+            } else {
+                vec!["mission"]
+            };
+            command.extend_from_slice(args);
+            command.extend(["--mission-file", self.path.to_str().unwrap()]);
+            if !robot {
+                command.extend(["--format", "json"]);
+            }
+            let response = self.mux.run_json(self.workspace, &command);
+            assert_eq!(response["ok"], true, "{response}");
+            response
+        }
+
+        fn append(
+            &mut self,
+            name: &str,
+            dependencies: &[&str],
+            preconditions_file: Option<&Path>,
+            robot: bool,
+        ) -> String {
+            let text = format!("mission-dag:{name}");
+            let assignee = format!("agent-{name}");
+            let mut args = vec![
+                "add-assignment", "--expected-token", &self.token,
+                "--pane-id", "0", "--text", &text, "--assignee", &assignee,
+            ];
+            for dependency in dependencies {
+                args.extend(["--depends-on", dependency]);
+            }
+            if let Some(path) = preconditions_file {
+                args.extend(["--preconditions-file", path.to_str().unwrap()]);
+            }
+            let added = self.invoke(&args, robot);
+            assert_eq!(
+                added["data"]["assignment"]["dependency_count"],
+                dependencies.len()
+            );
+            assert_eq!(
+                added["data"]["assignment"]["depends_on"],
+                serde_json::json!(dependencies)
+            );
+            self.token = added["data"]["revision_token"].to_string();
+            added["data"]["assignment"]["assignment_id"]
+                .as_str().unwrap().to_string()
+        }
+
+        fn mission(&self) -> Mission {
+            let mission: Mission =
+                serde_json::from_slice(&std::fs::read(&self.path).unwrap()).unwrap();
+            mission.validate().unwrap();
+            mission
+        }
+
+        fn permute_draft(&mut self, order: &[&str]) {
+            let expected: MissionRevisionToken = serde_json::from_str(&self.token).unwrap();
+            let guard = MissionMutationGuard::acquire(
+                Path::new(self.workspace), &self.path, Some(&expected),
+            ).unwrap();
+            let mut mission = guard.mission().clone();
+            assert_eq!(mission.assignments.len(), order.len());
+            // Author the valid persisted vector before any review or transaction
+            // publication. Only the CLI will execute or approve its actions.
+            mission.assignments = order.iter().map(|id| {
+                mission.assignments.iter()
+                    .find(|assignment| assignment.assignment_id.0 == *id)
+                    .unwrap().clone()
+            }).collect();
+            mission.validate().unwrap();
+            let receipt = guard.commit(&mut mission).unwrap();
+            self.token = serde_json::to_string(&receipt.current).unwrap();
+        }
+
+        fn admit_all(&mut self) {
+            let run = self.invoke(&["run", "--expected-token", &self.token], false);
+            assert_eq!(run["data"]["lifecycle_state"], "awaiting_approval");
+            assert_eq!(run["data"]["action_executed"], false);
+            self.token = run["data"]["revision_token"].to_string();
+            let assignment_ids = self.mission().assignments.iter()
+                .map(|assignment| assignment.assignment_id.0.clone())
+                .collect::<Vec<_>>();
+            for id in assignment_ids {
+                let approved = self.invoke(
+                    &[
+                        "resolve-approval", &id, "--decision", "approve",
+                        "--reason-code", "operator.reviewed_dependencies",
+                        "--expected-token", &self.token,
+                    ],
+                    false,
+                );
+                assert_eq!(approved["data"]["runtime_policy_grant_created"], false);
+                self.token = approved["data"]["revision_token"].to_string();
+            }
+            assert_eq!(self.mission().lifecycle_state, MissionLifecycleState::Executing);
+        }
+
+        fn retained_contract(&self, assignment_id: &str) -> (PathBuf, MissionTxContract) {
+            let expected = frankenterm_core::mission_dispatch::derive_assignment_dispatch(
+                &self.mission(), &AssignmentId(assignment_id.to_string()),
+            ).unwrap();
+            let digest = expected.intent.tx_id.0.strip_prefix("mission-tx:").unwrap();
+            let path = Path::new(self.workspace)
+                .join(".ft/mission-dispatch").join(format!("{digest}.json"));
+            let persisted: MissionTxContract =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            persisted.validate().unwrap();
+            assert_eq!(persisted.compute_hash(), expected.compute_hash());
+            (path, persisted)
+        }
+
+        fn refuse(&self, args: &[&str]) -> serde_json::Value {
+            let output = self.mux.command(self.workspace).args(args).output().unwrap();
+            let response: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                    panic!("invalid refusal JSON: {error}; stderr={}",
+                        String::from_utf8_lossy(&output.stderr))
+                });
+            assert!(!output.status.success(), "{response}");
+            assert_eq!(response["ok"], false, "{response}");
+            response
+        }
+    }
+
+    fn write_conditions(root: &Path, name: &str, conditions: &[Precondition]) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, serde_json::to_vec_pretty(conditions).unwrap()).unwrap();
+        path
+    }
+
+    fn target_condition() -> Precondition {
+        Precondition {
+            kind: PreconditionKind::TargetReachable { target_id: "pane:0".to_string() },
+            description: "The authored target must remain reachable".to_string(),
+            required: true,
+        }
+    }
+
+    #[test]
+    fn mission_diamond_drives_real_actions_in_dependency_order() {
+        let (dir, workspace) = setup_workspace();
+        let mux = TxOwnedMux::new(&dir);
+        let conditions = write_conditions(
+            dir.path(), "join-preconditions.json", &[target_condition()],
+        );
+        let (mut mission, root) = MissionCli::create(
+            &mux, &workspace, dir.path().join("mission-diamond.json"), None,
+        );
+        let left = mission.append("left", &[&root], None, false);
+        // Exercise Robot authoring through the same checked draft surface.
+        let right = mission.append("right", &[&root], None, true);
+        let join = mission.append("join", &[&left, &right], Some(&conditions), false);
+        mission.permute_draft(&[&join, &right, &root, &left]);
+
+        let state = mission.invoke(&["state", "--assignment-id", &join], true);
+        assert_eq!(state["data"]["assignments"][0]["depends_on"],
+            serde_json::json!([&left, &right]));
+        assert_eq!(state["data"]["assignments"][0]["preconditions"],
+            serde_json::json!([target_condition()]));
+        let explain = mission.invoke(&["explain", "--assignment-id", &join], false);
+        assert_eq!(
+            explain["data"]["assignment_context"]["assignment_state"]["depends_on"],
+            serde_json::json!([&left, &right])
+        );
+        assert_eq!(
+            explain["data"]["assignment_context"]["assignment_state"]["preconditions"],
+            serde_json::json!([target_condition()])
+        );
+        mission.admit_all();
+        let before = std::fs::read(&mission.path).unwrap();
+        let planned = mission.invoke(
+            &["drive", "--expected-token", &mission.token, "--max-assignments", "4", "--dry-run"],
+            false,
+        );
+        assert_eq!(planned["data"]["plan"]["assignment_ids"],
+            serde_json::json!([&root, &right, &left, &join]));
+        assert_eq!(planned["data"]["committed_count"], 0);
+
+        mission.refuse(&[
+            "mission", "dispatch", &join, "--expected-token", &mission.token,
+            "--mission-file", mission.path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(std::fs::read(&mission.path).unwrap(), before);
+        let (join_path, join_contract) = mission.retained_contract(&join);
+        let join_bytes = std::fs::read(&join_path).unwrap();
+        assert_eq!(join_contract.lifecycle_state, MissionTxState::Planned);
+        let step_id = &join_contract.plan.steps[0].step_id.0;
+        let raw = mission.refuse(&[
+            "tx", "run", "--contract-file", join_path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(raw["error_code"], "mission.tx.execution_failed");
+        assert_eq!(std::fs::read(&join_path).unwrap(), join_bytes);
+        let prepare = mux.run_json(&workspace, &[
+            "tx", "run", "--dry-run", "--contract-file", join_path.to_str().unwrap(),
+            "--format", "json",
+        ]);
+        assert_eq!(prepare["data"]["prepare_report"]["outcome"], "denied");
+        assert_eq!(
+            prepare["data"]["prepare_report"]["gate_inputs"][0]["precondition_reason_code"],
+            "tx.prepare.precondition.mission_dependency_unverified"
+        );
+        let review = mux.run_json(&workspace, &[
+            "tx", "approve", "--step", step_id, "--phase", "commit", "--actor", "robot",
+            "--dry-run", "--contract-file", join_path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(review["data"]["status"], "blocked_preview");
+        assert_eq!(review["data"]["gate"]["preconditions_satisfied"], false);
+        mission.refuse(&[
+            "tx", "approve", "--step", step_id, "--phase", "commit", "--actor", "robot",
+            "--expected-hash", &join_contract.compute_hash(),
+            "--contract-file", join_path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert!(TxOwnedMux::approval_usage(&workspace).is_empty());
+        assert_eq!(std::fs::read(&join_path).unwrap(), join_bytes);
+        mux.assert_effects(&[]);
+
+        let driven = mission.invoke(
+            &["drive", "--expected-token", &mission.token, "--max-assignments", "4"],
+            false,
+        );
+        assert_eq!(driven["data"]["committed_count"], 4, "{driven}");
+        assert_eq!(driven["data"]["remaining_unconfirmed"], 0);
+        let committed = driven["data"]["committed_actions"].as_array().unwrap();
+        assert_eq!(
+            committed.iter().map(|row| row["assignment_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [root.as_str(), right.as_str(), left.as_str(), join.as_str()]
+        );
+        mux.assert_effects(&[
+            "0\tmission-dag:root", "0\tmission-dag:right",
+            "0\tmission-dag:left", "0\tmission-dag:join",
+        ]);
+        let settled = mission.mission();
+        assert_eq!(settled.lifecycle_state, MissionLifecycleState::Executing);
+        assert!(settled.assignments.iter()
+            .all(|assignment| matches!(assignment.outcome, Some(Outcome::Success { .. }))));
+        let (_, persisted_join) = mission.retained_contract(&join);
+        assert_eq!(persisted_join.lifecycle_state, MissionTxState::Committed);
+        assert_eq!(persisted_join.compute_hash(), join_contract.compute_hash());
+        let checked = persisted_join.plan.compiled_plan.as_ref().unwrap();
+        assert_eq!(checked.steps[0].agent_id, "agent-join");
+        assert!(checked.steps[0].preconditions.contains(&target_condition()));
+        let prerequisites = persisted_join.plan.preconditions.iter().filter_map(|condition| {
+            match condition {
+                TxPrecondition::MissionAssignmentDependency {
+                    assignment_id, tx_id, plan_id, step_id, contract_hash,
+                } => Some((assignment_id, tx_id, plan_id, step_id, contract_hash)),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        assert_eq!(prerequisites.len(), 3, "retain the full predecessor closure");
+        for (id, tx_id, plan_id, step_id, hash) in prerequisites {
+            let (_, predecessor) = mission.retained_contract(&id.0);
+            assert_eq!(*tx_id, predecessor.intent.tx_id);
+            assert_eq!(*plan_id, predecessor.plan.plan_id);
+            assert_eq!(*step_id, predecessor.plan.steps[0].step_id);
+            assert_eq!(*hash, predecessor.compute_hash());
+            assert_eq!(predecessor.lifecycle_state, MissionTxState::Committed);
+        }
+        let after = mux.run_json(&workspace, &[
+            "tx", "approve", "--step", &persisted_join.plan.steps[0].step_id.0,
+            "--phase", "commit", "--actor", "robot", "--dry-run",
+            "--contract-file", join_path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(after["data"]["status"], "eligible_preview", "{after}");
+        assert_eq!(after["data"]["gate"]["preconditions_satisfied"], true);
+        assert!(TxOwnedMux::approval_usage(&workspace).is_empty());
+        mission.token = driven["data"]["last_confirmed_token"].to_string();
+        let again = mission.invoke(
+            &["drive", "--expected-token", &mission.token, "--max-assignments", "4"],
+            false,
+        );
+        assert_eq!(again["data"]["committed_count"], 0);
+        mux.assert_effects(&[
+            "0\tmission-dag:root", "0\tmission-dag:right",
+            "0\tmission-dag:left", "0\tmission-dag:join",
+        ]);
+    }
+
+    #[test]
+    fn mission_dependency_outcome_metadata_cannot_release_a_descendant() {
+        let (dir, workspace) = setup_workspace();
+        let mux = TxOwnedMux::new(&dir);
+        let (mut mission, root) = MissionCli::create(
+            &mux, &workspace, dir.path().join("mission-metadata.json"), None,
+        );
+        let child = mission.append("child", &[&root], None, false);
+        mission.admit_all();
+        let expected: MissionRevisionToken = serde_json::from_str(&mission.token).unwrap();
+        let guard = MissionMutationGuard::acquire(
+            Path::new(&workspace), &mission.path, Some(&expected),
+        ).unwrap();
+        let mut edited = guard.mission().clone();
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let predecessor = edited.assignments.iter_mut()
+            .find(|assignment| assignment.assignment_id.0 == root).unwrap();
+        predecessor.outcome = Some(Outcome::Success {
+            reason_code: "test.metadata_without_durable_effect".to_string(),
+            completed_at_ms: now_ms,
+        });
+        predecessor.updated_at_ms = Some(now_ms);
+        edited.updated_at_ms = Some(now_ms);
+        let receipt = guard.commit(&mut edited).unwrap();
+        mission.token = serde_json::to_string(&receipt.current).unwrap();
+        let before = std::fs::read(&mission.path).unwrap();
+        let refused = mission.refuse(&[
+            "mission", "drive", "--expected-token", &mission.token, "--max-assignments", "2",
+            "--mission-file", mission.path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(refused["data"]["committed_count"], 0, "{refused}");
+        assert_eq!(refused["data"]["stopped_assignment"], child);
+        assert_eq!(refused["data"]["attempted_assignments"], 1);
+        assert_eq!(std::fs::read(&mission.path).unwrap(), before);
+        let (_, retained) = mission.retained_contract(&child);
+        assert_eq!(retained.lifecycle_state, MissionTxState::Planned);
+        assert!(retained.receipts.is_empty());
+        assert!(TxOwnedMux::approval_usage(&workspace).is_empty());
+        mux.assert_effects(&[]);
+    }
+
+    #[test]
+    fn mission_authored_precondition_reaches_live_prepare_and_stops_effects() {
+        let (dir, workspace) = setup_workspace();
+        let mux = TxOwnedMux::new(&dir);
+        let condition = Precondition {
+            kind: PreconditionKind::ContextFresh { max_age_ms: 60_000 },
+            description: "Require independently observed fresh context".to_string(),
+            required: true,
+        };
+        let conditions = write_conditions(dir.path(), "fresh-context.json", &[condition.clone()]);
+        let (mut mission, root) = MissionCli::create(
+            &mux, &workspace, dir.path().join("mission-preconditions.json"), Some(&conditions),
+        );
+        assert_eq!(mission.mission().assignments[0].preconditions, vec![condition.clone()]);
+        mission.admit_all();
+        let refused = mission.refuse(&[
+            "mission", "dispatch", &root, "--expected-token", &mission.token,
+            "--mission-file", mission.path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(refused["error_code"], "mission.dispatch.action_not_committed");
+        assert_eq!(
+            refused["transaction_report"]["prepare_report"]["gate_inputs"][0]
+                ["precondition_reason_code"],
+            "tx.prepare.precondition.context_fresh_unavailable"
+        );
+        let (path, retained) = mission.retained_contract(&root);
+        assert!(retained.plan.compiled_plan.as_ref().unwrap().steps[0]
+            .preconditions.contains(&condition));
+        let review = mux.run_json(&workspace, &[
+            "tx", "approve", "--step", &retained.plan.steps[0].step_id.0,
+            "--phase", "commit", "--actor", "robot", "--dry-run",
+            "--contract-file", path.to_str().unwrap(), "--format", "json",
+        ]);
+        assert_eq!(review["data"]["status"], "blocked_preview", "{review}");
+        assert_eq!(review["data"]["gate"]["preconditions_satisfied"], false);
+        assert_eq!(
+            review["data"]["gate"]["precondition_reason_code"],
+            "tx.prepare.precondition.context_fresh_unavailable"
+        );
+        assert!(mission.mission().assignments[0].outcome.is_none());
+        assert!(TxOwnedMux::approval_usage(&workspace).is_empty());
+        mux.assert_effects(&[]);
+    }
+
+    #[test]
+    fn mission_requirement_authoring_is_bounded_and_strict() {
+        let (dir, workspace) = setup_workspace();
+        let mission_path = dir.path().join("mission-authoring.json");
+        let conditions_path = dir.path().join("requirements.json");
+        let mut unknown = serde_json::to_value(target_condition()).unwrap();
+        unknown.as_object_mut().unwrap()
+            .insert("unrecognized_requirement".to_string(), serde_json::json!(true));
+        let cases = [
+            (serde_json::to_vec(&vec![unknown]).unwrap(),
+                "mission.authoring.preconditions_invalid"),
+            (format!("{}[]", " ".repeat(
+                frankenterm_core::plan::MISSION_AUTHORING_MAX_PRECONDITION_BYTES + 1,
+            )).into_bytes(), "mission.authoring.preconditions_unavailable"),
+        ];
+        for (bytes, code) in cases {
+            std::fs::write(&conditions_path, bytes).unwrap();
+            let output = wa_cmd_for(&workspace).args([
+                "mission", "create", "--mission-file", mission_path.to_str().unwrap(),
+                "--title", "Strict requirements", "--pane-id", "0", "--text", "never-sent",
+                "--preconditions-file", conditions_path.to_str().unwrap(), "--format", "json",
+            ]).output().unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(!output.status.success(), "{response}");
+            assert_eq!(response["error_code"], code);
+            assert!(!mission_path.exists());
+        }
+        std::fs::write(&conditions_path, serde_json::to_vec(&[target_condition()]).unwrap()).unwrap();
+        let created = run_wa_json(&workspace, &[
+            "mission", "create", "--mission-file", mission_path.to_str().unwrap(),
+            "--title", "Strict requirements", "--pane-id", "0", "--text", "never-sent",
+            "--format", "json",
+        ]);
+        let token = created["data"]["revision_token"].to_string();
+        let before = std::fs::read(&mission_path).unwrap();
+        let invalid = wa_cmd_for(&workspace).args([
+            "mission", "add-assignment", "--mission-file", mission_path.to_str().unwrap(),
+            "--expected-token", &token, "--pane-id", "0", "--text", "never-sent",
+            "--depends-on", "assignment:missing", "--format", "json",
+        ]).output().unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+        assert!(!invalid.status.success(), "{response}");
+        assert_eq!(response["ok"], false);
+        assert_eq!(std::fs::read(&mission_path).unwrap(), before);
+
+        let first_id = created["data"]["assignment"]["assignment_id"].as_str().unwrap();
+        let wait = run_wa_json(&workspace, &[
+            "robot", "--format", "json", "mission", "add-wait",
+            "--mission-file", mission_path.to_str().unwrap(), "--expected-token", &token,
+            "--pane-id", "0", "--stable-for-ms", "1", "--timeout-ms", "1000",
+            "--depends-on", first_id, "--preconditions-file", conditions_path.to_str().unwrap(),
+        ]);
+        assert_eq!(wait["ok"], true, "{wait}");
+        assert_eq!(wait["data"]["assignment"]["depends_on"], serde_json::json!([first_id]));
+        assert_eq!(wait["data"]["assignment"]["precondition_count"], 1);
+        let persisted: Mission =
+            serde_json::from_slice(&std::fs::read(&mission_path).unwrap()).unwrap();
+        persisted.validate().unwrap();
+        assert_eq!(persisted.assignments[1].depends_on,
+            vec![AssignmentId(first_id.to_string())]);
+        assert_eq!(persisted.assignments[1].preconditions, vec![target_condition()]);
+        assert!(persisted.assignments.iter().all(|assignment| assignment.outcome.is_none()));
+        assert!(!dir.path().join(".ft/mission-dispatch").exists());
+    }
+}
+
 #[test]
 fn contract_tx_plan_json_envelope() {
     let (dir, ws) = setup_workspace();

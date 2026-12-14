@@ -103,6 +103,11 @@ ft workflow status <execution_id> [-v|-vv]
 
 ```bash
 ft mission schedule --request <snapshot.json> --mission-file <draft.json> --title <title> [--max-assignments <1-100>] [--dry-run] [-f <plain|json>]
+ft mission create --mission-file <path> --title <title> --pane-id <id> --text <text> [--preconditions-file <conditions.json>] [--dry-run] [-f <plain|json>]
+ft mission add-assignment --expected-token <token-json> --pane-id <id> --text <text> [--mission-file <path>] [--depends-on <assignment-id>]... [--preconditions-file <conditions.json>] [--dry-run] [-f <plain|json>]
+ft mission add-wait --expected-token <token-json> --pane-id <id> <--rule-id <rule>|--idle-for-ms <ms>|--stable-for-ms <ms>> [--timeout-ms <ms>] [--mission-file <path>] [--depends-on <assignment-id>]... [--preconditions-file <conditions.json>] [--dry-run] [-f <plain|json>]
+ft mission dispatch <assignment-id> --expected-token <token-json> [--mission-file <path>] [--dry-run] [-f <plain|json>]
+ft mission drive --expected-token <token-json> [--mission-file <path>] [--max-assignments <1-100>] [--admission-budget-ms <ms>] [--dry-run] [-f <plain|json>]
 ft mission plan [--mission-file <path>] [--include-dispatch-contracts] [-f <plain|json>]
 ft mission run [--mission-file <path>] [-f <plain|json>]
 ft mission status [--mission-file <path>] [-f <plain|json>]
@@ -113,6 +118,12 @@ ft mission abort [--mission-file <path>] [--reason <text>] [-f <plain|json>]
 ft steer plan --objective <text> --scenario <clean-ready|dirty-overlap|rch-blocked|approval-required|capacity-red> [--workspace-id <id>] [--ttl-ms <n>] [--contract-file <path>] [-f <plain|json>]
 ft steer run --receipt <steer:id> [--contract-file <path>] [--mission-file <path>] [--plan-hash <hash>] [--fail-step <step-id>] [--paused] [--kill-switch <level>] [--dry-run] [-f <plain|json>]
 ```
+
+Assignment authoring supports repeatable `--depends-on <assignment-id>` and `--preconditions-file <conditions.json>` under both `ft mission` and `ft robot mission`. Append requirements to an unreviewed draft using `add-assignment` or `add-wait`; `create` also accepts a preconditions file. Each predecessor must already exist in the mission. Duplicate, missing, self-referential and cyclic edges are refused. There may be at most 100 dependencies and 100 typed conditions per assignment; the conditions file is limited to 64 KiB.
+
+New missions use schema 3. Empty-requirement legacy missions preserve their identity and hashes; checked append upgrades an eligible legacy draft when adding requirements. Requirement-bearing schema-1 or schema-2 input is refused. Assignment state and explanation responses preserve the requirements.
+
+`mission drive` follows dependencies, choosing stored array order among ready assignments. Before a dependent effect, the shared executor requires exact predecessor contracts and live durable Success for the full ancestor closure. Mission outcome metadata alone cannot satisfy that requirement. Direct `tx run`, approval issuance and recovery enforce the same prerequisite proof. Required typed conditions that the live evaluator cannot establish block admission. See [the assignment requirements example](../README.md#declare-assignment-dependencies-and-preconditions) for JSON shape and join authoring.
 
 A version-1 mission schedule snapshot can declare work that cannot run together.
 For example, two independently ready beads may both need exclusive use of the
