@@ -23,6 +23,7 @@ fn notification_status_strategy() -> impl Strategy<Value = NotificationStatus> {
         NotificationStatus::Sent,
         NotificationStatus::Failed,
         NotificationStatus::Throttled,
+        NotificationStatus::Indeterminate,
     ])
 }
 

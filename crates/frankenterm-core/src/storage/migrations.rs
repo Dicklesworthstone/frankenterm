@@ -2325,6 +2325,14 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         up_sql: super::schema_ddl::DISTRIBUTED_SEGMENT_DELIVERY_SCHEMA_SQL,
         down_sql: None,
     },
+    Migration {
+        version: 56,
+        description: "Persist notification cursors and one-shot external delivery admission",
+        up_sql: super::schema_ddl::NOTIFICATION_DELIVERY_SCHEMA_SQL,
+        // Old history cannot establish delivery ownership. Removing these
+        // cursors or unfinished attempts could authorize duplicate delivery.
+        down_sql: None,
+    },
 ];
 
 // =============================================================================

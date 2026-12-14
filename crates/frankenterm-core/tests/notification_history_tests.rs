@@ -52,6 +52,7 @@ fn notification_status_roundtrip() {
         NotificationStatus::Sent,
         NotificationStatus::Failed,
         NotificationStatus::Throttled,
+        NotificationStatus::Indeterminate,
     ] {
         let s = status.as_str();
         let parsed: NotificationStatus = s.parse().unwrap();
@@ -73,6 +74,7 @@ fn notification_status_serde_roundtrip() {
         NotificationStatus::Sent,
         NotificationStatus::Failed,
         NotificationStatus::Throttled,
+        NotificationStatus::Indeterminate,
     ] {
         let json = serde_json::to_string(&status).unwrap();
         let parsed: NotificationStatus = serde_json::from_str(&json).unwrap();

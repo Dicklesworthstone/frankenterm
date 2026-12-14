@@ -1494,6 +1494,9 @@ pub enum NotificationStatus {
     Failed,
     /// Delivery was throttled / rate-limited.
     Throttled,
+    /// Delivery was admitted, but its terminal outcome is not confirmed.
+    /// This is never permission to retry the external effect.
+    Indeterminate,
 }
 
 impl NotificationStatus {
@@ -1504,6 +1507,7 @@ impl NotificationStatus {
             NotificationStatus::Sent => "sent",
             NotificationStatus::Failed => "failed",
             NotificationStatus::Throttled => "throttled",
+            NotificationStatus::Indeterminate => "indeterminate",
         }
     }
 }
@@ -1517,6 +1521,7 @@ impl std::str::FromStr for NotificationStatus {
             "sent" => Ok(NotificationStatus::Sent),
             "failed" => Ok(NotificationStatus::Failed),
             "throttled" => Ok(NotificationStatus::Throttled),
+            "indeterminate" => Ok(NotificationStatus::Indeterminate),
             _ => Err(format!("Unknown notification status: {s}")),
         }
     }
@@ -1526,6 +1531,63 @@ impl std::fmt::Display for NotificationStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Durable progress for one immutable notification destination and policy.
+///
+/// The route key is a SHA-256 digest of the configured delivery route. A new
+/// identity starts at the current event high-water mark; reopening the same
+/// identity preserves its committed cursor even if history has been purged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationDeliveryCursor {
+    /// Digest of the exact destination and notification policy.
+    pub route_key: String,
+    /// Last durably inspected event and its retention epoch.
+    pub cursor: crate::event_stream::DurableStreamCursor,
+    /// Compare-and-set revision; never inferred from advisory history.
+    pub revision: u64,
+}
+
+/// Proof returned only after a new external-effect admission commits.
+///
+/// An existing ledger row, a cursor read, or a lost writer acknowledgement
+/// cannot recreate this value. Its private token is used only for settlement.
+pub struct NotificationDeliveryClaim {
+    pub(super) route_key: String,
+    pub(super) cursor_epoch: String,
+    pub(super) event_id: i64,
+    pub(super) attempt_token: String,
+    pub(super) history_id: i64,
+}
+
+impl NotificationDeliveryClaim {
+    /// Advisory history identity for reporting, never for replay admission.
+    #[must_use]
+    pub fn history_id(&self) -> i64 {
+        self.history_id
+    }
+}
+
+impl std::fmt::Debug for NotificationDeliveryClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NotificationDeliveryClaim")
+            .field("route_key", &self.route_key)
+            .field("event_id", &self.event_id)
+            .field("history_id", &self.history_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One committed scan advance. Only a present, newly issued claim permits a
+/// transport call; an advance without a claim deliberately filtered the row.
+#[derive(Debug)]
+pub struct NotificationDeliveryAdmission {
+    /// Cursor committed in the same transaction as the optional claim.
+    pub cursor: NotificationDeliveryCursor,
+    /// Present only for a newly committed external-effect admission.
+    pub claim: Option<NotificationDeliveryClaim>,
 }
 
 /// A notification history record.

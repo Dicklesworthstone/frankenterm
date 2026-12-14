@@ -619,9 +619,11 @@ pub use self::types::{
 // (rand is a workspace dep). SAVED_SEARCH_DEFAULT_LIMIT mirrors
 // crate::tuning_config::SearchTuning::DEFAULT_SAVED_SEARCH_LIMIT.
 pub use self::types::{
-    ApprovalTokenRecord, NotificationHistoryQuery, NotificationHistoryRecord, NotificationStatus,
-    PaneBookmarkRecord, PaneReservation, PaneReservationConfig, SAVED_SEARCH_DEFAULT_LIMIT,
-    SAVED_SEARCH_SINCE_MODE_FIXED, SAVED_SEARCH_SINCE_MODE_LAST_RUN, SavedSearchRecord,
+    ApprovalTokenRecord, NotificationDeliveryAdmission, NotificationDeliveryClaim,
+    NotificationDeliveryCursor, NotificationHistoryQuery, NotificationHistoryRecord,
+    NotificationStatus, PaneBookmarkRecord, PaneReservation, PaneReservationConfig,
+    SAVED_SEARCH_DEFAULT_LIMIT, SAVED_SEARCH_SINCE_MODE_FIXED, SAVED_SEARCH_SINCE_MODE_LAST_RUN,
+    SavedSearchRecord,
 };
 
 // =============================================================================
@@ -1494,6 +1496,25 @@ enum WriteCommand {
         record: NotificationHistoryRecord,
         respond: oneshot::Sender<Result<i64>>,
     },
+    /// Establish a route's baseline before any event observation or delivery.
+    PrepareNotificationDeliveryCursor {
+        route_key: String,
+        respond: oneshot::Sender<Result<NotificationDeliveryCursor>>,
+    },
+    /// Advance an inspected prefix and reserve an optional external effect.
+    AdmitNotificationDelivery {
+        expected: NotificationDeliveryCursor,
+        next: crate::event_stream::DurableStreamCursor,
+        history: Option<NotificationHistoryRecord>,
+        respond: oneshot::Sender<Result<Option<NotificationDeliveryAdmission>>>,
+    },
+    /// Record a terminal outcome for the matching one-shot attempt owner.
+    SettleNotificationDelivery {
+        claim: NotificationDeliveryClaim,
+        status: NotificationStatus,
+        error_message: Option<String>,
+        respond: oneshot::Sender<Result<bool>>,
+    },
     /// Update the status of a notification
     UpdateNotificationStatus {
         id: i64,
@@ -1712,6 +1733,9 @@ impl std::fmt::Debug for WriteCommand {
             Self::RecordUsageMetricsBatch { .. } => "RecordUsageMetricsBatch",
             Self::PurgeUsageMetrics { .. } => "PurgeUsageMetrics",
             Self::RecordNotification { .. } => "RecordNotification",
+            Self::PrepareNotificationDeliveryCursor { .. } => "PrepareNotificationDeliveryCursor",
+            Self::AdmitNotificationDelivery { .. } => "AdmitNotificationDelivery",
+            Self::SettleNotificationDelivery { .. } => "SettleNotificationDelivery",
             Self::UpdateNotificationStatus { .. } => "UpdateNotificationStatus",
             Self::AcknowledgeNotification { .. } => "AcknowledgeNotification",
             Self::IncrementNotificationRetry { .. } => "IncrementNotificationRetry",
@@ -6850,6 +6874,103 @@ impl StorageHandle {
     }
 
     // ---- Notification History ----
+
+    /// Load a route's committed cursor, or atomically establish its initial
+    /// baseline at the current event high-water mark. Call before observing
+    /// events so a newly configured destination never receives old history.
+    pub async fn prepare_notification_delivery_cursor_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        route_key: &str,
+    ) -> Result<NotificationDeliveryCursor> {
+        Self::checkpoint_storage_operation(cx, "prepare_notification_delivery_cursor")?;
+        validate_notification_route_key(route_key)?;
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send_with_cx(
+                cx,
+                WriteCommand::PrepareNotificationDeliveryCursor {
+                    route_key: route_key.to_string(),
+                    respond: tx,
+                },
+            )
+            .await
+            .map_err(|error| {
+                Self::writer_send_error("prepare_notification_delivery_cursor", error)
+            })?;
+        Self::recv_writer_response_with_cx(cx, rx).await
+    }
+
+    /// Commit scan progress and, when supplied, an already-redacted bounded
+    /// history record plus a one-shot attempt before calling any transport.
+    ///
+    /// Only a newly returned claim authorizes delivery. A conflict returns
+    /// None; an error, cancellation, or lost acknowledgement never authorizes
+    /// replay, even if a later cursor read proves that the write committed.
+    /// Retention gaps or an epoch change are permanent failures for this
+    /// route; they never implicitly reset its cursor to the current tail.
+    pub async fn admit_notification_delivery_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        expected: &NotificationDeliveryCursor,
+        next: &crate::event_stream::DurableStreamCursor,
+        history: Option<NotificationHistoryRecord>,
+    ) -> Result<Option<NotificationDeliveryAdmission>> {
+        Self::checkpoint_storage_operation(cx, "admit_notification_delivery")?;
+        validate_notification_delivery_cursor(expected)?;
+        validate_notification_stream_cursor(next)?;
+        if let Some(record) = history.as_ref() {
+            validate_notification_delivery_history(record, next.after_id)?;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send_with_cx(
+                cx,
+                WriteCommand::AdmitNotificationDelivery {
+                    expected: expected.clone(),
+                    next: next.clone(),
+                    history,
+                    respond: tx,
+                },
+            )
+            .await
+            .map_err(|error| Self::writer_send_error("admit_notification_delivery", error))?;
+        Self::recv_writer_response_with_cx(cx, rx).await
+    }
+
+    /// Settle exactly the admitted attempt. Purging or editing advisory
+    /// history cannot reopen admission. Missing history does not prevent
+    /// settlement, and a stale token cannot settle any replacement attempt.
+    pub async fn settle_notification_delivery_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        claim: &NotificationDeliveryClaim,
+        status: NotificationStatus,
+        error_message: Option<String>,
+    ) -> Result<bool> {
+        Self::checkpoint_storage_operation(cx, "settle_notification_delivery")?;
+        validate_notification_delivery_settlement(status, error_message.as_deref())?;
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send_with_cx(
+                cx,
+                WriteCommand::SettleNotificationDelivery {
+                    claim: NotificationDeliveryClaim {
+                        route_key: claim.route_key.clone(),
+                        cursor_epoch: claim.cursor_epoch.clone(),
+                        event_id: claim.event_id,
+                        attempt_token: claim.attempt_token.clone(),
+                        history_id: claim.history_id,
+                    },
+                    status,
+                    error_message,
+                    respond: tx,
+                },
+            )
+            .await
+            .map_err(|error| Self::writer_send_error("settle_notification_delivery", error))?;
+        Self::recv_writer_response_with_cx(cx, rx).await
+    }
 
     /// Record a notification in the persistent history log.
     pub async fn record_notification(&self, record: NotificationHistoryRecord) -> Result<i64> {
@@ -15077,6 +15198,12 @@ fn fail_undispatched_write_command(cmd: WriteCommand, failure: &WriterFailure) -
         WriteCommand::PreparePaneCapture { respond, .. } => {
             respond_oneshot_best_effort(respond, failure.result());
         }
+        WriteCommand::PrepareNotificationDeliveryCursor { respond, .. } => {
+            respond_oneshot_best_effort(respond, failure.result());
+        }
+        WriteCommand::AdmitNotificationDelivery { respond, .. } => {
+            respond_oneshot_best_effort(respond, failure.result());
+        }
         WriteCommand::MarkEventHandled { respond, .. }
         | WriteCommand::SetEventNote { respond, .. }
         | WriteCommand::UpsertEventMute { respond, .. }
@@ -15102,6 +15229,7 @@ fn fail_undispatched_write_command(cmd: WriteCommand, failure: &WriterFailure) -
             respond_oneshot_best_effort(respond, failure.result());
         }
         WriteCommand::AcknowledgeRecorderDelivery { respond, .. }
+        | WriteCommand::SettleNotificationDelivery { respond, .. }
         | WriteCommand::FinalizeEventDelivery { respond, .. }
         | WriteCommand::ReleaseEventDelivery { respond, .. }
         | WriteCommand::AbortWorkflow { respond, .. }
@@ -21708,6 +21836,36 @@ fn dispatch_write_command_raw(
         WriteCommand::RecordNotification { record, respond } => {
             let respond = WriterResultResponder::new(respond);
             let result = record_notification_backend(backend, &record);
+            respond_oneshot_best_effort(respond, result);
+        }
+        WriteCommand::PrepareNotificationDeliveryCursor { route_key, respond } => {
+            let respond = WriterResultResponder::new(respond);
+            let result = prepare_notification_delivery_cursor_backend(backend, &route_key);
+            respond_oneshot_best_effort(respond, result);
+        }
+        WriteCommand::AdmitNotificationDelivery {
+            expected,
+            next,
+            history,
+            respond,
+        } => {
+            let respond = WriterResultResponder::new(respond);
+            let result = admit_notification_delivery_backend(backend, &expected, &next, history);
+            respond_oneshot_best_effort(respond, result);
+        }
+        WriteCommand::SettleNotificationDelivery {
+            claim,
+            status,
+            error_message,
+            respond,
+        } => {
+            let respond = WriterResultResponder::new(respond);
+            let result = settle_notification_delivery_backend(
+                backend,
+                &claim,
+                status,
+                error_message.as_deref(),
+            );
             respond_oneshot_best_effort(respond, result);
         }
         WriteCommand::UpdateNotificationStatus {
@@ -31261,6 +31419,397 @@ fn aggregate_by_agent_backend(
 // Notification History Operations (Synchronous)
 // =============================================================================
 
+fn notification_delivery_error(reason: &'static str) -> crate::Error {
+    StorageError::Database(reason.to_string()).into()
+}
+
+fn notification_hex_identity(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_notification_route_key(route_key: &str) -> Result<()> {
+    if !notification_hex_identity(route_key, 64) {
+        return Err(notification_delivery_error(
+            "notification_delivery_invalid_route",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_notification_stream_cursor(
+    cursor: &crate::event_stream::DurableStreamCursor,
+) -> Result<()> {
+    if cursor.after_id < 0 || !notification_hex_identity(&cursor.epoch, 32) {
+        return Err(notification_delivery_error(
+            "notification_delivery_invalid_cursor",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_notification_delivery_cursor(cursor: &NotificationDeliveryCursor) -> Result<()> {
+    validate_notification_route_key(&cursor.route_key)?;
+    validate_notification_stream_cursor(&cursor.cursor)?;
+    if cursor.revision > i64::MAX as u64 {
+        return Err(notification_delivery_error(
+            "notification_delivery_invalid_revision",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_notification_delivery_history(
+    record: &NotificationHistoryRecord,
+    event_id: i64,
+) -> Result<()> {
+    if event_id <= 0
+        || record.id != 0
+        || record.event_id != Some(event_id)
+        || record.timestamp < 0
+        || record.channel.is_empty()
+        || record.channel.len() > 128
+        || record.title.len() > 4 * 1024
+        || record.body.len() > 64 * 1024
+        || record.severity.is_empty()
+        || record.severity.len() > 32
+        || record
+            .metadata
+            .as_ref()
+            .is_some_and(|value| value.len() > 8 * 1024)
+        || record
+            .error_message
+            .as_ref()
+            .is_some_and(|value| value.len() > 2 * 1024)
+        || record
+            .acknowledged_by
+            .as_ref()
+            .is_some_and(|value| value.len() > 256)
+        || record
+            .action_taken
+            .as_ref()
+            .is_some_and(|value| value.len() > 1024)
+    {
+        return Err(notification_delivery_error(
+            "notification_delivery_invalid_history",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_notification_delivery_settlement(
+    status: NotificationStatus,
+    error_message: Option<&str>,
+) -> Result<()> {
+    if status == NotificationStatus::Pending
+        || error_message.is_some_and(|value| value.len() > 2 * 1024)
+    {
+        return Err(notification_delivery_error(
+            "notification_delivery_invalid_settlement",
+        ));
+    }
+    Ok(())
+}
+
+fn query_notification_delivery_cursor_backend(
+    backend: &dyn StorageBackend,
+    route_key: &str,
+) -> Result<Option<NotificationDeliveryCursor>> {
+    validate_notification_route_key(route_key)?;
+    let Some(row) = backend
+        .query_row_typed(
+            "SELECT cursor_epoch, after_event_id, revision
+             FROM notification_delivery_cursors WHERE route_key = ?1",
+            &[ToSqlValue::Text(route_key)],
+        )
+        .map_err(|error| storage_backend_error("Read notification delivery cursor", error))?
+    else {
+        return Ok(None);
+    };
+    let reader = RowReader::new(&row);
+    let epoch = reader
+        .string(0)
+        .map_err(|error| storage_backend_error("Decode notification cursor epoch", error))?;
+    let after_id = reader
+        .i64(1)
+        .map_err(|error| storage_backend_error("Decode notification cursor position", error))?;
+    let revision = reader
+        .i64(2)
+        .map_err(|error| storage_backend_error("Decode notification cursor revision", error))?;
+    let cursor = NotificationDeliveryCursor {
+        route_key: route_key.to_string(),
+        cursor: crate::event_stream::DurableStreamCursor { after_id, epoch },
+        revision: u64::try_from(revision)
+            .map_err(|_| notification_delivery_error("notification_delivery_invalid_revision"))?,
+    };
+    validate_notification_delivery_cursor(&cursor)?;
+    Ok(Some(cursor))
+}
+
+fn prepare_notification_delivery_cursor_backend(
+    backend: &dyn StorageBackend,
+    route_key: &str,
+) -> Result<NotificationDeliveryCursor> {
+    validate_notification_route_key(route_key)?;
+    run_writer_transaction(
+        backend,
+        WriterTransactionBeginMode::Immediate,
+        "prepare_notification_delivery_cursor",
+        || {
+            if let Some(cursor) = query_notification_delivery_cursor_backend(backend, route_key)? {
+                return Ok(cursor);
+            }
+            let snapshot = event_retention_snapshot_backend(backend)?;
+            execute_typed(
+                backend,
+                "INSERT INTO notification_delivery_cursors
+                 (route_key, cursor_epoch, after_event_id, revision, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                &[
+                    ToSqlValue::Text(route_key),
+                    ToSqlValue::Text(&snapshot.cursor_epoch),
+                    ToSqlValue::Integer(snapshot.max_event_id),
+                    ToSqlValue::Integer(now_ms().max(0)),
+                ],
+            )
+            .map_err(|error| storage_backend_error("Create notification delivery cursor", error))?;
+            Ok(NotificationDeliveryCursor {
+                route_key: route_key.to_string(),
+                cursor: crate::event_stream::DurableStreamCursor {
+                    after_id: snapshot.max_event_id,
+                    epoch: snapshot.cursor_epoch,
+                },
+                revision: 0,
+            })
+        },
+    )
+}
+
+fn admit_notification_delivery_backend(
+    backend: &dyn StorageBackend,
+    expected: &NotificationDeliveryCursor,
+    next: &crate::event_stream::DurableStreamCursor,
+    history: Option<NotificationHistoryRecord>,
+) -> Result<Option<NotificationDeliveryAdmission>> {
+    validate_notification_delivery_cursor(expected)?;
+    validate_notification_stream_cursor(next)?;
+    if let Some(record) = history.as_ref() {
+        validate_notification_delivery_history(record, next.after_id)?;
+    }
+    run_writer_transaction(
+        backend,
+        WriterTransactionBeginMode::Immediate,
+        "admit_notification_delivery",
+        || {
+            let current = query_notification_delivery_cursor_backend(backend, &expected.route_key)?
+                .ok_or_else(|| {
+                    notification_delivery_error("notification_delivery_cursor_missing")
+                })?;
+            if current != *expected {
+                return Ok(None);
+            }
+            if next.epoch != current.cursor.epoch {
+                return Err(notification_delivery_error(
+                    "notification_delivery_epoch_changed",
+                ));
+            }
+            if next.after_id < current.cursor.after_id {
+                return Err(notification_delivery_error(
+                    "notification_delivery_cursor_changed",
+                ));
+            }
+            // The stream's earlier read does not protect a yielded row from
+            // retention. Reconcile under this immediate writer transaction,
+            // before advancing the cursor or granting an external effect.
+            let retention = check_event_retention_backend(
+                backend,
+                current.cursor.after_id,
+                next.after_id,
+                Some(&current.cursor.epoch),
+            )?;
+            match retention.status {
+                EventRetentionStatus::CompleteNoPruning => {}
+                EventRetentionStatus::CursorEpochMismatch => {
+                    return Err(notification_delivery_error(
+                        "notification_delivery_epoch_changed",
+                    ));
+                }
+                _ => {
+                    return Err(notification_delivery_error(
+                        "notification_delivery_retention_expired",
+                    ));
+                }
+            }
+            if retention.checked_through_id != next.after_id {
+                return Err(notification_delivery_error(
+                    "notification_delivery_cursor_changed",
+                ));
+            }
+            if next == &current.cursor {
+                if history.is_some() {
+                    return Err(notification_delivery_error(
+                        "notification_delivery_already_scanned",
+                    ));
+                }
+                return Ok(Some(NotificationDeliveryAdmission {
+                    cursor: current,
+                    claim: None,
+                }));
+            }
+            let revision = current
+                .revision
+                .checked_add(1)
+                .filter(|revision| *revision <= i64::MAX as u64)
+                .ok_or_else(|| {
+                    notification_delivery_error("notification_delivery_revision_exhausted")
+                })?;
+            let now = now_ms().max(0);
+            let changed = backend
+                .query_row_typed(
+                    "UPDATE notification_delivery_cursors
+                     SET cursor_epoch = ?1, after_event_id = ?2, revision = ?3,
+                         updated_at = MAX(updated_at, ?4)
+                     WHERE route_key = ?5 AND revision = ?6
+                       AND cursor_epoch = ?7 AND after_event_id = ?8
+                     RETURNING route_key",
+                    &[
+                        ToSqlValue::Text(&next.epoch),
+                        ToSqlValue::Integer(next.after_id),
+                        ToSqlValue::Integer(u64_to_i64(revision, "notification cursor revision")?),
+                        ToSqlValue::Integer(now),
+                        ToSqlValue::Text(&expected.route_key),
+                        ToSqlValue::Integer(u64_to_i64(
+                            expected.revision,
+                            "notification cursor revision",
+                        )?),
+                        ToSqlValue::Text(&expected.cursor.epoch),
+                        ToSqlValue::Integer(expected.cursor.after_id),
+                    ],
+                )
+                .map_err(|error| {
+                    storage_backend_error("Advance notification delivery cursor", error)
+                })?;
+            if changed.is_none() {
+                return Ok(None);
+            }
+            let claim = if let Some(mut record) = history {
+                // Before an external call there can be no confirmed result.
+                // If this transaction's acknowledgement is lost, the cursor
+                // remains advanced and the history remains honestly unknown.
+                record.status = NotificationStatus::Indeterminate;
+                record.error_message =
+                    Some("delivery admitted; completion not confirmed".to_string());
+                record.acknowledged_at = None;
+                record.acknowledged_by = None;
+                record.action_taken = None;
+                record.retry_count = 0;
+                record.created_at = now;
+                let history_id = record_notification_backend(backend, &record)?;
+                let attempt_token = format!(
+                    "{:032x}{:032x}",
+                    rand::random::<u128>(),
+                    rand::random::<u128>()
+                );
+                execute_typed(
+                    backend,
+                    "INSERT INTO notification_delivery_attempts
+                     (route_key, cursor_epoch, event_id, attempt_token, history_id,
+                      state, started_at, settled_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'attempt_started', ?6, NULL)",
+                    &[
+                        ToSqlValue::Text(&expected.route_key),
+                        ToSqlValue::Text(&next.epoch),
+                        ToSqlValue::Integer(next.after_id),
+                        ToSqlValue::Text(&attempt_token),
+                        ToSqlValue::Integer(history_id),
+                        ToSqlValue::Integer(now),
+                    ],
+                )
+                .map_err(|error| {
+                    storage_backend_error("Admit notification delivery attempt", error)
+                })?;
+                Some(NotificationDeliveryClaim {
+                    route_key: expected.route_key.clone(),
+                    cursor_epoch: next.epoch.clone(),
+                    event_id: next.after_id,
+                    attempt_token,
+                    history_id,
+                })
+            } else {
+                None
+            };
+            Ok(Some(NotificationDeliveryAdmission {
+                cursor: NotificationDeliveryCursor {
+                    route_key: expected.route_key.clone(),
+                    cursor: next.clone(),
+                    revision,
+                },
+                claim,
+            }))
+        },
+    )
+}
+
+fn settle_notification_delivery_backend(
+    backend: &dyn StorageBackend,
+    claim: &NotificationDeliveryClaim,
+    status: NotificationStatus,
+    error_message: Option<&str>,
+) -> Result<bool> {
+    validate_notification_delivery_settlement(status, error_message)?;
+    run_writer_transaction(
+        backend,
+        WriterTransactionBeginMode::Immediate,
+        "settle_notification_delivery",
+        || {
+            let row = backend
+                .query_row_typed(
+                    "UPDATE notification_delivery_attempts
+                     SET state = ?1, settled_at = MAX(started_at, ?2)
+                     WHERE route_key = ?3 AND cursor_epoch = ?4 AND event_id = ?5
+                       AND attempt_token = ?6 AND state = 'attempt_started'
+                     RETURNING history_id",
+                    &[
+                        ToSqlValue::Text(status.as_str()),
+                        ToSqlValue::Integer(now_ms().max(0)),
+                        ToSqlValue::Text(&claim.route_key),
+                        ToSqlValue::Text(&claim.cursor_epoch),
+                        ToSqlValue::Integer(claim.event_id),
+                        ToSqlValue::Text(&claim.attempt_token),
+                    ],
+                )
+                .map_err(|error| {
+                    storage_backend_error("Settle notification delivery attempt", error)
+                })?;
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let history_id = RowReader::new(&row)
+                .optional_i64(0)
+                .map_err(|error| storage_backend_error("Decode notification history link", error))?;
+            if let Some(history_id) = history_id {
+                // The FK becomes NULL when history is purged. Read the link
+                // from the ledger under this transaction, never the claim's
+                // cached ID: SQLite may reuse a deleted history row number.
+                execute_typed(
+                    backend,
+                    "UPDATE notification_history SET status = ?1, error_message = ?2
+                     WHERE id = ?3",
+                    &[
+                        ToSqlValue::Text(status.as_str()),
+                        ToSqlValue::optional_text(error_message),
+                        ToSqlValue::Integer(history_id),
+                    ],
+                )
+                .map_err(|error| storage_backend_error("Settle notification history", error))?;
+            }
+            Ok(true)
+        },
+    )
+}
+
 fn record_notification_backend(
     backend: &dyn StorageBackend,
     record: &NotificationHistoryRecord,
@@ -32532,7 +33081,10 @@ fn notification_history_record_from_backend_row(
     let status_str = reader
         .string(7)
         .map_err(|err| storage_backend_error("Notification history status", err))?;
-    let status: NotificationStatus = status_str.parse().unwrap_or(NotificationStatus::Pending);
+    // Unknown historical values cannot prove that no delivery was attempted.
+    let status: NotificationStatus = status_str
+        .parse()
+        .unwrap_or(NotificationStatus::Indeterminate);
 
     Ok(NotificationHistoryRecord {
         id: reader
@@ -39266,6 +39818,9 @@ fn query_segment_id_authority_since_backend(backend: &dyn StorageBackend) -> Res
 
 #[cfg(test)]
 mod policy_decision_tests;
+
+#[cfg(test)]
+mod notification_delivery_tests;
 
 #[cfg(test)]
 mod segment_stream_tests;

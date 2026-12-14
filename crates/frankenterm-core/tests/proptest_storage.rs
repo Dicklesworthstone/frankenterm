@@ -72,6 +72,7 @@ fn arb_notification_status() -> impl Strategy<Value = NotificationStatus> {
         Just(NotificationStatus::Sent),
         Just(NotificationStatus::Failed),
         Just(NotificationStatus::Throttled),
+        Just(NotificationStatus::Indeterminate),
     ]
 }
 
@@ -546,6 +547,7 @@ fn all_notification_statuses_distinct_json() {
         NotificationStatus::Sent,
         NotificationStatus::Failed,
         NotificationStatus::Throttled,
+        NotificationStatus::Indeterminate,
     ];
     let jsons: Vec<_> = statuses
         .iter()

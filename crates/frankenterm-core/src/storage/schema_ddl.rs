@@ -123,7 +123,44 @@
 /// Bumped 53 -> 54 to maintain a transactional dirty-pane frontier for fair,
 /// resumable incremental FTS work without rescanning retained output history.
 /// Bumped 54 -> 55 to resume distributed output from receiver commits.
-pub const SCHEMA_VERSION: i32 = 55;
+/// Bumped 55 -> 56 to commit notification scan progress and one-shot delivery
+/// admission before external effects, independently of purgeable history.
+pub const SCHEMA_VERSION: i32 = 56;
+
+macro_rules! notification_delivery_schema {
+    () => {
+        "CREATE TABLE IF NOT EXISTS notification_delivery_cursors (
+            route_key TEXT PRIMARY KEY NOT NULL CHECK(length(route_key) = 64
+                AND route_key NOT GLOB '*[^0-9a-f]*'),
+            cursor_epoch TEXT NOT NULL CHECK(length(cursor_epoch) = 32
+                AND cursor_epoch NOT GLOB '*[^0-9a-f]*'),
+            after_event_id INTEGER NOT NULL CHECK(after_event_id >= 0),
+            revision INTEGER NOT NULL CHECK(revision >= 0),
+            updated_at INTEGER NOT NULL CHECK(updated_at >= 0)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS notification_delivery_attempts (
+            route_key TEXT NOT NULL REFERENCES notification_delivery_cursors(route_key),
+            cursor_epoch TEXT NOT NULL CHECK(length(cursor_epoch) = 32
+                AND cursor_epoch NOT GLOB '*[^0-9a-f]*'),
+            event_id INTEGER NOT NULL CHECK(event_id > 0),
+            attempt_token TEXT NOT NULL UNIQUE CHECK(length(attempt_token) = 64
+                AND attempt_token NOT GLOB '*[^0-9a-f]*'),
+            history_id INTEGER REFERENCES notification_history(id) ON DELETE SET NULL,
+            state TEXT NOT NULL CHECK(state IN
+                ('attempt_started', 'sent', 'failed', 'throttled', 'indeterminate')),
+            started_at INTEGER NOT NULL CHECK(started_at >= 0),
+            settled_at INTEGER,
+            PRIMARY KEY(route_key, cursor_epoch, event_id),
+            CHECK((state = 'attempt_started' AND settled_at IS NULL)
+                OR (state != 'attempt_started' AND settled_at IS NOT NULL
+                    AND settled_at >= started_at))
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_notification_delivery_history
+            ON notification_delivery_attempts(history_id);"
+    };
+}
+
+pub(crate) const NOTIFICATION_DELIVERY_SCHEMA_SQL: &str = notification_delivery_schema!();
 
 macro_rules! distributed_segment_delivery_schema {
     () => {
@@ -2474,5 +2511,6 @@ LEFT JOIN workflow_step_logs w ON w.audit_action_id = a.id;
 "#,
     include_str!("segment_stream.sql"),
     include_str!("fts_dirty_panes.sql"),
-    distributed_segment_delivery_schema!()
+    distributed_segment_delivery_schema!(),
+    notification_delivery_schema!()
 );

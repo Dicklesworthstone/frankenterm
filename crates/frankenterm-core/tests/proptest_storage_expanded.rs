@@ -33,6 +33,7 @@ fn arb_notification_status() -> impl Strategy<Value = NotificationStatus> {
         Just(NotificationStatus::Sent),
         Just(NotificationStatus::Failed),
         Just(NotificationStatus::Throttled),
+        Just(NotificationStatus::Indeterminate),
     ]
 }
 
