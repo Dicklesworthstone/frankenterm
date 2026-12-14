@@ -343,17 +343,24 @@ impl TermWindow {
         let future = window.get_clipboard(clipboard);
         reservation
             .spawn_local(async move {
-                if let Ok(clip) = future.await {
-                    window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
-                        if myself.mux_window_id == expected_window
-                            && myself.pane_input_ready(&expected_pane)
-                        {
-                            let observation = myself.agent_input_observation(&expected_pane);
-                            if super::send_paste_or_notify(&*expected_pane, &clip) && !clip.is_empty() {
-                                myself.record_agent_input(observation);
+                match future.await {
+                    Ok(clip) => {
+                        window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                            if myself.mux_window_id == expected_window
+                                && myself.pane_input_ready(&expected_pane)
+                            {
+                                let observation = myself.agent_input_observation(&expected_pane);
+                                if super::send_paste_or_notify(&*expected_pane, &clip)
+                                    && !clip.is_empty()
+                                {
+                                    myself.record_agent_input(observation);
+                                }
                             }
-                        }
-                    })));
+                        })));
+                    }
+                    Err(err) => {
+                        log::warn!("failed to read clipboard {clipboard:?} for paste: {err:#}");
+                    }
                 }
             })
             .detach();

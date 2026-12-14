@@ -2704,6 +2704,37 @@ pub(crate) struct ConditionalPaneInputSource {
     pub pane_registration: ReliablePaneRegistrationIdentityV1,
 }
 
+const PER_PANE_IDENTITY_FALLBACK_CHUNK_SIZE: usize = 8;
+const PER_PANE_IDENTITY_FALLBACK_MAX_PANES: usize = 256;
+
+fn collect_snapshot_pane_ids(topology: &ListPanesResponse) -> Option<Vec<PaneId>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut pane_ids = Vec::new();
+    let mut trees = topology.tabs.iter().collect::<Vec<_>>();
+    while let Some(tree) = trees.pop() {
+        match tree {
+            mux::tab::PaneNode::Empty => {}
+            mux::tab::PaneNode::Split { left, right, .. } => {
+                trees.push(left);
+                trees.push(right);
+            }
+            mux::tab::PaneNode::Leaf(pane) => {
+                if !seen.insert(pane.pane_id) {
+                    return None;
+                }
+                pane_ids.push(pane.pane_id);
+            }
+        }
+    }
+    for floating in &topology.floating_panes {
+        if !seen.insert(floating.pane.pane_id) {
+            return None;
+        }
+        pane_ids.push(floating.pane.pane_id);
+    }
+    Some(pane_ids)
+}
+
 /// PDU122 is a separate read, not a replacement topology-stream fence. Only
 /// exact revision equality can attach its registrations to the displayed list.
 fn join_conditional_input_sources(
@@ -3792,10 +3823,20 @@ impl RpcGenerationScope {
             )
             .await
             {
-                Ok(response) => {
-                    join_conditional_input_sources(authority, &snapshot.panes, response)
+                Ok(response) => match response.outcome {
+                    ListPanesWithDomainsOutcomeV1::Snapshot { .. } => {
+                        join_conditional_input_sources(authority, &snapshot.panes, response)
+                    }
+                    ListPanesWithDomainsOutcomeV1::Contended { .. } => {
+                        self.fallback_conditional_input_sources(authority, &snapshot.panes)
+                            .await
+                    }
+                    ListPanesWithDomainsOutcomeV1::RevisionExhausted => None,
+                },
+                Err(_) => {
+                    self.fallback_conditional_input_sources(authority, &snapshot.panes)
+                        .await
                 }
-                Err(_) => None,
             }
         } else {
             None
@@ -3834,6 +3875,58 @@ impl RpcGenerationScope {
                 Err(error).context("applying coherent topology snapshot")
             }
         }
+    }
+
+    async fn fallback_conditional_input_sources(
+        &self,
+        authority: TopologyFenceAuthority,
+        topology: &ListPanesResponse,
+    ) -> Option<HashMap<PaneId, ConditionalPaneInputSource>> {
+        let pane_ids = collect_snapshot_pane_ids(topology)?;
+        if pane_ids.is_empty() {
+            return Some(HashMap::new());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let capped = &pane_ids[..pane_ids.len().min(PER_PANE_IDENTITY_FALLBACK_MAX_PANES)];
+        let mut sources = HashMap::new();
+        sources.try_reserve(capped.len()).ok()?;
+        for chunk in capped.chunks(PER_PANE_IDENTITY_FALLBACK_CHUNK_SIZE) {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let lookups = chunk.iter().copied().map(|pane_id| async move {
+                let reply = with_rpc_deadline(
+                    remaining,
+                    "pane input authority fallback identity",
+                    self.get_pane_identity_v1(GetPaneIdentityV1 { pane_id }),
+                )
+                .await;
+                (pane_id, reply)
+            });
+            for (pane_id, reply) in futures::future::join_all(lookups).await {
+                let Ok(response) = reply else {
+                    continue;
+                };
+                if response.validate().is_err() || response.pane_id != pane_id {
+                    continue;
+                }
+                if let PaneIdentityOutcomeV1::Available { identity, .. } = response.outcome {
+                    if identity.session_incarnation == authority.session_incarnation {
+                        sources.insert(
+                            pane_id,
+                            ConditionalPaneInputSource {
+                                session_incarnation: identity.session_incarnation,
+                                pane_registration: identity.pane_registration,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        (!sources.is_empty()).then_some(sources)
     }
 
     async fn with_legacy_topology_snapshot<T>(
@@ -21303,6 +21396,289 @@ mod tests {
                 assert!(client.rpc_scope().is_available());
             });
         }
+    }
+
+    #[test]
+    fn conditional_input_falls_back_to_per_pane_identity_on_contended_or_failed_census() {
+        for census_fails_with_error in [false, true] {
+            asupersync_block_on(async {
+                let config = ClientDomainConfig::Unix(UnixDomain::default());
+                let (client, peer) = Client::new_test_client_with_rpc_peer(None, config);
+                let rpc = client.rpc_scope();
+                let (mut authority, topology, _) = conditional_input_join_fixture();
+                authority.stream_id = TEST_RENDER_CONNECTION_IDENTITY.stream_id;
+                authority.session_incarnation = TEST_RENDER_CONNECTION_IDENTITY.session_incarnation;
+                let coherent = ListPanesCoherentResponse {
+                    negotiated: TopologyCapabilities::FENCED_SNAPSHOT_V1,
+                    stream_id: authority.stream_id,
+                    outcome: ListPanesCoherentOutcome::Snapshot(CoherentPaneSnapshot {
+                        session_incarnation: authority.session_incarnation,
+                        snapshot_revision: authority.snapshot_revision,
+                        panes: topology,
+                    }),
+                };
+                let applied = std::cell::Cell::new(false);
+                let application = rpc.with_coherent_topology_snapshot(
+                    RpcConsumerKind::TopologySnapshot,
+                    |snapshot| {
+                        let RpcTopologySnapshot::Current { input_sources, .. } = snapshot else {
+                            panic!("expected current topology dialect");
+                        };
+                        let sources = input_sources
+                            .expect("healthy pane must retain conditional input authority");
+                        assert_eq!(sources.len(), 1);
+                        assert_eq!(
+                            sources[&61],
+                            ConditionalPaneInputSource {
+                                session_incarnation: authority.session_incarnation,
+                                pane_registration: ReliablePaneRegistrationIdentityV1::from_bytes(
+                                    [0x61; 16],
+                                ),
+                            }
+                        );
+                        assert!(!sources.contains_key(&62));
+                        applied.set(true);
+                        Ok(())
+                    },
+                );
+                let answer_peer = async {
+                    let census_reply = if census_fails_with_error {
+                        Pdu::ErrorResponse(ErrorResponse::backend_failure(
+                            <ListPanesWithDomainsV1 as PduWireIdent>::IDENT,
+                        ))
+                    } else {
+                        Pdu::ListPanesWithDomainsV1Response(ListPanesWithDomainsV1Response {
+                            outcome: ListPanesWithDomainsOutcomeV1::Contended {
+                                attempts: 3,
+                                first_revision: TopologyRevision::new(7),
+                                last_revision: TopologyRevision::new(8),
+                            },
+                        })
+                    };
+                    for (request_ident, response) in [
+                        (
+                            <ListPanesCoherent as PduWireIdent>::IDENT,
+                            Pdu::ListPanesCoherentResponse(coherent),
+                        ),
+                        (
+                            <ListPanesWithDomainsV1 as PduWireIdent>::IDENT,
+                            census_reply,
+                        ),
+                    ] {
+                        let ReaderMessage::SendPdu {
+                            binding,
+                            lease,
+                            promise,
+                        } = peer.receiver.recv().await?
+                        else {
+                            bail!("expected topology read request");
+                        };
+                        anyhow::ensure!(lease.matches(binding), "lease mismatch");
+                        let prepared = lease.claim_for_reader()?.context("cancelled")?;
+                        anyhow::ensure!(
+                            prepared.pdu().wire_spec().map(|spec| spec.ident)
+                                == Some(request_ident),
+                            "wrong PDU ident"
+                        );
+                        promise
+                            .send(Ok(PendingRpcReply::pdu(response)))
+                            .await
+                            .map_err(|_| anyhow!("receiver retired"))?;
+                    }
+                    // Answer the two concurrent fallback GetPaneIdentityV1 requests.
+                    for _ in 0..2 {
+                        let ReaderMessage::SendPdu {
+                            binding,
+                            lease,
+                            promise,
+                        } = peer.receiver.recv().await?
+                        else {
+                            bail!("expected GetPaneIdentityV1 fallback request");
+                        };
+                        anyhow::ensure!(lease.matches(binding), "lease mismatch");
+                        let prepared = lease.claim_for_reader()?.context("cancelled")?;
+                        let Pdu::GetPaneIdentityV1(GetPaneIdentityV1 { pane_id }) = prepared.pdu()
+                        else {
+                            bail!("expected GetPaneIdentityV1 PDU");
+                        };
+                        let reply = match *pane_id {
+                            61 => GetPaneIdentityV1Response {
+                                pane_id: 61,
+                                outcome: PaneIdentityOutcomeV1::Available {
+                                    identity: PaneIdentityV1 {
+                                        session_incarnation: authority.session_incarnation,
+                                        durable_pane_id: [0x11; 16],
+                                        pane_registration:
+                                            ReliablePaneRegistrationIdentityV1::from_bytes(
+                                                [0x61; 16],
+                                            ),
+                                    },
+                                    render_facts: None,
+                                },
+                            },
+                            62 => GetPaneIdentityV1Response {
+                                pane_id: 62,
+                                outcome: PaneIdentityOutcomeV1::PaneGone,
+                            },
+                            other => bail!("unexpected fallback pane_id {other}"),
+                        };
+                        promise
+                            .send(Ok(PendingRpcReply::pdu(Pdu::GetPaneIdentityV1Response(
+                                reply,
+                            ))))
+                            .await
+                            .map_err(|_| anyhow!("receiver retired"))?;
+                    }
+                    let ReaderMessage::CommitTopologySnapshot {
+                        authority: committed,
+                        promise,
+                        ..
+                    } = peer.receiver.recv().await?
+                    else {
+                        bail!("expected CommitTopologySnapshot");
+                    };
+                    assert_eq!(committed, authority);
+                    assert!(applied.get());
+                    promise
+                        .send(Ok(TopologySnapshotDecisionAck::CommittedLive))
+                        .await
+                        .map_err(|_| anyhow!("commit receiver retired"))?;
+                    Ok::<(), anyhow::Error>(())
+                };
+                futures::try_join!(application, answer_peer).unwrap();
+                assert!(peer.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn per_pane_identity_fallback_rejects_wrong_pane_id_and_foreign_incarnation() {
+        asupersync_block_on(async {
+            let config = ClientDomainConfig::Unix(UnixDomain::default());
+            let (client, peer) = Client::new_test_client_with_rpc_peer(None, config);
+            let rpc = client.rpc_scope();
+            let (mut authority, topology, _) = conditional_input_join_fixture();
+            authority.stream_id = TEST_RENDER_CONNECTION_IDENTITY.stream_id;
+            authority.session_incarnation = TEST_RENDER_CONNECTION_IDENTITY.session_incarnation;
+            let coherent = ListPanesCoherentResponse {
+                negotiated: TopologyCapabilities::FENCED_SNAPSHOT_V1,
+                stream_id: authority.stream_id,
+                outcome: ListPanesCoherentOutcome::Snapshot(CoherentPaneSnapshot {
+                    session_incarnation: authority.session_incarnation,
+                    snapshot_revision: authority.snapshot_revision,
+                    panes: topology,
+                }),
+            };
+            let application = rpc.with_coherent_topology_snapshot(
+                RpcConsumerKind::TopologySnapshot,
+                |snapshot| {
+                    let RpcTopologySnapshot::Current { input_sources, .. } = snapshot else {
+                        panic!("expected current topology dialect");
+                    };
+                    assert!(
+                        input_sources.is_none(),
+                        "mismatched pane_id and foreign session_incarnation must both be rejected"
+                    );
+                    Ok(())
+                },
+            );
+            let answer_peer = async {
+                for (request_ident, response) in [
+                    (
+                        <ListPanesCoherent as PduWireIdent>::IDENT,
+                        Pdu::ListPanesCoherentResponse(coherent),
+                    ),
+                    (
+                        <ListPanesWithDomainsV1 as PduWireIdent>::IDENT,
+                        Pdu::ErrorResponse(ErrorResponse::backend_failure(
+                            <ListPanesWithDomainsV1 as PduWireIdent>::IDENT,
+                        )),
+                    ),
+                ] {
+                    let ReaderMessage::SendPdu {
+                        binding,
+                        lease,
+                        promise,
+                    } = peer.receiver.recv().await?
+                    else {
+                        bail!("expected topology read request");
+                    };
+                    anyhow::ensure!(lease.matches(binding), "lease mismatch");
+                    let prepared = lease.claim_for_reader()?.context("cancelled")?;
+                    anyhow::ensure!(
+                        prepared.pdu().wire_spec().map(|spec| spec.ident) == Some(request_ident),
+                        "wrong PDU ident"
+                    );
+                    promise
+                        .send(Ok(PendingRpcReply::pdu(response)))
+                        .await
+                        .map_err(|_| anyhow!("receiver retired"))?;
+                }
+                for _ in 0..2 {
+                    let ReaderMessage::SendPdu {
+                        binding,
+                        lease,
+                        promise,
+                    } = peer.receiver.recv().await?
+                    else {
+                        bail!("expected fallback identity request");
+                    };
+                    anyhow::ensure!(lease.matches(binding), "lease mismatch");
+                    let prepared = lease.claim_for_reader()?.context("cancelled")?;
+                    let Pdu::GetPaneIdentityV1(GetPaneIdentityV1 { pane_id }) = prepared.pdu()
+                    else {
+                        bail!("expected GetPaneIdentityV1 PDU");
+                    };
+                    let reply = match *pane_id {
+                        61 => GetPaneIdentityV1Response {
+                            pane_id: 999, // wrong pane_id
+                            outcome: PaneIdentityOutcomeV1::Available {
+                                identity: PaneIdentityV1 {
+                                    session_incarnation: authority.session_incarnation,
+                                    durable_pane_id: [0x11; 16],
+                                    pane_registration:
+                                        ReliablePaneRegistrationIdentityV1::from_bytes([0x61; 16]),
+                                },
+                                render_facts: None,
+                            },
+                        },
+                        62 => GetPaneIdentityV1Response {
+                            pane_id: 62,
+                            outcome: PaneIdentityOutcomeV1::Available {
+                                identity: PaneIdentityV1 {
+                                    session_incarnation: MuxSessionIncarnation::from_bytes(
+                                        [0xfe; 16],
+                                    ),
+                                    durable_pane_id: [0x22; 16],
+                                    pane_registration:
+                                        ReliablePaneRegistrationIdentityV1::from_bytes([0x62; 16]),
+                                },
+                                render_facts: None,
+                            },
+                        },
+                        other => bail!("unexpected fallback pane_id {other}"),
+                    };
+                    promise
+                        .send(Ok(PendingRpcReply::pdu(Pdu::GetPaneIdentityV1Response(
+                            reply,
+                        ))))
+                        .await
+                        .map_err(|_| anyhow!("receiver retired"))?;
+                }
+                let ReaderMessage::CommitTopologySnapshot { promise, .. } =
+                    peer.receiver.recv().await?
+                else {
+                    bail!("expected CommitTopologySnapshot");
+                };
+                promise
+                    .send(Ok(TopologySnapshotDecisionAck::CommittedLive))
+                    .await
+                    .map_err(|_| anyhow!("commit receiver retired"))?;
+                Ok::<(), anyhow::Error>(())
+            };
+            futures::try_join!(application, answer_peer).unwrap();
+            assert!(peer.is_empty());
+        });
     }
 
     #[test]
