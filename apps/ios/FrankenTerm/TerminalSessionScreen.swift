@@ -734,6 +734,10 @@ protocol TerminalSessionFocus: AnyObject {
     /// the background waits to attach its view until it is.
     func shows(machineID: String) -> Bool
     func shows(controllerID: UUID, machineID: String) -> Bool
+    /// Whether this controller remains the active selection during a brief
+    /// foreground deactivation (such as iOS's "Allow Paste" permission alert),
+    /// before any backgrounding, screen dismissal, or selection switch.
+    func retainsSelectionDuringTransientDeactivation(controllerID: UUID, machineID: String) -> Bool
     /// A terminal on this machine ended or was lost: only New Session may
     /// start another shell there.
     func requiresNewSession(_ machineID: String) -> Bool
@@ -753,6 +757,9 @@ protocol TerminalSessionFocus: AnyObject {
 extension TerminalSessionFocus {
     func activateKeyboard() async { await activateKeyboard(showKeyboard: true, source: nil) }
     func shows(controllerID: UUID, machineID: String) -> Bool { shows(machineID: machineID) }
+    func retainsSelectionDuringTransientDeactivation(controllerID: UUID, machineID: String) -> Bool {
+        shows(controllerID: controllerID, machineID: machineID)
+    }
     func attach(controllerID: UUID, machineID: String, source: TerminalSource,
                 encoder: any TerminalKeyboardEncoding) async throws -> TerminalKeyboardSession {
         try await attach(machineID: machineID, source: source, encoder: encoder)
@@ -958,6 +965,8 @@ final class TerminalSessionController {
     @ObservationIgnored private var keyboardRecoveryObservation: (keyboard: TerminalKeyboardSession, token: UUID)?
     @ObservationIgnored private var localInputReset: Task<Void, Never>?
     @ObservationIgnored private var pasteActivation: Task<Void, Never>?
+    @ObservationIgnored private let inFlightPasteGate = TerminalInFlightPasteGate()
+    @ObservationIgnored private var inFlightPasteResume: Task<Void, Never>?
     @ObservationIgnored private var tapActivation: Task<Void, Never>?
     @ObservationIgnored private var pointerFocusActivation: Task<Void, Never>?
     @ObservationIgnored private weak var focus: (any TerminalSessionFocus)?
@@ -1096,6 +1105,7 @@ extension TerminalSessionController {
         overviewBlocking = blocked
         if blocked {
             cancelInputActivations()
+            cancelInFlightPaste()
             localInputReset?.cancel()
             viewAttachment?.cancel()
             terminal?.input.retire(); keyboard?.suspend()
@@ -1112,6 +1122,7 @@ extension TerminalSessionController {
     func beginMuxSearch() {
         guard !stopped, phase == .live, hasFocusedPresentation, !localInputNeedsDecision else { return }
         connection?.muxControl?.inputRouting.discardPointers()
+        cancelInFlightPaste()
         muxSearchPresented = true
         viewAttachment?.cancel()
         terminal?.input.retire()
@@ -1158,8 +1169,7 @@ extension TerminalSessionController {
         connection?.muxControl?.inputRouting.discardPointers()
         interactionProblem = nil
         if view.input.canRequestPaste {
-            clipboard?.paste(text: text)
-            return
+            if clipboard?.paste(text: text) == true { return }
         }
 
         // Activation can suspend. Bound and validate the value before retaining
@@ -1186,8 +1196,7 @@ extension TerminalSessionController {
             let input = view.input
             for _ in 0..<100 {
                 guard stillSelected(), view.input === input else { return }
-                if input.canRequestPaste {
-                    self.clipboard?.paste(text: text)
+                if input.canRequestPaste, self.clipboard?.paste(text: text) == true {
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
@@ -1195,6 +1204,113 @@ extension TerminalSessionController {
             if stillSelected(), view.input === input {
                 self.interactionProblem = "This terminal is not ready for input yet. Paste again in a moment."
             }
+        }
+    }
+
+    /// Exact session + pane identity for binding an explicit user-initiated
+    /// in-flight paste across iOS's transient "Allow Paste" deactivation.
+    var currentSessionIdentity: TerminalSessionIdentity? {
+        guard !stopped, phase == .live else { return nil }
+        return TerminalSessionIdentity(
+            sessionIncarnation: id,
+            paneID: displayedMuxDestination?.paneID,
+            muxDestination: displayedMuxDestination
+        )
+    }
+
+    /// Updates the narrow in-flight paste gate on scene lifecycle changes.
+    /// `.background` immediately cancels any preserved paste; `.inactive`
+    /// preserves ONLY an explicit user-initiated Allow Paste within its tight
+    /// timeout while general delayed taps still cancel via sceneActivityGeneration.
+    func setSceneLifecyclePhase(_ lifecyclePhase: TerminalSceneLifecyclePhase) {
+        inFlightPasteGate.setPhase(lifecyclePhase)
+        if lifecyclePhase == .background {
+            cancelInFlightPaste()
+        }
+    }
+
+    func cancelInFlightPaste() {
+        inFlightPasteGate.cancel()
+        inFlightPasteResume?.cancel()
+        inFlightPasteResume = nil
+    }
+
+    /// Preserves ONLY an explicit user-initiated paste (from `PasteButton` or
+    /// `NativeTerminalInputView.paste(_:)`) across a transient `.active ->
+    /// .inactive -> .active` system "Allow Paste" alert, bound to the exact
+    /// `TerminalSessionIdentity` and a tight <= 10s timeout.
+    func pasteAcrossTransientDeactivation(text: String) {
+        guard let view = terminal else { return }
+        enqueueInFlightAllowPaste(text: text, from: view)
+    }
+
+    private func enqueueInFlightAllowPaste(text: String, from view: NativeTerminalView) {
+        guard !text.isEmpty, !isViewingOnly, !stopped, phase == .live,
+              terminal === view, !clipboardIsPresenting, !overviewBlocking,
+              !paneNavigationBusy, pasteRoutingIsCurrent,
+              focus?.retainsSelectionDuringTransientDeactivation(controllerID: id, machineID: target.machineID) == true,
+              let source = pump?.source,
+              let identity = currentSessionIdentity,
+              inFlightPasteGate.phase != .background,
+              inFlightPasteResume == nil,
+              !view.input.isWaitingForPasteProjection else { return }
+        connection?.muxControl?.inputRouting.discardPointers()
+        interactionProblem = nil
+        if inFlightPasteGate.phase == .active, view.isSceneActive,
+           clipboard?.paste(text: text) == true {
+            return
+        }
+        do {
+            _ = try inFlightPasteGate.begin(text: text, identity: identity)
+        } catch {
+            interactionProblem = Self.describe(error)
+            return
+        }
+        let expectedDestination = displayedMuxDestination
+        inFlightPasteResume = Task { [weak self, weak view] in
+            guard let self else { return }
+            defer {
+                self.inFlightPasteResume = nil
+            }
+            @MainActor func stillValidForInFlightPaste() -> Bool {
+                guard !Task.isCancelled, let view, !self.stopped, self.phase == .live,
+                      !self.isViewingOnly, !self.clipboardIsPresenting, !self.overviewBlocking,
+                      !self.paneNavigationBusy, self.pasteRoutingIsCurrent,
+                      self.terminal === view, self.pump?.source == source,
+                      self.displayedMuxDestination == expectedDestination,
+                      self.currentSessionIdentity == identity,
+                      self.inFlightPasteGate.phase != .background,
+                      self.focus?.retainsSelectionDuringTransientDeactivation(
+                          controllerID: self.id, machineID: self.target.machineID
+                      ) == true else {
+                    return false
+                }
+                return self.inFlightPasteGate.hasPendingPaste(for: identity)
+            }
+
+            var requestedActivation = false
+            while stillValidForInFlightPaste() {
+                guard let view else { break }
+                if self.inFlightPasteGate.phase == .active,
+                   self.canPasteIntoSelection,
+                   view.isSceneActive {
+                    if !view.input.canRequestPaste, !requestedActivation {
+                        requestedActivation = true
+                        await self.focus?.activateKeyboard(showKeyboard: false, source: source)
+                        continue
+                    }
+                    if self.clipboard?.canDeliverPaste == true {
+                        if let readyText = self.inFlightPasteGate.takeReadyPaste(for: identity) {
+                            _ = self.clipboard?.paste(text: readyText)
+                        }
+                        return
+                    }
+                } else {
+                    requestedActivation = false
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
+            }
+            self.inFlightPasteGate.cancel()
         }
     }
     func composeCommand() {
@@ -1497,6 +1613,7 @@ extension TerminalSessionController {
         try control.inputRouting.validateNavigation(plan)
         guard paneID != control.current.shown || requestedMuxPane != nil else { return nil }
         cancelInputActivations()
+        cancelInFlightPaste()
         requestedMuxPane = paneID
         requestedMuxNavigation = plan
         // A tab still opening from an earlier New Tab must not take over
@@ -1586,6 +1703,9 @@ extension TerminalSessionController {
         guard !stopped, connection?.muxControl === control,
               state.revision == control.inputRouting.current.revision else { return }
         if !state.ready || displayedMuxDestination != state.destination {
+            if displayedMuxDestination != state.destination {
+                cancelInFlightPaste()
+            }
             terminal?.input.retire()
             presenter?.acceptsFrames = false
             terminal?.renderer.setSceneActive(false)
@@ -1777,6 +1897,11 @@ extension TerminalSessionController {
         }
         if !focused {
             cancelInputActivations()
+            if focus?.retainsSelectionDuringTransientDeactivation(
+                controllerID: id, machineID: target.machineID
+            ) != true {
+                cancelInFlightPaste()
+            }
             // A delayed view/focus build must not navigate back to a machine
             // the user has already left. Its owner remains retained to join.
             viewAttachment?.cancel(); paneHandoff?.cancel()
@@ -2116,6 +2241,10 @@ extension TerminalSessionController {
             view.onKeyboardRequest = { [weak self, weak view] in
                 guard let view else { return }
                 self?.requestKeyboardFromTap(in: view)
+            }
+            view.onDeferredAllowPaste = { [weak self, weak view] text in
+                guard let view else { return }
+                self?.enqueueInFlightAllowPaste(text: text, from: view)
             }
             view.onFontSizeChange = { [weak self] size in self?.focus?.fontSizeChanged(size) }
             view.onFontRevision = { [weak self] revision in self?.applyFontRevision(revision) }
@@ -2662,6 +2791,7 @@ extension TerminalSessionController {
 
     private func sealLocalOwnership() {
         cancelInputActivations()
+        cancelInFlightPaste()
         presentationVisible = false
         retireKeyboardRecovery()
         muxObservation?.retire()
@@ -2781,6 +2911,7 @@ extension TerminalSessionController {
         if let inputNoticeDismissal { await inputNoticeDismissal.value }
         if let localInputReset { await localInputReset.value; self.localInputReset = nil }
         if let pasteActivation { await pasteActivation.value }
+        if let inFlightPasteResume { await inFlightPasteResume.value; self.inFlightPasteResume = nil }
         if let tapActivation { await tapActivation.value }
         if let pointerFocusActivation { await pointerFocusActivation.value; self.pointerFocusActivation = nil }
         if let paneHandoff { await paneHandoff.value; self.paneHandoff = nil }

@@ -172,3 +172,177 @@ public final class TerminalClipboardReview<Destination: Equatable & Sendable>: C
         try admit(candidate)
     }
 }
+
+/// Exact identity of a live terminal session and active mux pane visit.
+/// An explicit user-initiated in-flight paste preserved across a transient
+/// `.active -> .inactive -> .active` system permission alert ("Allow Paste")
+/// may ONLY be delivered when every component matches identically.
+public struct TerminalSessionIdentity: Hashable, Sendable {
+    public let sessionIncarnation: UUID
+    public let paneID: Int?
+    public let muxDestination: TerminalMuxInputRouting.Destination?
+
+    public init(
+        sessionIncarnation: UUID,
+        paneID: Int? = nil,
+        muxDestination: TerminalMuxInputRouting.Destination? = nil
+    ) {
+        self.sessionIncarnation = sessionIncarnation
+        self.paneID = paneID ?? muxDestination?.paneID
+        self.muxDestination = muxDestination
+    }
+}
+
+/// Scene lifecycle phases relevant to narrow in-flight paste preservation.
+public enum TerminalSceneLifecyclePhase: Equatable, Sendable {
+    case active
+    case inactive
+    case background
+}
+
+/// Narrow, security-preserving gate for an explicit user-initiated in-flight
+/// paste across iOS's transient `.active -> .inactive -> .active` "Allow Paste"
+/// system permission alert.
+///
+/// Security invariants:
+/// - `sceneActivityGeneration` still rotates on EVERY `.active <-> .inactive`
+///   and `.background` transition so general delayed keyboard taps always
+///   cancel immediately on `.inactive`.
+/// - Preserves at most ONE explicit user-initiated paste bound to an exact
+///   `TerminalSessionIdentity` (pane ID + session incarnation) within a tight
+///   timeout (<= 10 seconds).
+/// - Immediately cancels on `.background`, on active pane/session change, on
+///   explicit cancellation, or once the timeout elapses.
+@MainActor
+public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
+    public static let defaultTimeout: Duration = .seconds(10)
+    public static let maximumTimeout: Duration = .seconds(10)
+
+    public struct PendingPaste: Equatable, Sendable {
+        public let id: UUID
+        public let identity: TerminalSessionIdentity
+        public let text: String
+        public let expiresAt: ContinuousClock.Instant
+    }
+
+    public private(set) var pending: PendingPaste?
+    public private(set) var phase: TerminalSceneLifecyclePhase = .active
+    /// Rotates on every phase transition so general delayed keyboard taps
+    /// cannot survive `.inactive`.
+    public private(set) var sceneActivityGeneration = UUID()
+    public nonisolated var debugDescription: String { "TerminalInFlightPasteGate([redacted])" }
+
+    private let timeout: Duration
+
+    public init() {
+        self.timeout = Self.defaultTimeout
+    }
+
+    public init(timeout: Duration) throws {
+        guard timeout > .zero, timeout <= Self.maximumTimeout else {
+            throw TerminalClipboardError.invalidRange
+        }
+        self.timeout = timeout
+    }
+
+    /// Capture an explicit user-initiated paste bound to `identity`.
+    /// Validates text bounds and control characters identically to
+    /// `TerminalClipboardReview`. Refuses to overwrite an unexpired paste.
+    @discardableResult
+    public func begin(
+        text: String,
+        identity: TerminalSessionIdentity,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) throws -> UUID {
+        expireIfNeeded(now: now)
+        guard phase != .background else { throw TerminalClipboardError.unavailable }
+        guard pending == nil else { throw TerminalClipboardError.unavailable }
+        guard !text.isEmpty else { throw TerminalClipboardError.emptySelection }
+        guard text.utf8.count <= 32_768 else { throw TerminalClipboardError.capacity }
+        guard !text.unicodeScalars.contains(where: {
+            ($0.value < 32 && ![9, 10, 13].contains($0.value)) || (127...159).contains($0.value)
+        }) else { throw TerminalClipboardError.invalidGeometry }
+        let id = UUID()
+        pending = PendingPaste(
+            id: id,
+            identity: identity,
+            text: text,
+            expiresAt: now.advanced(by: timeout)
+        )
+        return id
+    }
+
+    /// Transition the scene lifecycle phase.
+    /// - `.inactive`: rotates `sceneActivityGeneration` (cancelling general
+    ///   delayed taps) while preserving an unexpired in-flight paste.
+    /// - `.background`: rotates `sceneActivityGeneration` AND immediately
+    ///   cancels any pending paste.
+    /// - `.active`: rotates `sceneActivityGeneration` and expires stale pastes.
+    public func setPhase(
+        _ newPhase: TerminalSceneLifecyclePhase,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) {
+        if phase != newPhase {
+            sceneActivityGeneration = UUID()
+        }
+        phase = newPhase
+        switch newPhase {
+        case .background:
+            pending = nil
+        case .inactive, .active:
+            expireIfNeeded(now: now)
+        }
+    }
+
+    /// Notify that the active session/pane identity changed. Any pending paste
+    /// targeting a different identity is immediately cancelled.
+    public func activeIdentityChanged(_ current: TerminalSessionIdentity?) {
+        guard let pending else { return }
+        if current != pending.identity {
+            self.pending = nil
+        }
+    }
+
+    /// Immediately cancel any pending in-flight paste.
+    public func cancel() {
+        pending = nil
+    }
+
+    /// Returns whether an unexpired pending paste matches `identity`.
+    public func hasPendingPaste(
+        for identity: TerminalSessionIdentity,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) -> Bool {
+        expireIfNeeded(now: now)
+        return pending?.identity == identity
+    }
+
+    /// Single-use consumption: returns the pending paste text ONLY when the
+    /// scene is `.active`, `currentIdentity` matches identically, and `now` is
+    /// strictly before `expiresAt`. Clears on delivery, mismatch, or expiry.
+    public func takeReadyPaste(
+        for currentIdentity: TerminalSessionIdentity,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) -> String? {
+        guard let current = pending else { return nil }
+        if now >= current.expiresAt {
+            pending = nil
+            return nil
+        }
+        guard current.identity == currentIdentity else {
+            pending = nil
+            return nil
+        }
+        guard phase == .active else {
+            return nil
+        }
+        pending = nil
+        return current.text
+    }
+
+    private func expireIfNeeded(now: ContinuousClock.Instant) {
+        if let current = pending, now >= current.expiresAt {
+            pending = nil
+        }
+    }
+}

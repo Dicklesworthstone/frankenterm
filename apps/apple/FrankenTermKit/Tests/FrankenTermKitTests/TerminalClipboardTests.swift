@@ -181,3 +181,130 @@ final class TerminalClipboardReviewTests: XCTestCase {
         XCTAssertEqual(owner.debugDescription, "TerminalClipboardReview([redacted])")
     }
 }
+
+@MainActor
+final class TerminalInFlightPasteGateTests: XCTestCase {
+    func testInFlightPasteSurvivesTransientInactiveAndDeliversToSameSessionWithinTimeout() throws {
+        let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([7, 9])
+        try routing.select(pane: 7)
+        let dest = try XCTUnwrap(routing.current.destination)
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID(), muxDestination: dest)
+        let start = ContinuousClock.now
+
+        _ = try gate.begin(text: "echo allowed\n", identity: session, now: start)
+        gate.setPhase(.inactive, now: start.advanced(by: .milliseconds(200)))
+        XCTAssertTrue(gate.hasPendingPaste(for: session, now: start.advanced(by: .seconds(2))))
+        XCTAssertNil(
+            gate.takeReadyPaste(for: session, now: start.advanced(by: .seconds(2))),
+            "paste must wait until scene returns to .active"
+        )
+
+        gate.setPhase(.active, now: start.advanced(by: .seconds(3)))
+        let delivered = gate.takeReadyPaste(for: session, now: start.advanced(by: .seconds(3)))
+        XCTAssertEqual(delivered, "echo allowed\n")
+        XCTAssertNil(
+            gate.takeReadyPaste(for: session, now: start.advanced(by: .seconds(3))),
+            "in-flight paste must be single-use"
+        )
+    }
+
+    func testInFlightPasteCancelsImmediatelyOnBackground() throws {
+        let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID(), paneID: 12)
+        let start = ContinuousClock.now
+
+        _ = try gate.begin(text: "ls -la", identity: session, now: start)
+        gate.setPhase(.inactive, now: start.advanced(by: .milliseconds(100)))
+        XCTAssertTrue(gate.hasPendingPaste(for: session, now: start.advanced(by: .milliseconds(100))))
+
+        gate.setPhase(.background, now: start.advanced(by: .milliseconds(250)))
+        XCTAssertNil(gate.pending, "entering .background must cancel in-flight paste immediately")
+
+        gate.setPhase(.active, now: start.advanced(by: .seconds(1)))
+        XCTAssertNil(
+            gate.takeReadyPaste(for: session, now: start.advanced(by: .seconds(1))),
+            "backgrounded paste must never revive on return to .active"
+        )
+    }
+
+    func testInFlightPasteCancelsWhenActivePaneOrSessionChanges() throws {
+        let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
+        let routing = TerminalMuxInputRouting()
+        try routing.replaceInventory([1, 2])
+        try routing.select(pane: 1)
+        let pane1 = try XCTUnwrap(routing.current.destination)
+        try routing.select(pane: 2)
+        let pane2 = try XCTUnwrap(routing.current.destination)
+
+        let incarnation = UUID()
+        let identity1 = TerminalSessionIdentity(sessionIncarnation: incarnation, muxDestination: pane1)
+        let identity2 = TerminalSessionIdentity(sessionIncarnation: incarnation, muxDestination: pane2)
+        let otherIncarnation = TerminalSessionIdentity(sessionIncarnation: UUID(), muxDestination: pane1)
+        let start = ContinuousClock.now
+
+        // Pane switch cancels even if returning to original pane later.
+        _ = try gate.begin(text: "pane-one-only", identity: identity1, now: start)
+        gate.setPhase(.inactive, now: start.advanced(by: .milliseconds(100)))
+        gate.activeIdentityChanged(identity2)
+        XCTAssertNil(gate.pending, "switching active pane must cancel immediately")
+        gate.setPhase(.active, now: start.advanced(by: .milliseconds(200)))
+        XCTAssertNil(gate.takeReadyPaste(for: identity1, now: start.advanced(by: .milliseconds(200))))
+
+        // Session incarnation mismatch cancels on delivery attempt.
+        _ = try gate.begin(text: "incarnation-one-only", identity: identity1, now: start.advanced(by: .milliseconds(300)))
+        XCTAssertNil(
+            gate.takeReadyPaste(for: otherIncarnation, now: start.advanced(by: .milliseconds(350))),
+            "different session incarnation must reject and clear paste"
+        )
+        XCTAssertNil(gate.pending)
+    }
+
+    func testInFlightPasteCancelsAfterTimeoutAndRejectsInvalidTimeouts() throws {
+        XCTAssertThrowsError(try TerminalInFlightPasteGate(timeout: .zero))
+        XCTAssertThrowsError(try TerminalInFlightPasteGate(timeout: .seconds(11)))
+
+        let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID(), paneID: 5)
+        let start = ContinuousClock.now
+
+        _ = try gate.begin(text: "timed-paste", identity: session, now: start)
+        gate.setPhase(.inactive, now: start.advanced(by: .seconds(1)))
+        gate.setPhase(.active, now: start.advanced(by: .seconds(10)))
+        XCTAssertNil(
+            gate.takeReadyPaste(for: session, now: start.advanced(by: .seconds(10))),
+            "paste at or past timeout must be cancelled"
+        )
+        XCTAssertNil(gate.pending)
+    }
+
+    func testGeneralDelayedKeyboardTapStillCancelsOnInactive() throws {
+        let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID(), paneID: 3)
+        let start = ContinuousClock.now
+
+        // Capture general delayed tap token AND an explicit in-flight paste before deactivation.
+        let delayedTapGeneration = gate.sceneActivityGeneration
+        _ = try gate.begin(text: "explicit-paste", identity: session, now: start)
+
+        gate.setPhase(.inactive, now: start.advanced(by: .milliseconds(100)))
+        XCTAssertNotEqual(
+            gate.sceneActivityGeneration,
+            delayedTapGeneration,
+            "sceneActivityGeneration must rotate on .inactive so general delayed keyboard taps cancel"
+        )
+
+        gate.setPhase(.active, now: start.advanced(by: .milliseconds(300)))
+        XCTAssertNotEqual(
+            gate.sceneActivityGeneration,
+            delayedTapGeneration,
+            "returning to .active must never restore a pre-deactivation delayed tap token"
+        )
+        XCTAssertEqual(
+            gate.takeReadyPaste(for: session, now: start.advanced(by: .milliseconds(300))),
+            "explicit-paste",
+            "only the explicit in-flight paste bound to the same session survives transient deactivation"
+        )
+    }
+}

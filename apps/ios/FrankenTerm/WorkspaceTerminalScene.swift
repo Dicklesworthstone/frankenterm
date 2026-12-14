@@ -118,6 +118,10 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     /// A touch begun before a lifecycle or machine transition cannot become a
     /// fresh navigation request merely because the same screen returns later.
     private var canvasGeneration = UUID()
+    /// Rotates on real screen, background, split, or selection changes, but NOT
+    /// on transient `.active -> .inactive` foreground deactivation caused by
+    /// iOS's system "Allow Paste" permission alert.
+    private var pasteTargetGeneration = UUID()
     @ObservationIgnored private var keyboardPresentation: (id: UUID, selection: TerminalNavigationSelection, visible: Bool)?
     /// A retained scene can reopen at another machine. Its previous selection
     /// must not create a terminal before the requested focus handoff commits.
@@ -614,7 +618,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         presentedPanel = panel
         overviewGeneration = UUID(); overviewVisit = overviewGeneration
         overviewChoice = nil; overviewCatalogID = nil; overviewPresented = true
-        canvasGeneration = UUID()
+        canvasGeneration = UUID(); pasteTargetGeneration = UUID()
         navigation.suspend()
         updatePresentationVisibility()
     }
@@ -969,7 +973,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         } catch { report(error); return }
         cancelOverview()
         cancelGroupAppearance()
-        canvasGeneration = UUID()
+        canvasGeneration = UUID(); pasteTargetGeneration = UUID()
         appearanceSelection = machineID
         onScreen = true
         screenVisit = visit
@@ -1081,7 +1085,8 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         cancelGroupAppearance()
         onScreen = false
         updateTerminalAuthenticationOwner()
-        canvasGeneration = UUID()
+        canvasGeneration = UUID(); pasteTargetGeneration = UUID()
+        for controller in allControllers { controller.cancelInFlightPaste() }
         appearanceSelection = nil
         navigation.suspend()
         updatePresentationVisibility()
@@ -1103,6 +1108,8 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         }
         if foreground != active { canvasGeneration = UUID() }
         foreground = active
+        let pastePhase: TerminalSceneLifecyclePhase = active ? .active : (inBackground ? .background : .inactive)
+        for controller in allControllers { controller.setSceneLifecyclePhase(pastePhase) }
         remoteFiles?.foregroundChanged(active)
         if active {
             if inBackground {
@@ -1138,6 +1145,8 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         cancelOverview()
         for controller in allControllers { controller.discardHostKeyMismatch() }
         inBackground = true
+        pasteTargetGeneration = UUID()
+        for controller in allControllers { controller.setSceneLifecyclePhase(.background) }
         cancelGroupAppearance()
         // iOS may stop executing immediately after its grace period. Time we
         // cannot observe a session must not count as a stable live interval.
@@ -1245,7 +1254,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
                     throw CancellationError()
                 }
                 try self.splitLayout.open(first: first, second: machineID, available: self.navigationMachineIDs)
-                self.canvasGeneration = UUID()
+                self.canvasGeneration = UUID(); self.pasteTargetGeneration = UUID()
                 self.updatePresentationVisibility()
             } catch {
                 if !(error is CancellationError), self.splitGeneration == generation { self.report(error) }
@@ -1255,7 +1264,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     func closeSplit() {
         splitGeneration = UUID(); splitJob?.cancel()
-        splitLayout.close(); canvasGeneration = UUID()
+        splitLayout.close(); canvasGeneration = UUID(); pasteTargetGeneration = UUID()
         updatePresentationVisibility()
     }
 
@@ -1263,7 +1272,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     func setSplitViewport(width: Double, isPad: Bool) {
         let allowed = TerminalSplitLayout.supports(width: width, isPad: isPad)
         guard splitAvailable != allowed else { return }
-        splitAvailable = allowed; canvasGeneration = UUID()
+        splitAvailable = allowed; canvasGeneration = UUID(); pasteTargetGeneration = UUID()
         updatePresentationVisibility()
     }
 
@@ -1493,13 +1502,34 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
     var toolbarPasteTarget: ToolbarPasteTarget? {
         guard permitsTerminalCreation, onScreen, let session = selectedSession,
               session.phase == .live, let viewID = session.terminalViewID else { return nil }
-        return .init(generation: canvasGeneration, controller: session.id, view: viewID,
+        return .init(generation: pasteTargetGeneration, controller: session.id, view: viewID,
                      pane: session.muxControl?.inputRouting.current.destination)
     }
 
+    private func matchesInFlightPasteTarget(_ target: ToolbarPasteTarget) -> Bool {
+        guard !closed, onScreen, !inBackground, !overviewBlocksInput, !groupAppearanceBlocksInput,
+              target.generation == pasteTargetGeneration,
+              let session = selectedSession, session.id == target.controller,
+              session.phase == .live, session.terminalViewID == target.view,
+              session.muxControl?.inputRouting.current.destination == target.pane else {
+            return false
+        }
+        return true
+    }
+
     func deliverToolbarPaste(_ items: [String], to target: ToolbarPasteTarget) {
-        guard toolbarPasteTarget == target else { return }
-        selectedSession?.paste(items: items)
+        guard matchesInFlightPasteTarget(target), let session = selectedSession else { return }
+        if toolbarPasteTarget == target, session.terminal?.isSceneActive == true,
+           session.terminal?.input.canRequestPaste == true {
+            session.paste(items: items)
+            return
+        }
+        do {
+            let text = try TerminalPasteReview.joinedText(items)
+            session.pasteAcrossTransientDeactivation(text: text)
+        } catch {
+            report(error)
+        }
     }
 
     var permitsCanvasNavigation: Bool {
@@ -2050,7 +2080,8 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         splitGeneration = UUID(); splitJob?.cancel()
         cancelOverview()
         cancelGroupAppearance()
-        canvasGeneration = UUID()
+        canvasGeneration = UUID(); pasteTargetGeneration = UUID()
+        for controller in allControllers { controller.cancelInFlightPaste() }
         pathMonitor?.cancel(); pathMonitor = nil
         cancelReconnects()
         for job in muxModeJobs.values { job.task.cancel() }
@@ -2139,7 +2170,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
         splitLayout.reconcile(previous: selectedMachineID, selected: selection?.machineID,
                               available: navigationMachineIDs)
         if selectedMachineID != selection?.machineID {
-            canvasGeneration = UUID()
+            canvasGeneration = UUID(); pasteTargetGeneration = UUID()
             selectedMachineID = selection?.machineID
             reconcileRemoteFiles()
             do { try connectionIntent.select(selectedMachineID) } catch { report(error) }
@@ -2148,7 +2179,7 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
             selectedTerminalSessionIDs[selection.machineID] = controller.terminalSessionID
         }
         if oldControllerID != selectedSession?.id {
-            canvasGeneration = UUID()
+            canvasGeneration = UUID(); pasteTargetGeneration = UUID()
             reconcileRemoteFiles()
         }
         updateTerminalAuthenticationOwner()
@@ -2210,6 +2241,12 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
 
     func shows(controllerID: UUID, machineID: String) -> Bool {
         isVisible(machineID) && displayedSession(machineID)?.id == controllerID
+    }
+
+    func retainsSelectionDuringTransientDeactivation(controllerID: UUID, machineID: String) -> Bool {
+        !closed && !inBackground && onScreen && !overviewBlocksInput && !groupAppearanceBlocksInput
+            && appearanceSelection == nil && machineID == selectedMachineID
+            && selectedSession?.id == controllerID
     }
 
     func attach(machineID: String, source: TerminalSource,

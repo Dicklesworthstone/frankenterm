@@ -150,12 +150,20 @@ public final class NativeTerminalClipboardController: NSObject {
         terminal.input.paste(nil)
     }
 
+    /// Whether the clipboard controller can immediately accept and dispatch a
+    /// paste into the currently installed native responder.
+    public var canDeliverPaste: Bool {
+        canPresent && !isPresenting && terminal?.input.canRequestPaste == true
+    }
+
     /// Text the system's paste control handed over (SwiftUI `PasteButton`,
     /// which reads the pasteboard without iOS asking for permission). The
     /// person chose to paste it, so it goes to this terminal at once.
-    public func paste(text: String) {
-        guard canPresent, !isPresenting, let terminal else { return }
+    @discardableResult
+    public func paste(text: String) -> Bool {
+        guard canDeliverPaste, let terminal else { return false }
         terminal.input.requestPaste(text: text)
+        return true
     }
 
     /// A local multiline editor, opened only by the user's Compose action.

@@ -69,6 +69,13 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     /// User paste may wait for its caret, but never for first attachment,
     /// history, another pane, or a replacement keyboard to become interactive.
     public var onPasteAwaitingProjection: (@MainActor () -> Bool)?
+    /// Invoked ONLY when an explicit user-initiated `paste(_:)` read the
+    /// pasteboard while `canRequestPaste` was true, and the responder retired
+    /// mid-read because iOS presented the system "Allow Paste" permission alert
+    /// (`.active -> .inactive`). The session owner may preserve ONLY this paste
+    /// across transient deactivation under strict session-identity + timeout
+    /// checks.
+    public var onDeferredAllowPaste: (@MainActor (String) -> Void)?
     public private(set) var accessoryModifiers = TerminalAccessoryModifiers()
     public private(set) var pendingPaste: TerminalPasteReview?
 
@@ -669,6 +676,10 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     public override func copy(_ sender: Any?) { copySelection?() }
     public override func paste(_ sender: Any?) {
         guard canRequestPaste, pasteboard.hasStrings else { return }
+        // Capture before reading the pasteboard: iOS's "Allow Paste" permission
+        // alert may briefly deactivate the scene and retire this responder while
+        // `pasteboard.strings` is awaiting user approval.
+        let deferredAllowPaste = onDeferredAllowPaste
         // Read only on the user's action. Never send a subset of a mixed
         // pasteboard or combine items from different clipboard revisions.
         let revision = pasteboard.changeCount
@@ -681,7 +692,16 @@ public final class NativeTerminalInputView: UIView, UITextInput {
             onFailure?(TerminalClipboardError.unavailable)
             return
         }
-        do { requestPaste(text: try TerminalPasteReview.joinedText(items)) }
+        do {
+            let text = try TerminalPasteReview.joinedText(items)
+            if canRequestPaste {
+                requestPaste(text: text)
+            } else if let deferredAllowPaste {
+                deferredAllowPaste(text)
+            } else {
+                requestPaste(text: text)
+            }
+        }
         catch { onFailure?(error) }
     }
     /// A deliberate user paste owns at most one bounded value while its live
@@ -1114,6 +1134,7 @@ public final class NativeTerminalView: UIView {
     /// A tap on the terminal while the keyboard is down: the owner brings a
     /// keyboard back (a tap while it is up puts it away).
     public var onKeyboardRequest: (@MainActor () -> Void)?
+    public var onDeferredAllowPaste: (@MainActor (String) -> Void)?
     /// The user changed the text size (pinch or ⌘+ / ⌘- / ⌘0); the owner keeps
     /// it for this terminal's later sessions and the others.
     public var onFontSizeChange: (@MainActor (Double) -> Void)?
@@ -1349,6 +1370,10 @@ public final class NativeTerminalView: UIView {
             guard let self, !self.retired, self.sceneActive, !self.renderer.isDisplayStalled,
                   let frame = self.renderer.admittedFrame else { return false }
             return frame.source == self.source && frame.isLive
+        }
+        input.onDeferredAllowPaste = { [weak self] text in
+            guard let self, !self.retired else { return }
+            self.onDeferredAllowPaste?(text)
         }
     }
 
@@ -2087,6 +2112,7 @@ public final class NativeTerminalView: UIView {
         replacement.frame = bounds; replacement.keyboardHolder = keyboardHolder
         input.onFailure = nil; input.onPasteReview = nil; input.onRetired = nil; input.onInputWithoutProjection = nil
         input.onPasteAwaitingProjection = nil
+        input.onDeferredAllowPaste = nil
         input.onKeyboardDismissed = nil
         input.removeFromSuperview(); input = replacement
         bindInput(); insertSubview(replacement, aboveSubview: renderer)
@@ -2103,7 +2129,7 @@ public final class NativeTerminalView: UIView {
         cancelHardwarePointer()
         clearSelection(); stopMomentum()
         onRemotePointer = nil
-        onKeyboardRequest = nil; onFontSizeChange = nil; onFontRevision = nil; onRemoteScroll = nil; onRemoteClick = nil
+        onKeyboardRequest = nil; onDeferredAllowPaste = nil; onFontSizeChange = nil; onFontRevision = nil; onRemoteScroll = nil; onRemoteClick = nil
         onKeyboardDismissed = nil; remoteScroll = nil; panAnchor = nil
         onLocalViewportChange = nil; localPan = nil
         sceneActivityGeneration = UUID()
@@ -2111,6 +2137,7 @@ public final class NativeTerminalView: UIView {
         input.canCopySelection = nil; input.copySelection = nil
         input.onFailure = nil; input.onPasteReview = nil; input.onRetired = nil; input.onInputWithoutProjection = nil
         input.onPasteAwaitingProjection = nil
+        input.onDeferredAllowPaste = nil
         input.onKeyboardDismissed = nil
         onHistoryViewportRequest = nil; liveButton.isHidden = true
         renderer.onFailure = nil; renderer.onCaret = nil; renderer.onAppearance = nil
