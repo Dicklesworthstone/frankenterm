@@ -2456,28 +2456,33 @@ struct WorkspaceTerminalScreen: View {
                     }
                 }
             }
+            .overlay(alignment: .top) {
+                Group {
+                    if let session = scene.selectedSession, let recovery = session.localInputRecovery {
+                        inputRecoveryBanner(recovery, session: session)
+                    } else if scene.selectedSession?.resolvingLocalInput == true {
+                        ProgressView("Resetting keyboard…")
+                            .padding(14).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).padding()
+                            .allowsHitTesting(false)
+                    } else if let session = scene.selectedSession, let problem = session.interactionProblem {
+                        problemBanner(problem) { session.dismissInteractionProblem() }
+                    } else if let problem = scene.problem {
+                        problemBanner(problem) { scene.dismissProblem() }
+                    } else if scene.selectedSession?.shownMuxPaneWaiting == true {
+                        // Not dismissable: it says what the pane is doing and leaves
+                        // when the machine sends the pane's screen.
+                        ProgressView("The machine is busy and is not sending this pane's screen. Still asking…")
+                            .padding(14).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).padding()
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("terminal.mux.waiting")
+                    }
+                }
+                .environment(\.colorScheme, chrome)
+            }
         }
         .background(background.ignoresSafeArea())
         .animation(.smooth(duration: 0.25), value: scene.selectedMachineID)
         .sensoryFeedback(.selection, trigger: scene.selectedMachineID)
-        .overlay(alignment: .bottom) {
-            if let session = scene.selectedSession, let recovery = session.localInputRecovery {
-                inputRecoveryBanner(recovery, session: session)
-            } else if scene.selectedSession?.resolvingLocalInput == true {
-                ProgressView("Resetting keyboard…")
-                    .padding(14).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).padding()
-            } else if let session = scene.selectedSession, let problem = session.interactionProblem {
-                problemBanner(problem) { session.dismissInteractionProblem() }
-            } else if let problem = scene.problem {
-                problemBanner(problem) { scene.dismissProblem() }
-            } else if scene.selectedSession?.shownMuxPaneWaiting == true {
-                // Not dismissable: it says what the pane is doing and leaves
-                // when the machine sends the pane's screen.
-                ProgressView("The machine is busy and is not sending this pane's screen. Still asking…")
-                    .padding(14).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)).padding()
-                    .accessibilityIdentifier("terminal.mux.waiting")
-            }
-        }
         .navigationTitle(scene.workspaceName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbar(machine) }
