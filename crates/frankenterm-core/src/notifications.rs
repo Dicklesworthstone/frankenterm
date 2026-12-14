@@ -1159,7 +1159,7 @@ fn notification_fingerprint(parts: &[&str]) -> String {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn notification_admission_is_permanent(error: &crate::Error) -> bool {

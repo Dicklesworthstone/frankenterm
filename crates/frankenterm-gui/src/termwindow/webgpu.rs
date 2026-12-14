@@ -960,6 +960,7 @@ impl WebGpuTexture {
                 | wgpu::TextureUsages::COPY_SRC,
             label: Some("Texture Atlas"),
             view_formats: &view_formats,
+            texture_binding_view_dimension: None,
         });
         Ok(Self {
             texture,
@@ -1522,6 +1523,7 @@ impl WebGpuState {
                 .using_resolution(adapter.limits()),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 label: None,
+                default_queue: Default::default(),
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
             })

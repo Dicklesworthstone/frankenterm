@@ -347,6 +347,7 @@ async fn render_headless_async(
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             label: Some("frankenterm-gui headless render device"),
+            default_queue: Default::default(),
             memory_hints: Default::default(),
             trace: wgpu::Trace::Off,
         })
@@ -376,6 +377,7 @@ async fn render_headless_async(
         format,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[format],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -404,6 +406,7 @@ async fn render_headless_async(
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[format],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

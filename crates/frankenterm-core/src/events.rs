@@ -2585,7 +2585,7 @@ impl NotificationGate {
             hasher.update(period.subsec_nanos().to_be_bytes());
             hasher.update((capacity as u64).to_be_bytes());
         }
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 
     /// Access the inner filter (e.g., for status output).
