@@ -7067,6 +7067,11 @@ impl PolicyEngine {
             context.set_risk(risk);
         }
 
+        // Approval may waive a warning, never a later hard denial. Keep the
+        // first approval reason while evaluating all remaining safety gates;
+        // callers may turn the final RequireApproval into an allow-once grant.
+        let mut pending_approval: Option<PolicyDecision> = None;
+
         // Track whether the credential broker gate has explicitly authorized
         // this action.  When true, the generic `is_destructive()` gate later
         // in the pipeline is skipped because the broker's scope/sensitivity
@@ -7122,23 +7127,21 @@ impl PolicyEngine {
                         Some("require_approval"),
                         Some(reason.clone()),
                     );
-                    context.set_determining_rule("policy.credential_broker");
-                    return PolicyDecision::require_approval_with_rule(
-                        reason,
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(reason, "policy.credential_broker")
+                    });
+                } else {
+                    context.record_rule(
                         "policy.credential_broker",
-                    )
-                    .with_context(context);
+                        false,
+                        None,
+                        Some(format!(
+                            "credential access authorized for {}:{} at sensitivity {sensitivity}",
+                            scope.provider, scope.resource
+                        )),
+                    );
+                    credential_broker_authorized = true;
                 }
-                context.record_rule(
-                    "policy.credential_broker",
-                    false,
-                    None,
-                    Some(format!(
-                        "credential access authorized for {}:{} at sensitivity {sensitivity}",
-                        scope.provider, scope.resource
-                    )),
-                );
-                credential_broker_authorized = true;
             }
         }
 
@@ -7269,12 +7272,9 @@ impl PolicyEngine {
                         Some("require_approval"),
                         Some(hit.reason()),
                     );
-                    context.set_determining_rule("policy.rate_limit");
-                    return PolicyDecision::require_approval_with_rule(
-                        hit.reason(),
-                        "policy.rate_limit",
-                    )
-                    .with_context(context);
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(hit.reason(), "policy.rate_limit")
+                    });
                 }
             }
         } else {
@@ -7314,25 +7314,26 @@ impl PolicyEngine {
                         Some("require_approval"),
                         Some("pane in alternate screen".to_string()),
                     );
-                    context.set_determining_rule("policy.block_alt_screen");
-                    return PolicyDecision::require_approval_with_rule(
-                        "Pane is in the alternate screen (fullscreen app) - approval required before sending",
-                        "policy.block_alt_screen",
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(
+                            "Pane is in the alternate screen (fullscreen app) - approval required before sending",
+                            "policy.block_alt_screen",
+                        )
+                    });
+                } else {
+                    context.record_rule(
+                        "policy.alt_screen",
+                        true,
+                        Some("deny"),
+                        Some("alt screen active".to_string()),
+                    );
+                    context.set_determining_rule("policy.alt_screen");
+                    return PolicyDecision::deny_with_rule(
+                        "Cannot send text while in alt-screen mode (vim, less, etc.)",
+                        "policy.alt_screen",
                     )
                     .with_context(context);
                 }
-                context.record_rule(
-                    "policy.alt_screen",
-                    true,
-                    Some("deny"),
-                    Some("alt screen active".to_string()),
-                );
-                context.set_determining_rule("policy.alt_screen");
-                return PolicyDecision::deny_with_rule(
-                    "Cannot send text while in alt-screen mode (vim, less, etc.)",
-                    "policy.alt_screen",
-                )
-                .with_context(context);
             }
             match input.capabilities.alt_screen {
                 Some(false) => {
@@ -7350,12 +7351,12 @@ impl PolicyEngine {
                         Some("require_approval"),
                         Some("alt screen state unknown".to_string()),
                     );
-                    context.set_determining_rule("policy.alt_screen_unknown");
-                    return PolicyDecision::require_approval_with_rule(
-                        "Alt-screen state unknown - approval required before sending",
-                        "policy.alt_screen_unknown",
-                    )
-                    .with_context(context);
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(
+                            "Alt-screen state unknown - approval required before sending",
+                            "policy.alt_screen_unknown",
+                        )
+                    });
                 }
                 None => {
                     context.record_rule(
@@ -7367,7 +7368,7 @@ impl PolicyEngine {
                         ),
                     );
                 }
-                Some(true) => unreachable!("alt-screen deny path returned earlier"),
+                Some(true) => {} // Approval was recorded above; hard denials returned.
             }
         }
 
@@ -7384,29 +7385,29 @@ impl PolicyEngine {
                     | ActionKind::SendCtrlZ
             )
             && input.capabilities.has_recent_gap
+            && !input.actor.is_trusted()
         {
             // Recent gap means we might have missed output - require approval
-            if !input.actor.is_trusted() {
-                context.record_rule(
-                    "policy.recent_gap",
-                    true,
-                    Some("require_approval"),
-                    Some("recent capture gap detected".to_string()),
-                );
-                context.set_determining_rule("policy.recent_gap");
-                return PolicyDecision::require_approval_with_rule(
+            context.record_rule(
+                "policy.recent_gap",
+                true,
+                Some("require_approval"),
+                Some("recent capture gap detected".to_string()),
+            );
+            pending_approval.get_or_insert_with(|| {
+                PolicyDecision::require_approval_with_rule(
                     "Recent capture gap detected - approval required before sending",
                     "policy.recent_gap",
                 )
-                .with_context(context);
-            }
+            });
+        } else {
+            context.record_rule(
+                "policy.recent_gap",
+                false,
+                None,
+                Some("recent gap approval not required".to_string()),
+            );
         }
-        context.record_rule(
-            "policy.recent_gap",
-            false,
-            None,
-            Some("no recent gap".to_string()),
-        );
 
         // Check prompt state for send actions
         if matches!(
@@ -7442,12 +7443,12 @@ impl PolicyEngine {
                     Some("require_approval"),
                     Some("prompt inactive and actor untrusted".to_string()),
                 );
-                context.set_determining_rule("policy.prompt_unknown");
-                return PolicyDecision::require_approval_with_rule(
-                    "Pane state unknown - approval required before sending (no OSC 133 prompt evidence for this pane; run `ft setup shell` in the pane's shell to publish prompt markers)",
-                    "policy.prompt_unknown",
-                )
-                .with_context(context);
+                pending_approval.get_or_insert_with(|| {
+                    PolicyDecision::require_approval_with_rule(
+                        "Pane state unknown - approval required before sending (no OSC 133 prompt evidence for this pane; run `ft setup shell` in the pane's shell to publish prompt markers)",
+                        "policy.prompt_unknown",
+                    )
+                });
             }
         } else {
             context.record_rule(
@@ -7567,7 +7568,6 @@ impl PolicyEngine {
                             Some("require_approval"),
                             Some(reason.clone()),
                         );
-                        context.set_determining_rule(RCH_HEAVY_COMPUTE_RULE_ID);
                         context.add_evidence(
                             "rch_proof_command_safety",
                             format!("{rch_proof_safety:?}"),
@@ -7575,11 +7575,12 @@ impl PolicyEngine {
                         context
                             .add_evidence("rch_proof_reason_code", rch_proof_safety.reason_code());
                         context.add_evidence("rch_recommended_prefix", prefix);
-                        return PolicyDecision::require_approval_with_rule(
-                            reason,
-                            RCH_HEAVY_COMPUTE_RULE_ID,
-                        )
-                        .with_context(context);
+                        pending_approval.get_or_insert_with(|| {
+                            PolicyDecision::require_approval_with_rule(
+                                reason,
+                                RCH_HEAVY_COMPUTE_RULE_ID,
+                            )
+                        });
                     }
                 }
 
@@ -7596,14 +7597,14 @@ impl PolicyEngine {
                         Some("require_approval"),
                         Some(reason.clone()),
                     );
-                    context.set_determining_rule(RCH_HEAVY_COMPUTE_RULE_ID);
                     context.add_evidence("rch_required", "true");
                     context.add_evidence("rch_recommended_prefix", prefix);
-                    return PolicyDecision::require_approval_with_rule(
-                        reason,
-                        RCH_HEAVY_COMPUTE_RULE_ID,
-                    )
-                    .with_context(context);
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(
+                            reason,
+                            RCH_HEAVY_COMPUTE_RULE_ID,
+                        )
+                    });
                 }
 
                 match evaluate_command_gate(text, &self.command_gate) {
@@ -7633,9 +7634,9 @@ impl PolicyEngine {
                             Some("require_approval"),
                             Some(reason.clone()),
                         );
-                        context.set_determining_rule(rule_id.clone());
-                        return PolicyDecision::require_approval_with_rule(reason, rule_id)
-                            .with_context(context);
+                        pending_approval.get_or_insert_with(|| {
+                            PolicyDecision::require_approval_with_rule(reason, rule_id)
+                        });
                     }
                 }
             } else {
@@ -7686,6 +7687,7 @@ impl PolicyEngine {
             }
         }
 
+        let mut configured_allow = None;
         if let (Some(rule), Some(decision)) = (rule_result.matching_rule, rule_result.decision) {
             let rule_id = format!("config.rule.{}", rule.id);
             let reason = rule
@@ -7699,16 +7701,29 @@ impl PolicyEngine {
                     return PolicyDecision::deny_with_rule(reason, rule_id).with_context(context);
                 }
                 PolicyRuleDecision::RequireApproval => {
-                    context.set_determining_rule(&rule_id);
-                    return PolicyDecision::require_approval_with_rule(reason, rule_id)
-                        .with_context(context);
+                    pending_approval.get_or_insert_with(|| {
+                        PolicyDecision::require_approval_with_rule(reason, rule_id)
+                    });
                 }
                 PolicyRuleDecision::Allow => {
-                    // Allow rules short-circuit to allow (skipping default checks)
-                    context.set_determining_rule(&rule_id);
-                    return PolicyDecision::allow_with_rule(rule_id).with_context(context);
+                    // A configured allow may skip the default destructive-action
+                    // check, but cannot waive an earlier safety approval.
+                    configured_allow = Some(PolicyDecision::allow_with_rule(rule_id));
                 }
             }
+        }
+
+        if let Some(decision) = pending_approval {
+            if let Some(rule_id) = decision.rule_id() {
+                context.set_determining_rule(rule_id);
+            }
+            return decision.with_context(context);
+        }
+        if let Some(decision) = configured_allow {
+            if let Some(rule_id) = decision.rule_id() {
+                context.set_determining_rule(rule_id);
+            }
+            return decision.with_context(context);
         }
 
         // Destructive actions require approval for non-trusted actors.
@@ -12936,6 +12951,185 @@ mod tests {
     // ========================================================================
     // PolicyEngine Authorization Tests
     // ========================================================================
+
+    fn approval_precedence_rules(decision: PolicyRuleDecision) -> PolicyRulesConfig {
+        PolicyRulesConfig {
+            enabled: true,
+            rules: vec![PolicyRule {
+                id: "late-policy".to_string(),
+                description: None,
+                priority: 1,
+                match_on: PolicyRuleMatch::default(),
+                decision,
+                message: Some("Configured policy decision".to_string()),
+            }],
+        }
+    }
+
+    fn assert_retained_approval_trace(decision: &PolicyDecision, rule_id: &str) {
+        let context = decision.context().expect("policy evaluation needs context");
+        assert_eq!(context.determining_rule.as_deref(), decision.rule_id());
+        assert!(context.rules_evaluated.iter().any(|rule| {
+            rule.rule_id == rule_id
+                && rule.matched
+                && rule.decision.as_deref() == Some("require_approval")
+        }));
+    }
+
+    #[test]
+    fn authorize_state_approvals_cannot_hide_native_command_denial() {
+        let mut unknown_prompt = unreserved(PaneCapabilities::prompt());
+        unknown_prompt.prompt_active = false;
+        let mut unknown_alt_screen = unreserved(PaneCapabilities::prompt());
+        unknown_alt_screen.alt_screen = None;
+        let mut recent_gap = unreserved(PaneCapabilities::prompt());
+        recent_gap.has_recent_gap = true;
+        for (caps, approval_rule) in [
+            (unknown_prompt, "policy.prompt_unknown"),
+            (unknown_alt_screen, "policy.alt_screen_unknown"),
+            (recent_gap, "policy.recent_gap"),
+            (
+                unreserved(PaneCapabilities::alt_screen()),
+                "policy.block_alt_screen",
+            ),
+        ] {
+            let mut engine = PolicyEngine::strict().with_block_alt_screen(true);
+            let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+                .with_pane(1)
+                .with_capabilities(caps)
+                .with_command_text("rm -rf /");
+            for decision in [engine.authorize_preview(&input), engine.authorize(&input)] {
+                assert!(decision.is_denied(), "{approval_rule}: {decision:?}");
+                assert_eq!(decision.rule_id(), Some("command.rm_rf_root"));
+                assert_retained_approval_trace(&decision, approval_rule);
+            }
+        }
+    }
+
+    #[test]
+    fn authorize_rate_approval_cannot_hide_later_hard_denials() {
+        for (caps, command, denying_rule) in [
+            (
+                unreserved(PaneCapabilities::prompt()),
+                "rm -rf /",
+                "command.rm_rf_root",
+            ),
+            (
+                unreserved(PaneCapabilities::running()),
+                "echo ready",
+                "policy.prompt_required",
+            ),
+            (
+                unreserved(PaneCapabilities::alt_screen()),
+                "echo ready",
+                "policy.alt_screen",
+            ),
+        ] {
+            let mut engine = PolicyEngine::new(1, 100, true);
+            let warmup = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+                .with_pane(1)
+                .with_capabilities(unreserved(PaneCapabilities::prompt()));
+            assert!(engine.authorize(&warmup).is_allowed());
+            let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+                .with_pane(1)
+                .with_capabilities(caps)
+                .with_command_text(command);
+            for decision in [engine.authorize_preview(&input), engine.authorize(&input)] {
+                assert!(decision.is_denied(), "{denying_rule}: {decision:?}");
+                assert_eq!(decision.rule_id(), Some(denying_rule));
+                assert_retained_approval_trace(&decision, "policy.rate_limit");
+                assert!(decision.context().unwrap().rate_limit.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn authorize_gap_approval_cannot_hide_running_command_denial() {
+        let mut caps = unreserved(PaneCapabilities::running());
+        caps.has_recent_gap = true;
+        let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+            .with_pane(1)
+            .with_capabilities(caps)
+            .with_command_text("echo ready");
+        let decision = PolicyEngine::strict().authorize(&input);
+        assert!(decision.is_denied());
+        assert_eq!(decision.rule_id(), Some("policy.prompt_required"));
+        assert_retained_approval_trace(&decision, "policy.recent_gap");
+        let gap_traces: Vec<_> = decision
+            .context()
+            .unwrap()
+            .rules_evaluated
+            .iter()
+            .filter(|rule| rule.rule_id == "policy.recent_gap")
+            .collect();
+        assert_eq!(gap_traces.len(), 1, "gap evidence must not contradict itself");
+        assert!(gap_traces[0].matched);
+    }
+
+    #[test]
+    fn authorize_custom_deny_overrides_command_gate_review() {
+        let mut engine = PolicyEngine::strict()
+            .with_policy_rules(approval_precedence_rules(PolicyRuleDecision::Deny));
+        let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+            .with_pane(1)
+            .with_capabilities(unreserved(PaneCapabilities::prompt()))
+            .with_command_text("git reset --hard");
+        for decision in [engine.authorize_preview(&input), engine.authorize(&input)] {
+            assert!(decision.is_denied());
+            assert_eq!(decision.rule_id(), Some("config.rule.late-policy"));
+            let context = decision.context().unwrap();
+            assert_eq!(context.determining_rule.as_deref(), decision.rule_id());
+            assert!(context.rules_evaluated.iter().any(|rule| {
+                rule.rule_id.starts_with("dcg.")
+                    && rule.matched
+                    && rule.decision.as_deref() == Some("require_approval")
+            }));
+        }
+    }
+
+    #[test]
+    fn authorize_keeps_first_approval_and_all_later_warning_evidence() {
+        for configured_decision in [PolicyRuleDecision::Allow, PolicyRuleDecision::RequireApproval] {
+            let mut engine = PolicyEngine::strict()
+                .with_policy_rules(approval_precedence_rules(configured_decision));
+            let mut caps = unreserved(PaneCapabilities::unknown());
+            caps.has_recent_gap = true;
+            let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+                .with_pane(1)
+                .with_capabilities(caps)
+                .with_command_text("git reset --hard");
+            let decision = engine.authorize(&input);
+            assert!(decision.requires_approval());
+            assert_eq!(decision.rule_id(), Some("policy.alt_screen_unknown"));
+            for rule_id in [
+                "policy.alt_screen_unknown",
+                "policy.recent_gap",
+                "policy.prompt_unknown",
+            ] {
+                assert_retained_approval_trace(&decision, rule_id);
+            }
+            let context = decision.context().unwrap();
+            assert!(context.rules_evaluated.iter().any(|rule| {
+                rule.rule_id.starts_with("dcg.")
+                    && rule.decision.as_deref() == Some("require_approval")
+            }));
+            assert!(context.rules_evaluated.iter().any(|rule| {
+                rule.rule_id == "config.rule.late-policy" && rule.matched
+            }));
+        }
+    }
+
+    #[test]
+    fn authorize_rch_review_cannot_hide_later_native_command_denial() {
+        let input = PolicyInput::new(ActionKind::SendText, ActorKind::Robot)
+            .with_pane(1)
+            .with_capabilities(unreserved(PaneCapabilities::prompt()))
+            .with_command_text("cargo check\nrm -rf /");
+        let decision = PolicyEngine::strict().authorize(&input);
+        assert!(decision.is_denied());
+        assert_eq!(decision.rule_id(), Some("command.rm_rf_root"));
+        assert_retained_approval_trace(&decision, RCH_HEAVY_COMPUTE_RULE_ID);
+    }
 
     #[test]
     fn authorize_allows_read_operations() {
@@ -19185,6 +19379,28 @@ mod tests {
         );
         assert_eq!(decision.rule_id(), Some("policy.credential_broker"));
         assert!(decision.requires_approval());
+        assert_retained_approval_trace(&decision, "policy.credential_broker");
+        assert_eq!(
+            decision
+                .context()
+                .unwrap()
+                .rules_evaluated
+                .iter()
+                .filter(|rule| rule.rule_id == "policy.credential_broker")
+                .count(),
+            1,
+            "a sensitivity warning must not also be recorded as authorized"
+        );
+
+        engine = engine.with_policy_rules(approval_precedence_rules(PolicyRuleDecision::Deny));
+        let denied = engine.authorize_connector_credential_action(
+            &input,
+            &scope,
+            CredentialSensitivity::High,
+        );
+        assert!(denied.is_denied());
+        assert_eq!(denied.rule_id(), Some("config.rule.late-policy"));
+        assert_retained_approval_trace(&denied, "policy.credential_broker");
     }
 
     #[test]
