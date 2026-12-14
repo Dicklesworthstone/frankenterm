@@ -35,7 +35,7 @@ pub enum PreconditionKind {
 }
 
 /// A single precondition attached to a step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Precondition {
     pub kind: PreconditionKind,

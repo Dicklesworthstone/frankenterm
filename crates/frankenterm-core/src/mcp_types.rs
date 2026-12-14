@@ -767,6 +767,10 @@ pub(super) struct McpMissionAssignmentData {
     pub assignment_id: String,
     pub candidate_id: String,
     pub assignee: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<crate::tx_plan_compiler::Precondition>,
     pub run_state: String,
     pub agent_state: String,
     pub action_state: String,
@@ -2655,6 +2659,8 @@ mod tests {
                 assignment_id: assignment_id.clone(),
                 candidate_id: candidate_id.clone(),
                 assignee: assignee.clone(),
+                depends_on: Vec::new(),
+                preconditions: Vec::new(),
                 run_state: run_state.clone(),
                 agent_state: agent_state.clone(),
                 action_state: action_state.clone(),

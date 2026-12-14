@@ -2333,6 +2333,11 @@ pub struct MissionAssignmentData {
     pub assignment_id: String,
     pub candidate_id: String,
     pub assignee: String,
+    /// Authored requirements; this state view does not attest durable success.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<crate::tx_plan_compiler::Precondition>,
     pub assigned_by: crate::plan::MissionActorRole,
     pub action_type: String,
     pub run_state: MissionRunState,
@@ -6706,6 +6711,14 @@ mod tests {
             assignment_id: "a-1".to_string(),
             candidate_id: "c-1".to_string(),
             assignee: "agent-x".to_string(),
+            depends_on: vec!["a-0".to_string()],
+            preconditions: vec![crate::tx_plan_compiler::Precondition {
+                kind: crate::tx_plan_compiler::PreconditionKind::TargetReachable {
+                    target_id: "pane:7".to_string(),
+                },
+                description: "Observe the target before dispatch".to_string(),
+                required: true,
+            }],
             assigned_by: crate::plan::MissionActorRole::Planner,
             action_type: "send_text".to_string(),
             run_state: MissionRunState::Pending,
@@ -6719,6 +6732,11 @@ mod tests {
         let json = serde_json::to_string(&data).unwrap();
         let back: MissionAssignmentData = serde_json::from_str(&json).unwrap();
         assert_eq!(back.assignment_id, "a-1");
+        assert_eq!(back.depends_on, vec!["a-0".to_string()]);
+        assert_eq!(
+            serde_json::to_value(&back.preconditions).unwrap(),
+            serde_json::to_value(&data.preconditions).unwrap()
+        );
         assert_eq!(back.run_state, MissionRunState::Pending);
         assert_eq!(back.agent_state, MissionAgentState::Approved);
     }
@@ -6786,6 +6804,8 @@ mod tests {
                 assignment_id: "a-1".to_string(),
                 candidate_id: "c-1".to_string(),
                 assignee: "x".to_string(),
+                depends_on: Vec::new(),
+                preconditions: Vec::new(),
                 assigned_by: crate::plan::MissionActorRole::Dispatcher,
                 action_type: "send_text".to_string(),
                 run_state: MissionRunState::Pending,

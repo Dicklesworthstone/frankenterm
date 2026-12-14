@@ -5718,6 +5718,17 @@ enum RobotReservationCommands {
     List,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct MissionAssignmentRequirementsArgs {
+    /// Assignment that must have durable success before this action; repeat for each dependency
+    #[arg(long, value_name = "ASSIGNMENT_ID")]
+    depends_on: Vec<String>,
+
+    /// Typed JSON array of transaction preconditions, at most 64 KiB
+    #[arg(long, value_name = "JSON_FILE")]
+    preconditions_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum RobotMissionCommands {
     /// Create a draft with one literal pane action, pending assignment approval
@@ -5737,6 +5748,8 @@ enum RobotMissionCommands {
         /// Attribution only; does not grant runtime authority
         #[arg(long, default_value = "robot-operator")]
         assignee: String,
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
         /// Preview the draft without publishing it or checking destination publication authority
         #[arg(long)]
         dry_run: bool,
@@ -5753,13 +5766,15 @@ enum RobotMissionCommands {
         text: String,
         #[arg(long, default_value = "robot-operator")]
         assignee: String,
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
         #[arg(long)]
         mission_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Append a bounded Pending pane observation in assignment order
+    /// Append a bounded Pending pane observation with optional assignment dependencies
     #[command(group(clap::ArgGroup::new("wait_condition").required(true).args(["rule_id", "idle_for_ms", "stable_for_ms"])))]
     AddWait {
         #[arg(long)]
@@ -5777,6 +5792,8 @@ enum RobotMissionCommands {
         timeout_ms: u64,
         #[arg(long, default_value = "robot-operator")]
         assignee: String,
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
         #[arg(long)]
         mission_file: Option<PathBuf>,
         #[arg(long)]
@@ -5818,7 +5835,7 @@ enum RobotMissionCommands {
         dry_run: bool,
     },
 
-    /// Drive a bounded ordered prefix of approved assignment actions as a Robot actor
+    /// Drive approved actions in dependency order, preserving stored order among ready assignments
     Drive {
         #[arg(long)]
         expected_token: String,
@@ -6629,6 +6646,9 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         #[arg(long, default_value = "cli-operator")]
         assignee: String,
 
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
+
         /// Validate a projected draft; destination publication checks are not performed
         #[arg(long)]
         dry_run: bool,
@@ -6656,6 +6676,9 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         #[arg(long, default_value = "cli-operator")]
         assignee: String,
 
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
+
         /// Mission JSON file (default: .ft/mission/active.json)
         #[arg(long)]
         mission_file: Option<PathBuf>,
@@ -6669,10 +6692,10 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         format: String,
     },
 
-    /// Append a bounded pane observation before later assignments may run
+    /// Append a bounded pane observation with optional assignment dependencies
     #[command(
         group(clap::ArgGroup::new("wait_condition").required(true).args(["rule_id", "idle_for_ms", "stable_for_ms"])),
-        long_about = "Append a Pending-approval pane wait to an unreviewed, unstarted mission. Select exactly one configured pattern rule, idle duration, or stable-tail duration. The timeout is at most five minutes. Drive preserves stored order and stops if the wait fails, so later sends remain unexecuted. A rule examines current output and may already match; idle and stable-tail observations do not certify command success."
+        long_about = "Append a Pending-approval pane wait to an unreviewed, unstarted mission. Select exactly one configured pattern rule, idle duration, or stable-tail duration. The timeout is at most five minutes. Drive follows dependencies and preserves stored order among ready assignments. It stops on a failed wait, preserving existing send/wait queues that have no dependencies. A rule examines current output and may already match; idle and stable-tail observations do not certify command success."
     )]
     AddWait {
         /// Exact revision_token JSON from mission status; stale tokens fail closed
@@ -6702,6 +6725,9 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         /// Assignment attribution; does not grant runtime authority
         #[arg(long, default_value = "cli-operator")]
         assignee: String,
+
+        #[command(flatten)]
+        requirements: MissionAssignmentRequirementsArgs,
 
         /// Mission JSON file (default: .ft/mission/active.json)
         #[arg(long)]
@@ -6803,7 +6829,7 @@ Snapshot selection is advisory; recheck live ownership before approving work."#
         format: String,
     },
 
-    /// Drive a bounded prefix of explicit pane assignments in stored order
+    /// Drive a bounded prefix in dependency order, preserving stored order among ready assignments
     Drive {
         /// Exact revision_token JSON from mission status; concurrent changes stop the drive
         #[arg(long)]
@@ -14310,6 +14336,10 @@ struct RobotMissionAssignmentData {
     assignment_id: String,
     candidate_id: String,
     assignee: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preconditions: Vec<frankenterm_core::tx_plan_compiler::Precondition>,
     assigned_by: frankenterm_core::plan::MissionActorRole,
     action_type: String,
     run_state: RobotMissionRunState,
@@ -59609,7 +59639,11 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                             .with_resolved_capabilities(resolved_capabilities);
                                         let prepare_context =
                                             frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                                                layout.root.to_string_lossy().to_string(),
+                                                tx_prepare_workspace_id(
+                                                    &layout.root,
+                                                    contract_lock.as_ref(),
+                                                    &contract,
+                                                ),
                                             )
                                             .with_surface(
                                                 frankenterm_core::policy::PolicySurface::Robot,
@@ -59865,7 +59899,11 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                             .with_resolved_capabilities(resolved_capabilities);
                                         let prepare_context =
                                             frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                                                layout.root.to_string_lossy().to_string(),
+                                                tx_prepare_workspace_id(
+                                                    &layout.root,
+                                                    Some(&contract_lock),
+                                                    &contract,
+                                                ),
                                             )
                                             .with_surface(
                                                 frankenterm_core::policy::PolicySurface::Robot,
@@ -66271,6 +66309,47 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                     None
                 };
                 let now = now_ms_i64();
+                let prerequisite_guard = bound_contract
+                    .as_ref()
+                    .filter(|contract| tx_contract_has_mission_prerequisites(contract))
+                    .and_then(|_| match lock_mission_tx_contract(&layout.root, &contract_path) {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error.message,
+                                "steering preview could not lock mission prerequisites"
+                            );
+                            None
+                        }
+                    });
+                let prerequisite_proof = prerequisite_guard.as_ref().and_then(|guard| {
+                    let contract = bound_contract.as_ref()?;
+                    let mut store = match open_tx_mission_prerequisite_store(guard, contract) {
+                        Ok(store) => store,
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error,
+                                "steering preview could not open pinned prerequisite store"
+                            );
+                            return None;
+                        }
+                    };
+                    match frankenterm_core::tx_execution::acquire_mission_prerequisite_proof(
+                        contract,
+                        &mut store,
+                        &guard.workspace_root().to_string_lossy(),
+                        now,
+                    ) {
+                        Ok(proof) => Some(proof),
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error,
+                                "steering preview could not prove mission prerequisites"
+                            );
+                            None
+                        }
+                    }
+                });
                 let db_path = layout.db_path.to_string_lossy();
                 let open_cx = frankenterm_core::cx::Cx::current()
                     .unwrap_or_else(frankenterm_core::cx::for_request);
@@ -66281,11 +66360,20 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 // through the exact prepare gates `ft steer run` enforces rather
                 // than letting `--scenario clean-ready` mint `envelope.admit`.
                 let result = if let Some(contract) = bound_contract.as_ref() {
-                    let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                        layout.root.to_string_lossy().to_string(),
-                    )
-                    .with_surface(frankenterm_core::policy::PolicySurface::Robot)
-                    .with_actor(frankenterm_core::policy::ActorKind::Robot);
+                    let mut prepare_context =
+                        frankenterm_core::plan::TxPrepareEvaluationContext::new(
+                            tx_prepare_workspace_id(
+                                &layout.root,
+                                prerequisite_guard.as_ref(),
+                                contract,
+                            ),
+                        )
+                        .with_surface(frankenterm_core::policy::PolicySurface::Robot)
+                        .with_actor(frankenterm_core::policy::ActorKind::Robot);
+                    if let Some(proof) = prerequisite_proof.as_ref() {
+                        prepare_context =
+                            prepare_context.with_mission_prerequisites(Arc::clone(proof));
+                    }
                     if let Ok(storage) = storage_result.as_ref() {
                         let base_engine =
                             frankenterm_core::policy::PolicyEngine::from_safety_config(
@@ -66781,7 +66869,11 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                     )
                     .with_resolved_capabilities(resolved_capabilities);
                     let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                        layout.root.to_string_lossy().to_string(),
+                        tx_prepare_workspace_id(
+                            &layout.root,
+                            contract_lock.as_ref(),
+                            &contract,
+                        ),
                     )
                     .with_surface(frankenterm_core::policy::PolicySurface::Robot)
                     .with_actor(frankenterm_core::policy::ActorKind::Robot);
@@ -79558,6 +79650,10 @@ struct MissionDecisionSnapshotData {
     assignment_id: String,
     candidate_id: String,
     assignee: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preconditions: Vec<frankenterm_core::tx_plan_compiler::Precondition>,
     run_state: RobotMissionRunState,
     agent_state: RobotMissionAgentState,
     action_state: RobotMissionActionState,
@@ -80691,6 +80787,34 @@ impl<E> SteeringReceiptRevalidatingExecutor<E> {
 impl<E: frankenterm_core::tx_execution::StepExecutor> frankenterm_core::tx_execution::StepExecutor
     for SteeringReceiptRevalidatingExecutor<E>
 {
+    fn prepare_workspace_id(&self) -> Option<&str> {
+        self.inner.prepare_workspace_id()
+    }
+
+    fn evaluate_gates_for_steps_with_mission_prerequisites(
+        &self,
+        contract: &frankenterm_core::plan::MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        proof: &Arc<frankenterm_core::tx_execution::TxMissionPrerequisiteProof>,
+        now_ms: i64,
+    ) -> Vec<frankenterm_core::plan::TxPrepareGateInput> {
+        let mut gates = self
+            .inner
+            .evaluate_gates_for_steps_with_mission_prerequisites(
+                contract,
+                selected_step_ids,
+                proof,
+                now_ms,
+            );
+        if let Some(error_code) = self.live_receipt_refusal(now_ms) {
+            for gate in gates.iter_mut().filter(|gate| gate.policy_passed) {
+                gate.policy_passed = false;
+                gate.policy_reason_code = Some(error_code.to_string());
+            }
+        }
+        gates
+    }
+
     fn evaluate_gates(
         &self,
         contract: &frankenterm_core::plan::MissionTxContract,
@@ -80852,6 +80976,67 @@ impl<E: frankenterm_core::tx_execution::StepExecutor> frankenterm_core::tx_execu
     }
 }
 
+fn tx_contract_has_mission_prerequisites(
+    contract: &frankenterm_core::plan::MissionTxContract,
+) -> bool {
+    contract.plan.preconditions.iter().any(|precondition| {
+        matches!(
+            precondition,
+            frankenterm_core::plan::TxPrecondition::MissionAssignmentDependency { .. }
+        )
+    })
+}
+
+fn tx_prepare_workspace_id(
+    configured_root: &Path,
+    contract_lock: Option<&frankenterm_core::tx_execution::TxContractLockGuard>,
+    contract: &frankenterm_core::plan::MissionTxContract,
+) -> String {
+    if !tx_contract_has_mission_prerequisites(contract) {
+        // Preserve scopes for legacy transactions that have no mission graph.
+        return configured_root.to_string_lossy().to_string();
+    }
+    if let Some(guard) = contract_lock {
+        return guard.workspace_root().to_string_lossy().to_string();
+    }
+    // Read-only previews acquire their guard later. Resolve the actual configured
+    // workspace now; a failed resolution cannot pass the pinned proof check.
+    std::fs::canonicalize(configured_root)
+        .unwrap_or_else(|_| configured_root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn open_tx_mission_prerequisite_store(
+    guard: &frankenterm_core::tx_execution::TxContractLockGuard,
+    contract: &frankenterm_core::plan::MissionTxContract,
+) -> Result<frankenterm_core::tx_idempotency::IdempotencyStore, TxCommandExecutionError> {
+    guard.authorizes(guard.authoritative_path()).map_err(|source| {
+        TxCommandExecutionError::contract_lock(
+            "transaction prerequisite proof requires the authoritative contract",
+            source,
+        )
+    })?;
+    let current = load_mission_tx_contract_from_guard(guard).map_err(|error| {
+        TxCommandExecutionError::execution(format!(
+            "transaction prerequisite contract could not be reloaded: {}",
+            error.message
+        ))
+    })?;
+    if current.compute_hash() != contract.compute_hash() {
+        return Err(TxCommandExecutionError::execution(
+            "transaction changed before prerequisite proof; review its current contract",
+        ));
+    }
+    guard
+        .open_idempotency_store(frankenterm_core::tx_idempotency::IdempotencyPolicy::default())
+        .map_err(|error| {
+            TxCommandExecutionError::execution(format!(
+                "transaction prerequisite store unavailable: {error}"
+            ))
+        })
+}
+
 // TX execution threads contract state, approval, dry-run, IO, and clock inputs through one executor call.
 #[allow(clippy::too_many_arguments)]
 fn execute_tx_run_with_executor<E: frankenterm_core::tx_execution::StepExecutor>(
@@ -80869,7 +81054,79 @@ fn execute_tx_run_with_executor<E: frankenterm_core::tx_execution::StepExecutor>
     let plan_id = contract.plan.plan_id.0.clone();
 
     if dry_run {
-        let gate_inputs = executor.evaluate_gates(contract, now_ms);
+        let needs_prerequisites = tx_contract_has_mission_prerequisites(contract);
+        let workspace_id = executor.prepare_workspace_id();
+        let preview_guard = if needs_prerequisites && contract_lock.is_none() {
+            let workspace_id = workspace_id.ok_or_else(|| {
+                TxCommandExecutionError::execution(
+                    "transaction prerequisite preview requires a real workspace context",
+                )
+            })?;
+            Some(
+                frankenterm_core::tx_execution::acquire_tx_contract_lock(
+                    Path::new(workspace_id),
+                    contract_path,
+                )
+                .map_err(|source| {
+                    TxCommandExecutionError::contract_lock(
+                        "transaction prerequisite preview could not lock its contract",
+                        source,
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        let proof = if needs_prerequisites {
+            let workspace_id = workspace_id.ok_or_else(|| {
+                TxCommandExecutionError::execution(
+                    "transaction prerequisite preview requires a real workspace context",
+                )
+            })?;
+            let guard = contract_lock.or(preview_guard.as_ref()).ok_or_else(|| {
+                TxCommandExecutionError::execution(
+                    "transaction prerequisite preview requires its contract lock",
+                )
+            })?;
+            let mut store = open_tx_mission_prerequisite_store(guard, contract)?;
+            frankenterm_core::tx_execution::acquire_mission_prerequisite_proof(
+                contract,
+                &mut store,
+                workspace_id,
+                now_ms,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let mut gate_inputs = if let Some(proof) = proof.as_ref() {
+            let selected = contract
+                .plan
+                .steps
+                .iter()
+                .map(|step| step.step_id.0.clone())
+                .collect::<HashSet<_>>();
+            executor.evaluate_gates_for_steps_with_mission_prerequisites(
+                contract,
+                &selected,
+                proof,
+                now_ms,
+            )
+        } else {
+            executor.evaluate_gates(contract, now_ms)
+        };
+        if needs_prerequisites && proof.is_none() {
+            // A preview cannot substitute mutable mission outcomes or receipt
+            // text for an independently held predecessor-success proof.
+            for gate in &mut gate_inputs {
+                if gate.preconditions_satisfied {
+                    gate.preconditions_satisfied = false;
+                    gate.precondition_reason_code = Some(
+                        "tx.prepare.precondition.mission_dependency_unverified".to_string(),
+                    );
+                }
+            }
+        }
         let prepare_report = frankenterm_core::plan::evaluate_prepare_phase(
             &contract.intent.tx_id,
             &contract.plan,
@@ -81244,6 +81501,8 @@ fn mission_decision_snapshot(
         assignment_id,
         candidate_id,
         assignee,
+        depends_on,
+        preconditions,
         run_state,
         agent_state,
         action_state,
@@ -81264,6 +81523,8 @@ fn mission_decision_snapshot(
         assignment_id,
         candidate_id,
         assignee,
+        depends_on,
+        preconditions,
         run_state,
         agent_state,
         action_state,
@@ -81742,6 +82003,7 @@ async fn execute_robot_mission_mutation(
             pane_id,
             text,
             assignee,
+            requirements,
             dry_run,
             ..
         } => mission_draft_request(
@@ -81753,6 +82015,8 @@ async fn execute_robot_mission_mutation(
             &assignee,
         )
         .and_then(|mut request| {
+            request.initial_assignment =
+                with_mission_assignment_requirements(request.initial_assignment, &requirements)?;
             request.ownership.planner = "robot-planner".to_string();
             request.ownership.dispatcher = "robot-dispatcher".to_string();
             request.ownership.operator = "robot-operator".to_string();
@@ -81764,13 +82028,17 @@ async fn execute_robot_mission_mutation(
             pane_id,
             text,
             assignee,
+            requirements,
             dry_run,
             ..
-        } => {
-            let mut request = mission_assignment_draft_request(pane_id, &text, &assignee);
+        } => with_mission_assignment_requirements(
+            mission_assignment_draft_request(pane_id, &text, &assignee),
+            &requirements,
+        )
+        .and_then(|mut request| {
             request.actor = "robot-operator".to_string();
             run_mission_add_assignment(layout, &mission_path, &expected_token, &request, dry_run)
-        }
+        }),
         RobotMissionCommands::AddWait {
             expected_token,
             pane_id,
@@ -81779,6 +82047,7 @@ async fn execute_robot_mission_mutation(
             stable_for_ms,
             timeout_ms,
             assignee,
+            requirements,
             dry_run,
             ..
         } => mission_wait_draft_request(
@@ -81790,6 +82059,7 @@ async fn execute_robot_mission_mutation(
             &assignee,
         )
         .map_err(mission_authoring_error)
+        .and_then(|request| with_mission_assignment_requirements(request, &requirements))
         .and_then(|mut request| {
             request.actor = "robot-operator".to_string();
             run_mission_add_assignment(layout, &mission_path, &expected_token, &request, dry_run)
@@ -82758,6 +83028,8 @@ fn robot_mission_assignment_data(
         assignment_id: assignment.assignment_id.0.clone(),
         candidate_id: assignment.candidate_id.0.clone(),
         assignee: assignment.assignee.clone(),
+        depends_on: assignment.depends_on.iter().map(|id| id.0.clone()).collect(),
+        preconditions: assignment.preconditions.clone(),
         assigned_by: assignment.assigned_by,
         action_type,
         run_state,
@@ -83057,15 +83329,23 @@ async fn run_tx_approve_command(
             "A grant requires --expected-hash with the exact reviewed contract hash.".to_string(),
         ));
     }
-    let contract_lock = if request.dry_run {
+    let mut contract_lock = if request.dry_run {
         None
     } else {
         Some(lock_mission_tx_contract(&layout.root, contract_path)?)
     };
-    let contract = match contract_lock.as_ref() {
+    let mut contract = match contract_lock.as_ref() {
         Some(guard) => load_mission_tx_contract_from_guard(guard)?,
         None => load_mission_tx_contract_from_path(contract_path)?,
     };
+    if request.phase == TxApprovalPhase::Commit
+        && tx_contract_has_mission_prerequisites(&contract)
+        && contract_lock.is_none()
+    {
+        let guard = lock_mission_tx_contract(&layout.root, contract_path)?;
+        contract = load_mission_tx_contract_from_guard(&guard)?;
+        contract_lock = Some(guard);
+    }
     let contract_hash = contract.compute_hash();
     if request
         .expected_hash
@@ -83131,8 +83411,49 @@ async fn run_tx_approve_command(
         .await;
         let targets = StorageBackedPrepareTargetLookup::new(None, Some(&storage))
             .with_resolved_capabilities(resolved_capabilities);
-        let context = mission_dispatch_prepare_context(&layout.root, request.actor.actor_kind());
+        let approval_workspace =
+            tx_prepare_workspace_id(&layout.root, contract_lock.as_ref(), &contract);
+        let mut context = mission_dispatch_prepare_context(
+            Path::new(&approval_workspace),
+            request.actor.actor_kind(),
+        );
         let now_ms = mission_now_ms();
+        if request.phase == TxApprovalPhase::Commit
+            && tx_contract_has_mission_prerequisites(&contract)
+        {
+            let guard = contract_lock.as_ref().ok_or_else(|| {
+                invalid(
+                    "mission.tx.approval_lock_required",
+                    "Mission prerequisite review requires the transaction contract lock."
+                        .to_string(),
+                )
+            })?;
+            let mut store = open_tx_mission_prerequisite_store(guard, &contract)
+                .map_err(mission_tx_command_error)?;
+            match frankenterm_core::tx_execution::acquire_mission_prerequisite_proof(
+                &contract,
+                &mut store,
+                &context.workspace_id,
+                now_ms,
+            ) {
+                Ok(proof) => context = context.with_mission_prerequisites(proof),
+                Err(error) if request.dry_run => {
+                    tracing::debug!(
+                        tx_id = %contract.intent.tx_id.0,
+                        error = %error,
+                        "transaction approval preview could not prove mission prerequisites"
+                    );
+                    // The real gate evaluator reports the missing proof as a
+                    // blocked precondition; a preview never substitutes one.
+                }
+                Err(error) => {
+                    return Err(invalid(
+                        "mission.tx.approval_refused",
+                        format!("tx.approval.mission_dependency_unverified: {error}"),
+                    ));
+                }
+            }
+        }
 
         let (gate, approval) = if request.dry_run {
             // Deliberately ignore existing approvals: this is a review of the
@@ -83189,7 +83510,7 @@ async fn run_tx_approve_command(
             let approvals = frankenterm_core::approval::ApprovalStore::new(
                 &storage,
                 config.safety.approval.clone(),
-                layout.root.to_string_lossy().to_string(),
+                context.workspace_id.clone(),
             );
             let issued = approvals
                 .issue_for_tx_with_cx(&cx, &prepared)
@@ -83508,7 +83829,7 @@ async fn handle_tx_command(
                 )
                 .with_resolved_capabilities(resolved_capabilities);
                 let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                    layout.root.to_string_lossy().to_string(),
+                    tx_prepare_workspace_id(&layout.root, contract_lock.as_ref(), &contract),
                 )
                 .with_actor(frankenterm_core::policy::ActorKind::Human);
                 let executor = frankenterm_core::tx_execution::PaneStepExecutor::new(
@@ -83723,7 +84044,7 @@ async fn handle_tx_command(
                 )
                 .with_resolved_capabilities(resolved_capabilities);
                 let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                    layout.root.to_string_lossy().to_string(),
+                    tx_prepare_workspace_id(&layout.root, Some(&contract_lock), &contract),
                 )
                 .with_actor(frankenterm_core::policy::ActorKind::Human);
                 let executor = frankenterm_core::tx_execution::PaneStepExecutor::new(
@@ -85064,7 +85385,7 @@ where
         .assignment_ids
         .iter()
         .map(|assignment_id| {
-            let contract = frankenterm_core::mission_dispatch::compile_assignment_dispatch(
+            let contract = frankenterm_core::mission_dispatch::derive_assignment_dispatch(
                 mutation.mission(),
                 assignment_id,
             )
@@ -85388,6 +85709,58 @@ fn mission_create_store_error(
     }
 }
 
+fn with_mission_assignment_requirements(
+    mut request: frankenterm_core::plan::MissionAssignmentDraftRequest,
+    requirements: &MissionAssignmentRequirementsArgs,
+) -> Result<frankenterm_core::plan::MissionAssignmentDraftRequest, MissionCommandError> {
+    use frankenterm_core::plan::{
+        AssignmentId, MISSION_AUTHORING_MAX_PRECONDITION_BYTES, MISSION_AUTHORING_MAX_PRECONDITIONS,
+    };
+
+    let preconditions = if let Some(path) = requirements.preconditions_file.as_deref() {
+        let raw = frankenterm_core::lock::read_file_to_string_bounded(
+            path,
+            MISSION_AUTHORING_MAX_PRECONDITION_BYTES,
+        )
+        .map_err(|_| MissionCommandError {
+            exit_code: MISSION_EXIT_INVALID_INPUT,
+            error_code: "mission.authoring.preconditions_unavailable",
+            message: "The preconditions file must be a regular UTF-8 file of at most 64 KiB."
+                .to_string(),
+            hint: None,
+        })?;
+        let parsed: Vec<frankenterm_core::tx_plan_compiler::Precondition> =
+            serde_json::from_str(&raw).map_err(|_| MissionCommandError {
+                exit_code: MISSION_EXIT_INVALID_INPUT,
+                error_code: "mission.authoring.preconditions_invalid",
+                message: "Preconditions must be a JSON array of complete typed transaction preconditions."
+                    .to_string(),
+                hint: None,
+            })?;
+        if parsed.len() > MISSION_AUTHORING_MAX_PRECONDITIONS {
+            return Err(MissionCommandError {
+                exit_code: MISSION_EXIT_INVALID_INPUT,
+                error_code: "mission.authoring.too_many_preconditions",
+                message: format!(
+                    "An assignment supports at most {MISSION_AUTHORING_MAX_PRECONDITIONS} preconditions."
+                ),
+                hint: None,
+            });
+        }
+        parsed
+    } else {
+        Vec::new()
+    };
+    request.depends_on = requirements
+        .depends_on
+        .iter()
+        .cloned()
+        .map(AssignmentId)
+        .collect();
+    request.preconditions = preconditions;
+    Ok(request)
+}
+
 fn mission_assignment_draft_request(
     pane_id: u64,
     text: &str,
@@ -85415,6 +85788,8 @@ fn mission_action_draft_request(
         assignee: assignee.to_string(),
         actor: "cli-operator".to_string(),
         action,
+        depends_on: Vec::new(),
+        preconditions: Vec::new(),
     }
 }
 
@@ -85500,6 +85875,10 @@ fn mission_authored_assignment_summary(
         "candidate_id": request.candidate_id,
         "assignee": request.assignee,
         "approval_state": "pending",
+        "depends_on": request.depends_on,
+        "dependency_count": request.depends_on.len(),
+        "preconditions": request.preconditions,
+        "precondition_count": request.preconditions.len(),
     });
     match &request.action {
         StepAction::SendText {
@@ -86010,11 +86389,12 @@ async fn handle_mission_command(
             pane_id,
             text,
             assignee,
+            requirements,
             dry_run,
             format,
         } => {
             let output_format = MissionCommandOutputFormat::from_flag(&format);
-            let request = match mission_draft_request(
+            let mut request = match mission_draft_request(
                 layout,
                 mission_id.as_deref(),
                 &title,
@@ -86025,6 +86405,11 @@ async fn handle_mission_command(
                 Ok(request) => request,
                 Err(error) => emit_mission_error(output_format, error),
             };
+            request.initial_assignment = with_mission_assignment_requirements(
+                request.initial_assignment,
+                &requirements,
+            )
+            .unwrap_or_else(|error| emit_mission_error(output_format, error));
             let (data, plain_lines) =
                 match run_mission_create(layout, &mission_file, &request, dry_run) {
                     Ok(result) => result,
@@ -86038,13 +86423,18 @@ async fn handle_mission_command(
             pane_id,
             text,
             assignee,
+            requirements,
             mission_file,
             dry_run,
             format,
         } => {
             let output_format = MissionCommandOutputFormat::from_flag(&format);
             let mission_path = resolve_mission_file_path(layout, mission_file);
-            let request = mission_assignment_draft_request(pane_id, &text, &assignee);
+            let request = with_mission_assignment_requirements(
+                mission_assignment_draft_request(pane_id, &text, &assignee),
+                &requirements,
+            )
+            .unwrap_or_else(|error| emit_mission_error(output_format, error));
             let (data, plain_lines) = match run_mission_add_assignment(
                 layout,
                 &mission_path,
@@ -86066,6 +86456,7 @@ async fn handle_mission_command(
             stable_for_ms,
             timeout_ms,
             assignee,
+            requirements,
             mission_file,
             dry_run,
             format,
@@ -86080,9 +86471,9 @@ async fn handle_mission_command(
                 timeout_ms,
                 &assignee,
             )
-            .unwrap_or_else(|error| {
-                emit_mission_error(output_format, mission_authoring_error(error))
-            });
+            .map_err(mission_authoring_error)
+            .and_then(|request| with_mission_assignment_requirements(request, &requirements))
+            .unwrap_or_else(|error| emit_mission_error(output_format, error));
             let (data, plain_lines) = run_mission_add_assignment(
                 layout,
                 &mission_path,
@@ -110453,6 +110844,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:cli-a".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-1".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::Pending {
                 requested_by: "operator-human".to_string(),
@@ -112068,6 +112461,7 @@ mod tests {
                 pane_id: 7,
                 text: "first private input".to_string(),
                 assignee: "worker".to_string(),
+                requirements: MissionAssignmentRequirementsArgs::default(),
                 dry_run: false,
             })
             .await;
@@ -112089,6 +112483,7 @@ mod tests {
                 pane_id: 7,
                 text: "replacement payload".to_string(),
                 assignee: "worker".to_string(),
+                requirements: MissionAssignmentRequirementsArgs::default(),
                 dry_run: false,
             })
             .await;
@@ -112106,6 +112501,7 @@ mod tests {
                 stable_for_ms: Some(100),
                 timeout_ms: 1_000,
                 assignee: "worker".to_string(),
+                requirements: MissionAssignmentRequirementsArgs::default(),
                 mission_file: Some(PathBuf::from("mission.json")),
                 dry_run: false,
             })
@@ -112122,6 +112518,7 @@ mod tests {
                 pane_id: 7,
                 text: "must not be appended".to_string(),
                 assignee: "worker".to_string(),
+                requirements: MissionAssignmentRequirementsArgs::default(),
                 mission_file: Some(path.clone()),
                 dry_run: false,
             })
@@ -112137,6 +112534,7 @@ mod tests {
                 pane_id: 7,
                 text: "second private input".to_string(),
                 assignee: "worker".to_string(),
+                requirements: MissionAssignmentRequirementsArgs::default(),
                 mission_file: Some(path.clone()),
                 dry_run: false,
             })
@@ -112283,6 +112681,7 @@ mod tests {
                         pane_id: 7,
                         text: "must never execute".to_string(),
                         assignee: "worker".to_string(),
+                        requirements: MissionAssignmentRequirementsArgs::default(),
                         dry_run: false,
                     },
                     Instant::now(),
@@ -112308,6 +112707,7 @@ mod tests {
                     pane_id: 7,
                     text: "must never execute".to_string(),
                     assignee: "worker".to_string(),
+                    requirements: MissionAssignmentRequirementsArgs::default(),
                     dry_run: true,
                 },
                 Instant::now(),
@@ -114294,6 +114694,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:robot-b".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-2".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::Approved {
                 approved_by: "operator-human".to_string(),
@@ -114315,6 +114717,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:robot-c".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-3".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::Denied {
                 denied_by: "operator-human".to_string(),
@@ -116491,6 +116895,8 @@ reason = "overly conservative pending threshold"
                 ),
                 assigned_by: frankenterm_core::plan::MissionActorRole::Dispatcher,
                 assignee: "executor-2".to_string(),
+                depends_on: Vec::new(),
+                preconditions: Vec::new(),
                 reservation_intent: None,
                 approval_state: frankenterm_core::plan::ApprovalState::Approved {
                     approved_by: "operator-human".to_string(),

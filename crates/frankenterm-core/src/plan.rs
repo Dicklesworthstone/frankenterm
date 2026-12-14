@@ -1108,7 +1108,10 @@ impl OnFailure {
 // ============================================================================
 
 /// Current schema version for mission nouns and ownership contracts.
-pub const MISSION_SCHEMA_VERSION: u32 = 2;
+pub const MISSION_SCHEMA_VERSION: u32 = 3;
+
+/// Last schema before assignment requirements became executable authority.
+const MISSION_LEGACY_SCHEMA_VERSION: u32 = 2;
 
 /// Stable mission identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1307,6 +1310,7 @@ impl MissionProvenance {
 
 /// Planner-emitted candidate action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CandidateAction {
     pub candidate_id: CandidateActionId,
     pub requested_by: MissionActorRole,
@@ -2214,11 +2218,18 @@ impl Escalation {
 
 /// Dispatcher-selected execution assignment for a mission candidate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub assignment_id: AssignmentId,
     pub candidate_id: CandidateActionId,
     pub assigned_by: MissionActorRole,
     pub assignee: String,
+    /// Authored prerequisite assignments in this mission incarnation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<AssignmentId>,
+    /// Typed requirements preserved in the checked execution contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<crate::tx_plan_compiler::Precondition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reservation_intent: Option<ReservationIntent>,
     pub approval_state: ApprovalState,
@@ -2249,6 +2260,20 @@ impl Assignment {
             ),
         ];
 
+        if !self.depends_on.is_empty() {
+            let mut dependencies = self.depends_on.iter().map(|id| &id.0).collect::<Vec<_>>();
+            dependencies.sort();
+            parts.push(format!(
+                "depends_on={}",
+                serde_json::to_string(&dependencies).expect("assignment IDs serialize")
+            ));
+        }
+        if !self.preconditions.is_empty() {
+            parts.push(format!(
+                "preconditions={}",
+                serde_json::to_string(&self.preconditions).expect("typed preconditions serialize")
+            ));
+        }
         if let Some(reservation_intent) = &self.reservation_intent {
             parts.push(format!(
                 "reservation={}",
@@ -2271,6 +2296,10 @@ pub const MISSION_AUTHORING_MAX_ASSIGNMENTS: usize = 100;
 pub const MISSION_AUTHORING_MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum timeout for an authored pane wait or a bounded mission drive.
 pub const MISSION_AUTHORING_MAX_WAIT_MS: u64 = 300_000;
+/// Maximum typed conditions authored for one assignment.
+pub const MISSION_AUTHORING_MAX_PRECONDITIONS: usize = 100;
+/// Maximum encoded bytes of one assignment's typed conditions.
+pub const MISSION_AUTHORING_MAX_PRECONDITION_BYTES: usize = 64 * 1024;
 
 /// An explicitly selected pane action; no objective or shell text is inferred.
 ///
@@ -2287,6 +2316,8 @@ pub struct MissionAssignmentDraftRequest {
     pub assignee: String,
     pub actor: String,
     pub action: StepAction,
+    pub depends_on: Vec<AssignmentId>,
+    pub preconditions: Vec<crate::tx_plan_compiler::Precondition>,
 }
 
 /// Inputs for a fresh draft containing one explicit pending assignment.
@@ -2341,6 +2372,8 @@ pub enum MissionAuthoringError {
     DuplicateCandidate,
     #[error("the assignment ID already exists")]
     DuplicateAssignment,
+    #[error("assignment dependencies or typed preconditions are invalid")]
+    InvalidRequirements,
     #[error("draft authoring permits at most 100 candidates and assignments")]
     CapacityExceeded,
     #[error("the revision cannot represent another durable assignment")]
@@ -2367,6 +2400,7 @@ impl MissionAuthoringError {
             Self::InvalidTimestamp => "mission.authoring.invalid_timestamp",
             Self::DuplicateCandidate => "mission.authoring.duplicate_candidate",
             Self::DuplicateAssignment => "mission.authoring.duplicate_assignment",
+            Self::InvalidRequirements => "mission.authoring.invalid_requirements",
             Self::CapacityExceeded => "mission.authoring.capacity_exceeded",
             Self::RevisionExhausted => "mission.authoring.revision_exhausted",
         }
@@ -2390,6 +2424,7 @@ fn valid_mission_authoring_label(value: &str, max_bytes: usize) -> bool {
 
 /// Canonical mission object for planner/dispatcher/operator orchestration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mission {
     pub mission_version: u32,
     pub mission_id: MissionId,
@@ -2661,6 +2696,11 @@ impl Mission {
             return Err(MissionAuthoringError::InvalidTimestamp);
         }
         let mut draft = self.clone();
+        if !request.depends_on.is_empty() || !request.preconditions.is_empty() {
+            // This checked authoring mutation explicitly opts into the new
+            // feature version. Reading legacy files never performs this step.
+            draft.mission_version = MISSION_SCHEMA_VERSION;
+        }
         draft.candidates.push(CandidateAction {
             candidate_id: request.candidate_id.clone(),
             requested_by: MissionActorRole::Operator,
@@ -2674,6 +2714,8 @@ impl Mission {
             candidate_id: request.candidate_id.clone(),
             assigned_by: MissionActorRole::Operator,
             assignee: request.assignee.clone(),
+            depends_on: request.depends_on.clone(),
+            preconditions: request.preconditions.clone(),
             reservation_intent: None,
             approval_state: ApprovalState::Pending {
                 requested_by: request.actor.clone(),
@@ -2687,7 +2729,13 @@ impl Mission {
         draft.updated_at_ms = Some(now_ms);
         draft
             .validate()
-            .map_err(|_| MissionAuthoringError::InvalidMission)?;
+            .map_err(|error| match error {
+                MissionValidationError::InvalidAssignmentRequirements { .. }
+                | MissionValidationError::InvalidAssignmentGraph(_) => {
+                    MissionAuthoringError::InvalidRequirements
+                }
+                _ => MissionAuthoringError::InvalidMission,
+            })?;
         Ok(draft)
     }
 
@@ -2994,6 +3042,17 @@ impl Mission {
         for (index, assignment) in assignment_parts.iter().enumerate() {
             parts.push(format!("assignment[{index}]={assignment}"));
         }
+        if self.has_assignment_requirements() {
+            let authored_order = self
+                .assignments
+                .iter()
+                .map(|assignment| &assignment.assignment_id)
+                .collect::<Vec<_>>();
+            parts.push(format!(
+                "assignment_order={}",
+                serde_json::to_string(&authored_order).expect("assignment IDs serialize")
+            ));
+        }
 
         parts.join("|")
     }
@@ -3003,10 +3062,21 @@ impl Mission {
     /// with revision 0 and a generation derived from its exact bytes: every
     /// process loading the same file agrees on the incarnation until the first
     /// accepted mutation persists it as schema 2. A schema-2 mission missing
-    /// its identity stays invalid.
+    /// its identity stays invalid. Assignment requirements are accepted only
+    /// in schema 3; legacy input is never upgraded into executing them.
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let check_requirements_version = |mission: Self| {
+            if mission.mission_version < MISSION_SCHEMA_VERSION
+                && mission.has_assignment_requirements()
+            {
+                return Err(<serde_json::Error as serde::de::Error>::custom(
+                    "assignment dependencies and preconditions require mission schema 3",
+                ));
+            }
+            Ok(mission)
+        };
         let error = match serde_json::from_slice::<Self>(bytes) {
-            Ok(mission) => return Ok(mission),
+            Ok(mission) => return check_requirements_version(mission),
             Err(error) => error,
         };
         let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -3023,8 +3093,8 @@ impl Mission {
         let digest = Sha256::digest(bytes);
         object.insert("generation".into(), hex::encode(&digest[..16]).into());
         object.insert("revision".into(), 0_u64.into());
-        object.insert("mission_version".into(), MISSION_SCHEMA_VERSION.into());
-        serde_json::from_value(value)
+        object.insert("mission_version".into(), MISSION_LEGACY_SCHEMA_VERSION.into());
+        check_requirements_version(serde_json::from_value(value)?)
     }
 
     /// Validate schema and ownership invariants.
@@ -3033,6 +3103,16 @@ impl Mission {
             return Err(MissionValidationError::UnsupportedMissionVersion {
                 version: self.mission_version,
                 max_supported: MISSION_SCHEMA_VERSION,
+            });
+        }
+        if self.mission_version < MISSION_SCHEMA_VERSION
+            && let Some(assignment) = self.assignments.iter().find(|assignment| {
+                !assignment.depends_on.is_empty() || !assignment.preconditions.is_empty()
+            })
+        {
+            return Err(MissionValidationError::InvalidAssignmentRequirements {
+                assignment_id: assignment.assignment_id.clone(),
+                reason: "assignment requirements require mission schema 3".to_string(),
             });
         }
         if self.generation.len() != 32
@@ -3099,7 +3179,130 @@ impl Mission {
         }
 
         self.validate_lifecycle_state()?;
+        if self.has_assignment_requirements() {
+            self.checked_assignment_graph()?;
+        }
         Ok(())
+    }
+
+    /// Whether this mission authors a dependency or typed execution condition.
+    /// Empty legacy assignments retain their existing hashes and queue order.
+    #[must_use]
+    pub fn has_assignment_requirements(&self) -> bool {
+        self.assignments.iter().any(|assignment| {
+            !assignment.depends_on.is_empty() || !assignment.preconditions.is_empty()
+        })
+    }
+
+    /// Check every assignment as one graph without using mutable approval or
+    /// outcome metadata as execution evidence. The compiler's bead identity is
+    /// the original assignment ID; dispatch maps it to its existing durable slot.
+    pub fn checked_assignment_graph(
+        &self,
+    ) -> Result<crate::tx_plan_compiler::TxPlan, MissionValidationError> {
+        use crate::tx_plan_compiler::{
+            CompilerConfig, PlannerAssignment, PreconditionKind, compile_tx_plan_strict,
+        };
+
+        if self.assignments.len() > MISSION_AUTHORING_MAX_ASSIGNMENTS {
+            return Err(MissionValidationError::InvalidAssignmentGraph(
+                "assignment graph exceeds the 100-node limit".to_string(),
+            ));
+        }
+        let candidates = self
+            .candidates
+            .iter()
+            .map(|candidate| (&candidate.candidate_id, candidate))
+            .collect::<HashMap<_, _>>();
+        let mut assignments = Vec::with_capacity(self.assignments.len());
+        for assignment in &self.assignments {
+            let invalid = |reason: &str| MissionValidationError::InvalidAssignmentRequirements {
+                assignment_id: assignment.assignment_id.clone(),
+                reason: reason.to_string(),
+            };
+            let candidate = candidates.get(&assignment.candidate_id).ok_or_else(|| {
+                MissionValidationError::UnknownCandidateReference(assignment.candidate_id.clone())
+            })?;
+            if assignment.depends_on.len() > MISSION_AUTHORING_MAX_ASSIGNMENTS
+                || assignment.preconditions.len() > MISSION_AUTHORING_MAX_PRECONDITIONS
+                || serde_json::to_vec(&assignment.preconditions)
+                    .map_err(|_| invalid("typed preconditions cannot be encoded"))?
+                    .len()
+                    > MISSION_AUTHORING_MAX_PRECONDITION_BYTES
+            {
+                return Err(invalid("authored requirements exceed their bounded size"));
+            }
+            for condition in &assignment.preconditions {
+                let valid = match &condition.kind {
+                    PreconditionKind::PolicyApproved => true,
+                    PreconditionKind::ContextFresh { max_age_ms } => *max_age_ms > 0,
+                    PreconditionKind::TargetReachable { target_id } => {
+                        valid_mission_authoring_label(target_id, 256)
+                    }
+                    PreconditionKind::ApprovalRequired { approver } => {
+                        valid_mission_authoring_label(approver, 128)
+                    }
+                    PreconditionKind::ReservationHeld { paths } => {
+                        !paths.is_empty()
+                            && paths.len() <= MISSION_AUTHORING_MAX_ASSIGNMENTS
+                            && paths
+                                .iter()
+                                .all(|path| invalid_reservation_path_reason(path).is_none())
+                    }
+                };
+                if !valid || !valid_mission_authoring_label(&condition.description, 4096) {
+                    return Err(invalid("typed precondition is invalid"));
+                }
+            }
+            let mut dependencies = assignment
+                .depends_on
+                .iter()
+                .map(|id| id.0.clone())
+                .collect::<Vec<_>>();
+            dependencies.sort();
+            assignments.push(PlannerAssignment {
+                bead_id: assignment.assignment_id.0.clone(),
+                agent_id: assignment.assignee.clone(),
+                score: candidate.score.unwrap_or(1.0),
+                tags: if matches!(&candidate.action, StepAction::SendText { .. }) {
+                    vec!["high-risk".to_string()]
+                } else {
+                    Vec::new()
+                },
+                dependency_bead_ids: dependencies,
+            });
+        }
+        let identity = serde_json::to_string(&(
+            "frankenterm.mission.assignment-graph.v1",
+            &self.mission_id,
+            &self.generation,
+            &self.workspace_id,
+        ))
+        .expect("mission identifiers serialize");
+        let plan_id = format!("mission-graph:{}", sha256_hex(&identity));
+        let mut graph = compile_tx_plan_strict(
+            &plan_id,
+            &assignments,
+            &CompilerConfig {
+                auto_compensate_high_risk: false,
+                ..CompilerConfig::default()
+            },
+        )
+        .map_err(|error| MissionValidationError::InvalidAssignmentGraph(error.to_string()))?;
+        let authored = self
+            .assignments
+            .iter()
+            .map(|assignment| (assignment.assignment_id.0.as_str(), assignment))
+            .collect::<HashMap<_, _>>();
+        for step in &mut graph.steps {
+            let assignment = authored[step.bead_id.as_str()];
+            let candidate = candidates[&assignment.candidate_id];
+            step.preconditions
+                .extend(assignment.preconditions.iter().cloned());
+            step.risk = step.risk.max(candidate.action.tx_execution_risk());
+        }
+        crate::tx_plan_compiler::TxPlan::from_steps(&plan_id, graph.steps)
+            .map_err(|error| MissionValidationError::InvalidAssignmentGraph(error.to_string()))
     }
 
     /// Transition the mission lifecycle to a specific target state via a named
@@ -3150,6 +3353,8 @@ impl Mission {
             action: candidate.action.clone(),
             rationale: candidate.rationale.clone(),
             approval_state: assignment.map(|a| a.approval_state.clone()),
+            depends_on: assignment.map(|a| a.depends_on.clone()).unwrap_or_default(),
+            preconditions: assignment.map(|a| a.preconditions.clone()).unwrap_or_default(),
         })
     }
 
@@ -3192,7 +3397,11 @@ impl Mission {
             ApprovalState::Approved { .. } | ApprovalState::NotRequired
         );
         let target_reachable = self.candidate_for_assignment(assignment).is_ok();
-        let would_succeed = would_approve && target_reachable;
+        // This metadata projection has no trusted prerequisite or context
+        // evidence. The durable transaction preflight evaluates those gates.
+        let requires_live_preflight =
+            !assignment.depends_on.is_empty() || !assignment.preconditions.is_empty();
+        let would_succeed = would_approve && target_reachable && !requires_live_preflight;
         Ok(MissionDispatchExecution {
             assignment_id: assignment.assignment_id.clone(),
             would_dispatch: would_succeed,
@@ -3208,6 +3417,8 @@ impl Mission {
                     "assignment references missing candidate: {}",
                     assignment.candidate_id.0
                 ))
+            } else if requires_live_preflight {
+                Some("assignment requirements need durable transaction preflight".to_string())
             } else {
                 Some(format!("approval state: {:?}", assignment.approval_state))
             },
@@ -3381,6 +3592,11 @@ pub enum MissionValidationError {
     DuplicateAssignmentId(AssignmentId),
     UnknownCandidateReference(CandidateActionId),
     EmptyAssignee(AssignmentId),
+    InvalidAssignmentRequirements {
+        assignment_id: AssignmentId,
+        reason: String,
+    },
+    InvalidAssignmentGraph(String),
     EmptyReservationPaths(ReservationIntentId),
     InvalidReservationPath {
         reservation_id: ReservationIntentId,
@@ -3425,6 +3641,12 @@ impl fmt::Display for MissionValidationError {
                 write!(f, "Assignment references unknown candidate ID: {}", id.0)
             }
             Self::EmptyAssignee(id) => write!(f, "Assignment has empty assignee: {}", id.0),
+            Self::InvalidAssignmentRequirements { assignment_id, reason } => {
+                write!(f, "Assignment {} has invalid requirements: {reason}", assignment_id.0)
+            }
+            Self::InvalidAssignmentGraph(reason) => {
+                write!(f, "Mission assignment graph is invalid: {reason}")
+            }
             Self::EmptyReservationPaths(id) => {
                 write!(f, "Reservation intent has empty paths: {}", id.0)
             }
@@ -3507,6 +3729,7 @@ fn sha256_hex(input: &str) -> String {
 
 /// Dispatch contract for a mission assignment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MissionDispatchContract {
     /// Assignment being dispatched, if the candidate has been assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3523,6 +3746,10 @@ pub struct MissionDispatchContract {
     /// Current approval state for the linked assignment, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_state: Option<ApprovalState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<AssignmentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<crate::tx_plan_compiler::Precondition>,
 }
 
 impl MissionDispatchContract {
@@ -3828,10 +4055,20 @@ pub struct TxStep {
 
 /// Precondition that must hold before a transaction step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TxPrecondition {
     PromptActive { pane_id: u64 },
     Custom { check: String },
+    /// Exact external effect that must have authoritative durable success.
+    /// The producer contract is resolved from the pinned workspace; a mission
+    /// outcome or caller-authored receipt is never evidence for this condition.
+    MissionAssignmentDependency {
+        assignment_id: AssignmentId,
+        tx_id: TxId,
+        plan_id: TxPlanId,
+        step_id: TxStepId,
+        contract_hash: String,
+    },
 }
 
 /// Compensation action for a step.
@@ -4434,6 +4671,40 @@ impl MissionTxContract {
         self.plan.validate_compiled_plan()?;
         let _ = self.token_budget_attachment()?;
 
+        let mut prerequisite_assignments = HashSet::new();
+        let mut prerequisite_plans = HashSet::new();
+        for precondition in &self.plan.preconditions {
+            let TxPrecondition::MissionAssignmentDependency {
+                assignment_id,
+                tx_id,
+                plan_id,
+                step_id,
+                contract_hash,
+            } = precondition else {
+                continue;
+            };
+            let digest = tx_id.0.strip_prefix("mission-tx:").unwrap_or("");
+            let hash = contract_hash.strip_prefix("sha256:").unwrap_or("");
+            let lowercase_hex = |value: &str| {
+                value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            };
+            if !valid_mission_authoring_id(&assignment_id.0)
+                || digest.len() != 64
+                || !lowercase_hex(digest)
+                || plan_id.0 != format!("mission-plan:{digest}")
+                || step_id.0 != format!("assignment:{digest}")
+                || hash.len() != 32
+                || !lowercase_hex(hash)
+                || tx_id == &self.intent.tx_id
+                || plan_id == &self.plan.plan_id
+                || !prerequisite_assignments.insert(&assignment_id.0)
+                || !prerequisite_plans.insert(&plan_id.0)
+                || prerequisite_assignments.len() > MISSION_AUTHORING_MAX_ASSIGNMENTS
+            {
+                return Err("Transaction mission prerequisite reference is invalid".to_string());
+            }
+        }
+
         let mut step_ids = HashSet::new();
         let mut ordinals = HashSet::new();
         // `execute_commit_phase` runs steps in array order, and
@@ -4803,6 +5074,7 @@ pub struct TxPrepareEvaluationContext {
     pub workflow_id: Option<String>,
     pub agent_type: Option<String>,
     pub stale_after_ms: i64,
+    mission_prerequisites: Option<std::sync::Arc<crate::tx_execution::TxMissionPrerequisiteProof>>,
 }
 
 impl TxPrepareEvaluationContext {
@@ -4817,7 +5089,18 @@ impl TxPrepareEvaluationContext {
             workflow_id: None,
             agent_type: None,
             stale_after_ms: Self::DEFAULT_STALE_AFTER_MS,
+            mission_prerequisites: None,
         }
+    }
+
+    /// Retain the sealed live prerequisite leases through admission and dispatch.
+    #[must_use]
+    pub fn with_mission_prerequisites(
+        mut self,
+        proof: std::sync::Arc<crate::tx_execution::TxMissionPrerequisiteProof>,
+    ) -> Self {
+        self.mission_prerequisites = Some(proof);
+        self
     }
 
     #[must_use]
@@ -5290,7 +5573,7 @@ fn tx_prepare_policy_input(
 }
 
 fn tx_prepare_plan_preconditions<T>(
-    plan: &TxPlan,
+    contract: &MissionTxContract,
     targets: &T,
     target_cache: &mut HashMap<u64, std::result::Result<Option<TxPrepareTargetSnapshot>, String>>,
     context: &TxPrepareEvaluationContext,
@@ -5299,6 +5582,19 @@ fn tx_prepare_plan_preconditions<T>(
 where
     T: TxPrepareTargetLookup,
 {
+    let plan = &contract.plan;
+    if plan.preconditions.iter().any(|condition| {
+        matches!(condition, TxPrecondition::MissionAssignmentDependency { .. })
+    }) && context
+        .mission_prerequisites
+        .as_ref()
+        .is_none_or(|proof| !proof.authorizes(contract, &context.workspace_id))
+    {
+        return (
+            false,
+            Some("tx.prepare.precondition.mission_dependency_unverified".to_string()),
+        );
+    }
     if plan
         .preconditions
         .iter()
@@ -5365,7 +5661,8 @@ where
 /// Build explicit allow-all prepare-gate inputs used by synthetic tx surfaces.
 ///
 /// Prompt-state checks are treated as supplied synthetic evidence. Custom
-/// expressions remain unsupported and therefore fail closed even here.
+/// expressions and external mission prerequisites fail closed: synthetic
+/// admission cannot manufacture a durable predecessor proof.
 #[must_use]
 pub fn tx_prepare_gate_inputs_allow_all(contract: &MissionTxContract) -> Vec<TxPrepareGateInput> {
     let custom_precondition_unsupported = contract
@@ -5373,6 +5670,16 @@ pub fn tx_prepare_gate_inputs_allow_all(contract: &MissionTxContract) -> Vec<TxP
         .preconditions
         .iter()
         .any(|precondition| matches!(precondition, TxPrecondition::Custom { .. }));
+    let mission_dependency_unverified = contract.plan.preconditions.iter().any(|condition| {
+        matches!(condition, TxPrecondition::MissionAssignmentDependency { .. })
+    });
+    let precondition_reason_code = if custom_precondition_unsupported {
+        Some("tx.prepare.precondition.custom_unsupported".to_string())
+    } else if mission_dependency_unverified {
+        Some("tx.prepare.precondition.mission_dependency_unverified".to_string())
+    } else {
+        None
+    };
     contract
         .plan
         .steps
@@ -5380,9 +5687,8 @@ pub fn tx_prepare_gate_inputs_allow_all(contract: &MissionTxContract) -> Vec<TxP
         .map(|step| TxPrepareGateInput {
             step_id: step.step_id.clone(),
             pane_id: tx_prepare_pane_id(&step.action),
-            preconditions_satisfied: !custom_precondition_unsupported,
-            precondition_reason_code: custom_precondition_unsupported
-                .then(|| "tx.prepare.precondition.custom_unsupported".to_string()),
+            preconditions_satisfied: !custom_precondition_unsupported && !mission_dependency_unverified,
+            precondition_reason_code: precondition_reason_code.clone(),
             policy_passed: true,
             policy_reason_code: None,
             reservation_available: true,
@@ -5450,7 +5756,7 @@ where
             (true, None)
         } else {
             tx_prepare_plan_preconditions(
-                &contract.plan,
+                contract,
                 targets,
                 &mut target_cache,
                 context,
@@ -9908,6 +10214,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:a".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-agent-1".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: Some(ReservationIntent {
                 reservation_id: ReservationIntentId("reservation:a".to_string()),
                 requested_by: MissionActorRole::Dispatcher,
@@ -9940,6 +10248,8 @@ mod tests {
             candidate_id: CandidateActionId(format!("candidate:authored-{index}")),
             assignee: format!("executor-{index}"),
             actor: "cli-operator".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             action: StepAction::SendText {
                 pane_id: 9_007_199_254_740_993 + index as u64,
                 text: "printf '$HOME'\\n界".to_string(),
@@ -10975,6 +11285,121 @@ mod tests {
     }
 
     #[test]
+    fn mission_assignment_requirements_preserve_legacy_versions_and_require_schema_three() {
+        let mut legacy = Mission::create_draft(&authored_draft_request(), 1_000).unwrap();
+        legacy.mission_version = 2;
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        let loaded = Mission::from_json_slice(&legacy_bytes).unwrap();
+        assert_eq!(loaded.mission_version, 2);
+        assert_eq!(loaded.compute_hash(), legacy.compute_hash());
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), legacy_bytes);
+        let legacy_json = serde_json::to_value(&loaded).unwrap();
+        assert!(legacy_json["assignments"][0].get("depends_on").is_none());
+        assert!(legacy_json["assignments"][0].get("preconditions").is_none());
+
+        let mut request = authored_assignment(1);
+        request.depends_on.push(loaded.assignments[0].assignment_id.clone());
+        let authored = loaded.append_assignment(&request, 1_001).unwrap();
+        assert_eq!(authored.mission_version, 3);
+        assert_eq!(loaded.mission_version, 2);
+        assert_eq!(
+            serde_json::to_value(&authored.assignments[0]).unwrap(),
+            serde_json::to_value(&loaded.assignments[0]).unwrap()
+        );
+        // The former reader refuses versions above 2 before interpreting
+        // assignments whose added fields that reader otherwise ignores.
+        assert!(authored.mission_version > MISSION_LEGACY_SCHEMA_VERSION);
+
+        for version in [1, 2] {
+            let mut too_old = authored.clone();
+            too_old.mission_version = version;
+            assert!(too_old.validate().is_err());
+            assert!(Mission::from_json_slice(&serde_json::to_vec(&too_old).unwrap()).is_err());
+        }
+        let mut schema_one = serde_json::to_value(&authored).unwrap();
+        schema_one["mission_version"] = serde_json::json!(1);
+        let object = schema_one.as_object_mut().unwrap();
+        object.remove("generation");
+        object.remove("revision");
+        assert!(
+            Mission::from_json_slice(&serde_json::to_vec(&schema_one).unwrap()).is_err(),
+            "legacy storage normalization must not opt into executable requirements"
+        );
+    }
+
+    #[test]
+    fn mission_assignment_graph_rejects_unknown_duplicate_and_cyclic_requirements() {
+        let root = Mission::create_draft(&authored_draft_request(), 1_000).unwrap();
+        let mut request = authored_assignment(1);
+        request.depends_on.push(root.assignments[0].assignment_id.clone());
+        let valid = root.append_assignment(&request, 1_001).unwrap();
+        valid.validate().unwrap();
+
+        for dependencies in [
+            vec![AssignmentId("assignment:missing".to_string())],
+            vec![valid.assignments[1].assignment_id.clone()],
+            vec![
+                valid.assignments[0].assignment_id.clone(),
+                valid.assignments[0].assignment_id.clone(),
+            ],
+        ] {
+            let mut invalid = valid.clone();
+            invalid.assignments[1].depends_on = dependencies;
+            assert!(invalid.validate().is_err());
+        }
+        let mut cycle = valid.clone();
+        cycle.assignments[0].depends_on = vec![cycle.assignments[1].assignment_id.clone()];
+        assert!(cycle.validate().is_err());
+
+        let mut nonfinite = valid.clone();
+        nonfinite.candidates[0].score = Some(f64::NAN);
+        assert!(nonfinite.validate().is_err());
+        let mut misspelled = serde_json::to_value(&valid).unwrap();
+        misspelled["assignments"][1]["depend_on"] = serde_json::json!(["assignment:authored-0"]);
+        assert!(Mission::from_json_slice(&serde_json::to_vec(&misspelled).unwrap()).is_err());
+    }
+
+    #[test]
+    fn mission_authored_preconditions_survive_checked_graph_and_dispatch_projection() {
+        use crate::tx_plan_compiler::{Precondition as CheckedPrecondition, PreconditionKind};
+
+        let mut request = authored_draft_request();
+        let condition = CheckedPrecondition {
+            kind: PreconditionKind::ContextFresh { max_age_ms: 250 },
+            description: "Use the accepted source observation".to_string(),
+            required: true,
+        };
+        request.initial_assignment.preconditions.push(condition.clone());
+        let mission = Mission::create_draft(&request, 1_000).unwrap();
+        let graph = mission.checked_assignment_graph().unwrap();
+        graph.validate().unwrap();
+        assert_eq!(graph.steps[0].bead_id, mission.assignments[0].assignment_id.0);
+        assert_eq!(graph.steps[0].agent_id, mission.assignments[0].assignee);
+        assert!(graph.steps[0].preconditions.iter().any(|retained| {
+            retained.kind == condition.kind
+                && retained.description == condition.description
+                && retained.required
+        }));
+        let projection = mission
+            .dispatch_contract_for_candidate(&mission.assignments[0].candidate_id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&projection.preconditions).unwrap(),
+            serde_json::to_value(&mission.assignments[0].preconditions).unwrap()
+        );
+        let mut invalid = serde_json::to_value(&mission).unwrap();
+        invalid["assignments"][0]["preconditions"][0]["max_age"] = serde_json::json!(250);
+        assert!(Mission::from_json_slice(&serde_json::to_vec(&invalid).unwrap()).is_err());
+
+        request.initial_assignment.preconditions[0].kind =
+            PreconditionKind::ContextFresh { max_age_ms: 0 };
+        assert!(Mission::create_draft(&request, 1_000).is_err());
+        request.initial_assignment.preconditions =
+            vec![condition; MISSION_AUTHORING_MAX_PRECONDITIONS + 1];
+        assert!(Mission::create_draft(&request, 1_000).is_err());
+    }
+
+    #[test]
     fn mission_json_roundtrip_preserves_required_fields() {
         let mission = sample_mission();
         let json = serde_json::to_string_pretty(&mission).unwrap();
@@ -11096,6 +11521,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:b".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-agent-2".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::NotRequired,
             outcome: None,
@@ -11343,7 +11770,7 @@ mod tests {
 
         let first = Mission::from_json_slice(&bytes).expect("schema-1 mission loads");
         let second = Mission::from_json_slice(&bytes).unwrap();
-        assert_eq!(first.mission_version, MISSION_SCHEMA_VERSION);
+        assert_eq!(first.mission_version, MISSION_LEGACY_SCHEMA_VERSION);
         assert_eq!(first.revision, 0);
         assert_eq!(first.generation, second.generation);
         first.validate().expect("upgraded mission is valid");
@@ -11664,6 +12091,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:alpha".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "agent-1".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::Approved {
                 approved_by: "operator".to_string(),
@@ -11681,6 +12110,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:alpha".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "agent-2".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::Pending {
                 requested_by: "dispatcher".to_string(),
@@ -11853,6 +12284,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:lock".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "agent-lock".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::NotRequired,
             outcome: None,
@@ -11891,6 +12324,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:store".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "storage-agent".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::NotRequired,
             outcome: None,
@@ -12707,6 +13142,51 @@ mod tests {
             reserved_by: None,
             reservation_lookup_error: None,
         }
+    }
+
+    #[test]
+    fn tx_mission_prerequisites_require_sealed_live_proof_on_real_and_synthetic_gates() {
+        let mut contract = checked_diamond_tx_contract();
+        let digest = "a".repeat(64);
+        contract.plan.preconditions = vec![TxPrecondition::MissionAssignmentDependency {
+            assignment_id: AssignmentId("assignment:predecessor".to_string()),
+            tx_id: TxId(format!("mission-tx:{digest}")),
+            plan_id: TxPlanId(format!("mission-plan:{digest}")),
+            step_id: TxStepId(format!("assignment:{digest}")),
+            contract_hash: format!("sha256:{}", "b".repeat(32)),
+        }];
+        contract.validate().unwrap();
+        let policy = MockPolicyAuthorizer::allow_all();
+        let approvals = MockApprovalChecker::default();
+        let targets = (1..=4).fold(MockTargetLookup::default(), |targets, pane_id| {
+            targets.with_snapshot(live_target_snapshot(pane_id, 1_700_000_000_000))
+        });
+        let gates = mission_tx_prepare_gate_inputs(
+            &contract,
+            &policy,
+            &approvals,
+            &targets,
+            &sample_prepare_context(),
+            1_700_000_000_000,
+        );
+        let synthetic_gates = tx_prepare_gate_inputs_allow_all(&contract);
+        for gate in gates.iter().chain(&synthetic_gates) {
+            assert!(!gate.preconditions_satisfied);
+            assert_eq!(
+                gate.precondition_reason_code.as_deref(),
+                Some("tx.prepare.precondition.mission_dependency_unverified")
+            );
+        }
+        let mut duplicate = contract.clone();
+        duplicate.plan.preconditions.push(duplicate.plan.preconditions[0].clone());
+        assert!(duplicate.validate().is_err());
+        let mut malformed = contract;
+        if let TxPrecondition::MissionAssignmentDependency { contract_hash, .. } =
+            &mut malformed.plan.preconditions[0]
+        {
+            *contract_hash = "sha256:incomplete".to_string();
+        }
+        assert!(malformed.validate().is_err());
     }
 
     #[test]

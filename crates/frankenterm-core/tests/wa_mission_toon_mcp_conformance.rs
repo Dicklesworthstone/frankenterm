@@ -477,6 +477,8 @@ fn make_assignment(
         candidate_id: CandidateActionId(candidate_id.to_string()),
         assigned_by: MissionActorRole::Dispatcher,
         assignee: assignee.to_string(),
+        depends_on: Vec::new(),
+        preconditions: Vec::new(),
         reservation_intent: None,
         approval_state,
         outcome,

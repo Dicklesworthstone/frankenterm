@@ -2274,13 +2274,47 @@ impl ToolHandler for WaSteerPlanTool {
         // approvals, and target capabilities (failing closed if storage is
         // unavailable) instead of trusting the scenario label alone.
         let result = if let Some(contract) = bound_contract.as_ref() {
-            let eval_workspace = layout_result.as_ref().map_or_else(
-                |_| workspace_id.clone(),
-                |l| l.root.to_string_lossy().to_string(),
+            // A bound mission transaction uses the same live prerequisite
+            // authority as execution. Keep its guard and source leases through
+            // evaluation; missing proof remains a blocked prepare precondition.
+            let dependency_proof = if contract.plan.preconditions.iter().any(|condition| {
+                matches!(
+                    condition,
+                    crate::plan::TxPrecondition::MissionAssignmentDependency { .. }
+                )
+            }) {
+                layout_result.as_ref().ok().and_then(|layout| {
+                    let guard = acquire_mcp_tx_contract_lock(&layout.root, &contract_path).ok()?;
+                    let current = load_mcp_tx_contract_from_guard(&guard).ok()?;
+                    if current.compute_hash() != contract.compute_hash() {
+                        return None;
+                    }
+                    let mut store = guard
+                        .open_idempotency_store(crate::tx_idempotency::IdempotencyPolicy::default())
+                        .ok()?;
+                    let workspace = guard.workspace_root().to_string_lossy().into_owned();
+                    let proof = crate::tx_execution::acquire_mission_prerequisite_proof(
+                        contract, &mut store, &workspace, now_i64,
+                    )
+                    .ok()?;
+                    Some((guard, proof, workspace))
+                })
+            } else {
+                None
+            };
+            let eval_workspace = dependency_proof.as_ref().map_or_else(
+                || layout_result.as_ref().map_or_else(
+                    |_| workspace_id.clone(),
+                    |layout| layout.root.to_string_lossy().to_string(),
+                ),
+                |(_, _, workspace)| workspace.clone(),
             );
-            let prepare_context = crate::plan::TxPrepareEvaluationContext::new(eval_workspace)
+            let mut prepare_context = crate::plan::TxPrepareEvaluationContext::new(eval_workspace)
                 .with_surface(PolicySurface::Mcp)
                 .with_actor(crate::policy::ActorKind::Mcp);
+            if let Some((_, proof, _)) = dependency_proof.as_ref() {
+                prepare_context = prepare_context.with_mission_prerequisites(Arc::clone(proof));
+            }
             let runtime_and_storage = layout_result.as_ref().ok().and_then(|layout| {
                 let runtime = CompatRuntimeBuilder::current_thread().build().ok()?;
                 let db_path = layout.db_path.to_string_lossy().to_string();
@@ -13209,6 +13243,13 @@ impl ToolHandler for WaTxRunTool {
             false,
             Arc::clone(&self.policy_rate_limiter),
         );
+        let workspace_id = if contract.plan.preconditions.iter().any(|condition| {
+            matches!(condition, crate::plan::TxPrecondition::MissionAssignmentDependency { .. })
+        }) {
+            contract_lock.workspace_root().to_string_lossy().into_owned()
+        } else {
+            workspace_id
+        };
         let prepare_context = crate::plan::TxPrepareEvaluationContext::new(workspace_id)
             .with_surface(PolicySurface::Mcp)
             .with_actor(crate::policy::ActorKind::Mcp);
@@ -13588,6 +13629,13 @@ impl ToolHandler for WaTxRollbackTool {
             false,
             Arc::clone(&self.policy_rate_limiter),
         );
+        let workspace_id = if contract.plan.preconditions.iter().any(|condition| {
+            matches!(condition, crate::plan::TxPrecondition::MissionAssignmentDependency { .. })
+        }) {
+            contract_lock.workspace_root().to_string_lossy().into_owned()
+        } else {
+            workspace_id
+        };
         let prepare_context = crate::plan::TxPrepareEvaluationContext::new(workspace_id)
             .with_surface(PolicySurface::Mcp)
             .with_actor(crate::policy::ActorKind::Mcp);
@@ -17881,6 +17929,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:a".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "executor-agent-1".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: Some(ReservationIntent {
                 reservation_id: ReservationIntentId("reservation:a".to_string()),
                 requested_by: MissionActorRole::Dispatcher,

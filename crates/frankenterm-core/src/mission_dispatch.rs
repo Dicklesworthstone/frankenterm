@@ -1,15 +1,10 @@
-//! Mission dispatch bridge: connects mission loop decisions to the workflow engine.
+//! Mission assignment compilation and the legacy workflow notification bridge.
 //!
-//! The mission loop (`mission_loop.rs`) produces `MissionDispatchContract` values
-//! describing which agents should receive which assignments. This module bridges
-//! those contracts to actual execution via the `WorkflowRunner`.
-//!
-//! # Architecture
-//!
-//! ```text
-//! MissionDecision ──> MissionDispatcher.dispatch() ──> WorkflowRunner.handle_detection()
-//!                                                      └──> PaneStepExecutor (real pane I/O)
-//! ```
+//! Explicit assignment dispatch preserves a checked mission graph in durable
+//! per-assignment transaction contracts. Dependencies become exact predecessor
+//! references, and the runtime must prove their success before pane effects.
+//! The separate notification bridge accepts only contracts with no authored
+//! dependency or precondition requirements.
 
 use crate::events::EventBus;
 use crate::mission_events::{MissionEvent, MissionEventKind, MissionPhase};
@@ -88,9 +83,6 @@ pub fn compile_assignment_dispatch(
     mission: &Mission,
     assignment_id: &AssignmentId,
 ) -> Result<MissionTxContract, AssignmentDispatchError> {
-    use crate::tx_plan_compiler::{CompilerConfig, PlannerAssignment, compile_tx_plan_strict};
-    use sha2::{Digest as _, Sha256};
-
     mission
         .validate()
         .map_err(|_| AssignmentDispatchError::InvalidMission)?;
@@ -115,6 +107,124 @@ pub fn compile_assignment_dispatch(
     ) {
         return Err(AssignmentDispatchError::ApprovalBlocked);
     }
+    derive_assignment_dispatch(mission, assignment_id)
+}
+
+/// Check every authored edge and condition without dispatching an assignment.
+pub fn compile_mission_assignment_graph(
+    mission: &Mission,
+) -> Result<crate::tx_plan_compiler::TxPlan, AssignmentDispatchError> {
+    mission
+        .validate()
+        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    mission
+        .checked_assignment_graph()
+        .map_err(|_| AssignmentDispatchError::InvalidMission)
+}
+
+/// Derive immutable transaction authority independently of mutable admission.
+///
+/// Settled predecessors and pending descendants retain the same exact identity.
+/// Only the live durable executor may establish prerequisite success.
+pub fn derive_assignment_dispatch(
+    mission: &Mission,
+    assignment_id: &AssignmentId,
+) -> Result<MissionTxContract, AssignmentDispatchError> {
+    use std::collections::{HashMap, HashSet};
+
+    mission
+        .validate()
+        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    let selected = mission
+        .assignments
+        .iter()
+        .find(|assignment| assignment.assignment_id == *assignment_id)
+        .ok_or(AssignmentDispatchError::AssignmentNotFound)?;
+    if !mission.has_assignment_requirements() {
+        return derive_assignment_contract(mission, selected, None, None, Vec::new());
+    }
+
+    let graph = compile_mission_assignment_graph(mission)?;
+    let graph_hash = immutable_mission_graph_hash(mission, &graph)?;
+    let nodes = graph
+        .steps
+        .iter()
+        .map(|step| (step.id.as_str(), step))
+        .collect::<HashMap<_, _>>();
+    let assignments = mission
+        .assignments
+        .iter()
+        .map(|assignment| (assignment.assignment_id.0.as_str(), assignment))
+        .collect::<HashMap<_, _>>();
+    let mut contracts: HashMap<String, MissionTxContract> = HashMap::new();
+    let mut ancestor_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    for node_id in &graph.execution_order {
+        let node = nodes[node_id.as_str()];
+        let mut ancestors = HashSet::new();
+        for dependency in &node.depends_on {
+            ancestors.insert(dependency.clone());
+            ancestors.extend(
+                ancestor_sets
+                    .get(dependency)
+                    .ok_or(AssignmentDispatchError::InvalidMission)?
+                    .iter()
+                    .cloned(),
+            );
+        }
+        let mut prerequisites = Vec::with_capacity(ancestors.len());
+        for ancestor_id in &graph.execution_order {
+            if !ancestors.contains(ancestor_id) {
+                continue;
+            }
+            let predecessor = contracts
+                .get(ancestor_id)
+                .ok_or(AssignmentDispatchError::InvalidMission)?;
+            let predecessor_step = predecessor
+                .plan
+                .steps
+                .first()
+                .ok_or(AssignmentDispatchError::InvalidMission)?;
+            prerequisites.push(crate::plan::TxPrecondition::MissionAssignmentDependency {
+                assignment_id: AssignmentId(nodes[ancestor_id.as_str()].bead_id.clone()),
+                tx_id: predecessor.intent.tx_id.clone(),
+                plan_id: predecessor.plan.plan_id.clone(),
+                step_id: predecessor_step.step_id.clone(),
+                contract_hash: predecessor.compute_hash(),
+            });
+        }
+        let assignment = assignments
+            .get(node.bead_id.as_str())
+            .ok_or(AssignmentDispatchError::InvalidMission)?;
+        let contract = derive_assignment_contract(
+            mission,
+            assignment,
+            Some(node),
+            Some(&graph_hash),
+            prerequisites,
+        )?;
+        ancestor_sets.insert(node_id.clone(), ancestors);
+        contracts.insert(node_id.clone(), contract);
+    }
+    let selected_node = graph
+        .steps
+        .iter()
+        .find(|step| step.bead_id == assignment_id.0)
+        .ok_or(AssignmentDispatchError::AssignmentNotFound)?;
+    contracts
+        .remove(&selected_node.id)
+        .ok_or(AssignmentDispatchError::InvalidMission)
+}
+
+fn derive_assignment_contract(
+    mission: &Mission,
+    assignment: &crate::plan::Assignment,
+    checked_node: Option<&crate::tx_plan_compiler::TxStep>,
+    graph_hash: Option<&str>,
+    prerequisites: Vec<crate::plan::TxPrecondition>,
+) -> Result<MissionTxContract, AssignmentDispatchError> {
+    use crate::tx_plan_compiler::{CompilerConfig, PlannerAssignment, compile_tx_plan_strict};
+    use sha2::{Digest as _, Sha256};
+
     if assignment.reservation_intent.is_some() {
         return Err(AssignmentDispatchError::ReservationUnsupported);
     }
@@ -162,48 +272,61 @@ pub fn compile_assignment_dispatch(
     ))
     .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     let digest = hex::encode(Sha256::digest(&identity));
-    let summary = serde_json::to_string(&(
-        "frankenterm.mission.assignment-binding.v1",
-        &assignment.assignment_id,
-        &assignment.assignee,
-        &candidate.candidate_id,
-    ))
+    let summary = match graph_hash {
+        Some(graph_hash) => serde_json::to_string(&(
+            "frankenterm.mission.assignment-binding.v2",
+            &assignment.assignment_id,
+            &assignment.assignee,
+            &candidate.candidate_id,
+            graph_hash,
+        )),
+        None => serde_json::to_string(&(
+            "frankenterm.mission.assignment-binding.v1",
+            &assignment.assignment_id,
+            &assignment.assignee,
+            &candidate.candidate_id,
+        )),
+    }
     .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     let tx_id = TxId(format!("mission-tx:{digest}"));
     let plan_id = format!("mission-plan:{digest}");
     let step_id = TxStepId(format!("assignment:{digest}"));
     let description = "Execute the assignment's explicit pane action";
-    let planner_assignment = PlannerAssignment {
-        bead_id: assignment.assignment_id.0.clone(),
-        agent_id: assignment.assignee.clone(),
-        score: candidate.score.unwrap_or(1.0),
-        tags: if matches!(&candidate.action, StepAction::SendText { .. }) {
-            vec!["high-risk".to_string()]
-        } else {
-            Vec::new()
-        },
-        // Mission assignments currently author no dependency graph. Do not
-        // invent edges from candidate scores or the surrounding vector order.
-        dependency_bead_ids: Vec::new(),
+    let mut checked_step = match checked_node {
+        Some(node) => node.clone(),
+        None => {
+            let planner_assignment = PlannerAssignment {
+                bead_id: assignment.assignment_id.0.clone(),
+                agent_id: assignment.assignee.clone(),
+                score: candidate.score.unwrap_or(1.0),
+                tags: if matches!(&candidate.action, StepAction::SendText { .. }) {
+                    vec!["high-risk".to_string()]
+                } else {
+                    Vec::new()
+                },
+                // A legacy mission authors no dependency edges.
+                dependency_bead_ids: Vec::new(),
+            };
+            let config = CompilerConfig {
+                // A pane action has no inferred executable undo.
+                auto_compensate_high_risk: false,
+                ..CompilerConfig::default()
+            };
+            compile_tx_plan_strict(&plan_id, &[planner_assignment], &config)
+                .map_err(|_| AssignmentDispatchError::InvalidMission)?
+                .steps
+                .into_iter()
+                .next()
+                .ok_or(AssignmentDispatchError::InvalidMission)?
+        }
     };
-    let config = CompilerConfig {
-        // A pane send has no inferred undo. Preserve that absence instead of
-        // advertising an operator notification as an executable rollback.
-        auto_compensate_high_risk: false,
-        ..CompilerConfig::default()
-    };
-    let mut compiled = compile_tx_plan_strict(&plan_id, &[planner_assignment], &config)
-        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
-    // Keep the existing durable identity. Changing only the compiler must
-    // never create a fresh idempotency slot for an already attempted effect.
-    let checked_step = compiled
-        .steps
-        .first_mut()
-        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    // Keep the existing durable slot. Cross-assignment edges are retained as
+    // exact external prerequisites instead of internal singleton node edges.
     checked_step.id.clone_from(&step_id.0);
+    checked_step.depends_on.clear();
     checked_step.description = description.to_string();
     checked_step.risk = checked_step.risk.max(candidate.action.tx_execution_risk());
-    let compiled = crate::tx_plan_compiler::TxPlan::from_steps(&plan_id, compiled.steps)
+    let compiled = crate::tx_plan_compiler::TxPlan::from_steps(&plan_id, vec![checked_step])
         .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     let plan = TxPlan::from_compiled(
         tx_id.clone(),
@@ -214,7 +337,7 @@ pub fn compile_assignment_dispatch(
             action: candidate.action.clone(),
             description: description.to_string(),
         }],
-        Vec::new(),
+        prerequisites,
         Vec::new(),
     )
     .map_err(|_| AssignmentDispatchError::InvalidMission)?;
@@ -236,6 +359,120 @@ pub fn compile_assignment_dispatch(
         .validate()
         .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     Ok(contract)
+}
+
+/// Hash immutable mission graph and action authority, excluding run progress.
+fn immutable_mission_graph_hash(
+    mission: &Mission,
+    graph: &crate::tx_plan_compiler::TxPlan,
+) -> Result<String, AssignmentDispatchError> {
+    use sha2::{Digest as _, Sha256};
+
+    let assignments = mission
+        .assignments
+        .iter()
+        .map(|assignment| {
+            let candidate = mission
+                .candidates
+                .iter()
+                .find(|candidate| candidate.candidate_id == assignment.candidate_id)
+                .ok_or(AssignmentDispatchError::InvalidMission)?;
+            Ok((
+                &assignment.assignment_id,
+                &assignment.candidate_id,
+                &assignment.assigned_by,
+                &assignment.assignee,
+                &assignment.reservation_intent,
+                assignment.created_at_ms,
+                &assignment.depends_on,
+                &assignment.preconditions,
+                candidate,
+            ))
+        })
+        .collect::<Result<Vec<_>, AssignmentDispatchError>>()?;
+    let authority = serde_json::to_vec(&(
+        "frankenterm.mission.immutable-graph.v1",
+        mission.mission_version,
+        &mission.mission_id,
+        &mission.generation,
+        &mission.workspace_id,
+        &mission.title,
+        &mission.ownership,
+        &mission.provenance,
+        mission.created_at_ms,
+        graph,
+        assignments,
+    ))
+    .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(authority))))
+}
+
+fn assignment_dispatch_binding(
+    contract: &MissionTxContract,
+) -> Result<(AssignmentId, Option<String>), AssignmentDispatchError> {
+    let binding: Vec<serde_json::Value> = serde_json::from_str(&contract.intent.summary)
+        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    let domain = binding
+        .first()
+        .and_then(serde_json::Value::as_str)
+        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    let graph_hash = match (domain, binding.len()) {
+        ("frankenterm.mission.assignment-binding.v1", 4) => None,
+        ("frankenterm.mission.assignment-binding.v2", 5) => {
+            let hash = binding[4]
+                .as_str()
+                .ok_or(AssignmentDispatchError::InvalidMission)?;
+            let digest = hash
+                .strip_prefix("sha256:")
+                .ok_or(AssignmentDispatchError::InvalidMission)?;
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(AssignmentDispatchError::InvalidMission);
+            }
+            Some(hash.to_string())
+        }
+        _ => return Err(AssignmentDispatchError::InvalidMission),
+    };
+    let assignment_id = binding[1]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id)
+        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    let assignee = binding[2]
+        .as_str()
+        .filter(|agent| !agent.is_empty() && agent.trim() == *agent)
+        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    if binding[3].as_str().is_none_or(str::is_empty) {
+        return Err(AssignmentDispatchError::InvalidMission);
+    }
+    let compiled = contract
+        .plan
+        .compiled_plan
+        .as_ref()
+        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    if compiled.steps.len() != 1
+        || compiled.steps[0].bead_id != assignment_id
+        || compiled.steps[0].agent_id != assignee
+    {
+        return Err(AssignmentDispatchError::InvalidMission);
+    }
+    Ok((AssignmentId(assignment_id.to_string()), graph_hash))
+}
+
+/// Decode the exact assignment identity retained by a dispatch contract.
+pub(crate) fn assignment_id_from_dispatch_contract(
+    contract: &MissionTxContract,
+) -> Result<AssignmentId, AssignmentDispatchError> {
+    assignment_dispatch_binding(contract).map(|(assignment_id, _)| assignment_id)
+}
+
+/// Decode immutable whole-mission graph authority, absent for legacy missions.
+pub(crate) fn assignment_graph_hash_from_dispatch_contract(
+    contract: &MissionTxContract,
+) -> Result<Option<String>, AssignmentDispatchError> {
+    assignment_dispatch_binding(contract).map(|(_, graph_hash)| graph_hash)
 }
 
 /// Maximum number of pane actions admitted by one explicit drive invocation.
@@ -284,8 +521,9 @@ pub enum MissionDriveStop {
 
 /// Read-only admission plan for one bounded pass over authored assignments.
 ///
-/// IDs retain their persisted vector order. Candidate scores, lexical IDs and
-/// the mission's sorted canonical hash do not establish execution order.
+/// Authored dependencies determine topological order; simultaneously ready
+/// assignments retain their persisted vector order. Scores and lexical IDs
+/// never invent dependency edges.
 /// Existing successful outcomes are counted as metadata, not independently
 /// certified by this planner. Failed or cancelled outcomes are barriers.
 ///
@@ -373,7 +611,24 @@ pub fn compile_mission_drive(
         return Ok(plan);
     }
 
-    for assignment in &mission.assignments {
+    let mut ordered = Vec::with_capacity(mission.assignments.len());
+    let mut selected = std::collections::HashSet::new();
+    while ordered.len() < mission.assignments.len() {
+        let assignment = mission
+            .assignments
+            .iter()
+            .find(|assignment| {
+                !selected.contains(&assignment.assignment_id)
+                    && assignment
+                        .depends_on
+                        .iter()
+                        .all(|dependency| selected.contains(dependency))
+            })
+            .ok_or(AssignmentDispatchError::InvalidMission)?;
+        selected.insert(assignment.assignment_id.clone());
+        ordered.push(assignment);
+    }
+    for assignment in ordered {
         if assignment.outcome.is_some() {
             continue;
         }
@@ -553,6 +808,17 @@ impl MissionDispatcher {
         let start = std::time::Instant::now();
         let assignment_id = contract.correlation_id();
         let target_agent = contract.target_agent_label();
+
+        if !contract.depends_on.is_empty() || !contract.preconditions.is_empty() {
+            return DispatchResult {
+                assignment_id: assignment_id.to_string(),
+                target_agent: target_agent.to_string(),
+                accepted: false,
+                execution_id: None,
+                reason: Some("mission.dispatch.requirements_unsupported".to_string()),
+                dispatch_ms: start.elapsed().as_millis() as u64,
+            };
+        }
 
         tracing::info!(assignment_id, target_agent, "dispatching mission contract");
 
@@ -958,6 +1224,8 @@ mod tests {
             },
             rationale: "mission dispatch test contract".to_string(),
             approval_state: Some(crate::plan::ApprovalState::NotRequired),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
         }
     }
 
@@ -992,6 +1260,8 @@ mod tests {
             candidate_id: mission.candidates[0].candidate_id.clone(),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: "agent-42".to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: ApprovalState::NotRequired,
             outcome: None,
@@ -1000,6 +1270,176 @@ mod tests {
             updated_at_ms: None,
         });
         mission
+    }
+
+    fn dependency_diamond_mission() -> Mission {
+        let mut mission = dispatch_mission();
+        let candidate = mission.candidates[0].clone();
+        let assignment = mission.assignments[0].clone();
+        mission.candidates.clear();
+        mission.assignments.clear();
+        // Deliberately put the join first and the right ready sibling before
+        // the left: stored order is the tie breaker, not lexical step IDs.
+        for (name, dependencies) in [
+            ("join", vec!["left", "right"]),
+            ("right", vec!["root"]),
+            ("root", Vec::new()),
+            ("left", vec!["root"]),
+        ] {
+            let mut candidate = candidate.clone();
+            candidate.candidate_id = crate::plan::CandidateActionId(format!("candidate:{name}"));
+            candidate.action = StepAction::SendText {
+                pane_id: 42,
+                text: format!("mission graph {name}"),
+                paste_mode: Some(false),
+            };
+            let mut assignment = assignment.clone();
+            assignment.assignment_id = AssignmentId(format!("assignment:{name}"));
+            assignment.candidate_id = candidate.candidate_id.clone();
+            assignment.depends_on = dependencies
+                .into_iter()
+                .map(|name| AssignmentId(format!("assignment:{name}")))
+                .collect();
+            mission.candidates.push(candidate);
+            mission.assignments.push(assignment);
+        }
+        mission.validate().unwrap();
+        mission
+    }
+
+    #[test]
+    fn mission_diamond_drive_preserves_edges_and_stored_ready_order() {
+        use crate::plan::TxPrecondition;
+
+        let mission = dependency_diamond_mission();
+        let before = serde_json::to_vec(&mission).unwrap();
+        let drive = compile_mission_drive(&mission, 10).unwrap();
+        assert_eq!(
+            drive.assignment_ids,
+            ["root", "right", "left", "join"]
+                .map(|name| AssignmentId(format!("assignment:{name}")))
+        );
+        assert_eq!(drive.stop, MissionDriveStop::QueueEnd);
+        assert_eq!(serde_json::to_vec(&mission).unwrap(), before);
+        let graph = compile_mission_assignment_graph(&mission).unwrap();
+        assert_eq!(graph.steps.len(), 4);
+        assert_eq!(
+            graph.steps.iter().map(|step| step.depends_on.len()).sum::<usize>(),
+            4
+        );
+
+        let join = derive_assignment_dispatch(&mission, &AssignmentId("assignment:join".into()))
+            .unwrap();
+        assert_eq!(join.plan.steps.len(), 1);
+        assert_eq!(join.plan.preconditions.len(), 3);
+        let graph_hash = assignment_graph_hash_from_dispatch_contract(&join).unwrap();
+        assert!(graph_hash.is_some());
+        for prerequisite in &join.plan.preconditions {
+            let TxPrecondition::MissionAssignmentDependency {
+                assignment_id, tx_id, plan_id, step_id, contract_hash,
+            } = prerequisite else {
+                panic!("dependency was not retained as typed external authority");
+            };
+            let predecessor = derive_assignment_dispatch(&mission, assignment_id).unwrap();
+            assert_eq!(&predecessor.intent.tx_id, tx_id);
+            assert_eq!(&predecessor.plan.plan_id, plan_id);
+            assert_eq!(&predecessor.plan.steps[0].step_id, step_id);
+            assert_eq!(&predecessor.compute_hash(), contract_hash);
+            assert_eq!(
+                assignment_graph_hash_from_dispatch_contract(&predecessor).unwrap(),
+                graph_hash
+            );
+        }
+    }
+
+    #[test]
+    fn mission_graph_edits_rebind_every_contract_without_creating_new_effect_slots() {
+        use crate::tx_plan_compiler::{Precondition, PreconditionKind};
+
+        let mission = dependency_diamond_mission();
+        let original = derive_assignment_dispatch(&mission, &AssignmentId("assignment:root".into()))
+            .unwrap();
+        let mut variants = Vec::new();
+        let mut changed_edge = mission.clone();
+        changed_edge.assignments[0].depends_on =
+            vec![AssignmentId("assignment:left".to_string())];
+        variants.push(changed_edge);
+        let mut changed_condition = mission.clone();
+        changed_condition.assignments[3].preconditions.push(Precondition {
+            kind: PreconditionKind::ContextFresh { max_age_ms: 100 },
+            description: "Require the accepted context".to_string(),
+            required: true,
+        });
+        variants.push(changed_condition);
+        let mut changed_action = mission.clone();
+        changed_action.candidates[1].action = StepAction::SendText {
+            pane_id: 42,
+            text: "different right branch effect".to_string(),
+            paste_mode: Some(false),
+        };
+        variants.push(changed_action);
+        let mut changed_order = mission;
+        changed_order.assignments.swap(1, 3);
+        variants.push(changed_order);
+        for changed in variants {
+            let rebound =
+                derive_assignment_dispatch(&changed, &AssignmentId("assignment:root".into()))
+                    .unwrap();
+            assert_eq!(original.intent.tx_id, rebound.intent.tx_id);
+            assert_eq!(original.plan.plan_id, rebound.plan.plan_id);
+            assert_eq!(original.plan.steps[0].step_id, rebound.plan.steps[0].step_id);
+            assert_ne!(original.compute_hash(), rebound.compute_hash());
+            assert_ne!(
+                assignment_graph_hash_from_dispatch_contract(&original).unwrap(),
+                assignment_graph_hash_from_dispatch_contract(&rebound).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn mission_graph_derivation_survives_predecessor_settlement_and_approval_progress() {
+        let mut mission = dependency_diamond_mission();
+        let selected = AssignmentId("assignment:join".to_string());
+        let original = compile_assignment_dispatch(&mission, &selected).unwrap();
+        mission.assignments[2].outcome = Some(crate::plan::Outcome::Success {
+            reason_code: "durable_success".to_string(),
+            completed_at_ms: 1_004,
+        });
+        mission.assignments[2].approval_state = ApprovalState::Approved {
+            approved_by: "operator".to_string(),
+            approved_at_ms: 1_003,
+            approval_code_hash: "spent-token".to_string(),
+        };
+        mission.assignments[2].updated_at_ms = Some(1_004);
+        mission.updated_at_ms = Some(1_004);
+        mission.revision = 1;
+        assert_eq!(
+            original.compute_hash(),
+            compile_assignment_dispatch(&mission, &selected).unwrap().compute_hash()
+        );
+        mission.lifecycle_state = MissionLifecycleState::Completed;
+        assert_eq!(
+            original.compute_hash(),
+            derive_assignment_dispatch(&mission, &selected).unwrap().compute_hash()
+        );
+        assert_eq!(
+            compile_assignment_dispatch(&mission, &selected).unwrap_err(),
+            AssignmentDispatchError::NotRunning
+        );
+    }
+
+    #[test]
+    fn mission_legacy_schema_upgrade_keeps_existing_singleton_binding_exact() {
+        let mut mission = dispatch_mission();
+        mission.mission_version = 2;
+        let legacy = compile_selected(&mission).unwrap();
+        assert!(assignment_graph_hash_from_dispatch_contract(&legacy).unwrap().is_none());
+        mission.mission_version = crate::plan::MISSION_SCHEMA_VERSION;
+        let current = compile_selected(&mission).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&legacy).unwrap(),
+            serde_json::to_vec(&current).unwrap()
+        );
     }
 
     fn drive_mission() -> Mission {
@@ -1855,6 +2295,42 @@ mod tests {
             }
             other => panic!("expected WorkflowCompleted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_notification_bridge_refuses_authored_requirements_before_workflow_start() {
+        run_async_test(async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join("mission_requirements.sqlite");
+            let (runner, _, _) =
+                create_test_runner(&db_path.to_string_lossy()).await;
+            runner.register_workflow(Arc::new(MissionDispatchTestWorkflow));
+            let mut dependency = sample_contract("dependent", "agent-alpha");
+            dependency.depends_on.push(AssignmentId("prior-assignment".to_string()));
+            let mut condition = sample_contract("conditioned", "agent-alpha");
+            condition.preconditions.push(crate::tx_plan_compiler::Precondition {
+                kind: crate::tx_plan_compiler::PreconditionKind::ContextFresh { max_age_ms: 100 },
+                description: "Require original source evidence".to_string(),
+                required: true,
+            });
+            let result = MissionDispatcher::default().dispatch(
+                &[dependency, condition],
+                &runner,
+                None,
+                7,
+                1_700_000_000_000,
+            );
+            assert_eq!(result.accepted_count, 0);
+            assert_eq!(result.failed_count, 2);
+            for dispatch in result.results {
+                assert!(!dispatch.accepted);
+                assert!(dispatch.execution_id.is_none());
+                assert_eq!(
+                    dispatch.reason.as_deref(),
+                    Some("mission.dispatch.requirements_unsupported")
+                );
+            }
+        });
     }
 
     #[test]

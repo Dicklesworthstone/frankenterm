@@ -49,7 +49,7 @@ use cap_std::fs::{
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -399,6 +399,12 @@ impl TxContractLockGuard {
     #[must_use]
     pub fn authoritative_path(&self) -> &Path {
         &self.key
+    }
+
+    /// Canonical workspace identity pinned by this contract guard.
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_display
     }
 
     /// Read the locked contract through the file handle pinned during lock
@@ -2971,6 +2977,11 @@ pub trait StepExecutor {
     /// Evaluate prepare-phase gates for all steps.
     fn evaluate_gates(&self, contract: &MissionTxContract, now_ms: i64) -> Vec<TxPrepareGateInput>;
 
+    /// Workspace identity used by this executor's live policy context.
+    fn prepare_workspace_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Evaluate unresolved steps against the original, complete contract.
     /// Approval-aware executors must retain this contract's immutable identity
     /// when selecting gates; a projection is not a new authorization scope.
@@ -2990,6 +3001,19 @@ pub trait StepExecutor {
             .compensations
             .retain(|compensation| selected_step_ids.contains(&compensation.for_step_id.0));
         self.evaluate_gates(&selected, now_ms)
+    }
+
+    /// Evaluate selected gates with the engine's continuously held proof of
+    /// external mission prerequisites. Policy-aware wrappers must forward
+    /// this method so the original contract remains the approval scope.
+    fn evaluate_gates_for_steps_with_mission_prerequisites(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        _proof: &Arc<TxMissionPrerequisiteProof>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        self.evaluate_gates_for_steps(contract, selected_step_ids, now_ms)
     }
 
     /// Evaluate the gates of a compensation batch. Each step of `contract`
@@ -3178,7 +3202,37 @@ pub struct SyntheticStepExecutor;
 
 impl effect_seal::NonEffectful for SyntheticStepExecutor {}
 
+fn synthetic_gates_with_mission_prerequisites(
+    contract: &MissionTxContract,
+    selected_step_ids: &HashSet<String>,
+    proof: &Arc<TxMissionPrerequisiteProof>,
+) -> Vec<TxPrepareGateInput> {
+    let mut gates = crate::plan::tx_prepare_gate_inputs_allow_all(contract);
+    gates.retain(|gate| selected_step_ids.contains(&gate.step_id.0));
+    if proof.authorizes(contract, &proof.workspace_id) {
+        for gate in &mut gates {
+            if gate.precondition_reason_code.as_deref()
+                == Some("tx.prepare.precondition.mission_dependency_unverified")
+            {
+                gate.preconditions_satisfied = true;
+                gate.precondition_reason_code = None;
+            }
+        }
+    }
+    gates
+}
+
 impl StepExecutor for SyntheticStepExecutor {
+    fn evaluate_gates_for_steps_with_mission_prerequisites(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        proof: &Arc<TxMissionPrerequisiteProof>,
+        _now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        synthetic_gates_with_mission_prerequisites(contract, selected_step_ids, proof)
+    }
+
     fn evaluate_gates(
         &self,
         contract: &MissionTxContract,
@@ -3294,6 +3348,30 @@ where
             &self.prepare_context,
             Some(selected_step_ids),
             compensation,
+            now_ms,
+        )
+    }
+
+    /// Evaluate forward gates using proof acquired from the execution store.
+    pub fn evaluate_gates_for_steps_with_mission_prerequisites(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        proof: &Arc<TxMissionPrerequisiteProof>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        let context = self
+            .prepare_context
+            .clone()
+            .with_mission_prerequisites(Arc::clone(proof));
+        crate::plan::mission_tx_prepare_gate_inputs_for_steps(
+            contract,
+            &self.policy,
+            &self.approvals,
+            &self.targets,
+            &context,
+            Some(selected_step_ids),
+            false,
             now_ms,
         )
     }
@@ -4576,6 +4654,26 @@ where
         self.policy_executor.evaluate_gates(contract, now_ms)
     }
 
+    fn prepare_workspace_id(&self) -> Option<&str> {
+        Some(&self.policy_executor.prepare_context.workspace_id)
+    }
+
+    fn evaluate_gates_for_steps_with_mission_prerequisites(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        proof: &Arc<TxMissionPrerequisiteProof>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        self.policy_executor
+            .evaluate_gates_for_steps_with_mission_prerequisites(
+                contract,
+                selected_step_ids,
+                proof,
+                now_ms,
+            )
+    }
+
     fn evaluate_gates_for_steps(
         &self,
         contract: &MissionTxContract,
@@ -4995,6 +5093,457 @@ fn compensation_idempotency_key(
     ))
 }
 
+/// Continuously held authority for a mission transaction's external prerequisites.
+///
+/// Only live durable Success records can construct this value. The source
+/// contracts and their plan proof barriers remain locked for its lifetime.
+/// It is deliberately neither deserializable nor publicly constructible.
+#[derive(Debug)]
+pub struct TxMissionPrerequisiteProof {
+    contract_hash: String,
+    workspace_id: String,
+    source_contracts: Vec<TxContractLockGuard>,
+    leases: Vec<DurableKeyLeaseSet>,
+}
+
+impl TxMissionPrerequisiteProof {
+    pub(crate) fn authorizes(
+        &self,
+        contract: &MissionTxContract,
+        workspace_id: &str,
+    ) -> bool {
+        self.contract_hash == contract.compute_hash()
+            && self.workspace_id == workspace_id
+            && self.source_contracts.iter().all(|guard| {
+                guard.authorizes(guard.authoritative_path()).is_ok()
+            })
+            && self.leases.iter().all(|leases| leases.validate_authority().is_ok())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissionPrerequisiteReference {
+    assignment_id: crate::plan::AssignmentId,
+    tx_id: crate::plan::TxId,
+    plan_id: crate::plan::TxPlanId,
+    step_id: crate::plan::TxStepId,
+    contract_hash: String,
+}
+
+fn mission_prerequisite_references(
+    contract: &MissionTxContract,
+) -> Vec<MissionPrerequisiteReference> {
+    contract
+        .plan
+        .preconditions
+        .iter()
+        .filter_map(|condition| {
+            let crate::plan::TxPrecondition::MissionAssignmentDependency {
+                assignment_id,
+                tx_id,
+                plan_id,
+                step_id,
+                contract_hash,
+            } = condition
+            else {
+                return None;
+            };
+            Some(MissionPrerequisiteReference {
+                assignment_id: assignment_id.clone(),
+                tx_id: tx_id.clone(),
+                plan_id: plan_id.clone(),
+                step_id: step_id.clone(),
+                contract_hash: contract_hash.clone(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "subprocess-bridge")]
+fn mission_dependency_binding(
+    contract: &MissionTxContract,
+) -> Result<(crate::plan::AssignmentId, String), TxExecutionError> {
+    let assignment_id =
+        crate::mission_dispatch::assignment_id_from_dispatch_contract(contract)
+            .map_err(|error| TxExecutionError::InvalidContract(error.to_string()))?;
+    let graph_hash =
+        crate::mission_dispatch::assignment_graph_hash_from_dispatch_contract(contract)
+            .map_err(|error| TxExecutionError::InvalidContract(error.to_string()))?
+            .ok_or_else(|| {
+                TxExecutionError::InvalidContract(
+                    "mission prerequisites require an immutable mission graph binding".to_string(),
+                )
+            })?;
+    Ok((assignment_id, graph_hash))
+}
+
+#[cfg(not(feature = "subprocess-bridge"))]
+fn mission_dependency_binding(
+    _contract: &MissionTxContract,
+) -> Result<(crate::plan::AssignmentId, String), TxExecutionError> {
+    Err(TxExecutionError::InvalidContract(
+        "mission prerequisites require the subprocess-bridge feature".to_string(),
+    ))
+}
+
+fn validate_mission_dependency_contract(
+    contract: &MissionTxContract,
+) -> Result<(crate::plan::AssignmentId, String), TxExecutionError> {
+    contract
+        .validate()
+        .map_err(TxExecutionError::InvalidContract)?;
+    validate_tx_contract_state_outcome(contract).map_err(TxExecutionError::InvalidContract)?;
+    let binding = mission_dependency_binding(contract)?;
+    let digest = contract
+        .intent
+        .tx_id
+        .0
+        .strip_prefix("mission-tx:")
+        .filter(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(|| {
+            TxExecutionError::InvalidContract(
+                "mission prerequisite producer has no canonical transaction identity".to_string(),
+            )
+        })?;
+    let [step] = contract.plan.steps.as_slice() else {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisite producer must contain exactly one action".to_string(),
+        ));
+    };
+    let explicit_pane_action = match &step.action {
+        StepAction::SendText { .. } => true,
+        StepAction::WaitFor {
+            pane_id, condition, ..
+        } => {
+            let condition_pane = match condition {
+                crate::plan::WaitCondition::Pattern { pane_id, .. }
+                | crate::plan::WaitCondition::PaneIdle { pane_id, .. }
+                | crate::plan::WaitCondition::StableTail { pane_id, .. } => *pane_id,
+                crate::plan::WaitCondition::External { .. } => None,
+            };
+            !matches!(condition, crate::plan::WaitCondition::External { .. })
+                && pane_id.or(condition_pane).is_some()
+                && !matches!(
+                    (pane_id, condition_pane),
+                    (Some(outer), Some(inner)) if *outer != inner
+                )
+        }
+        _ => false,
+    };
+    if contract.plan.plan_id.0 != format!("mission-plan:{digest}")
+        || contract.intent.correlation_id != format!("mission-dispatch:{digest}")
+        || step.step_id.0 != format!("assignment:{digest}")
+        || step.ordinal != 0
+        || step.description != "Execute the assignment's explicit pane action"
+        || !explicit_pane_action
+        || contract.intent.requested_by != crate::plan::MissionActorRole::Dispatcher
+        || contract.plan.compiled_plan.is_none()
+        || !contract.plan.compensations.is_empty()
+        || contract.plan.preconditions.iter().any(|condition| {
+            !matches!(
+                condition,
+                crate::plan::TxPrecondition::MissionAssignmentDependency { .. }
+            )
+        })
+        || matches!(
+            contract.lifecycle_state,
+            MissionTxState::Draft
+                | MissionTxState::Compensating
+                | MissionTxState::Compensated
+                | MissionTxState::RolledBack
+        )
+    {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisite producer is not a canonical pane-action contract without undo"
+                .to_string(),
+        ));
+    }
+    Ok(binding)
+}
+
+fn mission_prerequisite_lock_error(error: TxContractStoreError) -> TxExecutionError {
+    if error.kind() == TxContractStoreErrorKind::InProgress {
+        TxExecutionError::InProgress(format!("mission prerequisite contract is locked: {error}"))
+    } else {
+        TxExecutionError::PreparePhase(format!(
+            "mission prerequisite contract is unavailable or changed: {error}"
+        ))
+    }
+}
+
+fn mission_prerequisite_ledger_error(error: IdempotencyError) -> TxExecutionError {
+    if matches!(
+        error,
+        IdempotencyError::ReservationInProgress { .. }
+            | IdempotencyError::PlanMutationInProgress { .. }
+            | IdempotencyError::ExecutionMutationInProgress { .. }
+            | IdempotencyError::SpoolCatalogMutationInProgress
+    ) {
+        TxExecutionError::InProgress(format!("mission prerequisite proof is locked: {error}"))
+    } else {
+        TxExecutionError::PreparePhase(format!(
+            "mission prerequisite durable proof is unavailable: {error}"
+        ))
+    }
+}
+
+/// Prove all external mission prerequisites against the child's durable store.
+///
+/// References resolve only to canonical files below the store's pinned
+/// control directory. Every source must match the accepted immutable hash,
+/// assignment and graph binding, declare no undo, and have live durable
+/// Success. The complete ancestor closure is checked even when a caller's
+/// reference list contains only direct predecessors. Receipts and mission
+/// outcome metadata never supply this authority.
+///
+/// Retain the returned value through policy approval or effect dispatch.
+/// Compensation intentionally does not require forward prerequisites.
+///
+/// # Errors
+///
+/// Fails closed on missing or uncertain effects, changed source contracts,
+/// cycles, conflicting references, unavailable proof locks, or an unsupported
+/// producer. No transaction ledger is created or mutated by this operation.
+pub fn acquire_mission_prerequisite_proof(
+    contract: &MissionTxContract,
+    store: &mut IdempotencyStore,
+    workspace_id: &str,
+    now_ms: i64,
+) -> Result<Arc<TxMissionPrerequisiteProof>, TxExecutionError> {
+    contract
+        .validate()
+        .map_err(TxExecutionError::InvalidContract)?;
+    let logical_now_ms = checked_logical_now_ms(now_ms)?;
+    let initial = mission_prerequisite_references(contract);
+    if initial.is_empty() {
+        return Ok(Arc::new(TxMissionPrerequisiteProof {
+            contract_hash: contract.compute_hash(),
+            workspace_id: workspace_id.to_string(),
+            source_contracts: Vec::new(),
+            leases: Vec::new(),
+        }));
+    }
+    if workspace_id.trim().is_empty() || !store.is_durable() {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisites require a durable workspace-bound proof store".to_string(),
+        ));
+    }
+    let (_, graph_hash) = validate_mission_dependency_contract(contract)?;
+    let (control, control_display) = store
+        .pinned_control_directory()
+        .map_err(mission_prerequisite_ledger_error)?;
+    if control_display.file_name() != Some(std::ffi::OsStr::new(".ft")) {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisite store must use the canonical .ft control directory".to_string(),
+        ));
+    }
+    let workspace_root = control_display.parent().ok_or_else(|| {
+        TxExecutionError::InvalidContract(
+            "mission prerequisite store has no workspace directory".to_string(),
+        )
+    })?;
+    if workspace_root.to_str() != Some(workspace_id) {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisite workspace does not match its pinned proof store".to_string(),
+        ));
+    }
+    let control_identity = cap_object_identity(
+        &control
+            .dir_metadata()
+            .map_err(|error| TxExecutionError::PreparePhase(error.to_string()))?,
+    )
+    .map_err(mission_prerequisite_lock_error)?;
+    let directory = control
+        .open_dir_nofollow("mission-dispatch")
+        .map_err(|error| {
+            TxExecutionError::PreparePhase(format!(
+                "mission prerequisite contracts have not been published: {error}"
+            ))
+        })?;
+    let directory_metadata = directory
+        .dir_metadata()
+        .map_err(|error| TxExecutionError::PreparePhase(error.to_string()))?;
+    #[cfg(unix)]
+    if directory_metadata.mode() & 0o077 != 0
+        || directory_metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(TxExecutionError::PreparePhase(
+            "mission prerequisite directory has unsafe ownership or permissions".to_string(),
+        ));
+    }
+    let directory_identity =
+        cap_object_identity(&directory_metadata).map_err(mission_prerequisite_lock_error)?;
+
+    // Bound the separately persisted closure before opening an unbounded
+    // number of source files or retaining an unbounded number of proof locks.
+    const MAX_SOURCE_CONTRACTS: usize = 1024;
+    const MAX_SOURCE_BYTES: usize = TX_CONTRACT_MAX_BYTES * 16;
+    let mut references: BTreeMap<String, MissionPrerequisiteReference> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    for reference in initial {
+        if let Some(previous) = references.insert(reference.tx_id.0.clone(), reference.clone())
+            && previous != reference
+        {
+            return Err(TxExecutionError::InvalidContract(
+                "mission prerequisite references disagree about one transaction".to_string(),
+            ));
+        }
+        pending.insert(reference.tx_id.0.clone(), reference);
+    }
+    let mut source_contracts = Vec::new();
+    let mut source_bytes = 0usize;
+    let mut dependencies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut keys_by_plan: BTreeMap<String, Vec<(String, IdempotencyKey)>> = BTreeMap::new();
+    while let Some((tx_id, reference)) = pending.pop_first() {
+        if references.len() > MAX_SOURCE_CONTRACTS {
+            return Err(TxExecutionError::InvalidContract(
+                "mission prerequisite closure exceeds the source-contract limit".to_string(),
+            ));
+        }
+        if tx_id == contract.intent.tx_id.0 || reference.plan_id == contract.plan.plan_id {
+            return Err(TxExecutionError::InvalidContract(
+                "mission prerequisite closure refers back to the child transaction".to_string(),
+            ));
+        }
+        let digest = reference.tx_id.0.strip_prefix("mission-tx:").filter(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }).ok_or_else(|| {
+            TxExecutionError::InvalidContract(
+                "mission prerequisite reference has no canonical source identity".to_string(),
+            )
+        })?;
+        let path = control_display
+            .join("mission-dispatch")
+            .join(format!("{digest}.json"));
+        let guard = acquire_tx_contract_lock(workspace_root, &path)
+            .map_err(mission_prerequisite_lock_error)?;
+        if guard.control_identity != control_identity
+            || guard.parent_identity != directory_identity
+        {
+            return Err(TxExecutionError::PreparePhase(
+                "mission prerequisite source escaped the pinned control directory".to_string(),
+            ));
+        }
+        let bytes = guard
+            .read_authoritative_contract_bytes()
+            .map_err(mission_prerequisite_lock_error)?;
+        source_bytes = source_bytes.checked_add(bytes.len()).ok_or_else(|| {
+            TxExecutionError::InvalidContract(
+                "mission prerequisite source size overflow".to_string(),
+            )
+        })?;
+        if source_bytes > MAX_SOURCE_BYTES {
+            return Err(TxExecutionError::InvalidContract(
+                "mission prerequisite closure exceeds the source-byte limit".to_string(),
+            ));
+        }
+        let source: MissionTxContract = serde_json::from_slice(&bytes).map_err(|error| {
+            TxExecutionError::InvalidContract(format!(
+                "mission prerequisite source contract is invalid: {error}"
+            ))
+        })?;
+        let (assignment_id, source_graph_hash) = validate_mission_dependency_contract(&source)?;
+        if assignment_id != reference.assignment_id
+            || source.intent.tx_id != reference.tx_id
+            || source.plan.plan_id != reference.plan_id
+            || source.plan.steps[0].step_id != reference.step_id
+            || source.compute_hash() != reference.contract_hash
+            || source_graph_hash != graph_hash
+        {
+            return Err(TxExecutionError::InvalidContract(format!(
+                "mission prerequisite {} does not match its accepted source contract",
+                reference.assignment_id.0
+            )));
+        }
+        let nested = mission_prerequisite_references(&source);
+        let mut source_dependencies = BTreeSet::new();
+        for ancestor in nested {
+            source_dependencies.insert(ancestor.tx_id.0.clone());
+            if let Some(previous) = references.get(&ancestor.tx_id.0) {
+                if previous != &ancestor {
+                    return Err(TxExecutionError::InvalidContract(
+                        "mission prerequisite closure contains conflicting source references"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                references.insert(ancestor.tx_id.0.clone(), ancestor.clone());
+                pending.insert(ancestor.tx_id.0.clone(), ancestor);
+            }
+        }
+        dependencies.insert(tx_id, source_dependencies);
+        let key = commit_idempotency_key(&source, &reference.step_id.0)?;
+        keys_by_plan
+            .entry(reference.plan_id.0)
+            .or_default()
+            .push((reference.step_id.0, key));
+        guard
+            .authorizes(guard.authoritative_path())
+            .map_err(mission_prerequisite_lock_error)?;
+        source_contracts.push(guard);
+    }
+
+    // Topological elimination also detects cycles hidden inside source files.
+    let mut ready = dependencies
+        .iter()
+        .filter(|(_, predecessors)| predecessors.is_empty())
+        .map(|(tx_id, _)| tx_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut visited = 0usize;
+    while let Some(completed) = ready.pop_first() {
+        visited += 1;
+        for (tx_id, predecessors) in &mut dependencies {
+            if predecessors.remove(&completed) && predecessors.is_empty() {
+                ready.insert(tx_id.clone());
+            }
+        }
+    }
+    if visited != dependencies.len() {
+        return Err(TxExecutionError::InvalidContract(
+            "mission prerequisite source graph contains a cycle".to_string(),
+        ));
+    }
+
+    let mut leases = Vec::with_capacity(keys_by_plan.len());
+    for entries in keys_by_plan.into_values() {
+        let proof = store
+            .acquire_durable_key_leases(
+                entries.iter().map(|(_, key)| key.clone()),
+                logical_now_ms,
+            )
+            .map_err(mission_prerequisite_ledger_error)?;
+        for (step_id, key) in entries {
+            let observed = proof.get(&key).and_then(|lease| lease.observed_outcome());
+            if !matches!(observed, Some(StepOutcome::Success { .. })) {
+                return Err(TxExecutionError::PreparePhase(format!(
+                    "mission prerequisite {step_id} requires live durable Success, observed {observed:?}"
+                )));
+            }
+        }
+        leases.push(proof);
+    }
+    let proof = Arc::new(TxMissionPrerequisiteProof {
+        contract_hash: contract.compute_hash(),
+        workspace_id: workspace_id.to_string(),
+        source_contracts,
+        leases,
+    });
+    if !proof.authorizes(contract, workspace_id) {
+        return Err(TxExecutionError::PreparePhase(
+            "mission prerequisite source authority changed during proof acquisition".to_string(),
+        ));
+    }
+    Ok(proof)
+}
+
 /// Recover a mission assignment's committed action from authoritative durable proof.
 ///
 /// This never dispatches an action. The expected contract must come from
@@ -5065,12 +5614,9 @@ pub fn recover_mission_assignment_dispatch(
         }
         _ => false,
     };
-    let binding: (
-        String,
-        crate::plan::AssignmentId,
-        String,
-        crate::plan::CandidateActionId,
-    ) = serde_json::from_str(&expected.intent.summary).map_err(|_| MissionStoreError::Invalid)?;
+    let binding_assignment =
+        crate::mission_dispatch::assignment_id_from_dispatch_contract(expected)
+            .map_err(|_| MissionStoreError::Invalid)?;
     if digest.len() != 64
         || !digest
             .bytes()
@@ -5082,20 +5628,26 @@ pub fn recover_mission_assignment_dispatch(
         || step.description != "Execute the assignment's explicit pane action"
         || !explicit_pane_action
         || expected.intent.requested_by != crate::plan::MissionActorRole::Dispatcher
-        || binding.0 != "frankenterm.mission.assignment-binding.v1"
         || expected.lifecycle_state != MissionTxState::Planned
         || expected.outcome != TxOutcome::Pending
         || !expected.receipts.is_empty()
-        || !expected.plan.preconditions.is_empty()
+        || expected.plan.preconditions.iter().any(|condition| {
+            !matches!(
+                condition,
+                crate::plan::TxPrecondition::MissionAssignmentDependency { .. }
+            )
+        })
         || !expected.plan.compensations.is_empty()
         || expected.intent.created_at_ms < 0
         || now_ms < expected.intent.created_at_ms
     {
         return Err(MissionStoreError::Invalid);
     }
-    let bound =
-        crate::mission_dispatch::compile_assignment_dispatch(mission_guard.mission(), &binding.1)
-            .map_err(|_| MissionStoreError::Invalid)?;
+    let bound = crate::mission_dispatch::compile_assignment_dispatch(
+        mission_guard.mission(),
+        &binding_assignment,
+    )
+    .map_err(|_| MissionStoreError::Invalid)?;
     if !mission_dispatch_contract_matches(&bound, expected)?
         || !mission_dispatch_contract_matches(expected, contract)?
     {
@@ -5131,6 +5683,22 @@ pub fn recover_mission_assignment_dispatch(
     let mut store = contract_lock
         .open_idempotency_store(IdempotencyPolicy::default())
         .map_err(MissionStoreError::from)?;
+    let _prerequisite_proof = if mission_prerequisite_references(contract).is_empty() {
+        None
+    } else {
+        Some(
+            acquire_mission_prerequisite_proof(
+                contract,
+                &mut store,
+                &mission_guard.mission().workspace_id,
+                now_ms,
+            )
+            .map_err(|error| match error {
+                TxExecutionError::InProgress(_) => MissionStoreError::InProgress,
+                _ => MissionStoreError::Authority,
+            })?,
+        )
+    };
     let key = commit_idempotency_key(contract, &step.step_id.0)
         .map_err(|_| MissionStoreError::Invalid)?;
     let logical_now_ms = u64::try_from(now_ms).map_err(|_| MissionStoreError::Invalid)?;
@@ -6069,6 +6637,27 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         })
     }
 
+    fn prerequisite_workspace_id(
+        &self,
+        store: &IdempotencyStore,
+    ) -> Result<String, TxExecutionError> {
+        if let Some(workspace_id) = self.executor.prepare_workspace_id() {
+            return Ok(workspace_id.to_string());
+        }
+        let (_, control_display) = store
+            .pinned_control_directory()
+            .map_err(mission_prerequisite_ledger_error)?;
+        control_display
+            .parent()
+            .and_then(Path::to_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                TxExecutionError::InvalidContract(
+                    "mission prerequisite proof store has no UTF-8 workspace identity".to_string(),
+                )
+            })
+    }
+
     fn execute_inner(
         &self,
         contract: &mut MissionTxContract,
@@ -6093,6 +6682,26 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 )
             })?,
         )?;
+
+        // External prerequisite proof precedes approval consumption, ledger
+        // retirement, new Pending records, and recovered commit certification.
+        // Keep the source contracts and live proof barriers through execution.
+        let prerequisite_proof = if mission_prerequisite_references(contract).is_empty() {
+            None
+        } else {
+            let durable_store = store.as_deref_mut().ok_or_else(|| {
+                TxExecutionError::InvalidContract(
+                    "mission prerequisites require durable transaction execution".to_string(),
+                )
+            })?;
+            let workspace_id = self.prerequisite_workspace_id(durable_store)?;
+            Some(acquire_mission_prerequisite_proof(
+                contract,
+                durable_store,
+                &workspace_id,
+                now_ms,
+            )?)
+        };
 
         let execution_id = unique_execution_id("run", now_ms);
         let plan_id = contract.plan.plan_id.0.clone();
@@ -6163,6 +6772,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
             &mut decision_path,
             effective_kill_switch,
             store.as_deref_mut(),
+            prerequisite_proof.as_ref(),
             now_ms,
         )?;
 
@@ -6230,6 +6840,18 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         )?;
 
         // Phase 2: Commit
+        if prerequisite_proof.as_ref().is_some_and(|proof| {
+            !proof.authorizes(
+                contract,
+                self.executor
+                    .prepare_workspace_id()
+                    .unwrap_or(&proof.workspace_id),
+            )
+        }) {
+            return Err(TxExecutionError::PreparePhase(
+                "mission prerequisite authority changed before commit dispatch".to_string(),
+            ));
+        }
         contract.lifecycle_state = MissionTxState::Committing;
         let (mut commit_report, recovery_requires_compensation) = if recovering_rejected_prepare {
             let unresolved_reason_code = match &prepare_report.outcome {
@@ -6527,6 +7149,19 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         match resume_ctx.recommendation.clone() {
             ResumeRecommendation::AlreadyComplete => {
                 let (final_state, outcome) = resume_terminal_outcome(contract, &resume_ctx);
+                let _prerequisite_proof = if final_state == MissionTxState::Committed
+                    && !mission_prerequisite_references(contract).is_empty()
+                {
+                    let workspace_id = self.prerequisite_workspace_id(store)?;
+                    Some(acquire_mission_prerequisite_proof(
+                        contract,
+                        store,
+                        &workspace_id,
+                        now_ms,
+                    )?)
+                } else {
+                    None
+                };
                 let terminal_phase = successful_terminal_ledger_phase(final_state);
                 if ledger.phase().is_terminal() {
                     if ledger.phase() != terminal_phase {
@@ -6633,6 +7268,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         decision_path: &mut String,
         kill_switch: MissionKillSwitchLevel,
         store: Option<&mut IdempotencyStore>,
+        prerequisite_proof: Option<&Arc<TxMissionPrerequisiteProof>>,
         now_ms: i64,
     ) -> Result<(TxPrepareReport, HashSet<String>), TxExecutionError> {
         let logical_now_ms = checked_logical_now_ms(now_ms)?;
@@ -6766,6 +7402,14 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 .collect::<HashSet<_>>();
             let mut evaluated = if unresolved_step_ids.is_empty() {
                 Vec::new()
+            } else if let Some(proof) = prerequisite_proof {
+                self.executor
+                    .evaluate_gates_for_steps_with_mission_prerequisites(
+                        contract,
+                        &unresolved_step_ids,
+                        proof,
+                        now_ms,
+                    )
             } else {
                 self.executor
                     .evaluate_gates_for_steps(contract, &unresolved_step_ids, now_ms)
@@ -9387,6 +10031,8 @@ mod tests {
             candidate_id: mission.candidates[0].candidate_id.clone(),
             assigned_by: MissionActorRole::Operator,
             assignee: "operator".into(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: crate::plan::ApprovalState::Pending {
                 requested_by: "operator".into(),
@@ -9808,6 +10454,8 @@ mod tests {
             candidate_id: mission.candidates[0].candidate_id.clone(),
             assigned_by: crate::plan::MissionActorRole::Dispatcher,
             assignee: "test-agent".into(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: crate::plan::ApprovalState::NotRequired,
             outcome: None,
@@ -11598,6 +12246,16 @@ mod tests {
     impl effect_seal::NonEffectful for RecordingExecutor {}
 
     impl StepExecutor for RecordingExecutor {
+        fn evaluate_gates_for_steps_with_mission_prerequisites(
+            &self,
+            contract: &MissionTxContract,
+            selected_step_ids: &HashSet<String>,
+            proof: &Arc<TxMissionPrerequisiteProof>,
+            _now_ms: i64,
+        ) -> Vec<TxPrepareGateInput> {
+            synthetic_gates_with_mission_prerequisites(contract, selected_step_ids, proof)
+        }
+
         fn evaluate_gates(
             &self,
             contract: &MissionTxContract,
@@ -21323,6 +21981,438 @@ mod tests {
             assert_eq!(guard.read_authoritative_contract_bytes().unwrap(), original);
             assert_eq!(contract.lifecycle_state, MissionTxState::Planned);
         }
+    }
+
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    fn mission_prerequisite_diamond(
+        root: &Path,
+    ) -> (MissionMutationGuard, Vec<MissionTxContract>) {
+        let path = root.join("mission.json");
+        let mut mission = stored_dispatch_mission_fixture(&path);
+        let candidate_template = mission.candidates[0].clone();
+        let assignment_template = mission.assignments[0].clone();
+        mission.mission_version = 3;
+        mission.candidates.clear();
+        mission.assignments.clear();
+        let graph: [(&str, &[&str]); 4] = [
+            ("a", &[]),
+            ("b", &["a"]),
+            ("c", &["a"]),
+            ("d", &["b", "c"]),
+        ];
+        for (label, predecessors) in graph {
+            let mut candidate = candidate_template.clone();
+            candidate.candidate_id =
+                crate::plan::CandidateActionId(format!("candidate:{label}"));
+            let StepAction::SendText { text, .. } = &mut candidate.action else {
+                panic!("mission fixture must have a pane send");
+            };
+            *text = format!("effect-{label}\n");
+            let mut assignment = assignment_template.clone();
+            assignment.assignment_id =
+                crate::plan::AssignmentId(format!("assignment:{label}"));
+            assignment.candidate_id = candidate.candidate_id.clone();
+            assignment.depends_on = predecessors
+                .iter()
+                .map(|label| crate::plan::AssignmentId(format!("assignment:{label}")))
+                .collect();
+            mission.candidates.push(candidate);
+            mission.assignments.push(assignment);
+        }
+        mission.validate().unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&mission).unwrap()).unwrap();
+        let mutation = MissionMutationGuard::acquire(root, &path, None).unwrap();
+        let contracts = mission
+            .assignments
+            .iter()
+            .map(|assignment| {
+                let (guard, contract) = mutation
+                    .publish_assignment_dispatch(&assignment.assignment_id)
+                    .unwrap();
+                drop(guard);
+                contract
+            })
+            .collect();
+        (mutation, contracts)
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    fn seed_mission_prerequisite_effect(
+        store: &mut IdempotencyStore,
+        contract: &MissionTxContract,
+        execution_id: &str,
+        outcome: StepOutcome,
+    ) {
+        store
+            .create_ledger(execution_id, &compiled_plan_from_contract(contract))
+            .unwrap();
+        store.transition_phase(execution_id, TxPhase::Preparing).unwrap();
+        store.transition_phase(execution_id, TxPhase::Committing).unwrap();
+        let step_id = &contract.plan.steps[0].step_id.0;
+        let key = commit_idempotency_key(contract, step_id).unwrap();
+        let risk = contract_step_risk(contract, step_id);
+        let agent = contract_step_agent_id(contract, step_id);
+        if outcome.is_pending() {
+            let mut reservation = store
+                .acquire_durable_reservation(execution_id, &key, 5_000)
+                .unwrap();
+            store
+                .record_execution_reserved(
+                    &mut reservation,
+                    execution_id,
+                    key,
+                    StepOutcome::Pending,
+                    risk,
+                    &agent,
+                    5_000,
+                )
+                .unwrap();
+        } else {
+            record_durable_test_outcome(
+                store, execution_id, key, outcome, risk, &agent, 5_000,
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_child_run_rejects_missing_failed_skipped_and_unknown_predecessors() {
+        let blocked_outcomes = [
+            None,
+            Some(StepOutcome::Failed {
+                error_code: "not_applied".into(),
+                error_message: "authoritative refusal".into(),
+                compensated: false,
+            }),
+            Some(StepOutcome::Skipped { reason: "no predecessor effect".into() }),
+            Some(StepOutcome::Pending),
+        ];
+        for blocked in blocked_outcomes {
+            let (_directory, root) = canonical_tempdir();
+            let (_mission, contracts) = mission_prerequisite_diamond(&root);
+            let mut store =
+                IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+            for index in [0, 1] {
+                seed_mission_prerequisite_effect(
+                    &mut store,
+                    &contracts[index],
+                    &format!("predecessor-{index}"),
+                    StepOutcome::Success { result: None },
+                );
+            }
+            if let Some(outcome) = blocked {
+                seed_mission_prerequisite_effect(
+                    &mut store, &contracts[2], "predecessor-2", outcome,
+                );
+            }
+            let before = durable_ledger_file_snapshot(&root.join(".ft"));
+            let mut child = contracts[3].clone();
+            let original = serde_json::to_value(&child).unwrap();
+            let (executor, dispatched) = RecordingExecutor::new();
+            let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+            let error = engine
+                .execute_with_store(&mut child, &mut store, 6_000)
+                .expect_err("an unsettled predecessor cannot release the diamond join");
+            assert!(matches!(error, TxExecutionError::PreparePhase(_)));
+            assert!(error.to_string().contains("requires live durable Success"));
+            assert!(dispatched.borrow().is_empty());
+            assert_eq!(serde_json::to_value(&child).unwrap(), original);
+            assert_eq!(durable_ledger_file_snapshot(&root.join(".ft")), before);
+        }
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_child_run_proves_ancestor_closure_and_refuses_storeless_execution() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        // Both immediate branches have effects, but their shared parent has none.
+        for index in [1, 2] {
+            seed_mission_prerequisite_effect(
+                &mut store,
+                &contracts[index],
+                &format!("orphaned-branch-{index}"),
+                StepOutcome::Success { result: None },
+            );
+        }
+        let mut child = contracts[3].clone();
+        child.plan.preconditions.retain(|condition| {
+            !matches!(
+                condition,
+                TxPrecondition::MissionAssignmentDependency { tx_id, .. }
+                    if *tx_id == contracts[0].intent.tx_id
+            )
+        });
+        child.validate().unwrap();
+        let before = durable_ledger_file_snapshot(&root.join(".ft"));
+        let (executor, dispatched) = RecordingExecutor::new();
+        let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+        let error = engine
+            .execute_with_store(&mut child, &mut store, 6_000)
+            .expect_err("direct branch proof cannot conceal a missing ancestor");
+        assert!(error.to_string().contains(&contracts[0].plan.steps[0].step_id.0));
+        assert!(dispatched.borrow().is_empty());
+        assert_eq!(durable_ledger_file_snapshot(&root.join(".ft")), before);
+        let error = engine
+            .execute(&mut child, 6_001)
+            .expect_err("storeless execution cannot certify mission prerequisites");
+        assert!(matches!(error, TxExecutionError::InvalidContract(_)));
+        assert!(error.to_string().contains("require durable transaction execution"));
+        assert!(dispatched.borrow().is_empty());
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_child_reload_uses_durable_success_without_repeating_any_effect() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        for (index, source) in contracts[..3].iter().enumerate() {
+            seed_mission_prerequisite_effect(
+                &mut store,
+                source,
+                &format!("before-crash-{index}"),
+                StepOutcome::Success { result: None },
+            );
+            assert!(source.receipts.is_empty());
+        }
+        drop(store);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        let (executor, dispatched) = RecordingExecutor::new();
+        let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+        let mut first = contracts[3].clone();
+        let result = engine.execute_with_store(&mut first, &mut store, 6_000).unwrap();
+        assert_eq!(result.final_state, MissionTxState::Committed);
+        assert_eq!(*dispatched.borrow(), [contracts[3].plan.steps[0].step_id.0.clone()]);
+        drop(store);
+
+        // A lost contract-save reply leaves the child Planned; all durable
+        // effects must still be recovered without dispatching any again.
+        let mut replay: MissionTxContract =
+            serde_json::from_value(serde_json::to_value(&contracts[3]).unwrap()).unwrap();
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        let result = engine.execute_with_store(&mut replay, &mut store, 7_000).unwrap();
+        assert_eq!(result.final_state, MissionTxState::Committed);
+        assert_eq!(*dispatched.borrow(), [contracts[3].plan.steps[0].step_id.0.clone()]);
+        assert_eq!(replay.compute_hash(), contracts[3].compute_hash());
+        assert!(latest_tx_receipt_matches(
+            &replay, "commit", &contracts[3].plan.steps[0].step_id.0, "committed",
+        ));
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_prerequisite_proof_holds_source_contract_and_live_ledger_authority() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        for (index, source) in contracts[..3].iter().enumerate() {
+            seed_mission_prerequisite_effect(
+                &mut store, source, &format!("proof-source-{index}"),
+                StepOutcome::Success { result: None },
+            );
+        }
+        let workspace_id = root.to_str().unwrap();
+        assert!(
+            acquire_mission_prerequisite_proof(
+                &contracts[3], &mut store, "another-workspace", 6_000,
+            )
+            .is_err(),
+            "a trusted spool cannot issue proof mislabeled for another workspace",
+        );
+        let proof =
+            acquire_mission_prerequisite_proof(&contracts[3], &mut store, workspace_id, 6_000)
+                .unwrap();
+        assert!(proof.authorizes(&contracts[3], workspace_id));
+        assert!(!proof.authorizes(&contracts[3], "another-workspace"));
+        let mut changed = contracts[3].clone();
+        changed.plan.preconditions.pop();
+        assert!(!proof.authorizes(&changed, workspace_id));
+
+        let source = &contracts[0];
+        let source_path = root.join(".ft/mission-dispatch").join(format!(
+            "{}.json", source.intent.tx_id.0.strip_prefix("mission-tx:").unwrap()
+        ));
+        let lock_error = acquire_tx_contract_lock(&root, &source_path)
+            .expect_err("source contract must remain locked through proof use");
+        assert_eq!(lock_error.kind(), TxContractStoreErrorKind::InProgress);
+        let mut other_store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        let key = commit_idempotency_key(source, &source.plan.steps[0].step_id.0).unwrap();
+        assert!(matches!(
+            other_store.acquire_durable_key_leases([key.clone()], 6_001),
+            Err(IdempotencyError::ReservationInProgress { .. })
+        ));
+        drop(proof);
+        let _source_guard = acquire_tx_contract_lock(&root, &source_path).unwrap();
+        let _lease = other_store.acquire_durable_key_leases([key], 6_002).unwrap();
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_prerequisite_rejects_changed_source_even_with_prior_success() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        for (index, source) in contracts[..3].iter().enumerate() {
+            seed_mission_prerequisite_effect(
+                &mut store, source, &format!("unchanged-source-{index}"),
+                StepOutcome::Success { result: None },
+            );
+        }
+        let mut source = contracts[0].clone();
+        let source_path = root.join(".ft/mission-dispatch").join(format!(
+            "{}.json", source.intent.tx_id.0.strip_prefix("mission-tx:").unwrap()
+        ));
+        let guard = acquire_tx_contract_lock(&root, &source_path).unwrap();
+        let StepAction::SendText { text, .. } = &mut source.plan.steps[0].action else {
+            panic!("fixture must have a pane send");
+        };
+        text.push_str("changed");
+        save_tx_contract_atomic(&guard, &source_path, &source).unwrap();
+        drop(guard);
+        let before = durable_ledger_file_snapshot(&root.join(".ft"));
+        let (executor, dispatched) = RecordingExecutor::new();
+        let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+        let mut child = contracts[3].clone();
+        let error = engine.execute_with_store(&mut child, &mut store, 6_000)
+            .expect_err("success from the old source contract is not the changed effect");
+        assert!(error.to_string().contains("does not match its accepted source contract"));
+        assert!(dispatched.borrow().is_empty());
+        assert_eq!(durable_ledger_file_snapshot(&root.join(".ft")), before);
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_recovery_and_terminal_resume_require_complete_ancestor_proof() {
+        let (_directory, root) = canonical_tempdir();
+        let (mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        // Branches and join have effects, but their shared ancestor is missing.
+        for index in [1, 2, 3] {
+            seed_mission_prerequisite_effect(
+                &mut store, &contracts[index], &format!("orphaned-complete-{index}"),
+                StepOutcome::Success { result: None },
+            );
+        }
+        let expected = &contracts[3];
+        let child_path = root.join(".ft/mission-dispatch").join(format!(
+            "{}.json", expected.intent.tx_id.0.strip_prefix("mission-tx:").unwrap()
+        ));
+        let child_guard = acquire_tx_contract_lock(&root, &child_path).unwrap();
+        let mut child = expected.clone();
+        let before = durable_ledger_file_snapshot(&root.join(".ft"));
+        assert_eq!(
+            recover_mission_assignment_dispatch(
+                &mission, &child_guard, expected, &mut child, 6_000,
+            ),
+            Err(MissionStoreError::Authority),
+        );
+        assert_eq!(
+            serde_json::to_value(&child).unwrap(), serde_json::to_value(expected).unwrap()
+        );
+        let (executor, dispatched) = RecordingExecutor::new();
+        let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+        assert!(
+            engine.resume(&mut child, &mut store, "orphaned-complete-3", 6_001).is_err()
+        );
+        assert_eq!(durable_ledger_file_snapshot(&root.join(".ft")), before);
+        assert!(dispatched.borrow().is_empty());
+
+        seed_mission_prerequisite_effect(
+            &mut store, &contracts[0], "reconciled-ancestor",
+            StepOutcome::Success { result: None },
+        );
+        assert!(
+            recover_mission_assignment_dispatch(
+                &mission, &child_guard, expected, &mut child, 7_000,
+            ).unwrap()
+        );
+        assert_eq!(child.lifecycle_state, MissionTxState::Committed);
+        assert!(latest_tx_receipt_matches(
+            &child, "commit", &expected.plan.steps[0].step_id.0, "committed",
+        ));
+        let result = engine
+            .resume(&mut child, &mut store, "orphaned-complete-3", 7_001)
+            .unwrap();
+        assert_eq!(result.final_state, MissionTxState::Committed);
+        assert!(dispatched.borrow().is_empty());
+    }
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn mission_prerequisite_proof_refuses_a_detached_ledger_namespace() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        for (index, source) in contracts[..3].iter().enumerate() {
+            seed_mission_prerequisite_effect(
+                &mut store, source, &format!("namespace-source-{index}"),
+                StepOutcome::Success { result: None },
+            );
+        }
+        let workspace_id = root.to_str().unwrap();
+        let proof =
+            acquire_mission_prerequisite_proof(&contracts[3], &mut store, workspace_id, 6_000)
+                .unwrap();
+        assert!(proof.authorizes(&contracts[3], workspace_id));
+        drop(store);
+        std::fs::rename(
+            root.join(".ft/tx_ledgers"),
+            root.join(".ft/tx_ledgers-held"),
+        )
+        .unwrap();
+        std::fs::create_dir(root.join(".ft/tx_ledgers")).unwrap();
+        assert!(
+            !proof.authorizes(&contracts[3], workspace_id),
+            "a locked file in a detached spool is no longer prerequisite authority",
+        );
+    }
+
+
+    #[cfg(all(feature = "subprocess-bridge", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn explicit_rollback_does_not_require_unproven_forward_mission_prerequisites() {
+        let (_directory, root) = canonical_tempdir();
+        let (_mission, contracts) = mission_prerequisite_diamond(&root);
+        let mut contract = make_test_contract(1);
+        contract.plan.preconditions.push(contracts[3].plan.preconditions[0].clone());
+        contract.validate().unwrap();
+        let mut store =
+            IdempotencyStore::open(&root.join(".ft"), IdempotencyPolicy::default()).unwrap();
+        seed_mission_prerequisite_effect(
+            &mut store, &contract, "rollback-child-effect",
+            StepOutcome::Success { result: None },
+        );
+        contract.lifecycle_state = MissionTxState::Committing;
+        let inputs = crate::plan::mission_tx_commit_step_inputs(&contract, None, 5_000);
+        let report = execute_commit_phase(
+            &contract, &inputs, MissionKillSwitchLevel::Off, false, 5_000,
+        )
+        .unwrap();
+        contract.receipts.extend(report.receipts);
+        contract.lifecycle_state = MissionTxState::Committed;
+        contract.outcome = TxOutcome::Committed;
+        contract.validate().unwrap();
+
+        let (executor, dispatched) = CompensationRecordingExecutor::new(false);
+        let result = TxExecutionEngine::new(executor, TxExecutionConfig::default())
+            .rollback_with_store(&mut contract, &mut store, 6_000)
+            .unwrap();
+        assert!(result.compensation_report.is_fully_rolled_back());
+        assert_eq!(dispatched.borrow().as_slice(), ["step-0".to_string()]);
+        assert_eq!(contract.lifecycle_state, MissionTxState::RolledBack);
     }
 
     // End mission assignment recovery regression tests.

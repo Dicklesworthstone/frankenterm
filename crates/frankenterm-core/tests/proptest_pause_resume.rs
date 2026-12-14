@@ -184,6 +184,8 @@ fn make_mission(state: MissionLifecycleState, num_assignments: usize) -> Mission
             candidate_id: cid,
             assigned_by: MissionActorRole::Dispatcher,
             assignee: format!("agent-{i}"),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             created_at_ms: 1000,
             updated_at_ms: None,
             approval_state: ApprovalState::NotRequired,

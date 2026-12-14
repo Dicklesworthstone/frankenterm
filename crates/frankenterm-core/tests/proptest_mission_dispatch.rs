@@ -152,6 +152,8 @@ proptest! {
             },
             rationale: "property test".to_string(),
             approval_state: Some(frankenterm_core::plan::ApprovalState::NotRequired),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
         };
         prop_assert_eq!(contract.assignment_id.as_deref(), Some(assignment_id.as_str()));
         prop_assert_eq!(contract.target_agent.as_deref(), Some(target_agent.as_str()));

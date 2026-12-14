@@ -1781,7 +1781,46 @@ struct ProofBarrierGuard {
     lock_dir: Arc<Dir>,
     lock_name: PathBuf,
     spool_display: PathBuf,
+    spool_parent: Arc<Dir>,
+    spool_dir: Arc<Dir>,
+    plan_lock_dir: Arc<Dir>,
+    execution_lock_dir: Arc<Dir>,
     _lock_file: File,
+}
+
+impl ProofBarrierGuard {
+    fn validate_namespace(&self) -> Result<(), IdempotencyError> {
+        validate_pinned_dir_entry(
+            &self.spool_parent,
+            TX_LEDGER_DIR_NAME,
+            &self.spool_dir,
+            &self.spool_display,
+        )?;
+        validate_pinned_dir_entry(
+            &self.spool_dir,
+            PLAN_LOCK_DIR_NAME,
+            &self.plan_lock_dir,
+            &self.spool_display.join(PLAN_LOCK_DIR_NAME),
+        )?;
+        validate_pinned_dir_entry(
+            &self.spool_dir,
+            EXECUTION_LOCK_DIR_NAME,
+            &self.execution_lock_dir,
+            &self.spool_display.join(EXECUTION_LOCK_DIR_NAME),
+        )?;
+        validate_pinned_dir_entry(
+            &self.spool_dir,
+            KEY_LOCK_DIR_NAME,
+            &self.lock_dir,
+            &self.spool_display.join(KEY_LOCK_DIR_NAME),
+        )?;
+        validate_pinned_file_entry(
+            &self.lock_dir,
+            &self.lock_name,
+            &self._lock_file,
+            &self.spool_display.join(KEY_LOCK_DIR_NAME).join(&self.lock_name),
+        )
+    }
 }
 
 /// Global spool catalog lock guard.
@@ -1891,6 +1930,12 @@ pub(crate) struct DurableKeyLeaseSet {
 }
 
 impl DurableKeyLeaseSet {
+    /// Revalidate the namespace that makes the continuously held proof barrier
+    /// authoritative, including when its original store has been dropped.
+    pub(crate) fn validate_authority(&self) -> Result<(), IdempotencyError> {
+        self.proof_barrier.validate_namespace()
+    }
+
     /// Whether an operator's proof settled the outcome observed for this key,
     /// instead of a dispatch's reply. A crash can then have kept the outcome
     /// from ever reaching the contract's receipts.
@@ -3251,6 +3296,21 @@ impl IdempotencyStore {
         self.durable_spool.is_some()
     }
 
+    /// Borrow the pinned control-plane anchor used by this durable store.
+    /// Mission prerequisite resolution must share this capability with the
+    /// child transaction; an ambient workspace path is not proof authority.
+    pub(crate) fn pinned_control_directory(
+        &self,
+    ) -> Result<(Arc<Dir>, PathBuf), IdempotencyError> {
+        let spool = self.durable_spool()?;
+        let display = spool.display_path.parent().ok_or_else(|| {
+            IdempotencyError::LedgerPersist {
+                reason: "durable spool has no control-directory diagnostic path".to_string(),
+            }
+        })?;
+        Ok((Arc::clone(&spool.parent_dir), display.to_path_buf()))
+    }
+
     fn durable_spool(&self) -> Result<&DurableSpool, IdempotencyError> {
         let spool = self
             .durable_spool
@@ -3965,6 +4025,10 @@ impl IdempotencyStore {
             lock_dir: Arc::clone(&spool.key_lock_dir),
             lock_name,
             spool_display: spool.display_path.clone(),
+            spool_parent: Arc::clone(&spool.parent_dir),
+            spool_dir: Arc::clone(&spool.dir),
+            plan_lock_dir: Arc::clone(&spool.plan_lock_dir),
+            execution_lock_dir: Arc::clone(&spool.execution_lock_dir),
             _lock_file: lock_file,
         }))
     }

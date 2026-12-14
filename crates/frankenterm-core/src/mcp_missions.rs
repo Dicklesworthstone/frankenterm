@@ -678,6 +678,12 @@ pub(super) fn mcp_build_mission_assignments(
             assignment_id: assignment.assignment_id.0.clone(),
             candidate_id: assignment.candidate_id.0.clone(),
             assignee: assignment.assignee.clone(),
+            depends_on: assignment
+                .depends_on
+                .iter()
+                .map(|dependency| dependency.0.clone())
+                .collect(),
+            preconditions: assignment.preconditions.clone(),
             run_state: run_state.to_string(),
             agent_state: agent_state.to_string(),
             action_state: action_state.to_string(),
@@ -745,6 +751,8 @@ mod tests {
             candidate_id: CandidateActionId("candidate:abc".to_string()),
             assigned_by: MissionActorRole::Dispatcher,
             assignee: assignee.to_string(),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
             reservation_intent: None,
             approval_state: approval,
             outcome,
@@ -1016,6 +1024,34 @@ mod tests {
         assert_eq!(total, 0);
         assert_eq!(counters.approved, 0);
         assert_eq!(counters.unresolved, 0);
+    }
+
+    #[test]
+    fn assignments_preserve_authored_requirements_without_claiming_completion() {
+        let parent = make_assignment("parent", "agent-1", ApprovalState::NotRequired, None);
+        let mut child = make_assignment("child", "agent-2", ApprovalState::NotRequired, None);
+        child.depends_on = vec![AssignmentId("parent".to_string())];
+        child.preconditions = vec![crate::tx_plan_compiler::Precondition {
+            kind: crate::tx_plan_compiler::PreconditionKind::TargetReachable {
+                target_id: "pane:7".to_string(),
+            },
+            description: "The authored target must be reachable".to_string(),
+            required: true,
+        }];
+        let expected_preconditions = serde_json::to_value(&child.preconditions).unwrap();
+        let mission = make_mission_with_assignments(vec![parent, child]);
+        let mut filters = empty_filters();
+        filters.assignment_id = Some("child".to_string());
+
+        let (matched, counters, total) = mcp_build_mission_assignments(&mission, &filters);
+        assert_eq!(total, 1);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].depends_on, vec!["parent".to_string()]);
+        let wire = serde_json::to_value(&matched[0]).unwrap();
+        assert_eq!(wire["preconditions"], expected_preconditions);
+        assert_eq!(matched[0].run_state, "pending");
+        assert_eq!(counters.succeeded, 0);
+        assert_eq!(counters.unresolved, 2);
     }
 
     #[test]

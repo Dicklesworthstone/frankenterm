@@ -570,6 +570,8 @@ proptest! {
             action: StepAction::MarkEventHandled { event_id: 42 },
             rationale: "handle event".to_string(),
             approval_state: Some(ApprovalState::NotRequired),
+            depends_on: Vec::new(),
+            preconditions: Vec::new(),
         };
         let json = serde_json::to_string(&val).unwrap();
         let restored: MissionDispatchContract = serde_json::from_str(&json).unwrap();

@@ -1746,6 +1746,8 @@ fn arb_mission_assignment_data() -> impl Strategy<Value = MissionAssignmentData>
                     assignment_id: aid,
                     candidate_id: cid,
                     assignee,
+                    depends_on: Vec::new(),
+                    preconditions: Vec::new(),
                     assigned_by,
                     action_type,
                     run_state,
