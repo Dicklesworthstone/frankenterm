@@ -3,20 +3,15 @@
 //! Compiles mission assignment outputs into an executable dependency graph
 //! with explicit preconditions and compensating actions.
 //!
-//! # Integration status (ft-xatg5)
+//! Mission transaction contracts retain the checked compiler plan through
+//! approval, execution, and recovery. [`TxPlan::validate`] checks both the
+//! dependency graph and its derived order, levels, risk summary, and content
+//! hash when a persisted plan is admitted. Legacy action-only contracts are
+//! represented as explicit serial graphs by the runtime adapter.
 //!
-//! NOT YET WIRED. The compiler itself is real and correct (Kahn topological
-//! sort, parallel-level computation, tag-based risk classification, policy/
-//! context precondition injection, auto-compensation, cycle/duplicate rejection,
-//! content `plan_hash`), but no production code constructs a `PlannerAssignment`
-//! or calls `compile_tx_plan` / `compile_tx_plan_strict` — the only callers are
-//! tests. The live tx path (`compiled_plan_from_contract` in `tx_execution`)
-//! hand-rolls a DEGENERATE `TxPlan` instead (no DAG edges, no preconditions,
-//! `plan_hash = 0`, a single parallel level), bypassing this compiler entirely.
-//! So production tx plans get no topological ordering, no compiler-injected
-//! preconditions, and no parallel levels today. Wiring a mission-assignment
-//! producer to feed `compile_tx_plan_strict` (and building
-//! `MissionTxContract.plan` from its output) is the remaining integration work.
+//! [`compile_tx_plan`] retains rejected input for diagnostic previews. Execution
+//! callers must use [`compile_tx_plan_strict`] or [`TxPlan::from_steps`], which
+//! reject incomplete or cyclic graphs instead of dispatching a reduced plan.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A precondition that must hold before a step can execute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreconditionKind {
     /// Policy preflight must pass for this action.
     PolicyApproved,
@@ -41,6 +36,7 @@ pub enum PreconditionKind {
 
 /// A single precondition attached to a step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Precondition {
     pub kind: PreconditionKind,
     pub description: String,
@@ -51,6 +47,7 @@ pub struct Precondition {
 
 /// A compensating action that can undo or mitigate a failed step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompensatingAction {
     pub step_id: String,
     pub description: String,
@@ -59,7 +56,7 @@ pub struct CompensatingAction {
 
 /// Kind of compensation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompensationKind {
     /// Undo the action (e.g., revert a file change).
     Rollback,
@@ -87,6 +84,7 @@ pub enum StepRisk {
 
 /// A single step in the transaction plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxStep {
     pub id: String,
     pub bead_id: String,
@@ -106,6 +104,7 @@ pub struct TxStep {
 
 /// Result of compiling a transaction plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxPlan {
     pub plan_id: String,
     pub plan_hash: u64,
@@ -124,7 +123,8 @@ pub struct TxPlan {
 }
 
 /// Risk summary for the entire plan.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxRiskSummary {
     pub total_steps: usize,
     pub high_risk_count: usize,
@@ -178,6 +178,7 @@ impl RejectedAssignment {
 
 /// Input for the plan compiler: an assignment from the planner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlannerAssignment {
     pub bead_id: String,
     pub agent_id: String,
@@ -189,6 +190,7 @@ pub struct PlannerAssignment {
 
 /// Configuration for the plan compiler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompilerConfig {
     /// Automatically add PolicyApproved precondition to all steps.
     pub require_policy_preflight: bool,
@@ -216,9 +218,9 @@ impl Default for CompilerConfig {
 
 // ── Compiler ────────────────────────────────────────────────────────────────
 
-/// br-ft-6gf4j: structured error class returned by
-/// [`compile_tx_plan`] when assignment input fails the
-/// pre-compile validation contract. Tx plans are content-
+/// Structured error returned by [`compile_tx_plan_strict`],
+/// [`TxPlan::from_steps`], and [`TxPlan::validate`] when input fails the
+/// checked-plan contract. Tx plans are content-
 /// addressed and resumed by step id (`step-{bead_id}`); a
 /// duplicate or empty bead id collapses distinct logical
 /// assignments into the same DAG node, corrupting execution
@@ -242,6 +244,8 @@ pub enum TxPlanCompileError {
         first_index: usize,
         duplicate_index: usize,
     },
+    /// The graph or its persisted derived metadata cannot be executed safely.
+    InvalidPlan { reason: String },
 }
 
 impl std::fmt::Display for TxPlanCompileError {
@@ -269,14 +273,15 @@ impl std::fmt::Display for TxPlanCompileError {
                 "tx plan assignment at index {duplicate_index} duplicates bead_id {bead_id:?} \
                  (first seen at index {first_index})"
             ),
+            Self::InvalidPlan { reason } => write!(f, "invalid tx plan: {reason}"),
         }
     }
 }
 
 impl std::error::Error for TxPlanCompileError {}
 
-/// br-ft-6gf4j strict variant: validates `bead_id`
-/// uniqueness + canonical non-emptiness BEFORE compilation; returns
+/// Validate assignment identities, complete dependencies, finite scores, and
+/// the resulting DAG before returning an executable plan. Returns
 /// [`TxPlanCompileError`] on the first violation. Two
 /// assignments with the same `bead_id` would derive the same
 /// `step-{bead_id}` id and collapse into one DAG node —
@@ -293,6 +298,11 @@ pub fn compile_tx_plan_strict(
     assignments: &[PlannerAssignment],
     config: &CompilerConfig,
 ) -> Result<TxPlan, TxPlanCompileError> {
+    if !config.context_freshness_threshold.is_finite() {
+        return Err(TxPlanCompileError::InvalidPlan {
+            reason: "context freshness threshold must be finite".to_string(),
+        });
+    }
     let mut seen_bead_ids: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(assignments.len());
     for (idx, assignment) in assignments.iter().enumerate() {
@@ -319,8 +329,164 @@ pub fn compile_tx_plan_strict(
             });
         }
         seen_bead_ids.insert(assignment.bead_id.as_str(), idx);
+        for dependency in &assignment.dependency_bead_ids {
+            if validate_assignment_bead_id(dependency).is_err() {
+                return Err(TxPlanCompileError::InvalidPlan {
+                    reason: format!(
+                        "assignment {} has a noncanonical dependency {dependency:?}",
+                        assignment.bead_id
+                    ),
+                });
+            }
+        }
     }
-    Ok(compile_tx_plan(plan_id, assignments, config))
+    let plan = compile_tx_plan(plan_id, assignments, config);
+    plan.validate()?;
+    Ok(plan)
+}
+
+impl TxPlan {
+    /// Build an executable graph without changing its authored step metadata.
+    ///
+    /// This is also the admission path for serial contracts whose action IDs
+    /// are already durable and must not be replaced with compiler-generated IDs.
+    pub fn from_steps(plan_id: &str, steps: Vec<TxStep>) -> Result<Self, TxPlanCompileError> {
+        let execution_order = checked_execution_order(plan_id, &steps)?;
+        let parallel_levels = compute_parallel_levels(&steps, &execution_order);
+        let risk_summary = compute_risk_summary(&steps);
+        let plan_hash = compute_plan_hash(
+            plan_id,
+            &steps,
+            &execution_order,
+            &parallel_levels,
+            &risk_summary,
+            &[],
+            &[],
+        );
+        Ok(Self {
+            plan_id: plan_id.to_string(),
+            plan_hash,
+            steps,
+            execution_order,
+            parallel_levels,
+            risk_summary,
+            rejected_edges: Vec::new(),
+            rejected_assignments: Vec::new(),
+        })
+    }
+
+    /// Validate a checked plan after deserialization or before execution.
+    ///
+    /// Public fields are not authority: recompute every derived value from the
+    /// authored steps, so stale hashes, forged schedules, and risk downgrades
+    /// cannot cross the execution boundary.
+    pub fn validate(&self) -> Result<(), TxPlanCompileError> {
+        let invalid = |reason: String| TxPlanCompileError::InvalidPlan { reason };
+        if let Some(rejection) = self.rejected_assignments.first() {
+            return Err(invalid(format!(
+                "assignment {} was rejected: {}",
+                rejection.bead_id, rejection.reason
+            )));
+        }
+        if let Some(rejection) = self.rejected_edges.first() {
+            return Err(invalid(format!(
+                "dependency {} -> {} was rejected: {}",
+                rejection.from_step, rejection.to_step, rejection.reason
+            )));
+        }
+        let execution_order = checked_execution_order(&self.plan_id, &self.steps)?;
+        if self.execution_order != execution_order {
+            return Err(invalid(
+                "execution_order does not match the dependency graph".to_string(),
+            ));
+        }
+        let parallel_levels = compute_parallel_levels(&self.steps, &execution_order);
+        if self.parallel_levels != parallel_levels {
+            return Err(invalid(
+                "parallel_levels do not match the dependency graph".to_string(),
+            ));
+        }
+        let risk_summary = compute_risk_summary(&self.steps);
+        if self.risk_summary != risk_summary {
+            return Err(invalid(
+                "risk_summary does not match the authored steps".to_string(),
+            ));
+        }
+        let plan_hash = compute_plan_hash(
+            &self.plan_id,
+            &self.steps,
+            &execution_order,
+            &parallel_levels,
+            &risk_summary,
+            &[],
+            &[],
+        );
+        if self.plan_hash != plan_hash {
+            return Err(invalid(
+                "plan_hash does not match the checked plan content".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate the authored graph before deriving any executable metadata.
+fn checked_execution_order(
+    plan_id: &str,
+    steps: &[TxStep],
+) -> Result<Vec<String>, TxPlanCompileError> {
+    let invalid = |reason: String| TxPlanCompileError::InvalidPlan { reason };
+    if plan_id.is_empty() || plan_id.trim() != plan_id || plan_id.chars().any(char::is_control) {
+        return Err(invalid("plan_id must be nonempty and canonical".to_string()));
+    }
+    let mut step_ids = HashSet::with_capacity(steps.len());
+    for step in steps {
+        if step.id.is_empty()
+            || step.id.chars().any(char::is_whitespace)
+            || step.id.chars().any(char::is_control)
+        {
+            return Err(invalid(format!("step ID {:?} is not canonical", step.id)));
+        }
+        if !step_ids.insert(step.id.as_str()) {
+            return Err(invalid(format!("duplicate step ID {}", step.id)));
+        }
+        if !step.score.is_finite() {
+            return Err(invalid(format!("step {} has a nonfinite score", step.id)));
+        }
+        for compensation in &step.compensations {
+            if compensation.step_id != step.id {
+                return Err(invalid(format!(
+                    "compensation for {} is attached to step {}",
+                    compensation.step_id, step.id
+                )));
+            }
+        }
+    }
+    for step in steps {
+        let mut dependencies = HashSet::with_capacity(step.depends_on.len());
+        for dependency in &step.depends_on {
+            if !step_ids.contains(dependency.as_str()) {
+                return Err(invalid(format!(
+                    "step {} references missing dependency {dependency}",
+                    step.id
+                )));
+            }
+            if !dependencies.insert(dependency.as_str()) {
+                return Err(invalid(format!(
+                    "step {} repeats dependency {dependency}",
+                    step.id
+                )));
+            }
+        }
+    }
+    let sorted = topological_sort_steps(steps);
+    if !sorted.unresolved_step_ids.is_empty() {
+        return Err(invalid(format!(
+            "dependency cycle leaves unresolved steps: {}",
+            sorted.unresolved_step_ids.join(", ")
+        )));
+    }
+    Ok(sorted.execution_order)
 }
 
 /// Compile planner assignments into a transaction plan
@@ -1625,6 +1791,242 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 3);
+    }
+
+    fn checked_diamond() -> TxPlan {
+        compile_tx_plan_strict(
+            "diamond",
+            &[
+                assignment_with_deps("join", "agent-join", 0.9, &["left", "right"]),
+                assignment_with_deps("right", "agent-right", 0.9, &["root"]),
+                assignment("root", "agent-root", 0.9),
+                assignment_with_deps("left", "agent-left", 0.9, &["root"]),
+            ],
+            &CompilerConfig::default(),
+        )
+        .expect("valid diamond")
+    }
+
+    #[test]
+    fn checked_plan_preserves_diamond_through_serialization() {
+        let plan = checked_diamond();
+        assert_eq!(
+            plan.execution_order,
+            ["step-root", "step-left", "step-right", "step-join"]
+        );
+        assert_eq!(
+            plan.parallel_levels,
+            vec![
+                vec!["step-root"],
+                vec!["step-left", "step-right"],
+                vec!["step-join"],
+            ]
+        );
+        let json = serde_json::to_string(&plan).expect("serialize checked graph");
+        let restored: TxPlan = serde_json::from_str(&json).expect("restore checked graph");
+        restored.validate().expect("durable graph remains checked");
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&plan).unwrap()
+        );
+    }
+
+    #[test]
+    fn checked_plan_deserialization_rejects_unrepresentable_requirements() {
+        let accepted = serde_json::to_value(checked_diamond()).unwrap();
+        let mut misspelled_dependency = accepted.clone();
+        misspelled_dependency["steps"][0]["depends_onn"] = serde_json::json!(["step-root"]);
+        let mut unknown_precondition = accepted.clone();
+        unknown_precondition["steps"][0]["preconditions"][0]["max_age_ms"] =
+            serde_json::json!(1);
+        let mut unknown_kind_field = accepted;
+        unknown_kind_field["steps"][0]["preconditions"][0]["kind"] = serde_json::json!({
+            "context_fresh": { "max_age_ms": 1, "snapshot_required": true }
+        });
+
+        for value in [misspelled_dependency, unknown_precondition, unknown_kind_field] {
+            assert!(serde_json::from_value::<TxPlan>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn compiler_input_deserialization_rejects_ignored_requirements() {
+        let mut assignment = serde_json::to_value(assignment("root", "agent", 0.9)).unwrap();
+        assignment["depends_on"] = serde_json::json!(["missing"]);
+        assert!(serde_json::from_value::<PlannerAssignment>(assignment).is_err());
+
+        let mut config = serde_json::to_value(CompilerConfig::default()).unwrap();
+        config["context_freshness_max_age_seconds"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<CompilerConfig>(config).is_err());
+
+        let compensation = serde_json::json!({
+            "retry_with_backoff": { "max_retries": 1, "reset_dependencies": true }
+        });
+        assert!(serde_json::from_value::<CompensationKind>(compensation).is_err());
+    }
+
+    #[test]
+    fn strict_compiler_rejects_missing_noncanonical_and_repeated_dependencies() {
+        for deps in [
+            &["missing"][..],
+            &[""][..],
+            &[" root "][..],
+            &["root", "root"][..],
+        ] {
+            let assignments = [
+                assignment("root", "agent-root", 0.9),
+                assignment_with_deps("child", "agent-child", 0.9, deps),
+            ];
+            assert!(
+                compile_tx_plan_strict("p", &assignments, &CompilerConfig::default()).is_err(),
+                "strict compilation accepted invalid dependencies {deps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_compiler_rejects_cycles_instead_of_returning_a_partial_plan() {
+        for assignments in [
+            vec![assignment_with_deps("self", "agent", 0.9, &["self"])],
+            vec![
+                assignment("independent", "agent", 0.9),
+                assignment_with_deps("a", "agent", 0.9, &["b"]),
+                assignment_with_deps("b", "agent", 0.9, &["a"]),
+                assignment_with_deps("tail", "agent", 0.9, &["b"]),
+            ],
+        ] {
+            let error =
+                compile_tx_plan_strict("p", &assignments, &CompilerConfig::default()).unwrap_err();
+            assert!(error.to_string().contains("cycle"), "{error}");
+        }
+    }
+
+    #[test]
+    fn strict_compiler_rejects_nonfinite_scores_and_thresholds() {
+        for score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                compile_tx_plan_strict(
+                    "p",
+                    &[assignment("root", "agent", score)],
+                    &CompilerConfig::default(),
+                )
+                .is_err()
+            );
+            assert!(
+                compile_tx_plan_strict(
+                    "p",
+                    &[assignment("root", "agent", 0.9)],
+                    &CompilerConfig {
+                        context_freshness_threshold: score,
+                        ..CompilerConfig::default()
+                    },
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn checked_plan_rejects_forged_derived_metadata() {
+        let plan = checked_diamond();
+        let mut forged_order = plan.clone();
+        forged_order.execution_order.swap(0, 3);
+        assert!(
+            forged_order
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("execution_order")
+        );
+
+        let mut forged_levels = plan.clone();
+        forged_levels.parallel_levels = vec![plan.execution_order.clone()];
+        assert!(
+            forged_levels
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("parallel_levels")
+        );
+
+        let mut forged_risk = plan.clone();
+        forged_risk.risk_summary.overall_risk = StepRisk::Critical;
+        assert!(
+            forged_risk
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("risk_summary")
+        );
+
+        let mut forged_hash = plan;
+        forged_hash.plan_hash ^= 1;
+        assert!(
+            forged_hash
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("plan_hash")
+        );
+    }
+
+    #[test]
+    fn checked_plan_requires_new_hash_for_metadata_and_edge_changes() {
+        let plan = checked_diamond();
+        let mut changed_edge = plan.clone();
+        changed_edge.steps[0].depends_on.pop();
+        assert!(changed_edge.validate().is_err());
+
+        let mut changed_context = plan.clone();
+        changed_context.steps[0].preconditions.push(Precondition {
+            kind: PreconditionKind::ContextFresh { max_age_ms: 1 },
+            description: "fresh join context".to_string(),
+            required: true,
+        });
+        assert!(changed_context.validate().is_err());
+
+        let mut changed_agent = plan;
+        changed_agent.steps[0].agent_id = "different-agent".to_string();
+        assert!(changed_agent.validate().is_err());
+
+        for changed in [changed_edge, changed_context, changed_agent] {
+            let rebuilt = TxPlan::from_steps(&changed.plan_id, changed.steps).unwrap();
+            assert_ne!(rebuilt.plan_hash, changed.plan_hash);
+            rebuilt.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn checked_step_constructor_rejects_duplicate_ids_and_lost_dependencies() {
+        let plan = checked_diamond();
+        let mut duplicated = plan.steps.clone();
+        duplicated.push(duplicated[0].clone());
+        assert!(TxPlan::from_steps("p", duplicated).is_err());
+
+        let mut missing = plan.steps;
+        missing.retain(|step| step.id != "step-root");
+        assert!(TxPlan::from_steps("p", missing).is_err());
+    }
+
+    #[test]
+    fn checked_step_constructor_preserves_existing_identity_and_compensation() {
+        let mut step = checked_diamond().steps.remove(0);
+        step.id = "assignment:existing-digest".to_string();
+        step.depends_on.clear();
+        step.compensations.push(CompensatingAction {
+            step_id: step.id.clone(),
+            description: "retain explicit rollback".to_string(),
+            action_type: CompensationKind::Rollback,
+        });
+        let authored = serde_json::to_value(&step).unwrap();
+        let plan = TxPlan::from_steps("p", vec![step]).unwrap();
+        assert_eq!(plan.execution_order, ["assignment:existing-digest"]);
+        assert_eq!(serde_json::to_value(&plan.steps[0]).unwrap(), authored);
+        plan.validate().unwrap();
+
+        let mut changed_compensation = plan;
+        changed_compensation.steps[0].compensations[0].action_type = CompensationKind::NotifyOperator;
+        assert!(changed_compensation.validate().is_err());
     }
 
     #[test]
