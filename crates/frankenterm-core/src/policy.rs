@@ -22,8 +22,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -3908,10 +3906,10 @@ struct DcgResponse {
 fn evaluate_command_gate_with_runner<F>(
     text: &str,
     config: &CommandGateConfig,
-    dcg_runner: F,
+    mut dcg_runner: F,
 ) -> CommandGateOutcome
 where
-    F: Fn(&str) -> Result<DcgDecision, DcgError>,
+    F: FnMut(&str) -> Result<DcgDecision, DcgError>,
 {
     if !config.enabled {
         return CommandGateOutcome::Allow;
@@ -4035,62 +4033,152 @@ where
 
     worst_outcome.unwrap_or(CommandGateOutcome::Allow)
 }
-fn evaluate_command_gate(text: &str, config: &CommandGateConfig) -> CommandGateOutcome {
-    evaluate_command_gate_with_runner(text, config, run_dcg)
+// One admission may contain many shell commands. Share a finite external-check
+// budget across them so a slow or unavailable helper cannot monopolize policy
+// admission. Exhaustion still lets the native guard inspect every later line.
+const DCG_GATE_TIMEOUT: Duration = Duration::from_secs(2);
+const DCG_MAX_INVOCATIONS: usize = 32;
+const DCG_STDIN_LIMIT_BYTES: usize = 256 * 1024;
+const DCG_STDOUT_LIMIT_BYTES: usize = 64 * 1024;
+const DCG_STDERR_LIMIT_BYTES: usize = 16 * 1024;
+
+fn evaluate_command_gate_with_budget<F>(
+    text: &str,
+    config: &CommandGateConfig,
+    timeout: Duration,
+    max_invocations: usize,
+    mut dcg_runner: F,
+) -> CommandGateOutcome
+where
+    F: FnMut(&str, Duration) -> Result<DcgDecision, DcgError>,
+{
+    let started = Instant::now();
+    let mut invocations = 0;
+    evaluate_command_gate_with_runner(text, config, |command| {
+        if invocations >= max_invocations {
+            return Err(DcgError::Failed(
+                "dcg invocation limit reached; no further subprocess started".to_string(),
+            ));
+        }
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                DcgError::Failed(
+                    "dcg command-gate deadline exhausted; no further subprocess started".to_string(),
+                )
+            })?;
+        invocations += 1;
+        dcg_runner(command, remaining)
+    })
 }
 
-fn run_dcg(command: &str) -> Result<DcgDecision, DcgError> {
+fn evaluate_command_gate(text: &str, config: &CommandGateConfig) -> CommandGateOutcome {
+    evaluate_command_gate_with_budget(
+        text,
+        config,
+        DCG_GATE_TIMEOUT,
+        DCG_MAX_INVOCATIONS,
+        run_dcg,
+    )
+}
+
+fn run_dcg(command: &str, timeout: Duration) -> Result<DcgDecision, DcgError> {
+    let mut dcg = crate::runtime_async::process::Command::new("dcg");
+    run_dcg_with_command(command, &mut dcg, timeout)
+}
+
+fn run_dcg_with_command(
+    command: &str,
+    dcg: &mut crate::runtime_async::process::Command,
+    timeout: Duration,
+) -> Result<DcgDecision, DcgError> {
+    let started = Instant::now();
+    // Bound the raw input before JSON allocation, then bound the serialized
+    // request too: escaping can substantially increase its size.
+    if command.len() > DCG_STDIN_LIMIT_BYTES {
+        return Err(DcgError::Failed(
+            "dcg request exceeds input limit; no subprocess started".to_string(),
+        ));
+    }
     let payload = serde_json::json!({
         "tool_name": "Bash",
         "tool_input": { "command": command }
-    });
-    let mut child = Command::new("dcg")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                DcgError::NotAvailable
-            } else {
-                DcgError::Failed(e.to_string())
-            }
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(payload.to_string().as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(DcgError::Failed(e.to_string()));
-        }
+    })
+    .to_string()
+    .into_bytes();
+    if payload.len() > DCG_STDIN_LIMIT_BYTES {
+        return Err(DcgError::Failed(
+            "dcg request exceeds input limit; no subprocess started".to_string(),
+        ));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| DcgError::Failed(e.to_string()))?;
+    // The shared supervisor delivers stdin while draining both output streams.
+    // Its finite deadline includes child execution and it reports incomplete
+    // cleanup/capture instead of presenting partial bytes as a completed reply.
+    let remaining = timeout
+        .checked_sub(started.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| {
+            DcgError::Failed("dcg deadline exhausted before subprocess start".to_string())
+        })?;
+    let output = dcg
+        .stdin_limit(DCG_STDIN_LIMIT_BYTES)
+        .stdin_bytes(payload)
+        .stdout_limit(DCG_STDOUT_LIMIT_BYTES)
+        .stderr_limit(DCG_STDERR_LIMIT_BYTES)
+        .output_blocking(remaining)
+        .map_err(dcg_process_error)?;
 
     if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else if !stdout.trim().is_empty() {
-            format!("stdout: {}", stdout.trim())
-        } else {
-            "no stdout/stderr output".to_string()
-        };
         return Err(DcgError::Failed(format!(
-            "dcg exited unsuccessfully ({detail})"
+            "dcg exited unsuccessfully ({})",
+            output.status
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dcg_response(&output.stdout)
+}
+
+fn dcg_process_error(error: std::io::Error) -> DcgError {
+    use crate::runtime_async::process;
+
+    // Only the supervisor's typed, content-free details may enter policy
+    // diagnostics. Generic I/O errors and child output can contain command text.
+    let detail = if let Some(detail) = process::CommandProcessCleanupIncomplete::from_io_error(&error)
+    {
+        format!("dcg {detail}; process-tree settlement is indeterminate")
+    } else if let Some(detail) = process::CommandOutputCaptureIncomplete::from_io_error(&error) {
+        format!("dcg {detail}; inherited-pipe settlement is indeterminate")
+    } else if let Some(detail) = process::CommandInputLimitExceeded::from_io_error(&error) {
+        format!("dcg input limit exceeded ({detail}); no subprocess started")
+    } else if let Some(detail) = process::CommandOutputLimitExceeded::from_io_error(&error) {
+        format!("dcg output limit exceeded ({detail})")
+    } else if let Some(detail) = process::CommandInputWriteFailed::from_io_error(&error) {
+        format!("dcg stdin delivery failed ({detail})")
+    } else if let Some(detail) = process::CommandTimedOut::from_io_error(&error) {
+        format!("dcg deadline exceeded ({detail})")
+    } else if let Some(detail) = process::CommandCancelled::from_io_error(&error) {
+        format!("dcg cancelled ({detail})")
+    } else if error.kind() == std::io::ErrorKind::NotFound {
+        return DcgError::NotAvailable;
+    } else {
+        format!(
+            "dcg subprocess I/O failed ({:?}); settlement is indeterminate",
+            error.kind()
+        )
+    };
+    DcgError::Failed(detail)
+}
+
+fn parse_dcg_response(stdout: &[u8]) -> Result<DcgDecision, DcgError> {
+    let stdout = String::from_utf8_lossy(stdout);
     if stdout.trim().is_empty() {
         return Ok(DcgDecision::Allow);
     }
 
-    let parsed: DcgResponse =
-        serde_json::from_str(stdout.trim()).map_err(|e| DcgError::Failed(e.to_string()))?;
+    let parsed: DcgResponse = serde_json::from_str(stdout.trim())
+        .map_err(|_| DcgError::Failed("dcg response is not valid decision JSON".to_string()))?;
 
     if parsed
         .hook_specific_output
@@ -10060,6 +10148,237 @@ mod tests {
         let reason = decision.reason().unwrap();
         assert!(!reason.contains("SECRET"));
         assert!(reason.contains("FT_BYPASS_TRAUMA=1"));
+    }
+
+    #[test]
+    fn command_gate_bounds_external_invocations_and_preserves_mode_fallback() {
+        for mode in [DcgMode::Required, DcgMode::Opportunistic] {
+            let config = CommandGateConfig {
+                enabled: true,
+                dcg_mode: mode,
+                dcg_deny_policy: DcgDenyPolicy::RequireApproval,
+            };
+            let mut calls = 0;
+            let outcome = evaluate_command_gate_with_budget(
+                "git status\ngit diff\ngit log",
+                &config,
+                Duration::from_secs(5),
+                2,
+                |_, _| {
+                    calls += 1;
+                    Ok(DcgDecision::Allow)
+                },
+            );
+            assert_eq!(calls, 2);
+            match mode {
+                DcgMode::Required => assert!(matches!(
+                    outcome,
+                    CommandGateOutcome::RequireApproval { rule_id, .. }
+                        if rule_id == "command_gate.dcg_unavailable"
+                )),
+                DcgMode::Opportunistic => {
+                    assert!(matches!(outcome, CommandGateOutcome::Allow));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn command_gate_expired_budget_never_invokes_external_runner() {
+        let config = CommandGateConfig {
+            enabled: true,
+            dcg_mode: DcgMode::Required,
+            dcg_deny_policy: DcgDenyPolicy::RequireApproval,
+        };
+        let outcome = evaluate_command_gate_with_budget(
+            "git status\ngit diff",
+            &config,
+            Duration::ZERO,
+            DCG_MAX_INVOCATIONS,
+            |_, _| panic!("an expired budget must not start dcg"),
+        );
+        assert!(matches!(
+            outcome,
+            CommandGateOutcome::RequireApproval { rule_id, .. }
+                if rule_id == "command_gate.dcg_unavailable"
+        ));
+    }
+
+    #[test]
+    fn command_gate_exhausted_budget_still_checks_later_native_hard_denials() {
+        let config = CommandGateConfig {
+            enabled: true,
+            dcg_mode: DcgMode::Required,
+            dcg_deny_policy: DcgDenyPolicy::RequireApproval,
+        };
+        let mut calls = 0;
+        let outcome = evaluate_command_gate_with_budget(
+            "git status\ngit diff\nrm -rf /",
+            &config,
+            Duration::from_secs(5),
+            1,
+            |_, _| {
+                calls += 1;
+                Ok(DcgDecision::Allow)
+            },
+        );
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            outcome,
+            CommandGateOutcome::Deny { rule_id, .. } if rule_id == "command.rm_rf_root"
+        ));
+    }
+
+    fn dcg_failure_detail(result: Result<DcgDecision, DcgError>) -> String {
+        match result {
+            Err(DcgError::Failed(detail)) => detail,
+            other => panic!("expected a dcg failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dcg_bounds_raw_and_json_encoded_input_before_spawn() {
+        for command in [
+            "x".repeat(DCG_STDIN_LIMIT_BYTES + 1),
+            "\"".repeat(DCG_STDIN_LIMIT_BYTES / 2),
+        ] {
+            // A missing executable would produce NotAvailable if either
+            // oversized request made it as far as spawning a subprocess.
+            let mut dcg = crate::runtime_async::process::Command::new(
+                "frankenterm-nonexistent-dcg-input-limit-fixture",
+            );
+            let detail = dcg_failure_detail(run_dcg_with_command(
+                &command,
+                &mut dcg,
+                Duration::from_secs(5),
+            ));
+            assert_eq!(
+                detail,
+                "dcg request exceeds input limit; no subprocess started"
+            );
+        }
+    }
+
+    #[test]
+    fn dcg_generic_io_failure_never_echoes_error_payload() {
+        let detail = match dcg_process_error(std::io::Error::other(
+            "command contents and credentials must not be copied",
+        )) {
+            DcgError::Failed(detail) => detail,
+            other => panic!("expected classified I/O failure, got {other:?}"),
+        };
+        assert!(detail.contains("settlement is indeterminate"));
+        assert!(!detail.contains("credentials"));
+        assert!(!detail.contains("command contents"));
+    }
+
+    #[cfg(unix)]
+    fn run_dcg_fixture(
+        command: &str,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<DcgDecision, DcgError> {
+        let mut dcg = crate::runtime_async::process::Command::new("sh");
+        dcg.args(["-c", script]);
+        run_dcg_with_command(command, &mut dcg, timeout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_accepts_empty_output_only_after_successful_input_and_capture() {
+        assert!(matches!(
+            run_dcg_fixture("git status", "cat >/dev/null", Duration::from_secs(5)),
+            Ok(DcgDecision::Allow)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_failed_exit_never_echoes_captured_request() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz12345678901234567890";
+        let command = format!("curl -H 'Authorization: Bearer {secret}' https://example.com");
+        let detail = dcg_failure_detail(run_dcg_fixture(
+            &command,
+            "cat >&2; exit 17",
+            Duration::from_secs(5),
+        ));
+        assert!(detail.contains("exited unsuccessfully"));
+        assert!(!detail.contains(secret));
+        assert!(!detail.contains("Authorization"));
+        assert!(!detail.contains("tool_input"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_deadline_bounds_a_helper_that_never_reads_stdin() {
+        let command = "x".repeat(DCG_STDIN_LIMIT_BYTES - 128);
+        let detail = dcg_failure_detail(run_dcg_fixture(
+            &command,
+            "sleep 5",
+            Duration::from_millis(100),
+        ));
+        assert!(detail.contains("deadline") || detail.contains("trigger=timed_out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_bounds_both_streams_while_stdin_is_backpressured() {
+        let command = "x".repeat(DCG_STDIN_LIMIT_BYTES - 128);
+        for (stream, script) in [
+            ("stdout", "while :; do printf '%064d' 0; done"),
+            ("stderr", "while :; do printf '%064d' 0 >&2; done"),
+        ] {
+            let detail = dcg_failure_detail(run_dcg_fixture(
+                &command,
+                script,
+                Duration::from_secs(5),
+            ));
+            assert!(detail.contains("capture limit") || detail.contains("capture_limit"));
+            assert!(detail.contains(stream));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_does_not_accept_empty_output_held_open_by_a_descendant() {
+        // The descendant has its own finite lifetime. After its leader exits,
+        // the supervisor must report incomplete capture rather than treating
+        // the currently empty stdout buffer as a successful allow response.
+        let detail = dcg_failure_detail(run_dcg_fixture(
+            "git status",
+            "cat >/dev/null; sleep 1 & exit 0",
+            Duration::from_secs(5),
+        ));
+        assert!(detail.contains("capture incomplete"));
+        assert!(detail.contains("settlement is indeterminate"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_gate_shares_a_deadline_across_real_dcg_children() {
+        let config = CommandGateConfig {
+            enabled: true,
+            dcg_mode: DcgMode::Required,
+            dcg_deny_policy: DcgDenyPolicy::RequireApproval,
+        };
+        let mut calls = 0;
+        let outcome = evaluate_command_gate_with_budget(
+            "git status\ngit diff\ngit log",
+            &config,
+            Duration::from_millis(100),
+            DCG_MAX_INVOCATIONS,
+            |command, remaining| {
+                calls += 1;
+                run_dcg_fixture(command, "cat >/dev/null; sleep 5", remaining)
+            },
+        );
+        assert_eq!(calls, 1, "later lines must not get fresh child deadlines");
+        assert!(matches!(
+            outcome,
+            CommandGateOutcome::RequireApproval { rule_id, .. }
+                if rule_id == "command_gate.dcg_unavailable"
+        ));
     }
 
     #[test]
