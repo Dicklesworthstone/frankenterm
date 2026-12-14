@@ -651,6 +651,7 @@ public final class NativeTerminalRenderView: MTKView {
             encoder.setRenderPipelineState(textPipeline)
             encoder.setVertexBuffer(frame.resources.uniforms, offset: 0, index: 0)
             encoder.setVertexBuffer(frame.resources.text, offset: 0, index: 2)
+            encoder.setVertexBuffer(frame.resources.rowTable, offset: 0, index: 3)
             encoder.setFragmentTexture(frame.resources.gray, index: 0)
             encoder.setFragmentTexture(frame.resources.color, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: frame.instanceCount)
@@ -905,15 +906,17 @@ private final class NativeTerminalPipelineLoader: @unchecked Sendable {
 /// command-buffer completion. Metal retains them for each command as well.
 private final class NativeTerminalResources: @unchecked Sendable {
     private let reservation: NativeTerminalGPUReservation
-    let uniforms: any MTLBuffer, background: any MTLBuffer, text: any MTLBuffer
+    let uniforms: any MTLBuffer, background: any MTLBuffer, text: any MTLBuffer, rowTable: any MTLBuffer
     let gray: any MTLTexture, color: any MTLTexture
     static let atlasSide = 1024
     static let maximumInstances = 131072
+    static let maximumRows = 512
     init(device: any MTLDevice) throws {
         let reservation = try NativeTerminalGPUReservation()
         guard let uniforms = device.makeBuffer(length: 256, options: .storageModeShared),
               let background = device.makeBuffer(length: 65536 * 4, options: .storageModeShared),
-              let text = device.makeBuffer(length: Self.maximumInstances * 24, options: .storageModeShared)
+              let text = device.makeBuffer(length: Self.maximumInstances * 24, options: .storageModeShared),
+              let rowTable = device.makeBuffer(length: Self.maximumRows * TerminalRenderPacking.rowTableBytes, options: .storageModeShared)
         else { throw TerminalRenderError.unavailable }
         func texture(_ format: MTLPixelFormat) -> (any MTLTexture)? {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: Self.atlasSide, height: Self.atlasSide, mipmapped: false)
@@ -922,7 +925,7 @@ private final class NativeTerminalResources: @unchecked Sendable {
         }
         guard let gray = texture(.r8Unorm), let color = texture(.bgra8Unorm_srgb)
         else { throw TerminalRenderError.unavailable }
-        self.uniforms = uniforms; self.background = background; self.text = text
+        self.uniforms = uniforms; self.background = background; self.text = text; self.rowTable = rowTable
         self.gray = gray; self.color = color
         self.reservation = reservation
     }
@@ -1185,8 +1188,11 @@ private final class NativeTerminalFrameBuilder {
 
     func build(lease: TerminalRenderSlots.Lease, generation: UInt64) throws -> NativePreparedTerminalFrame {
         var backgrounds = [UInt8](repeating: 0, count: frame.rows * frame.columns * 4)
+        var rowEntries = [(first: Int, count: Int, mode: UInt32)]()
+        rowEntries.reserveCapacity(frame.lines.count)
         instances.reserveCapacity(min(NativeTerminalResources.maximumInstances * 24, frame.rows * frame.columns * 24))
         for (rowIndex, row) in frame.lines.enumerated() {
+            let firstInstance = instances.count / TerminalRenderPacking.textBytes
             for cell in row.cells {
                 let colors = paint(cell, stableRow: row.stableIndex)
                 if colors.background != frame.palette[frame.reverseVideo ? 256 : 257] {
@@ -1216,6 +1222,8 @@ private final class NativeTerminalFrameBuilder {
                         foreground: colors.foreground, underline: colors.underline, flags: 64))
                 }
             }
+            let rowInstanceCount = instances.count / TerminalRenderPacking.textBytes - firstInstance
+            rowEntries.append((first: firstInstance, count: rowInstanceCount, mode: 0))
         }
         var uniform = TerminalRenderUniforms()
         uniform.frame = lease.serial
@@ -1261,8 +1269,10 @@ private final class NativeTerminalFrameBuilder {
         uniform.lineThickness = Float(max(1, Double(CTFontGetUnderlineThickness(baseFont))))
         uniform.strikethroughPosition = Float(ascent * 0.6)
         let uniforms = try TerminalRenderPacking.uniforms(uniform)
+        let rowTable = try TerminalRenderPacking.rowTable(rows: rowEntries)
         uniforms.withUnsafeBytes { resources.uniforms.contents().copyMemory(from: $0.baseAddress!, byteCount: uniforms.count) }
         backgrounds.withUnsafeBytes { resources.background.contents().copyMemory(from: $0.baseAddress!, byteCount: backgrounds.count) }
+        rowTable.withUnsafeBytes { resources.rowTable.contents().copyMemory(from: $0.baseAddress!, byteCount: rowTable.count) }
         if !instances.isEmpty {
             instances.withUnsafeBytes { resources.text.contents().copyMemory(from: $0.baseAddress!, byteCount: instances.count) }
         }

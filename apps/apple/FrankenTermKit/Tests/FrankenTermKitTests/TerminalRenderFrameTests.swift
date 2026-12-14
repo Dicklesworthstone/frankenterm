@@ -781,4 +781,34 @@ final class TerminalRenderPackingTests: XCTestCase {
                 underline: .init(255, 255, 255), flags: 0, atlas: (values.3, 0, 0, 0), offset: (values.4, 0)))
         }
     }
+
+    func testRowTableMatchesCanonicalMetalShaderAndRustStride() throws {
+        let shader = try rendererSource("shaders/text.metal")
+        let layout = try metalLayout("TextRow", source: shader)
+        XCTAssertEqual(layout.offsets, ["first": 0, "count": 4, "mode": 8, "reserved": 12])
+        XCTAssertEqual(layout.size, try rustSize("ROW_TABLE_BYTES_PER_ROW"))
+        XCTAssertEqual(TerminalRenderPacking.rowTableBytes, layout.size)
+        XCTAssertTrue(shader.contains("device const TextRow *row_table [[buffer(3)]]"))
+
+        let bytes = try TerminalRenderPacking.rowTable(rows: [
+            (first: 0, count: 5, mode: 0),
+            (first: 5, count: 0, mode: 1),
+            (first: 5, count: 12, mode: 3),
+        ])
+        XCTAssertEqual(bytes.count, 3 * layout.size)
+        let expected: [(UInt64, UInt64, UInt64)] = [(0, 5, 0), (5, 0, 1), (5, 12, 3)]
+        for (index, want) in expected.enumerated() {
+            let base = index * layout.size
+            XCTAssertEqual(word(bytes, at: base + (layout.offsets["first"] ?? -1)), want.0)
+            XCTAssertEqual(word(bytes, at: base + (layout.offsets["count"] ?? -1)), want.1)
+            XCTAssertEqual(word(bytes, at: base + (layout.offsets["mode"] ?? -1)), want.2)
+            XCTAssertEqual(word(bytes, at: base + (layout.offsets["reserved"] ?? -1)), 0)
+        }
+
+        XCTAssertThrowsError(try TerminalRenderPacking.rowTable(rows: []))
+        XCTAssertThrowsError(try TerminalRenderPacking.rowTable(rows: Array(repeating: (0, 0, 0), count: 513)))
+        XCTAssertThrowsError(try TerminalRenderPacking.rowTable(rows: [(-1, 0, 0)]))
+        XCTAssertThrowsError(try TerminalRenderPacking.rowTable(rows: [(0, -1, 0)]))
+        XCTAssertThrowsError(try TerminalRenderPacking.rowTable(rows: [(0, 0, 4)]))
+    }
 }

@@ -456,7 +456,7 @@ public struct TerminalRenderSlots: ~Copyable, Sendable {
 /// Byte packing for the existing Rust/Metal layout. Swift struct ABI is never
 /// exposed to the GPU. Reserved bytes are always zero, including the 64-byte tail.
 enum TerminalRenderPacking {
-    static let uniformBytes = 256, backgroundBytes = 4, textBytes = 24
+    static let uniformBytes = 256, backgroundBytes = 4, textBytes = 24, rowTableBytes = 16
     static func u16(_ value: UInt16, into bytes: inout [UInt8], at: Int) {
         bytes[at] = UInt8(truncatingIfNeeded: value); bytes[at + 1] = UInt8(truncatingIfNeeded: value >> 8)
     }
@@ -529,6 +529,23 @@ enum TerminalRenderPacking {
         bytes.replaceSubrange(16..<20, with: foreground.bytes)
         bytes.replaceSubrange(20..<23, with: underline.bytes.prefix(3))
         bytes[23] = flags | (width == 2 ? 4 : 0)
+        return bytes
+    }
+    /// Packs `struct TextRow` entries (16 bytes each: first, count, mode, reserved)
+    /// for vertex `[[buffer(3)]]` (`row_table`) in `shaders/text.metal`.
+    static func rowTable(rows: [(first: Int, count: Int, mode: UInt32)]) throws -> [UInt8] {
+        guard (1...512).contains(rows.count) else { throw TerminalRenderError.capacity }
+        var bytes = [UInt8](repeating: 0, count: rows.count * rowTableBytes)
+        for (index, row) in rows.enumerated() {
+            guard row.first >= 0, row.first <= Int(UInt32.max),
+                  row.count >= 0, row.count <= Int(UInt32.max),
+                  row.mode <= 3
+            else { throw TerminalRenderError.capacity }
+            let at = index * rowTableBytes
+            u32(UInt32(row.first), into: &bytes, at: at)
+            u32(UInt32(row.count), into: &bytes, at: at + 4)
+            u32(row.mode, into: &bytes, at: at + 8)
+        }
         return bytes
     }
 }
