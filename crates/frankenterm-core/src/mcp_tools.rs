@@ -17642,6 +17642,7 @@ mod tests {
                 created_at_ms: 1_700_000_000_000,
             },
             plan: TxPlan {
+                compiled_plan: None,
                 plan_id: TxPlanId("plan:test".to_string()),
                 tx_id,
                 steps: vec![

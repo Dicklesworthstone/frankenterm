@@ -587,6 +587,25 @@ pub enum StepAction {
 }
 
 impl StepAction {
+    /// Minimum transaction risk implied by this executable effect. A checked
+    /// planner classification may raise this risk but cannot lower it.
+    #[must_use]
+    pub fn tx_execution_risk(&self) -> crate::tx_plan_compiler::StepRisk {
+        use crate::tx_plan_compiler::StepRisk;
+
+        match self {
+            Self::WaitFor { .. } | Self::MarkEventHandled { .. } => StepRisk::Low,
+            Self::AcquireLock { .. } | Self::ReleaseLock { .. } | Self::StoreData { .. } => {
+                StepRisk::Medium
+            }
+            Self::SendText { .. }
+            | Self::RunWorkflow { .. }
+            | Self::ValidateApproval { .. }
+            | Self::NestedPlan { .. }
+            | Self::Custom { .. } => StepRisk::High,
+        }
+    }
+
     /// Generate canonical string for hashing.
     #[must_use]
     pub fn canonical_string(&self) -> String {
@@ -3798,6 +3817,7 @@ pub struct TxIntent {
 
 /// A single step in a transaction plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxStep {
     pub step_id: TxStepId,
     pub ordinal: usize,
@@ -3823,6 +3843,7 @@ pub struct TxCompensation {
 
 /// Complete transaction plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxPlan {
     pub plan_id: TxPlanId,
     pub tx_id: TxId,
@@ -3831,6 +3852,135 @@ pub struct TxPlan {
     pub preconditions: Vec<TxPrecondition>,
     #[serde(default)]
     pub compensations: Vec<TxCompensation>,
+    /// Authoritative checked assignment graph. When absent, the action list
+    /// is a legacy serial plan in strictly ascending ordinal order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_plan: Option<crate::tx_plan_compiler::TxPlan>,
+}
+
+impl TxPlan {
+    /// Bind executable actions to a checked assignment graph without dropping
+    /// or inventing a step. Ordinals are derived from the compiler's order;
+    /// caller-supplied action-vector order is not execution authority.
+    pub fn from_compiled(
+        tx_id: TxId,
+        compiled_plan: crate::tx_plan_compiler::TxPlan,
+        steps: Vec<TxStep>,
+        preconditions: Vec<TxPrecondition>,
+        compensations: Vec<TxCompensation>,
+    ) -> Result<Self, String> {
+        compiled_plan
+            .validate()
+            .map_err(|error| error.to_string())?;
+        let mut actions = HashMap::with_capacity(steps.len());
+        for step in steps {
+            let step_id = step.step_id.0.clone();
+            if actions.insert(step_id.clone(), step).is_some() {
+                return Err(format!(
+                    "Transaction action binding has duplicate step_id {step_id}"
+                ));
+            }
+        }
+        let mut ordered_steps = Vec::with_capacity(compiled_plan.execution_order.len());
+        for (ordinal, step_id) in compiled_plan.execution_order.iter().enumerate() {
+            let mut step = actions.remove(step_id).ok_or_else(|| {
+                format!("Transaction checked step {step_id} has no executable action")
+            })?;
+            step.ordinal = ordinal;
+            ordered_steps.push(step);
+        }
+        if !actions.is_empty() {
+            return Err("Transaction action binding contains steps outside the checked plan".into());
+        }
+        let plan = Self {
+            plan_id: TxPlanId(compiled_plan.plan_id.clone()),
+            tx_id,
+            steps: ordered_steps,
+            preconditions,
+            compensations,
+            compiled_plan: Some(compiled_plan),
+        };
+        plan.validate_compiled_plan()?;
+        Ok(plan)
+    }
+
+    /// Verify the checked graph and its exact executable action/rollback
+    /// binding, including after deserialization or caller mutation.
+    pub fn validate_compiled_plan(&self) -> Result<(), String> {
+        let Some(compiled_plan) = &self.compiled_plan else {
+            return Ok(());
+        };
+        compiled_plan
+            .validate()
+            .map_err(|error| error.to_string())?;
+        if self.steps.is_empty() {
+            return Err("Transaction checked plan has no executable steps".into());
+        }
+        if compiled_plan.plan_id != self.plan_id.0 {
+            return Err("Transaction checked plan_id does not match the executable plan".into());
+        }
+        if self.steps.len() != compiled_plan.steps.len()
+            || !self
+                .steps
+                .iter()
+                .map(|step| &step.step_id.0)
+                .eq(compiled_plan.execution_order.iter())
+        {
+            return Err(
+                "Transaction action order/identities do not match the checked execution order"
+                    .into(),
+            );
+        }
+
+        let mut rollback_ids = HashSet::new();
+        for compensation in &self.compensations {
+            if !rollback_ids.insert(compensation.for_step_id.0.as_str()) {
+                return Err(format!(
+                    "Transaction plan has duplicate compensation for step_id {}",
+                    compensation.for_step_id.0
+                ));
+            }
+        }
+        let action_risks = self
+            .steps
+            .iter()
+            .map(|step| (step.step_id.0.as_str(), step.action.tx_execution_risk()))
+            .collect::<HashMap<_, _>>();
+        for step in &compiled_plan.steps {
+            if action_risks
+                .get(step.id.as_str())
+                .is_none_or(|minimum_risk| step.risk < *minimum_risk)
+            {
+                return Err(format!(
+                    "Transaction checked risk understates executable step {}",
+                    step.id
+                ));
+            }
+            for compensation in &step.compensations {
+                if compensation.step_id != step.id
+                    || compensation.action_type
+                        != crate::tx_plan_compiler::CompensationKind::Rollback
+                {
+                    return Err(format!(
+                        "Transaction checked step {} requires unsupported compensation semantics",
+                        step.id
+                    ));
+                }
+            }
+            if step.compensations.len() > 1
+                || (!step.compensations.is_empty() != rollback_ids.remove(step.id.as_str()))
+            {
+                return Err(format!(
+                    "Transaction compensation binding does not match checked step {}",
+                    step.id
+                ));
+            }
+        }
+        if !rollback_ids.is_empty() {
+            return Err("Transaction compensation references a step outside the checked plan".into());
+        }
+        Ok(())
+    }
 }
 
 /// Token budget attached to a mission transaction.
@@ -4021,6 +4171,8 @@ impl MissionTxContract {
             steps: Vec<ImmutableTxStep<'a>>,
             preconditions: &'a [TxPrecondition],
             compensations: &'a [TxCompensation],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            compiled_plan: Option<&'a crate::tx_plan_compiler::TxPlan>,
         }
 
         let canonical = serde_json::to_string(&ImmutableTxContract {
@@ -4043,6 +4195,7 @@ impl MissionTxContract {
                 .collect(),
             preconditions: &self.plan.preconditions,
             compensations: &self.plan.compensations,
+            compiled_plan: self.plan.compiled_plan.as_ref(),
         })
         .expect("serializing immutable tx contract should not fail");
         let hash = sha256_hex(&canonical);
@@ -4278,6 +4431,7 @@ impl MissionTxContract {
         if self.plan.steps.is_empty() {
             return Err("Transaction plan has no steps".to_string());
         }
+        self.plan.validate_compiled_plan()?;
         let _ = self.token_budget_attachment()?;
 
         let mut step_ids = HashSet::new();
@@ -4928,6 +5082,10 @@ fn tx_prepare_liveness(
         }
     };
 
+    if snapshot.pane_id != pane_id {
+        return (false, Some(format!("tx.prepare.target_mismatch:{pane_id}")));
+    }
+
     if snapshot.known_dead {
         return (false, Some(format!("tx.prepare.target_dead:{pane_id}")));
     }
@@ -5173,18 +5331,90 @@ where
     A: TxPrepareApprovalChecker,
     T: TxPrepareTargetLookup,
 {
+    mission_tx_prepare_gate_inputs_for_steps(
+        contract, policy, approvals, targets, context, None, false, now_ms,
+    )
+}
+
+/// Evaluate selected effects while retaining the complete immutable contract
+/// as approval authority. Recovery selects only unresolved steps; rollback
+/// evaluates compensation actions under a distinct phase without rewriting
+/// or truncating the checked graph. Forward preconditions do not authorize or
+/// prevent rollback: each rollback effect receives its own live safety gates.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn mission_tx_prepare_gate_inputs_for_steps<P, A, T>(
+    contract: &MissionTxContract,
+    policy: &P,
+    approvals: &A,
+    targets: &T,
+    context: &TxPrepareEvaluationContext,
+    selected_step_ids: Option<&HashSet<String>>,
+    compensation: bool,
+    now_ms: i64,
+) -> Vec<TxPrepareGateInput>
+where
+    P: TxPreparePolicyAuthorizer,
+    A: TxPrepareApprovalChecker,
+    T: TxPrepareTargetLookup,
+{
     let mut target_cache: HashMap<
         u64,
         std::result::Result<Option<TxPrepareTargetSnapshot>, String>,
     > = HashMap::new();
-    let (preconditions_satisfied, precondition_reason_code) =
-        tx_prepare_plan_preconditions(&contract.plan, targets, &mut target_cache, context, now_ms);
+    let (plan_preconditions_satisfied, plan_precondition_reason_code) =
+        if contract.plan.validate_compiled_plan().is_err() {
+            (false, Some("tx.prepare.checked_plan_invalid".to_string()))
+        } else if compensation {
+            (true, None)
+        } else {
+            tx_prepare_plan_preconditions(
+                &contract.plan,
+                targets,
+                &mut target_cache,
+                context,
+                now_ms,
+            )
+        };
+    let contract_hash = contract.compute_hash();
+    let compiled_steps = contract
+        .plan
+        .compiled_plan
+        .as_ref()
+        .map(|plan| {
+            plan.steps
+                .iter()
+                .map(|step| (step.id.as_str(), step))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
 
     contract
         .plan
         .steps
         .iter()
-        .map(|step| {
+        .filter(|step| {
+            selected_step_ids.is_none_or(|ids| ids.contains(step.step_id.0.as_str()))
+        })
+        .map(|original_step| {
+            let mut compensation_step;
+            let mut missing_compensation = false;
+            let step = if compensation {
+                compensation_step = original_step.clone();
+                if let Some(action) = contract
+                    .plan
+                    .compensations
+                    .iter()
+                    .find(|action| action.for_step_id == original_step.step_id)
+                {
+                    compensation_step.action = action.action.clone();
+                } else {
+                    missing_compensation = true;
+                }
+                &compensation_step
+            } else {
+                original_step
+            };
             let pane_id = tx_prepare_pane_id(&step.action);
             let snapshot_result = pane_id.map(|pane_id| {
                 target_cache
@@ -5199,6 +5429,21 @@ where
                 tx_prepare_liveness(pane_id, snapshot_result.as_ref(), context, now_ms);
             let (reservation_available, reservation_reason_code) =
                 tx_prepare_reservation(pane_id, snapshot_result.as_ref(), context);
+
+            let (preconditions_satisfied, precondition_reason_code) =
+                if !plan_preconditions_satisfied {
+                    (false, plan_precondition_reason_code.clone())
+                } else if missing_compensation {
+                    (false, Some("tx.prepare.compensation_missing".to_string()))
+                } else if compensation {
+                    (true, None)
+                } else {
+                    tx_prepare_compiled_preconditions(
+                        compiled_steps.get(original_step.step_id.0.as_str()).copied(),
+                        pane_id,
+                        target_liveness,
+                    )
+                };
 
             let policy_input = tx_prepare_policy_input(step, pane_id, snapshot, context);
             let policy_decision = policy.authorize_prepare(&policy_input);
@@ -5222,7 +5467,12 @@ where
                     None,
                 ),
                 PolicyDecision::RequireApproval { .. } => {
-                    let scope = ApprovalScope::from_input(&context.workspace_id, &policy_input);
+                    let scope = tx_approval_scope_for_contract_hash(
+                        &contract_hash,
+                        step,
+                        ApprovalScope::from_input(&context.workspace_id, &policy_input),
+                        compensation,
+                    );
                     let requirement = TxPrepareApprovalRequirement {
                         workspace_id: scope.workspace_id.clone(),
                         action_kind: scope.action_kind.clone(),
@@ -5257,7 +5507,7 @@ where
                 step_id: step.step_id.clone(),
                 pane_id,
                 preconditions_satisfied,
-                precondition_reason_code: precondition_reason_code.clone(),
+                precondition_reason_code,
                 policy_passed,
                 policy_reason_code,
                 reservation_available,
@@ -5270,6 +5520,86 @@ where
             }
         })
         .collect()
+}
+
+/// Bind an action approval to the complete immutable checked contract and its
+/// execution phase. Use the compensation action in `step` for rollback. A
+/// token granted for another graph, requirement, step or phase cannot satisfy
+/// the live transaction's prepare gate even when the pane text is identical.
+#[must_use]
+pub fn mission_tx_approval_scope(
+    contract: &MissionTxContract,
+    step: &TxStep,
+    scope: ApprovalScope,
+    compensation: bool,
+) -> ApprovalScope {
+    tx_approval_scope_for_contract_hash(&contract.compute_hash(), step, scope, compensation)
+}
+
+fn tx_approval_scope_for_contract_hash(
+    contract_hash: &str,
+    step: &TxStep,
+    mut scope: ApprovalScope,
+    compensation: bool,
+) -> ApprovalScope {
+    let binding = serde_json::to_string(&(
+        "frankenterm.tx.approval.v1",
+        contract_hash,
+        &step.step_id,
+        if compensation { "compensate" } else { "commit" },
+        &step.action,
+        &scope.action_fingerprint,
+    ))
+    .expect("transaction approval binding serializes as JSON");
+    scope.action_fingerprint = sha256_hex(&binding);
+    scope
+}
+
+fn tx_prepare_compiled_preconditions(
+    step: Option<&crate::tx_plan_compiler::TxStep>,
+    pane_id: Option<u64>,
+    target_liveness: bool,
+) -> (bool, Option<String>) {
+    use crate::tx_plan_compiler::PreconditionKind;
+
+    let Some(step) = step else {
+        return (true, None);
+    };
+    for precondition in step
+        .preconditions
+        .iter()
+        .filter(|condition| condition.required)
+    {
+        let reason = match &precondition.kind {
+            // The independent policy and approval gates below must both pass.
+            PreconditionKind::PolicyApproved => None,
+            PreconditionKind::TargetReachable { target_id } => {
+                if pane_id.is_some_and(|pane_id| *target_id == format!("pane:{pane_id}"))
+                    && target_liveness
+                {
+                    None
+                } else {
+                    Some("tx.prepare.precondition.target_reachable_unverified")
+                }
+            }
+            // Pane liveness is not proof of agent context freshness, a held
+            // file reservation, or an approval by a named operator. Until a
+            // trusted provider can attest these requirements, refuse them.
+            PreconditionKind::ContextFresh { .. } => {
+                Some("tx.prepare.precondition.context_fresh_unavailable")
+            }
+            PreconditionKind::ReservationHeld { .. } => {
+                Some("tx.prepare.precondition.reservation_held_unavailable")
+            }
+            PreconditionKind::ApprovalRequired { .. } => {
+                Some("tx.prepare.precondition.named_approval_unavailable")
+            }
+        };
+        if let Some(reason) = reason {
+            return (false, Some(reason.to_string()));
+        }
+    }
+    (true, None)
 }
 
 /// Build deterministic commit inputs with optional single-step failure injection.
@@ -6079,7 +6409,6 @@ pub fn evaluate_prepare_phase(
     let mut all_ready = true;
     let mut approval_required = false;
     let mut denied = false;
-    let plan_has_preconditions = !plan.preconditions.is_empty();
     for step in &plan.steps {
         let mut matched_any = false;
         let mut step_ready = true;
@@ -6091,7 +6420,9 @@ pub fn evaluate_prepare_phase(
             .filter(|gate| gate.step_id == step.step_id)
         {
             matched_any = true;
-            let preconditions_satisfied = !plan_has_preconditions || gate.preconditions_satisfied;
+            // A typed gate also carries checked per-step requirements. An
+            // empty legacy/global list cannot erase a failed step condition.
+            let preconditions_satisfied = gate.preconditions_satisfied;
             step_denied |= !preconditions_satisfied
                 || !gate.policy_passed
                 || !gate.reservation_available
@@ -7494,51 +7825,11 @@ impl TxExecutionRecord {
     /// Deterministic across processes and machines.
     #[must_use]
     pub fn compute_tx_key(contract: &MissionTxContract) -> String {
-        #[derive(Serialize)]
-        struct ImmutableTxStep<'a> {
-            step_id: &'a TxStepId,
-            ordinal: usize,
-            action: &'a StepAction,
-            description: &'a str,
-        }
-
-        #[derive(Serialize)]
-        struct ImmutableTxContract<'a> {
-            tx_version: u32,
-            tx_id: &'a TxId,
-            requested_by: &'a MissionActorRole,
-            summary: &'a str,
-            correlation_id: &'a str,
-            plan_id: &'a TxPlanId,
-            steps: Vec<ImmutableTxStep<'a>>,
-            preconditions: &'a [TxPrecondition],
-            compensations: &'a [TxCompensation],
-        }
-
-        let canonical = serde_json::to_string(&ImmutableTxContract {
-            tx_version: contract.tx_version,
-            tx_id: &contract.intent.tx_id,
-            requested_by: &contract.intent.requested_by,
-            summary: &contract.intent.summary,
-            correlation_id: &contract.intent.correlation_id,
-            plan_id: &contract.plan.plan_id,
-            steps: contract
-                .plan
-                .steps
-                .iter()
-                .map(|step| ImmutableTxStep {
-                    step_id: &step.step_id,
-                    ordinal: step.ordinal,
-                    action: &step.action,
-                    description: &step.description,
-                })
-                .collect(),
-            preconditions: &contract.plan.preconditions,
-            compensations: &contract.plan.compensations,
-        })
-        .expect("serializing immutable tx contract should not fail");
-        let hash = sha256_hex(&canonical);
-        format!("txk:{}", &hash[..16])
+        let hash = contract.compute_hash();
+        // The contract owns the immutable serialization used by approvals,
+        // execution and recovery. Preserve the existing key shape while
+        // preventing a second serializer from omitting new plan fields.
+        format!("txk:{}", &hash["sha256:".len().."sha256:".len() + 16])
     }
 }
 
@@ -11490,10 +11781,221 @@ mod tests {
                         },
                     },
                 ],
+                compiled_plan: None,
             },
             lifecycle_state: state,
             outcome: state.expected_outcome(),
             receipts: Vec::new(),
+        }
+    }
+
+    fn checked_diamond_tx_contract() -> MissionTxContract {
+        use crate::tx_plan_compiler::{
+            CompensatingAction, CompensationKind, Precondition, PreconditionKind, StepRisk,
+            TxPlan as CheckedPlan, TxStep as CheckedStep,
+        };
+
+        let mut contract = sample_tx_contract(MissionTxState::Planned);
+        contract.plan.steps.push(TxStep {
+            step_id: TxStepId("tx-step:4".to_string()),
+            ordinal: 4,
+            action: StepAction::SendText {
+                pane_id: 4,
+                text: "join".to_string(),
+                paste_mode: Some(false),
+            },
+            description: "join both branches".to_string(),
+        });
+        contract.plan.compensations.push(TxCompensation {
+            for_step_id: TxStepId("tx-step:4".to_string()),
+            action: StepAction::SendText {
+                pane_id: 4,
+                text: "undo-join".to_string(),
+                paste_mode: Some(false),
+            },
+        });
+        let nodes = contract
+            .plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| CheckedStep {
+                id: step.step_id.0.clone(),
+                bead_id: format!("bead:{index}"),
+                agent_id: format!("agent:{index}"),
+                description: step.description.clone(),
+                depends_on: match index {
+                    0 => Vec::new(),
+                    1 | 2 => vec!["tx-step:1".to_string()],
+                    _ => vec!["tx-step:2".to_string(), "tx-step:3".to_string()],
+                },
+                preconditions: vec![Precondition {
+                    kind: PreconditionKind::PolicyApproved,
+                    description: "Live policy must approve this action".to_string(),
+                    required: true,
+                }],
+                compensations: vec![CompensatingAction {
+                    step_id: step.step_id.0.clone(),
+                    description: "Undo the confirmed effect".to_string(),
+                    action_type: CompensationKind::Rollback,
+                }],
+                risk: StepRisk::High,
+                score: 0.9,
+            })
+            .collect();
+        let graph = CheckedPlan::from_steps(&contract.plan.plan_id.0, nodes).unwrap();
+        let mut actions = contract.plan.steps.clone();
+        actions.reverse();
+        contract.plan = TxPlan::from_compiled(
+            contract.plan.tx_id.clone(),
+            graph,
+            actions,
+            contract.plan.preconditions.clone(),
+            contract.plan.compensations.clone(),
+        )
+        .unwrap();
+        contract
+    }
+
+    fn recheck_tx_graph(contract: &mut MissionTxContract) {
+        let graph = contract.plan.compiled_plan.take().unwrap();
+        contract.plan.compiled_plan = Some(
+            crate::tx_plan_compiler::TxPlan::from_steps(&graph.plan_id, graph.steps).unwrap(),
+        );
+    }
+
+    #[test]
+    fn tx_checked_graph_survives_action_binding_and_durable_roundtrip() {
+        let contract = checked_diamond_tx_contract();
+        contract.validate().unwrap();
+        let graph = contract.plan.compiled_plan.as_ref().unwrap();
+        assert_eq!(
+            graph.parallel_levels,
+            vec![
+                vec!["tx-step:1"],
+                vec!["tx-step:2", "tx-step:3"],
+                vec!["tx-step:4"],
+            ]
+        );
+        assert_eq!(
+            contract
+                .plan
+                .steps
+                .iter()
+                .map(|step| step.ordinal)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        let restored: MissionTxContract =
+            serde_json::from_str(&serde_json::to_string(&contract).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.plan.compiled_plan).unwrap(),
+            serde_json::to_value(&contract.plan.compiled_plan).unwrap()
+        );
+        assert_eq!(restored.compute_hash(), contract.compute_hash());
+        assert_eq!(
+            TxExecutionRecord::compute_tx_key(&restored),
+            TxExecutionRecord::compute_tx_key(&contract)
+        );
+    }
+
+    #[test]
+    fn tx_legacy_contract_rejects_unrepresentable_dependency_fields() {
+        let contract = sample_tx_contract(MissionTxState::Planned);
+        let mut json = serde_json::to_value(&contract).unwrap();
+        json["plan"]["steps"][1]["depends_on"] = serde_json::json!(["tx-step:1"]);
+        let error = serde_json::from_value::<MissionTxContract>(json).unwrap_err();
+        assert!(error.to_string().contains("depends_on"));
+
+        let mut json = serde_json::to_value(&contract).unwrap();
+        json["plan"]["execution_order"] = serde_json::json!(["tx-step:3", "tx-step:1"]);
+        let error = serde_json::from_value::<MissionTxContract>(json).unwrap_err();
+        assert!(error.to_string().contains("execution_order"));
+    }
+
+    #[test]
+    fn tx_checked_action_binding_rejects_missing_extra_and_duplicate_actions() {
+        let contract = checked_diamond_tx_contract();
+        let mut missing = contract.plan.steps.clone();
+        missing.pop();
+        let mut extra = contract.plan.steps.clone();
+        let mut unplanned = extra[0].clone();
+        unplanned.step_id = TxStepId("outside-plan".to_string());
+        extra.push(unplanned);
+        let mut duplicate = contract.plan.steps.clone();
+        duplicate.push(duplicate[0].clone());
+        for actions in [missing, extra, duplicate] {
+            assert!(
+                TxPlan::from_compiled(
+                    contract.plan.tx_id.clone(),
+                    contract.plan.compiled_plan.clone().unwrap(),
+                    actions,
+                    contract.plan.preconditions.clone(),
+                    contract.plan.compensations.clone(),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn tx_checked_contract_rejects_stale_schedule_unsupported_compensation_and_risk() {
+        let contract = checked_diamond_tx_contract();
+        let mut reordered = contract.clone();
+        reordered.plan.steps.swap(1, 2);
+        assert!(reordered.validate().is_err());
+
+        let mut missing_rollback = contract.clone();
+        missing_rollback.plan.compensations.pop();
+        assert!(missing_rollback.validate().is_err());
+
+        let mut unsupported = contract.clone();
+        let graph = unsupported.plan.compiled_plan.as_mut().unwrap();
+        graph.steps[0].compensations[0].action_type =
+            crate::tx_plan_compiler::CompensationKind::NotifyOperator;
+        recheck_tx_graph(&mut unsupported);
+        assert!(
+            unsupported
+                .validate()
+                .unwrap_err()
+                .contains("unsupported compensation")
+        );
+
+        let mut understated = contract;
+        understated.plan.compiled_plan.as_mut().unwrap().steps[0].risk =
+            crate::tx_plan_compiler::StepRisk::Low;
+        recheck_tx_graph(&mut understated);
+        assert!(
+            understated
+                .validate()
+                .unwrap_err()
+                .contains("risk understates")
+        );
+    }
+
+    #[test]
+    fn tx_checked_identity_changes_for_edge_or_precondition_only_mutations() {
+        let contract = checked_diamond_tx_contract();
+        let mut changed_edge = contract.clone();
+        changed_edge.plan.compiled_plan.as_mut().unwrap().steps[3]
+            .depends_on
+            .pop();
+        recheck_tx_graph(&mut changed_edge);
+        changed_edge.validate().unwrap();
+
+        let mut changed_precondition = contract.clone();
+        let graph = changed_precondition.plan.compiled_plan.as_mut().unwrap();
+        graph.steps[0].preconditions[0].required = false;
+        recheck_tx_graph(&mut changed_precondition);
+        changed_precondition.validate().unwrap();
+
+        for changed in [changed_edge, changed_precondition] {
+            assert_ne!(contract.compute_hash(), changed.compute_hash());
+            assert_ne!(
+                TxExecutionRecord::compute_tx_key(&contract),
+                TxExecutionRecord::compute_tx_key(&changed)
+            );
         }
     }
 
@@ -12001,6 +12503,207 @@ mod tests {
             reserved_by: None,
             reservation_lookup_error: None,
         }
+    }
+
+    #[test]
+    fn tx_checked_preconditions_fail_closed_without_matching_evidence() {
+        use crate::tx_plan_compiler::{Precondition, PreconditionKind};
+
+        let policy = MockPolicyAuthorizer::allow_all();
+        let approvals = MockApprovalChecker::default();
+        let targets = (1..=4).fold(MockTargetLookup::default(), |targets, pane_id| {
+            targets.with_snapshot(live_target_snapshot(pane_id, 1_700_000_000_000))
+        });
+        for (kind, reason) in [
+            (
+                PreconditionKind::ContextFresh { max_age_ms: 100 },
+                "tx.prepare.precondition.context_fresh_unavailable",
+            ),
+            (
+                PreconditionKind::ReservationHeld {
+                    paths: vec!["src/**".to_string()],
+                },
+                "tx.prepare.precondition.reservation_held_unavailable",
+            ),
+            (
+                PreconditionKind::ApprovalRequired {
+                    approver: "operator".to_string(),
+                },
+                "tx.prepare.precondition.named_approval_unavailable",
+            ),
+            (
+                PreconditionKind::TargetReachable {
+                    target_id: "pane:99".to_string(),
+                },
+                "tx.prepare.precondition.target_reachable_unverified",
+            ),
+        ] {
+            let mut contract = checked_diamond_tx_contract();
+            contract.plan.preconditions.clear();
+            contract.plan.compiled_plan.as_mut().unwrap().steps[0]
+                .preconditions
+                .push(Precondition {
+                    kind,
+                    description: "Required assignment evidence".to_string(),
+                    required: true,
+                });
+            recheck_tx_graph(&mut contract);
+            let inputs = mission_tx_prepare_gate_inputs(
+                &contract,
+                &policy,
+                &approvals,
+                &targets,
+                &sample_prepare_context(),
+                1_700_000_000_000,
+            );
+            assert!(!inputs[0].preconditions_satisfied);
+            assert_eq!(inputs[0].precondition_reason_code.as_deref(), Some(reason));
+            assert!(inputs[1..].iter().all(|gate| gate.preconditions_satisfied));
+            let report = evaluate_prepare_phase(
+                &contract.intent.tx_id,
+                &contract.plan,
+                &inputs,
+                MissionKillSwitchLevel::Off,
+                1_700_000_000_000,
+            )
+            .unwrap();
+            assert!(!report.outcome.commit_eligible());
+        }
+
+        let mut reachable = checked_diamond_tx_contract();
+        reachable.plan.compiled_plan.as_mut().unwrap().steps[0]
+            .preconditions
+            .push(Precondition {
+                kind: PreconditionKind::TargetReachable {
+                    target_id: "pane:1".to_string(),
+                },
+                description: "Explicit action target is live".to_string(),
+                required: true,
+            });
+        recheck_tx_graph(&mut reachable);
+        let gates = mission_tx_prepare_gate_inputs(
+            &reachable,
+            &policy,
+            &approvals,
+            &targets,
+            &sample_prepare_context(),
+            1_700_000_000_000,
+        );
+        assert!(gates.iter().all(|gate| gate.preconditions_satisfied));
+
+        // A fresh snapshot for a different pane is not evidence for the
+        // explicit reachable target, even when the lookup was keyed by it.
+        reachable.plan.preconditions.clear();
+        let mut mismatched_targets = targets;
+        mismatched_targets
+            .snapshots
+            .insert(1, live_target_snapshot(99, 1_700_000_000_000));
+        let gates = mission_tx_prepare_gate_inputs(
+            &reachable,
+            &policy,
+            &approvals,
+            &mismatched_targets,
+            &sample_prepare_context(),
+            1_700_000_000_000,
+        );
+        assert!(!gates[0].preconditions_satisfied);
+        assert!(!gates[0].target_liveness);
+    }
+
+    #[test]
+    fn tx_checked_approval_binds_full_graph_across_resume_and_compensation() {
+        let contract = checked_diamond_tx_contract();
+        let policy = MockPolicyAuthorizer::allow_all().with_pane_decision(
+            4,
+            PolicyDecision::require_approval_with_rule("review join", "policy.test.join"),
+        );
+        let targets = (1..=4).fold(MockTargetLookup::default(), |targets, pane_id| {
+            targets.with_snapshot(live_target_snapshot(pane_id, 1_700_000_000_000))
+        });
+        let mut approvals = MockApprovalChecker::default();
+        let gates = mission_tx_prepare_gate_inputs(
+            &contract,
+            &policy,
+            &approvals,
+            &targets,
+            &sample_prepare_context(),
+            1_700_000_000_000,
+        );
+        let required = gates[3].required_approval.clone().unwrap();
+        approvals.grant(&ApprovalScope {
+            workspace_id: required.workspace_id.clone(),
+            action_kind: required.action_kind.clone(),
+            pane_id: required.pane_id,
+            action_fingerprint: required.action_fingerprint.clone(),
+        });
+        let pending = HashSet::from(["tx-step:4".to_string()]);
+        let resumed = mission_tx_prepare_gate_inputs_for_steps(
+            &contract,
+            &policy,
+            &approvals,
+            &targets,
+            &sample_prepare_context(),
+            Some(&pending),
+            false,
+            1_700_000_000_000,
+        );
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].required_approval.as_ref(), Some(&required));
+        assert!(resumed[0].approval_satisfied);
+
+        let mut edge_changed = contract.clone();
+        edge_changed.plan.compiled_plan.as_mut().unwrap().steps[3]
+            .depends_on
+            .pop();
+        recheck_tx_graph(&mut edge_changed);
+        let mut requirement_changed = contract.clone();
+        let graph = requirement_changed.plan.compiled_plan.as_mut().unwrap();
+        graph.steps[0].preconditions[0].required = false;
+        recheck_tx_graph(&mut requirement_changed);
+        for changed in [edge_changed, requirement_changed] {
+            let changed_gates = mission_tx_prepare_gate_inputs_for_steps(
+                &changed,
+                &policy,
+                &approvals,
+                &targets,
+                &sample_prepare_context(),
+                Some(&pending),
+                false,
+                1_700_000_000_000,
+            );
+            assert!(!changed_gates[0].approval_satisfied);
+            assert_ne!(changed_gates[0].required_approval.as_ref(), Some(&required));
+        }
+        let rollback = mission_tx_prepare_gate_inputs_for_steps(
+            &contract,
+            &policy,
+            &approvals,
+            &targets,
+            &sample_prepare_context(),
+            Some(&pending),
+            true,
+            1_700_000_000_000,
+        );
+        assert!(!rollback[0].approval_satisfied);
+        assert_ne!(rollback[0].required_approval.as_ref(), Some(&required));
+
+        // Even identical forward/rollback action text requires a new phase decision.
+        let base_scope = ApprovalScope::from_input(
+            "workspace:test",
+            &PolicyInput::new(ActionKind::SendText, ActorKind::Workflow),
+        );
+        let forward_scope = mission_tx_approval_scope(
+            &contract,
+            &contract.plan.steps[3],
+            base_scope.clone(),
+            false,
+        );
+        let rollback_scope =
+            mission_tx_approval_scope(&contract, &contract.plan.steps[3], base_scope, true);
+        assert_ne!(
+            forward_scope.action_fingerprint,
+            rollback_scope.action_fingerprint
+        );
     }
 
     #[test]

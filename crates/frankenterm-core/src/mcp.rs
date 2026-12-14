@@ -1438,6 +1438,7 @@ mod tests {
                 created_at_ms: 1_704_200_000_000,
             },
             plan: TxPlan {
+                compiled_plan: None,
                 plan_id: TxPlanId("tx-plan:mcp-test".to_string()),
                 tx_id,
                 steps: vec![

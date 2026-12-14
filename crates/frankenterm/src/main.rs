@@ -80642,6 +80642,26 @@ impl<E: frankenterm_core::tx_execution::StepExecutor> frankenterm_core::tx_execu
         gates
     }
 
+    fn evaluate_gates_for_steps(
+        &self,
+        contract: &frankenterm_core::plan::MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<frankenterm_core::plan::TxPrepareGateInput> {
+        // Keep the authoritative checked plan intact while selecting fresh
+        // effects, so approval scopes remain bound to the complete plan.
+        let mut gates = self
+            .inner
+            .evaluate_gates_for_steps(contract, selected_step_ids, now_ms);
+        if let Some(error_code) = self.live_receipt_refusal(now_ms) {
+            for gate in gates.iter_mut().filter(|gate| gate.policy_passed) {
+                gate.policy_passed = false;
+                gate.policy_reason_code = Some(error_code.to_string());
+            }
+        }
+        gates
+    }
+
     fn evaluate_compensation_gates(
         &self,
         contract: &frankenterm_core::plan::MissionTxContract,
@@ -80651,6 +80671,16 @@ impl<E: frankenterm_core::tx_execution::StepExecutor> frankenterm_core::tx_execu
         // must not stop the undo of a step that already ran, so it is not a
         // compensation gate, just as execute_compensations does not check it.
         self.inner.evaluate_compensation_gates(contract, now_ms)
+    }
+
+    fn evaluate_compensation_gates_for_steps(
+        &self,
+        contract: &frankenterm_core::plan::MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<frankenterm_core::plan::TxPrepareGateInput> {
+        self.inner
+            .evaluate_compensation_gates_for_steps(contract, selected_step_ids, now_ms)
     }
 
     fn claim_prepare_approvals(
@@ -113923,6 +113953,7 @@ mod tests {
                 created_at_ms: 1_704_200_000_000,
             },
             plan: TxPlan {
+                compiled_plan: None,
                 plan_id: TxPlanId("tx-plan:robot-interface-test".to_string()),
                 tx_id,
                 steps: vec![

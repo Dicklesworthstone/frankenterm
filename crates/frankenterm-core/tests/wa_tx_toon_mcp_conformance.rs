@@ -457,6 +457,7 @@ fn make_tx_contract() -> MissionTxContract {
             created_at_ms: 1_700_000_001_000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId("tx-plan:qiba0".to_string()),
             tx_id,
             steps: vec![

@@ -114,6 +114,8 @@ static TX_CONTRACT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 std::thread_local! {
     static ROLLBACK_POST_PROOF_LEASE_TEST_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static COMMIT_POST_SUCCESS_TEST_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -126,6 +128,14 @@ fn set_rollback_post_proof_lease_test_hook(hook: Option<Box<dyn FnOnce()>>) {
 #[cfg(test)]
 fn run_rollback_post_proof_lease_test_hook() {
     let hook = ROLLBACK_POST_PROOF_LEASE_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_commit_post_success_test_hook() {
+    let hook = COMMIT_POST_SUCCESS_TEST_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -2961,6 +2971,27 @@ pub trait StepExecutor {
     /// Evaluate prepare-phase gates for all steps.
     fn evaluate_gates(&self, contract: &MissionTxContract, now_ms: i64) -> Vec<TxPrepareGateInput>;
 
+    /// Evaluate unresolved steps against the original, complete contract.
+    /// Approval-aware executors must retain this contract's immutable identity
+    /// when selecting gates; a projection is not a new authorization scope.
+    fn evaluate_gates_for_steps(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        let mut selected = contract.clone();
+        selected
+            .plan
+            .steps
+            .retain(|step| selected_step_ids.contains(&step.step_id.0));
+        selected
+            .plan
+            .compensations
+            .retain(|compensation| selected_step_ids.contains(&compensation.for_step_id.0));
+        self.evaluate_gates(&selected, now_ms)
+    }
+
     /// Evaluate the gates of a compensation batch. Each step of `contract`
     /// carries its compensation action. The default is [`Self::evaluate_gates`].
     /// An executor whose forward gates add an authority that must not block an
@@ -2973,6 +3004,36 @@ pub trait StepExecutor {
         now_ms: i64,
     ) -> Vec<TxPrepareGateInput> {
         self.evaluate_gates(contract, now_ms)
+    }
+
+    /// Evaluate undo actions while retaining the original checked plan for
+    /// approval binding. Forward preconditions do not authorize or block undo.
+    fn evaluate_compensation_gates_for_steps(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        let mut selected = contract.clone();
+        selected.plan.steps = contract
+            .plan
+            .steps
+            .iter()
+            .filter(|step| selected_step_ids.contains(&step.step_id.0))
+            .filter_map(|step| {
+                let compensation = contract
+                    .plan
+                    .compensations
+                    .iter()
+                    .find(|compensation| compensation.for_step_id == step.step_id)?;
+                let mut step = step.clone();
+                step.action = compensation.action.clone();
+                Some(step)
+            })
+            .collect();
+        selected.plan.compensations.clear();
+        selected.plan.preconditions.clear();
+        self.evaluate_compensation_gates(&selected, now_ms)
     }
 
     /// Consume the scoped allow-once approvals the passing gates relied on,
@@ -3213,6 +3274,26 @@ where
             &self.approvals,
             &self.targets,
             &self.prepare_context,
+            now_ms,
+        )
+    }
+
+    /// Select gates without changing the immutable authorization contract.
+    pub fn evaluate_gates_for_steps(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        compensation: bool,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        crate::plan::mission_tx_prepare_gate_inputs_for_steps(
+            contract,
+            &self.policy,
+            &self.approvals,
+            &self.targets,
+            &self.prepare_context,
+            Some(selected_step_ids),
+            compensation,
             now_ms,
         )
     }
@@ -4493,6 +4574,26 @@ where
 {
     fn evaluate_gates(&self, contract: &MissionTxContract, now_ms: i64) -> Vec<TxPrepareGateInput> {
         self.policy_executor.evaluate_gates(contract, now_ms)
+    }
+
+    fn evaluate_gates_for_steps(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        self.policy_executor
+            .evaluate_gates_for_steps(contract, selected_step_ids, false, now_ms)
+    }
+
+    fn evaluate_compensation_gates_for_steps(
+        &self,
+        contract: &MissionTxContract,
+        selected_step_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TxPrepareGateInput> {
+        self.policy_executor
+            .evaluate_gates_for_steps(contract, selected_step_ids, true, now_ms)
     }
 
     fn claim_prepare_approvals(&self, gate_inputs: &mut [TxPrepareGateInput], now_ms: i64) {
@@ -6483,6 +6584,16 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 ));
                 self.execute_with_store(contract, store, now_ms)
             }
+            ResumeRecommendation::ContinueFromCheckpoint
+                if resume_ctx.failed_steps.is_empty()
+                    && resume_ctx.compensated_steps.is_empty() =>
+            {
+                // Re-enter the durable executor with the complete accepted
+                // plan. Prepare rechecks the live spool for every step and
+                // gates only unresolved work; commit skips proven successes.
+                // A checkpoint or receipt alone never authorizes redispatch.
+                self.execute_with_store(contract, store, now_ms)
+            }
             recommendation @ (ResumeRecommendation::CompensateAndAbort
             | ResumeRecommendation::ContinueFromCheckpoint) => {
                 if resume_ctx.completed_steps.is_empty()
@@ -6630,23 +6741,34 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 return Err(TxExecutionError::DedupConflict { step_id, outcome });
             }
 
+            if let Some(plan) = &contract.plan.compiled_plan {
+                for step in &plan.steps {
+                    if durable_success_step_ids.contains(&step.id)
+                        && let Some(dependency) = step
+                            .depends_on
+                            .iter()
+                            .find(|dependency| !durable_success_step_ids.contains(*dependency))
+                    {
+                        return Err(TxExecutionError::DedupConflict {
+                            step_id: step.id.clone(),
+                            outcome: format!(
+                                "durable Success has no successful prerequisite {dependency}"
+                            ),
+                        });
+                    }
+                }
+            }
+
             let has_unresolved_effects = !unresolved_steps.is_empty();
-            let mut unresolved_contract = contract.clone();
-            unresolved_contract.plan.steps = unresolved_steps;
-            let unresolved_step_ids = unresolved_contract
-                .plan
-                .steps
+            let unresolved_step_ids = unresolved_steps
                 .iter()
-                .map(|step| step.step_id.clone())
+                .map(|step| step.step_id.0.clone())
                 .collect::<HashSet<_>>();
-            unresolved_contract
-                .plan
-                .compensations
-                .retain(|compensation| unresolved_step_ids.contains(&compensation.for_step_id));
-            let mut evaluated = if unresolved_contract.plan.steps.is_empty() {
+            let mut evaluated = if unresolved_step_ids.is_empty() {
                 Vec::new()
             } else {
-                self.executor.evaluate_gates(&unresolved_contract, now_ms)
+                self.executor
+                    .evaluate_gates_for_steps(contract, &unresolved_step_ids, now_ms)
             };
 
             if !proven_steps.is_empty() {
@@ -7003,9 +7125,12 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         gate_contract.plan.compensations.clear();
         gate_contract.plan.preconditions.clear();
 
-        let mut gate_inputs = self
-            .executor
-            .evaluate_compensation_gates(&gate_contract, now_ms);
+        let outstanding_step_ids = outstanding.iter().map(|id| (*id).to_string()).collect();
+        let mut gate_inputs = self.executor.evaluate_compensation_gates_for_steps(
+            contract,
+            &outstanding_step_ids,
+            now_ms,
+        );
         let mut report = evaluate_prepare_phase(
             &gate_contract.intent.tx_id,
             &gate_contract.plan,
@@ -7239,6 +7364,18 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
         };
 
         let mut commit_inputs = Vec::new();
+        let mut completed_step_ids = HashSet::new();
+        let dependency_steps = contract
+            .plan
+            .compiled_plan
+            .as_ref()
+            .map(|plan| {
+                plan.steps
+                    .iter()
+                    .map(|step| (step.id.as_str(), step))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         for step in &contract.plan.steps {
             let idem_key = commit_idempotency_key(contract, &step.step_id.0)?;
             let mut reservation = store
@@ -7251,14 +7388,26 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 })?;
             if let Some(outcome) = reservation.observed_outcome() {
                 commit_inputs.push(deduped_commit_input(&step.step_id, outcome, now_ms)?);
+                completed_step_ids.insert(step.step_id.0.as_str());
                 continue;
             }
             if !dispatch_allowed {
                 continue;
             }
+            if let Some(checked_step) = dependency_steps.get(step.step_id.0.as_str())
+                && let Some(dependency) = checked_step
+                    .depends_on
+                    .iter()
+                    .find(|dependency| !completed_step_ids.contains(dependency.as_str()))
+            {
+                return Err(TxExecutionError::CommitPhase(format!(
+                    "step {} cannot dispatch before prerequisite {dependency} succeeds",
+                    step.step_id.0
+                )));
+            }
 
             let risk = contract_step_risk(contract, step.step_id.0.as_str());
-            let agent_id = format!("agent-{}", step.step_id.0);
+            let agent_id = contract_step_agent_id(contract, &step.step_id.0);
             store
                 .record_execution_reserved(
                     &mut reservation,
@@ -7342,6 +7491,9 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
             if !succeeded {
                 break;
             }
+            completed_step_ids.insert(step.step_id.0.as_str());
+            #[cfg(test)]
+            run_commit_post_success_test_hook();
         }
 
         Ok(commit_inputs)
@@ -7909,7 +8061,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
             }
             let idem_key = compensation_idempotency_key(contract, &step_result.step_id.0)?;
             let risk = compensation_step_risk(contract, step_result.step_id.0.as_str());
-            let agent_id = format!("agent-{}", step_result.step_id.0);
+            let agent_id = contract_step_agent_id(contract, &step_result.step_id.0);
             let mut reservation = if let Some(leases) =
                 preacquired_rollback_proof_leases.as_deref_mut()
             {
@@ -8137,7 +8289,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
             };
 
             let risk = contract_step_risk(contract, step_result.step_id.0.as_str());
-            let agent_id = format!("agent-{}", step_result.step_id.0);
+            let agent_id = contract_step_agent_id(contract, &step_result.step_id.0);
             let idem_key_text = idem_key.as_str().to_string();
             if let Some(store) = context.store.as_deref_mut() {
                 let durable = store.is_durable();
@@ -8373,7 +8525,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 };
 
                 let risk = compensation_step_risk(contract, step_id);
-                let agent_id = format!("agent-{step_id}");
+                let agent_id = contract_step_agent_id(contract, step_id);
                 let idem_key_text = idem_key.as_str().to_string();
                 if let Some(store) = context.store.as_deref_mut() {
                     let durable = store.is_durable();
@@ -8539,7 +8691,7 @@ impl<E: StepExecutor> TxExecutionEngine<E> {
                 }
 
                 let risk = compensation_step_risk(contract, step_id);
-                let agent_id = format!("agent-{step_id}");
+                let agent_id = contract_step_agent_id(contract, step_id);
                 store
                     .record_recovered_execution(
                         context.execution_id,
@@ -8937,17 +9089,25 @@ fn compiled_plan_from_contract(contract: &MissionTxContract) -> crate::tx_plan_c
         16,
     )
     .expect("MissionTxContract::compute_hash returns hexadecimal digits");
-    let mut ordered_steps = contract.plan.steps.iter().collect::<Vec<_>>();
-    ordered_steps.sort_by_key(|step| step.ordinal);
 
-    let execution_order = ordered_steps
+    if let Some(checked) = &contract.plan.compiled_plan {
+        // The persisted checked graph is authoritative. The ledger fingerprint
+        // additionally covers the contract's executable action payloads, global
+        // requirements and undo actions, which the graph compiler does not own.
+        let mut plan = checked.clone();
+        plan.plan_hash = plan_hash;
+        return plan;
+    }
+
+    // Legacy contracts define a serial program through ascending ordinals.
+    // Preserve that ordering as edges, including in resume/forensic views.
+    // Contract validation already checks that vector order matches ordinals.
+    let steps = contract
+        .plan
+        .steps
         .iter()
-        .map(|step| step.step_id.0.clone())
-        .collect::<Vec<_>>();
-
-    let steps = ordered_steps
-        .into_iter()
-        .map(|step| {
+        .enumerate()
+        .map(|(index, step)| {
             let step_id = step.step_id.0.clone();
             let compensations = contract
                 .plan
@@ -8964,9 +9124,12 @@ fn compiled_plan_from_contract(contract: &MissionTxContract) -> crate::tx_plan_c
             crate::tx_plan_compiler::TxStep {
                 id: step.step_id.0.clone(),
                 bead_id: step.step_id.0.clone(),
-                agent_id: String::new(),
+                agent_id: contract_step_agent_id(contract, &step.step_id.0),
                 description: step.description.clone(),
-                depends_on: Vec::new(),
+                depends_on: index
+                    .checked_sub(1)
+                    .map(|previous| vec![contract.plan.steps[previous].step_id.0.clone()])
+                    .unwrap_or_default(),
                 preconditions: Vec::new(),
                 compensations,
                 risk: contract_step_risk(contract, step.step_id.0.as_str()),
@@ -8974,54 +9137,10 @@ fn compiled_plan_from_contract(contract: &MissionTxContract) -> crate::tx_plan_c
             }
         })
         .collect::<Vec<_>>();
-
-    let parallel_levels = if execution_order.is_empty() {
-        Vec::new()
-    } else {
-        vec![execution_order.clone()]
-    };
-
-    let high_risk_count = steps
-        .iter()
-        .filter(|step| step.risk == StepRisk::High)
-        .count();
-    let critical_risk_count = steps
-        .iter()
-        .filter(|step| step.risk == StepRisk::Critical)
-        .count();
-    let uncompensated_steps = steps
-        .iter()
-        .filter(|step| {
-            matches!(step.risk, StepRisk::High | StepRisk::Critical)
-                && step.compensations.is_empty()
-        })
-        .count();
-    let overall_risk = if critical_risk_count > 0 {
-        StepRisk::Critical
-    } else if high_risk_count > 0 {
-        StepRisk::High
-    } else if steps.iter().any(|step| step.risk == StepRisk::Medium) {
-        StepRisk::Medium
-    } else {
-        StepRisk::Low
-    };
-
-    crate::tx_plan_compiler::TxPlan {
-        plan_id: contract.plan.plan_id.0.clone(),
-        plan_hash,
-        steps,
-        execution_order,
-        parallel_levels,
-        risk_summary: crate::tx_plan_compiler::TxRiskSummary {
-            total_steps: contract.plan.steps.len(),
-            high_risk_count,
-            critical_risk_count,
-            uncompensated_steps,
-            overall_risk,
-        },
-        rejected_edges: Vec::new(),
-        rejected_assignments: Vec::new(),
-    }
+    let mut plan = crate::tx_plan_compiler::TxPlan::from_steps(&contract.plan.plan_id.0, steps)
+        .expect("validated legacy contract defines a complete serial plan");
+    plan.plan_hash = plan_hash;
+    plan
 }
 
 const fn successful_terminal_ledger_phase(state: MissionTxState) -> TxPhase {
@@ -9039,27 +9158,33 @@ const fn successful_terminal_ledger_phase(state: MissionTxState) -> TxPhase {
 }
 
 fn action_execution_risk(action: &StepAction) -> StepRisk {
-    match action {
-        StepAction::WaitFor { .. } | StepAction::MarkEventHandled { .. } => StepRisk::Low,
-        StepAction::AcquireLock { .. }
-        | StepAction::ReleaseLock { .. }
-        | StepAction::StoreData { .. } => StepRisk::Medium,
-        StepAction::SendText { .. }
-        | StepAction::RunWorkflow { .. }
-        | StepAction::ValidateApproval { .. }
-        | StepAction::NestedPlan { .. }
-        | StepAction::Custom { .. } => StepRisk::High,
-    }
+    action.tx_execution_risk()
 }
 
 fn contract_step_risk(contract: &MissionTxContract, step_id: &str) -> StepRisk {
-    contract
+    let action_risk = contract
         .plan
         .steps
         .iter()
         .find(|step| step.step_id.0 == step_id)
         .map(|step| action_execution_risk(&step.action))
-        .unwrap_or(StepRisk::High)
+        .unwrap_or(StepRisk::High);
+    let declared_risk = contract
+        .plan
+        .compiled_plan
+        .as_ref()
+        .and_then(|plan| plan.steps.iter().find(|step| step.id == step_id))
+        .map_or(StepRisk::Low, |step| step.risk);
+    action_risk.max(declared_risk)
+}
+
+fn contract_step_agent_id(contract: &MissionTxContract, step_id: &str) -> String {
+    contract
+        .plan
+        .compiled_plan
+        .as_ref()
+        .and_then(|plan| plan.steps.iter().find(|step| step.id == step_id))
+        .map_or_else(|| format!("agent-{step_id}"), |step| step.agent_id.clone())
 }
 
 fn compensation_step_risk(contract: &MissionTxContract, step_id: &str) -> StepRisk {
@@ -10853,6 +10978,7 @@ mod tests {
                 steps,
                 preconditions: Vec::new(),
                 compensations,
+                compiled_plan: None,
             },
             lifecycle_state: MissionTxState::Planned,
             outcome: TxOutcome::Pending,
@@ -13983,6 +14109,7 @@ mod tests {
                 steps: Vec::new(),
                 preconditions: Vec::new(),
                 compensations: Vec::new(),
+                compiled_plan: None,
             },
             lifecycle_state: MissionTxState::Planned,
             outcome: TxOutcome::Pending,
@@ -15105,7 +15232,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_blocks_partial_progress_without_checkpoint_replay_support() {
+    fn resume_continues_partial_progress_without_repeating_completed_effects() {
         let mut contract = make_test_contract(3);
         let (_store_dir, mut store) = durable_store();
         let compiled_plan = compiled_plan_from_contract(&contract);
@@ -15129,17 +15256,16 @@ mod tests {
         )
         .unwrap();
 
-        let engine = TxExecutionEngine::new(SyntheticStepExecutor, TxExecutionConfig::default());
-        let err = engine
+        let (executor, dispatched_steps) = RecordingExecutor::new();
+        let engine = TxExecutionEngine::new(executor, TxExecutionConfig::default());
+        let result = engine
             .resume(&mut contract, &mut store, "exec-1", 5000)
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(
-            err,
-            TxExecutionError::UnsafeResume {
-                recommendation: ResumeRecommendation::ContinueFromCheckpoint,
-                ..
-            }
+        assert_eq!(result.final_state, MissionTxState::Committed);
+        assert_eq!(*dispatched_steps.borrow(), ["step-1", "step-2"]);
+        assert!(latest_tx_receipt_matches(
+            &contract, "commit", "step-0", "committed"
         ));
     }
 
@@ -15414,6 +15540,7 @@ mod tests {
                 steps,
                 preconditions: Vec::new(),
                 compensations: Vec::new(),
+                compiled_plan: None,
             },
             lifecycle_state: MissionTxState::Planned,
             outcome: TxOutcome::Pending,
@@ -17720,6 +17847,241 @@ mod tests {
         )
     }
 
+    fn checked_diamond_contract() -> MissionTxContract {
+        use crate::tx_plan_compiler::{
+            CompensatingAction, CompensationKind, Precondition, PreconditionKind,
+            TxPlan as CheckedPlan, TxStep as CheckedStep,
+        };
+
+        let mut contract = make_test_contract(4);
+        let dependencies = [vec![], vec![0], vec![0], vec![1, 2]];
+        let checked_steps = contract
+            .plan
+            .steps
+            .iter()
+            .zip(dependencies)
+            .map(|(step, dependencies)| CheckedStep {
+                id: step.step_id.0.clone(),
+                bead_id: format!("bead-{}", step.ordinal),
+                agent_id: format!("assignee-{}", step.ordinal),
+                description: step.description.clone(),
+                depends_on: dependencies
+                    .into_iter()
+                    .map(|dependency| format!("step-{dependency}"))
+                    .collect(),
+                preconditions: vec![Precondition {
+                    kind: PreconditionKind::PolicyApproved,
+                    description: "Check live policy before dispatch".into(),
+                    required: true,
+                }],
+                compensations: vec![CompensatingAction {
+                    step_id: step.step_id.0.clone(),
+                    description: "Undo the acknowledged effect".into(),
+                    action_type: CompensationKind::Rollback,
+                }],
+                risk: StepRisk::High,
+                score: 0.9,
+            })
+            .collect();
+        let checked = CheckedPlan::from_steps(&contract.plan.plan_id.0, checked_steps).unwrap();
+        contract.plan = ContractTxPlan::from_compiled(
+            contract.plan.tx_id.clone(),
+            checked,
+            contract.plan.steps.clone(),
+            contract.plan.preconditions.clone(),
+            contract.plan.compensations.clone(),
+        )
+        .unwrap();
+        contract.validate().unwrap();
+        contract
+    }
+
+    #[test]
+    fn compiled_legacy_contract_has_explicit_serial_dependencies() {
+        let contract = make_test_contract(3);
+        let plan = compiled_plan_from_contract(&contract);
+        assert!(plan.steps[0].depends_on.is_empty());
+        assert_eq!(plan.steps[1].depends_on, ["step-0"]);
+        assert_eq!(plan.steps[2].depends_on, ["step-1"]);
+        assert_eq!(
+            plan.parallel_levels,
+            vec![vec!["step-0"], vec!["step-1"], vec!["step-2"]]
+        );
+    }
+
+    #[test]
+    fn compiled_diamond_checkpoint_resume_preserves_effects_and_rollback_order() {
+        let (directory, mut store) = durable_store();
+        let effect_path = directory.path().join("effects.log");
+        let contract_path = directory.path().join("contract.json");
+        let original = checked_diamond_contract();
+        write_authoritative_contract(&contract_path, &original);
+        let accepted_graph = serde_json::to_value(&original.plan.compiled_plan).unwrap();
+        let mut interrupted = original.clone();
+        let engine = make_pane_engine(FileEffectBackend::handle(
+            &effect_path,
+            "unused",
+            FileEffectFault::None,
+        ));
+        COMMIT_POST_SUCCESS_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| panic!("interrupt after durable predecessor")));
+        });
+        // Inspect a deliberate interruption after the pane effect and durable
+        // Success, before the next Pending record or contract receipt. This
+        // exercises a crash cut; it is not a production panic recovery path.
+        let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.execute_with_store(&mut interrupted, &mut store, 5_000)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            interruption.downcast_ref::<&str>(),
+            Some(&"interrupt after durable predecessor")
+        );
+        assert_eq!(std::fs::read_to_string(&effect_path).unwrap(), "action-0\n");
+        let snapshots = durable_ledger_file_snapshot(directory.path());
+        assert_eq!(snapshots.len(), 1);
+        let checkpoint: TxExecutionLedger =
+            serde_json::from_slice(snapshots.values().next().unwrap()).unwrap();
+        assert_eq!(checkpoint.record_count(), 1);
+        assert_eq!(checkpoint.records()[0].agent_id, "assignee-0");
+        assert!(matches!(
+            checkpoint.records()[0].outcome,
+            StepOutcome::Success { .. }
+        ));
+        let execution_id = checkpoint.execution_id().to_string();
+        drop(store);
+
+        let mut restored: MissionTxContract =
+            serde_json::from_slice(&std::fs::read(&contract_path).unwrap()).unwrap();
+        let resumed_graph = compiled_plan_from_contract(&restored);
+        assert_eq!(
+            resumed_graph.parallel_levels,
+            vec![vec!["step-0"], vec!["step-1", "step-2"], vec!["step-3"]]
+        );
+        assert_eq!(
+            serde_json::to_value(&resumed_graph.steps).unwrap(),
+            accepted_graph["steps"]
+        );
+        let mut store =
+            IdempotencyStore::open(directory.path(), IdempotencyPolicy::default()).unwrap();
+        let failing_engine = TxExecutionEngine::new(
+            make_pane_executor(FileEffectBackend::handle(
+                &effect_path,
+                "unused",
+                FileEffectFault::None,
+            )),
+            TxExecutionConfig {
+                fail_step: Some("step-3".into()),
+                ..TxExecutionConfig::default()
+            },
+        );
+        let result = failing_engine
+            .resume(&mut restored, &mut store, &execution_id, 6_000)
+            .unwrap();
+        assert_eq!(result.final_state, MissionTxState::RolledBack);
+        assert_eq!(
+            std::fs::read_to_string(&effect_path).unwrap(),
+            "action-0\naction-1\naction-2\nundo-2\nundo-1\nundo-0\n"
+        );
+        for record in result.ledger.records() {
+            assert!(record.agent_id.starts_with("assignee-"));
+            assert_eq!(record.risk, StepRisk::High);
+        }
+        write_authoritative_contract(&contract_path, &restored);
+        drop(store);
+        let restored: MissionTxContract =
+            serde_json::from_slice(&std::fs::read(&contract_path).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.plan.compiled_plan).unwrap(),
+            accepted_graph
+        );
+        let store =
+            IdempotencyStore::open(directory.path(), IdempotencyPolicy::default()).unwrap();
+        assert!(matches!(
+            store.peek_cached_outcome(&test_commit_key(&restored, "step-3"), 7_000),
+            Some(StepOutcome::Failed { .. })
+        ));
+        assert!(matches!(
+            store.peek_cached_outcome(&test_compensation_key(&restored, "step-0"), 7_000),
+            Some(StepOutcome::Compensated { .. })
+        ));
+    }
+
+    #[test]
+    fn compiled_diamond_unknown_branch_outcome_survives_reload_without_join_dispatch() {
+        let (directory, mut store) = durable_store();
+        let effect_path = directory.path().join("effects.log");
+        let original = checked_diamond_contract();
+        let mut interrupted = original.clone();
+        let error = make_pane_engine(FileEffectBackend::handle(
+            &effect_path,
+            "action-1",
+            FileEffectFault::LoseReplyAfterEffect,
+        ))
+        .execute_with_store(&mut interrupted, &mut store, 5_000)
+        .unwrap_err();
+        assert!(matches!(error, TxExecutionError::DedupConflict { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&effect_path).unwrap(),
+            "action-0\naction-1\n"
+        );
+        drop(store);
+
+        let mut restored: MissionTxContract =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        let mut store =
+            IdempotencyStore::open(directory.path(), IdempotencyPolicy::default()).unwrap();
+        let error = make_pane_engine(FileEffectBackend::handle(
+            &effect_path,
+            "unused",
+            FileEffectFault::None,
+        ))
+        .execute_with_store(&mut restored, &mut store, 6_000)
+        .unwrap_err();
+        assert!(matches!(error, TxExecutionError::DedupConflict { .. }));
+        assert!(matches!(
+            store.peek_cached_outcome(&test_commit_key(&restored, "step-1"), 6_000),
+            Some(StepOutcome::Pending)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&effect_path).unwrap(),
+            "action-0\naction-1\n"
+        );
+        assert_eq!(restored.compute_hash(), original.compute_hash());
+    }
+
+    #[test]
+    fn compiled_diamond_rejects_success_without_durable_predecessors() {
+        let mut contract = checked_diamond_contract();
+        let (_directory, mut store) = durable_store();
+        store
+            .create_ledger("invalid-checkpoint", &compiled_plan_from_contract(&contract))
+            .unwrap();
+        store
+            .transition_phase("invalid-checkpoint", TxPhase::Preparing)
+            .unwrap();
+        store
+            .transition_phase("invalid-checkpoint", TxPhase::Committing)
+            .unwrap();
+        record_durable_test_outcome(
+            &mut store,
+            "invalid-checkpoint",
+            test_commit_key(&contract, "step-3"),
+            StepOutcome::Success { result: None },
+            StepRisk::High,
+            "assignee-3",
+            5_000,
+        )
+        .unwrap();
+        let (executor, dispatched) = RecordingExecutor::new();
+        let error = TxExecutionEngine::new(executor, TxExecutionConfig::default())
+            .resume(&mut contract, &mut store, "invalid-checkpoint", 6_000)
+            .unwrap_err();
+        assert!(matches!(error, TxExecutionError::DedupConflict { .. }));
+        assert!(dispatched.borrow().is_empty());
+    }
+
     fn orphaned_file_effects(
         directory: &Path,
         policy: IdempotencyPolicy,
@@ -19219,6 +19581,7 @@ mod tests {
                 steps: step_entries,
                 preconditions: Vec::new(),
                 compensations: comp_entries,
+                compiled_plan: None,
             },
             lifecycle_state: MissionTxState::Planned,
             outcome: TxOutcome::Pending,

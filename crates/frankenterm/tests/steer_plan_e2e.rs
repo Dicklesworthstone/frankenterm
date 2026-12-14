@@ -79,6 +79,7 @@ fn executable_tx_contract() -> MissionTxContract {
             created_at_ms: 1_700_000_000_000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId("plan:steer-bound-e2e".to_string()),
             tx_id,
             steps: vec![TxStep {
@@ -120,6 +121,7 @@ fn store_data_tx_contract() -> MissionTxContract {
             created_at_ms: 1_700_000_000_000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId("plan:steer-bound-store-e2e".to_string()),
             tx_id,
             steps: vec![TxStep {
@@ -347,7 +349,12 @@ esac
                 .with_pane_title("zsh")
                 .with_pane_cwd("/home/user")
                 .with_command_text(text.clone());
-            let scope = ApprovalScope::from_input(workspace.as_ref(), &input);
+            let scope = frankenterm_core::plan::mission_tx_approval_scope(
+                contract,
+                step,
+                ApprovalScope::from_input(workspace.as_ref(), &input),
+                false,
+            );
             conn.execute(
                 "INSERT INTO approval_tokens \
                  (code_hash, created_at, expires_at, used_at, workspace_id, action_kind, \

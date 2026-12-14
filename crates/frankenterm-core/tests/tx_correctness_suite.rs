@@ -72,6 +72,7 @@ fn build_contract(num_steps: usize, state: MissionTxState) -> MissionTxContract 
             created_at_ms: 1000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId("plan:h10".into()),
             tx_id: TxId("tx:h10".into()),
             steps,

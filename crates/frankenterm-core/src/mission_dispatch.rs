@@ -17,7 +17,7 @@ use crate::patterns::{AgentType, Detection, Severity};
 use crate::plan::{
     ApprovalState, AssignmentId, Mission, MissionActorRole, MissionDispatchContract,
     MissionLifecycleState, MissionTxContract, MissionTxState, StepAction, TxId, TxIntent,
-    TxOutcome, TxPlan, TxPlanId, TxStep, TxStepId, WaitCondition,
+    TxOutcome, TxPlan, TxStep, TxStepId, WaitCondition,
 };
 use crate::runtime_async::{CompatRuntime, RuntimeBuilder};
 use crate::workflows::{WorkflowRunner, WorkflowStartResult};
@@ -88,6 +88,7 @@ pub fn compile_assignment_dispatch(
     mission: &Mission,
     assignment_id: &AssignmentId,
 ) -> Result<MissionTxContract, AssignmentDispatchError> {
+    use crate::tx_plan_compiler::{CompilerConfig, PlannerAssignment, compile_tx_plan_strict};
     use sha2::{Digest as _, Sha256};
 
     mission
@@ -169,27 +170,64 @@ pub fn compile_assignment_dispatch(
     ))
     .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     let tx_id = TxId(format!("mission-tx:{digest}"));
+    let plan_id = format!("mission-plan:{digest}");
+    let step_id = TxStepId(format!("assignment:{digest}"));
+    let description = "Execute the assignment's explicit pane action";
+    let planner_assignment = PlannerAssignment {
+        bead_id: assignment.assignment_id.0.clone(),
+        agent_id: assignment.assignee.clone(),
+        score: candidate.score.unwrap_or(1.0),
+        tags: if matches!(&candidate.action, StepAction::SendText { .. }) {
+            vec!["high-risk".to_string()]
+        } else {
+            Vec::new()
+        },
+        // Mission assignments currently author no dependency graph. Do not
+        // invent edges from candidate scores or the surrounding vector order.
+        dependency_bead_ids: Vec::new(),
+    };
+    let config = CompilerConfig {
+        // A pane send has no inferred undo. Preserve that absence instead of
+        // advertising an operator notification as an executable rollback.
+        auto_compensate_high_risk: false,
+        ..CompilerConfig::default()
+    };
+    let mut compiled = compile_tx_plan_strict(&plan_id, &[planner_assignment], &config)
+        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    // Keep the existing durable identity. Changing only the compiler must
+    // never create a fresh idempotency slot for an already attempted effect.
+    let checked_step = compiled
+        .steps
+        .first_mut()
+        .ok_or(AssignmentDispatchError::InvalidMission)?;
+    checked_step.id.clone_from(&step_id.0);
+    checked_step.description = description.to_string();
+    checked_step.risk = checked_step.risk.max(candidate.action.tx_execution_risk());
+    let compiled = crate::tx_plan_compiler::TxPlan::from_steps(&plan_id, compiled.steps)
+        .map_err(|_| AssignmentDispatchError::InvalidMission)?;
+    let plan = TxPlan::from_compiled(
+        tx_id.clone(),
+        compiled,
+        vec![TxStep {
+            step_id,
+            ordinal: 0,
+            action: candidate.action.clone(),
+            description: description.to_string(),
+        }],
+        Vec::new(),
+        Vec::new(),
+    )
+    .map_err(|_| AssignmentDispatchError::InvalidMission)?;
     let contract = MissionTxContract {
         tx_version: crate::plan::MISSION_TX_SCHEMA_VERSION,
         intent: TxIntent {
-            tx_id: tx_id.clone(),
+            tx_id,
             requested_by: MissionActorRole::Dispatcher,
             summary,
             correlation_id: format!("mission-dispatch:{digest}"),
             created_at_ms: assignment.created_at_ms,
         },
-        plan: TxPlan {
-            plan_id: TxPlanId(format!("mission-plan:{digest}")),
-            tx_id,
-            steps: vec![TxStep {
-                step_id: TxStepId(format!("assignment:{digest}")),
-                ordinal: 0,
-                action: candidate.action.clone(),
-                description: "Execute the assignment's explicit pane action".to_string(),
-            }],
-            preconditions: Vec::new(),
-            compensations: Vec::new(),
-        },
+        plan,
         lifecycle_state: MissionTxState::Planned,
         outcome: TxOutcome::Pending,
         receipts: Vec::new(),
@@ -1255,6 +1293,65 @@ mod tests {
         assert!(contract.plan.compensations.is_empty());
         assert!(contract.receipts.is_empty());
         assert_eq!(contract.intent.created_at_ms, 1_002);
+    }
+
+    #[test]
+    fn assignment_dispatch_persists_checked_identity_risk_and_context_requirements() {
+        use crate::tx_plan_compiler::{PreconditionKind, StepRisk};
+
+        let mut mission = dispatch_mission();
+        mission.candidates[0].score = Some(0.2);
+        let contract = compile_selected(&mission).unwrap();
+        let checked = contract.plan.compiled_plan.as_ref().unwrap();
+        checked.validate().unwrap();
+        let step = &checked.steps[0];
+        assert_eq!(step.id, contract.plan.steps[0].step_id.0);
+        assert_eq!(step.bead_id, mission.assignments[0].assignment_id.0);
+        assert_eq!(step.agent_id, mission.assignments[0].assignee);
+        assert_eq!(step.score, 0.2);
+        assert_eq!(step.risk, StepRisk::High);
+        assert!(step.depends_on.is_empty());
+        assert!(step.compensations.is_empty());
+        assert!(step.preconditions.iter().any(|condition| {
+            condition.required && condition.kind == PreconditionKind::PolicyApproved
+        }));
+        assert!(step.preconditions.iter().any(|condition| {
+            condition.required
+                && matches!(
+                    condition.kind,
+                    PreconditionKind::ContextFresh { max_age_ms: 60_000 }
+                )
+        }));
+        assert_eq!(checked.execution_order, vec![step.id.clone()]);
+        assert_eq!(checked.parallel_levels, vec![vec![step.id.clone()]]);
+
+        let reloaded: MissionTxContract =
+            serde_json::from_slice(&serde_json::to_vec(&contract).unwrap()).unwrap();
+        reloaded.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded.plan.compiled_plan).unwrap(),
+            serde_json::to_value(&contract.plan.compiled_plan).unwrap()
+        );
+        assert_eq!(reloaded.compute_hash(), contract.compute_hash());
+    }
+
+    #[test]
+    fn assignment_dispatch_rechecks_confidence_without_changing_the_durable_slot() {
+        let mut mission = dispatch_mission();
+        mission.candidates[0].score = Some(0.9);
+        let original = compile_selected(&mission).unwrap();
+        mission.candidates[0].score = Some(0.2);
+        let changed = compile_selected(&mission).unwrap();
+        assert_eq!(original.intent.tx_id, changed.intent.tx_id);
+        assert_eq!(original.plan.plan_id, changed.plan.plan_id);
+        assert_eq!(original.plan.steps[0].step_id, changed.plan.steps[0].step_id);
+        assert_ne!(original.compute_hash(), changed.compute_hash());
+
+        mission.candidates[0].score = Some(f64::NAN);
+        assert_eq!(
+            compile_selected(&mission).unwrap_err(),
+            AssignmentDispatchError::InvalidMission
+        );
     }
 
     #[test]

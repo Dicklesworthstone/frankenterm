@@ -68,6 +68,7 @@ fn build_contract(scenario_id: &str, num_steps: usize, state: MissionTxState) ->
             created_at_ms: 1000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId(format!("plan:{scenario_id}")),
             tx_id: TxId(format!("tx:{scenario_id}")),
             steps,

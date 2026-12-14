@@ -1712,6 +1712,7 @@ fn sample_tx_contract(state: MissionTxState) -> MissionTxContract {
             created_at_ms: 1_700_000_000_000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId("plan:test".to_string()),
             tx_id,
             steps: vec![
@@ -1794,6 +1795,81 @@ fn write_default_tx_contract(dir: &TempDir) -> std::path::PathBuf {
     )
     .expect("write tx contract");
     path
+}
+
+fn diamond_tx_contract() -> MissionTxContract {
+    use frankenterm_core::tx_plan_compiler::{
+        CompensationKind, CompilerConfig, PlannerAssignment, compile_tx_plan_strict,
+    };
+
+    let assignments = [
+        ("join", vec!["left", "right"]),
+        ("right", vec!["root"]),
+        ("root", vec![]),
+        ("left", vec!["root"]),
+    ]
+    .into_iter()
+    .map(|(id, dependencies)| PlannerAssignment {
+        bead_id: id.to_string(),
+        agent_id: format!("agent-{id}"),
+        score: 1.0,
+        tags: vec!["high-risk".to_string()],
+        dependency_bead_ids: dependencies.into_iter().map(str::to_string).collect(),
+    })
+    .collect::<Vec<_>>();
+    let compiled = compile_tx_plan_strict(
+        "plan:mission-diamond",
+        &assignments,
+        &CompilerConfig {
+            default_compensation: CompensationKind::Rollback,
+            ..CompilerConfig::default()
+        },
+    )
+    .expect("compile the authored diamond graph");
+    let steps = compiled
+        .steps
+        .iter()
+        .map(|step| TxStep {
+            step_id: TxStepId(step.id.clone()),
+            // Input vector order is deliberately not topological. The checked
+            // compiler, not these ordinals, establishes the executable order.
+            ordinal: usize::MAX,
+            action: StepAction::SendText {
+                pane_id: 0,
+                text: format!("tx-dag-commit:{}", step.id),
+                paste_mode: Some(false),
+            },
+            description: step.description.clone(),
+        })
+        .collect();
+    let compensations = compiled
+        .steps
+        .iter()
+        .map(|step| TxCompensation {
+            for_step_id: TxStepId(step.id.clone()),
+            action: StepAction::SendText {
+                pane_id: 0,
+                text: format!("tx-dag-undo:{}", step.id),
+                paste_mode: Some(false),
+            },
+        })
+        .collect();
+    let tx_id = TxId("tx:mission-diamond".to_string());
+    MissionTxContract {
+        tx_version: MISSION_TX_SCHEMA_VERSION,
+        intent: TxIntent {
+            tx_id: tx_id.clone(),
+            requested_by: MissionActorRole::Operator,
+            summary: "Execute the complete checked assignment diamond".to_string(),
+            correlation_id: "corr:mission-diamond".to_string(),
+            created_at_ms: 1_700_000_000_000,
+        },
+        plan: TxPlan::from_compiled(tx_id, compiled, steps, Vec::new(), compensations)
+            .expect("bind every checked node to its exact executable action"),
+        lifecycle_state: MissionTxState::Planned,
+        outcome: TxOutcome::Pending,
+        receipts: Vec::new(),
+    }
 }
 
 #[cfg(unix)]
@@ -2203,7 +2279,12 @@ impl TxOwnedMux {
                 .with_pane_title("zsh")
                 .with_pane_cwd("/home/user")
                 .with_command_text(text.clone());
-            let scope = ApprovalScope::from_input(workspace, &input);
+            let scope = frankenterm_core::plan::mission_tx_approval_scope(
+                &contract,
+                step,
+                ApprovalScope::from_input(workspace, &input),
+                *phase == "compensation",
+            );
             conn.execute(
                 "INSERT INTO approval_tokens \
                  (code_hash, created_at, expires_at, used_at, workspace_id, action_kind, \
@@ -2349,6 +2430,7 @@ fn ft_0rlfq_tx_contract() -> MissionTxContract {
                 created_at_ms: 1_700_000_000_000,
             },
             plan: TxPlan {
+                compiled_plan: None,
                 plan_id: TxPlanId("plan:ft-0rlfq-cli-durability".to_string()),
                 tx_id,
                 steps: vec![
@@ -5538,6 +5620,319 @@ fn contract_tx_plan_json_envelope() {
     assert_eq!(data["precondition_count"].as_u64(), Some(0));
     assert_eq!(data["compensation_count"].as_u64(), Some(3));
     assert_tx_transition_contract_shape(&data["legal_transitions"]);
+}
+
+#[test]
+fn contract_tx_compiled_diamond_rejects_invalid_graphs_before_admission() {
+    let (dir, ws) = setup_workspace();
+    let contract_path = write_default_tx_contract(&dir);
+    let accepted = serde_json::to_value(diamond_tx_contract()).unwrap();
+    let mut variants = Vec::new();
+
+    let mut duplicate = accepted.clone();
+    let duplicate_step = duplicate["plan"]["compiled_plan"]["steps"][0].clone();
+    duplicate["plan"]["compiled_plan"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate_step);
+    variants.push(("duplicate", duplicate));
+
+    let mut cycle = accepted.clone();
+    let root = cycle["plan"]["compiled_plan"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|step| step["id"] == "step-root")
+        .unwrap();
+    root["depends_on"] = serde_json::json!(["step-join"]);
+    variants.push(("cycle", cycle));
+
+    let mut missing = accepted.clone();
+    missing["plan"]["compiled_plan"]["steps"][0]["depends_on"] =
+        serde_json::json!(["step-missing"]);
+    variants.push(("missing_dependency", missing));
+
+    let mut stale_precondition = accepted;
+    stale_precondition["plan"]["compiled_plan"]["steps"][0]["preconditions"] =
+        serde_json::json!([]);
+    variants.push(("unapproved_precondition_change", stale_precondition));
+
+    for (case, contract) in variants {
+        let bytes = serde_json::to_vec_pretty(&contract).unwrap();
+        std::fs::write(&contract_path, &bytes).unwrap();
+        let output = wa_cmd_for(&ws)
+            .args(["tx", "plan", "--format", "json"])
+            .output()
+            .expect("run the production contract admission command");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["ok"], false, "{case}: {response}");
+        assert!(!output.status.success(), "{case}: {response}");
+        assert_eq!(std::fs::read(&contract_path).unwrap(), bytes, "{case}");
+        assert!(
+            !dir.path().join(".ft/tx_ledgers").exists(),
+            "{case} must not start an execution ledger"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_tx_compiled_diamond_preserves_the_graph_through_live_execution() {
+    let (dir, ws) = setup_workspace();
+    let mux = TxOwnedMux::new(&dir);
+    let contract_path = write_default_tx_contract(&dir);
+    let contract = diamond_tx_contract();
+    let accepted_graph = serde_json::to_value(&contract.plan.compiled_plan).unwrap();
+    assert_eq!(
+        accepted_graph["parallel_levels"],
+        serde_json::json!([["step-root"], ["step-left", "step-right"], ["step-join"]])
+    );
+    std::fs::write(&contract_path, serde_json::to_vec_pretty(&contract).unwrap()).unwrap();
+    let planned = mux.run_json(&ws, &["tx", "plan", "--format", "json"]);
+    assert_eq!(planned["ok"], true);
+    assert_eq!(planned["data"]["step_count"], 4);
+
+    let executed = mux.run_json(&ws, &["tx", "run", "--format", "json"]);
+    assert_eq!(executed["ok"], true, "{executed}");
+    assert_eq!(executed["data"]["final_state"], "committed");
+    let committed = executed["data"]["commit_report"]["step_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["step_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        committed,
+        ["step-root", "step-left", "step-right", "step-join"]
+    );
+    mux.assert_effects(&[
+        "0\ttx-dag-commit:step-root",
+        "0\ttx-dag-commit:step-left",
+        "0\ttx-dag-commit:step-right",
+        "0\ttx-dag-commit:step-join",
+    ]);
+
+    let shown = mux.run_json(
+        &ws,
+        &["tx", "show", "--include-contract", "--format", "json"],
+    );
+    let persisted = assert_tx_show_matches_persisted_contract(
+        &shown,
+        &contract_path,
+        "committed",
+        "committed",
+    );
+    assert_eq!(persisted["plan"]["compiled_plan"], accepted_graph);
+    let reloaded: MissionTxContract = serde_json::from_value(persisted).unwrap();
+    reloaded.validate().unwrap();
+    assert_eq!(reloaded.compute_hash(), contract.compute_hash());
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_tx_compiled_diamond_failure_undoes_dependents_before_predecessors() {
+    let (dir, ws) = setup_workspace();
+    let mux = TxOwnedMux::new(&dir);
+    let contract_path = write_default_tx_contract(&dir);
+    let contract = diamond_tx_contract();
+    let accepted_graph = serde_json::to_value(&contract.plan.compiled_plan).unwrap();
+    std::fs::write(&contract_path, serde_json::to_vec_pretty(&contract).unwrap()).unwrap();
+    let executed = mux.run_json(
+        &ws,
+        &["tx", "run", "--format", "json", "--fail-step", "step-join"],
+    );
+    assert_eq!(executed["ok"], true, "{executed}");
+    assert_eq!(executed["data"]["final_state"], "rolled_back");
+    assert_eq!(
+        executed["data"]["commit_report"]["failure_boundary"],
+        "step-join"
+    );
+    assert_eq!(executed["data"]["commit_report"]["committed_count"], 3);
+    assert_eq!(
+        executed["data"]["compensation_report"]["compensated_count"],
+        3
+    );
+    mux.assert_effects(&[
+        "0\ttx-dag-commit:step-root",
+        "0\ttx-dag-commit:step-left",
+        "0\ttx-dag-commit:step-right",
+        "0\ttx-dag-undo:step-right",
+        "0\ttx-dag-undo:step-left",
+        "0\ttx-dag-undo:step-root",
+    ]);
+    let shown = mux.run_json(
+        &ws,
+        &["tx", "show", "--include-contract", "--format", "json"],
+    );
+    let persisted = assert_tx_show_matches_persisted_contract(
+        &shown,
+        &contract_path,
+        "rolled_back",
+        "compensated",
+    );
+    assert_eq!(persisted["plan"]["compiled_plan"], accepted_graph);
+    assert!(
+        persisted["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|receipt| {
+                receipt["step_id"] == "step-join"
+                    && receipt["phase"] == "commit"
+                    && receipt["outcome"] == "failed"
+            })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_tx_compiled_diamond_edits_require_a_new_plan_bound_approval() {
+    use frankenterm_core::tx_plan_compiler::{Precondition, PreconditionKind};
+
+    let (dir, ws) = setup_workspace();
+    let mux = TxOwnedMux::new(&dir);
+    let contract_path = write_default_tx_contract(&dir);
+    let original = diamond_tx_contract();
+    std::fs::write(&contract_path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+    TxOwnedMux::approve_robot_run(&ws, &contract_path);
+    let admitted = mux.run_json(
+        &ws,
+        &["robot", "--format", "json", "tx", "run", "--dry-run"],
+    );
+    assert_eq!(admitted["data"]["prepare_report"]["outcome"], "all_ready");
+    let admitted_gates = admitted["data"]["prepare_report"]["gate_inputs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(admitted_gates.len(), original.plan.steps.len());
+
+    for edit in ["edge", "precondition"] {
+        let mut changed = original.clone();
+        let mut checked = changed.plan.compiled_plan.take().unwrap();
+        if edit == "edge" {
+            checked
+                .steps
+                .iter_mut()
+                .find(|step| step.id == "step-right")
+                .unwrap()
+                .depends_on
+                .push("step-left".to_string());
+        } else {
+            checked
+                .steps
+                .iter_mut()
+                .find(|step| step.id == "step-root")
+                .unwrap()
+                .preconditions
+                .push(Precondition {
+                    kind: PreconditionKind::TargetReachable {
+                        target_id: "pane:0".to_string(),
+                    },
+                    description: "Observe current target state".to_string(),
+                    required: true,
+                });
+        }
+        changed.plan.compiled_plan = Some(
+            frankenterm_core::tx_plan_compiler::TxPlan::from_steps(
+                &checked.plan_id,
+                checked.steps,
+            )
+            .unwrap(),
+        );
+        changed.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&changed.plan.steps).unwrap(),
+            serde_json::to_value(&original.plan.steps).unwrap(),
+            "the executable actions stay identical when only {edit} changes"
+        );
+        assert_ne!(changed.compute_hash(), original.compute_hash());
+        std::fs::write(&contract_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        let refused = mux.run_json(
+            &ws,
+            &["robot", "--format", "json", "tx", "run", "--dry-run"],
+        );
+        assert_eq!(
+            refused["data"]["prepare_report"]["outcome"],
+            "require_approval",
+            "{edit}: {refused}"
+        );
+        let refused_gates = refused["data"]["prepare_report"]["gate_inputs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(refused_gates.len(), admitted_gates.len());
+        for admitted_gate in admitted_gates {
+            let refused_gate = refused_gates
+                .iter()
+                .find(|gate| gate["step_id"] == admitted_gate["step_id"])
+                .unwrap();
+            assert_eq!(refused_gate["preconditions_satisfied"], true);
+            assert_eq!(refused_gate["policy_passed"], true);
+            assert_eq!(refused_gate["reservation_available"], true);
+            assert_eq!(refused_gate["target_liveness"], true);
+            assert_eq!(admitted_gate["approval_satisfied"], true);
+            assert_eq!(refused_gate["approval_satisfied"], false);
+            let prior_fingerprint = admitted_gate["required_approval"]["action_fingerprint"]
+                .as_str()
+                .unwrap();
+            let changed_fingerprint = refused_gate["required_approval"]["action_fingerprint"]
+                .as_str()
+                .unwrap();
+            assert_ne!(prior_fingerprint, changed_fingerprint, "{edit}");
+        }
+        mux.assert_effects(&[]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_tx_compiled_diamond_unproven_context_refuses_all_live_effects() {
+    use frankenterm_core::tx_plan_compiler::{Precondition, PreconditionKind};
+
+    let (dir, ws) = setup_workspace();
+    let mux = TxOwnedMux::new(&dir);
+    let contract_path = write_default_tx_contract(&dir);
+    let mut contract = diamond_tx_contract();
+    let mut checked = contract.plan.compiled_plan.take().unwrap();
+    checked
+        .steps
+        .iter_mut()
+        .find(|step| step.id == "step-join")
+        .unwrap()
+        .preconditions
+        .push(Precondition {
+            kind: PreconditionKind::ContextFresh { max_age_ms: 60_000 },
+            description: "A live pane alone cannot attest the agent's context".to_string(),
+            required: true,
+        });
+    contract.plan.compiled_plan = Some(
+        frankenterm_core::tx_plan_compiler::TxPlan::from_steps(&checked.plan_id, checked.steps)
+            .unwrap(),
+    );
+    contract.validate().unwrap();
+    let accepted_graph = serde_json::to_value(&contract.plan.compiled_plan).unwrap();
+    std::fs::write(&contract_path, serde_json::to_vec_pretty(&contract).unwrap()).unwrap();
+    let refused = mux.run_json(&ws, &["tx", "run", "--format", "json"]);
+    assert_eq!(refused["data"]["prepare_report"]["outcome"], "denied");
+    let gates = refused["data"]["prepare_report"]["gate_inputs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(gates.len(), contract.plan.steps.len());
+    for gate in gates {
+        if gate["step_id"] == "step-join" {
+            assert_eq!(gate["preconditions_satisfied"], false);
+            assert_eq!(
+                gate["precondition_reason_code"],
+                "tx.prepare.precondition.context_fresh_unavailable"
+            );
+        } else {
+            assert_eq!(gate["preconditions_satisfied"], true);
+        }
+    }
+    assert!(refused["data"]["commit_report"].is_null());
+    mux.assert_effects(&[]);
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&contract_path).unwrap()).unwrap();
+    assert_eq!(persisted["plan"]["compiled_plan"], accepted_graph);
+    assert_eq!(persisted["lifecycle_state"], "failed");
 }
 
 #[test]

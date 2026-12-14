@@ -185,6 +185,7 @@ fn contract_from_kinds(name: &str, kinds: &[StepKind]) -> MissionTxContract {
             created_at_ms: 1_000,
         },
         plan: TxPlan {
+            compiled_plan: None,
             plan_id: TxPlanId(format!("plan-{name}")),
             tx_id,
             steps,
