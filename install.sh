@@ -2195,9 +2195,10 @@ install_process_family() {
     # Seal the complete stage before its content identity is taken. The
     # atomic helper publishes only a fully sealed stage (its identity covers
     # the stage's own mode), so a stage published owner-writable is refused
-    # on every platform. Renaming a sealed directory within one parent works
-    # on Linux and macOS, as the app generation already relies on. A rerun
-    # resumes a stage a previous run left at 0700 or sealed.
+    # on every platform. On macOS 15 (Darwin 24), where renaming a 0555
+    # directory returns EACCES, the atomic helper temporarily unseals and
+    # immediately re-seals only the stage root around the atomic rename. A
+    # rerun resumes a stage a previous run left at 0700 or sealed.
     seal_published_installer_generation "$stage" || return 1
     fsync_installer_tree "$stage" || return 1
     stage_id=$(atomic_path_content_id "$helper" "$generations" "$stage_name") || return 1

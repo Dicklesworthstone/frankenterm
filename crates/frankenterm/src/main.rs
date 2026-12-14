@@ -8387,6 +8387,187 @@ fn atomic_path_transition_is_after(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+struct TemporarilyUnsealedAtomicDir {
+    file: fs::File,
+    original_mode: u32,
+    restored: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl TemporarilyUnsealedAtomicDir {
+    fn open_and_unseal(
+        parent_file: &fs::File,
+        name: &str,
+        expected: &AtomicPathObjectIdentity,
+    ) -> std::io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fd = rustix::fs::openat(
+            parent_file,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let file = fs::File::from(fd);
+        let opened = file.metadata()?;
+        if !opened.file_type().is_dir()
+            || opened.dev() != expected.metadata.device
+            || opened.ino() != expected.metadata.inode
+            || opened.uid() != expected.metadata.uid
+            || opened.mode() != expected.metadata.mode
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "atomic transition directory {name} changed before temporary sealed-dir unseal"
+                ),
+            ));
+        }
+        let original_mode = expected.metadata.mode & 0o7777;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        Ok(Self {
+            file,
+            original_mode,
+            restored: false,
+        })
+    }
+
+    fn restore(mut self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        self.restored = true;
+        self.file
+            .set_permissions(fs::Permissions::from_mode(self.original_mode))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for TemporarilyUnsealedAtomicDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !self.restored {
+            let _ = self
+                .file
+                .set_permissions(fs::Permissions::from_mode(self.original_mode));
+            self.restored = true;
+        }
+    }
+}
+
+/// Perform an atomic path rename, handling macOS 15 (Darwin 24) APFS returning
+/// `EACCES`/`EPERM` when renaming a sealed (`0555`) directory lacking the owner
+/// write bit. After verifying the parent directory is private and owner-owned,
+/// temporarily sets `0700` on ONLY the sealed directory root inode (leaving all
+/// descendants untouched), runs the atomic rename, and immediately re-seals the
+/// descriptor-pinned directory inode back to its original mode on both success
+/// and failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn atomic_path_rename_with_sealed_dir_fallback<F>(
+    parent_file: &fs::File,
+    stage_name: &str,
+    target_name: &str,
+    operation: AtomicPathTransitionOperation,
+    stage_before: &AtomicPathObjectIdentity,
+    target_before: Option<&AtomicPathObjectIdentity>,
+    allow_sealed_dir_unseal_fallback: bool,
+    mut rename_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&fs::File, &str, &str, rustix::fs::RenameFlags) -> std::io::Result<()>,
+{
+    use rustix::fs::RenameFlags;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let flags = match operation {
+        AtomicPathTransitionOperation::PublishNoreplace => RenameFlags::NOREPLACE,
+        AtomicPathTransitionOperation::Exchange => RenameFlags::EXCHANGE,
+    };
+
+    let first_error = match rename_fn(parent_file, stage_name, target_name, flags) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+
+    if !allow_sealed_dir_unseal_fallback
+        || first_error.kind() != std::io::ErrorKind::PermissionDenied
+    {
+        return Err(first_error);
+    }
+
+    let effective_uid = nix::unistd::geteuid().as_raw();
+    let parent_meta = parent_file.metadata()?;
+    if !parent_meta.file_type().is_dir()
+        || parent_meta.uid() != effective_uid
+        || parent_meta.mode() & 0o022 != 0
+    {
+        return Err(first_error);
+    }
+
+    let stage_needs_unseal = stage_before.fully_sealed
+        && stage_before.metadata.object_kind == "directory"
+        && stage_before.metadata.uid == effective_uid
+        && stage_before.metadata.mode & 0o200 == 0;
+    let target_needs_unseal = operation == AtomicPathTransitionOperation::Exchange
+        && target_before.is_some_and(|target| {
+            target.metadata.object_kind == "directory"
+                && target.metadata.uid == effective_uid
+                && target.metadata.mode & 0o200 == 0
+        });
+
+    if !stage_needs_unseal && !target_needs_unseal {
+        return Err(first_error);
+    }
+
+    let mut guards = Vec::with_capacity(2);
+    if stage_needs_unseal {
+        guards.push(TemporarilyUnsealedAtomicDir::open_and_unseal(
+            parent_file,
+            stage_name,
+            stage_before,
+        )?);
+    }
+    if target_needs_unseal && let Some(target) = target_before {
+        guards.push(TemporarilyUnsealedAtomicDir::open_and_unseal(
+            parent_file,
+            target_name,
+            target,
+        )?);
+    }
+
+    let retry_result = rename_fn(parent_file, stage_name, target_name, flags);
+    let mut restore_error: Option<std::io::Error> = None;
+    for guard in guards {
+        if let Err(err) = guard.restore()
+            && restore_error.is_none()
+        {
+            restore_error = Some(err);
+        }
+    }
+
+    match (retry_result, restore_error) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(err)) => Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "atomic {} renamed directory but failed to re-seal root mode: {err}",
+                operation.as_str()
+            ),
+        )),
+        (Err(err), None) => Err(err),
+        (Err(rename_err), Some(reseal_err)) => Err(std::io::Error::new(
+            rename_err.kind(),
+            format!(
+                "{rename_err}; additionally failed to re-seal staged directory root: {reseal_err}"
+            ),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_atomic_path_transition_with_post_effect_sync<F>(
     parent: &Path,
     stage_name: &str,
@@ -8400,7 +8581,7 @@ fn run_atomic_path_transition_with_post_effect_sync<F>(
 where
     F: FnOnce(&fs::File) -> std::io::Result<()>,
 {
-    use rustix::fs::{Mode, OFlags, RenameFlags, renameat_with};
+    use rustix::fs::{Mode, OFlags, renameat_with};
     use sha2::{Digest as _, Sha256};
     use std::os::unix::fs::MetadataExt as _;
 
@@ -8605,18 +8786,28 @@ where
                 .is_some_and(|stage| stage.fully_sealed),
             "atomic path transition authority changed immediately before the effect"
         );
-        let flags = match operation {
-            AtomicPathTransitionOperation::PublishNoreplace => RenameFlags::NOREPLACE,
-            AtomicPathTransitionOperation::Exchange => RenameFlags::EXCHANGE,
-        };
-        renameat_with(&parent_file, stage_name, &parent_file, target_name, flags)
-            .map_err(std::io::Error::from)
-            .with_context(|| {
-                format!(
-                    "atomic {} transition failed for {stage_name} and {target_name}",
-                    operation.as_str()
-                )
-            })?;
+        let stage_revalidated = stage_revalidated.as_ref().context(
+            "atomic path transition staged entry disappeared immediately before the effect",
+        )?;
+        atomic_path_rename_with_sealed_dir_fallback(
+            &parent_file,
+            stage_name,
+            target_name,
+            operation,
+            stage_revalidated,
+            target_revalidated.as_ref(),
+            cfg!(target_os = "macos"),
+            |parent_fd, stage, target, flags| {
+                renameat_with(parent_fd, stage, parent_fd, target, flags)
+                    .map_err(std::io::Error::from)
+            },
+        )
+        .with_context(|| {
+            format!(
+                "atomic {} transition failed for {stage_name} and {target_name}",
+                operation.as_str()
+            )
+        })?;
         if std::env::var_os("FT_INSTALL_TEST_ENABLE_FAILPOINTS").as_deref()
             == Some(std::ffi::OsStr::new("1"))
             && std::env::var_os("FT_INSTALL_TEST_FAILPOINT").as_deref()
@@ -83314,7 +83505,8 @@ async fn run_tx_approve_command(
         TxStepId, mission_tx_prepare_approval, mission_tx_prepare_gate_inputs_for_steps,
     };
 
-    let invalid = |error_code: &'static str, message: String| MissionCommandError {
+    let invalid = |error_code: &'static str, message: String| {
+        MissionCommandError {
         exit_code: MISSION_EXIT_VALIDATION,
         error_code,
         message,
@@ -83322,6 +83514,7 @@ async fn run_tx_approve_command(
             "Repeat this command with --dry-run to review the current contract hash and live gates."
                 .to_string(),
         ),
+    }
     };
     if !request.dry_run && request.expected_hash.is_none() {
         return Err(invalid(
@@ -83357,7 +83550,12 @@ async fn run_tx_approve_command(
         ));
     }
     let step_id = TxStepId(request.step_id.to_string());
-    if !contract.plan.steps.iter().any(|step| step.step_id == step_id) {
+    if !contract
+        .plan
+        .steps
+        .iter()
+        .any(|step| step.step_id == step_id)
+    {
         return Err(invalid(
             "mission.tx.approval_unknown_step",
             format!("Unknown transaction step: {}", request.step_id),
@@ -83631,10 +83829,7 @@ async fn run_tx_approve_command(
             hint: if request.dry_run {
                 None
             } else {
-                Some(
-                    "Inspect the stored approval state before issuing another grant."
-                        .to_string(),
-                )
+                Some("Inspect the stored approval state before issuing another grant.".to_string())
             },
         }),
         (Ok(data), Ok(())) => Ok(data),
@@ -116323,7 +116518,14 @@ reason = "overly conservative pending threshold"
     #[test]
     fn human_tx_approve_requires_explicit_review_and_execution_context() {
         let preview = Cli::try_parse_from([
-            "ft", "tx", "approve", "--step", "s1", "--phase", "commit", "--dry-run",
+            "ft",
+            "tx",
+            "approve",
+            "--step",
+            "s1",
+            "--phase",
+            "commit",
+            "--dry-run",
         ])
         .expect("a preview can reveal the current contract hash");
         match preview.command.map(|command| *command) {
@@ -116350,23 +116552,26 @@ reason = "overly conservative pending threshold"
             _ => panic!("unexpected transaction approval preview"),
         }
         assert!(
-            Cli::try_parse_from([
-                "ft", "tx", "approve", "--step", "s1", "--phase", "commit",
-            ])
-            .is_err(),
+            Cli::try_parse_from(["ft", "tx", "approve", "--step", "s1", "--phase", "commit",])
+                .is_err(),
             "a grant requires the full reviewed hash"
         );
         assert!(
-            Cli::try_parse_from([
-                "ft", "tx", "approve", "--step", "s1", "--dry-run",
-            ])
-            .is_err(),
+            Cli::try_parse_from(["ft", "tx", "approve", "--step", "s1", "--dry-run",]).is_err(),
             "the operator must choose an action phase"
         );
         assert!(
             Cli::try_parse_from([
-                "ft", "robot", "tx", "approve", "--step", "s1", "--phase", "commit",
-                "--expected-hash", "sha256:reviewed",
+                "ft",
+                "robot",
+                "tx",
+                "approve",
+                "--step",
+                "s1",
+                "--phase",
+                "commit",
+                "--expected-hash",
+                "sha256:reviewed",
             ])
             .is_err(),
             "approval issuance is an explicit human command"
@@ -116389,19 +116594,35 @@ reason = "overly conservative pending threshold"
             ),
         ] {
             let grant = Cli::try_parse_from([
-                "ft", "tx", "approve", "--step", "s1", "--phase", "compensate",
-                "--actor", actor_name, "--expected-hash", "sha256:reviewed",
+                "ft",
+                "tx",
+                "approve",
+                "--step",
+                "s1",
+                "--phase",
+                "compensate",
+                "--actor",
+                actor_name,
+                "--expected-hash",
+                "sha256:reviewed",
             ])
             .expect("an explicit phase, actor and reviewed hash should parse");
             let Some(Commands::Tx {
-                command: TxCommands::Approve { phase, actor, dry_run, .. },
+                command:
+                    TxCommands::Approve {
+                        phase,
+                        actor,
+                        dry_run,
+                        ..
+                    },
             }) = grant.command.map(|command| *command)
             else {
                 panic!("unexpected transaction approval grant");
             };
             assert_eq!(phase, TxApprovalPhaseArg::Compensate);
             assert!(!dry_run);
-            let context = mission_dispatch_prepare_context(Path::new("/workspace"), actor.actor_kind());
+            let context =
+                mission_dispatch_prepare_context(Path::new("/workspace"), actor.actor_kind());
             assert_eq!(context.actor, expected_actor);
             assert_eq!(context.surface, expected_surface);
         }
@@ -129561,6 +129782,353 @@ log_level = "debug"
         assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
         assert_eq!(std::fs::read(&target).unwrap(), b"new-generation");
         assert_eq!(std::fs::read(&stage).unwrap(), b"old-generation");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_path_sealed_dir_fallback_unseals_root_only_and_reseals_on_success() {
+        use rustix::fs::renameat_with;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = tempfile::tempdir().expect("create sealed-dir fallback fixture");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("make transition parent private");
+        let stage = fixture.path().join("stage-gen");
+        let nested_dir = stage.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("create stage directory tree");
+        let bin_file = stage.join("ft");
+        let nested_file = nested_dir.join("manifest.json");
+        std::fs::write(&bin_file, b"binary-bytes").expect("write staged binary");
+        std::fs::write(&nested_file, b"{\"ok\":true}\n").expect("write staged nested file");
+        std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o555))
+            .expect("seal binary");
+        std::fs::set_permissions(&nested_file, std::fs::Permissions::from_mode(0o444))
+            .expect("seal nested file");
+        std::fs::set_permissions(&nested_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("seal nested dir");
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o555))
+            .expect("seal stage root");
+
+        let parent_file = std::fs::File::open(fixture.path()).expect("open parent");
+        let parent_dir =
+            cap_std::fs::Dir::from_std_file(parent_file.try_clone().expect("clone parent"));
+        let stage_before = atomic_path_entry_identity(&parent_dir, "stage-gen")
+            .expect("inspect stage")
+            .expect("stage exists");
+        assert!(stage_before.fully_sealed);
+
+        let mut attempts = 0usize;
+        atomic_path_rename_with_sealed_dir_fallback(
+            &parent_file,
+            "stage-gen",
+            "live-gen",
+            AtomicPathTransitionOperation::PublishNoreplace,
+            &stage_before,
+            None,
+            true,
+            |parent_fd, src, dst, flags| {
+                attempts += 1;
+                let src_mode = std::fs::symlink_metadata(fixture.path().join(src))
+                    .expect("stat src")
+                    .mode()
+                    & 0o7777;
+                if src_mode & 0o200 == 0 {
+                    return Err(std::io::Error::from(rustix::io::Errno::ACCESS));
+                }
+                assert_eq!(
+                    src_mode, 0o700,
+                    "fallback must temporarily set 0700 on stage root"
+                );
+                assert_eq!(
+                    std::fs::symlink_metadata(fixture.path().join(src).join("ft"))
+                        .expect("stat child bin")
+                        .mode()
+                        & 0o7777,
+                    0o555,
+                    "child file must stay sealed 0555 during fallback rename"
+                );
+                assert_eq!(
+                    std::fs::symlink_metadata(fixture.path().join(src).join("nested"))
+                        .expect("stat child dir")
+                        .mode()
+                        & 0o7777,
+                    0o555,
+                    "nested subdir must stay sealed 0555 during fallback rename"
+                );
+                renameat_with(parent_fd, src, parent_fd, dst, flags).map_err(std::io::Error::from)
+            },
+        )
+        .expect("simulated Darwin 24 EACCES fallback should succeed");
+
+        assert_eq!(attempts, 2);
+        assert!(!stage.exists());
+        let live = fixture.path().join("live-gen");
+        assert_eq!(
+            std::fs::symlink_metadata(&live).expect("stat live").mode() & 0o7777,
+            0o555,
+            "live generation root must be immediately re-sealed to 0555"
+        );
+        let target_after = atomic_path_entry_identity(&parent_dir, "live-gen")
+            .expect("inspect live")
+            .expect("live exists");
+        assert!(target_after.fully_sealed);
+        assert!(
+            target_after.equivalent_after_namespace_rename(&stage_before),
+            "re-sealed renamed directory must preserve exact post-effect equivalence"
+        );
+
+        // Restore write bit so tempfile cleanup can remove the sealed tree on all platforms.
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(live.join("nested"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_path_sealed_dir_fallback_reseals_stage_on_retry_error() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = tempfile::tempdir().expect("create sealed-dir error fallback fixture");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("make transition parent private");
+        let stage = fixture.path().join("stage-gen");
+        std::fs::create_dir(&stage).expect("create stage directory");
+        let member = stage.join("ft");
+        std::fs::write(&member, b"binary-bytes").expect("write staged binary");
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o555))
+            .expect("seal binary");
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o555))
+            .expect("seal stage root");
+
+        let parent_file = std::fs::File::open(fixture.path()).expect("open parent");
+        let parent_dir =
+            cap_std::fs::Dir::from_std_file(parent_file.try_clone().expect("clone parent"));
+        let stage_before = atomic_path_entry_identity(&parent_dir, "stage-gen")
+            .expect("inspect stage")
+            .expect("stage exists");
+
+        let mut attempts = 0usize;
+        let err = atomic_path_rename_with_sealed_dir_fallback(
+            &parent_file,
+            "stage-gen",
+            "live-gen",
+            AtomicPathTransitionOperation::PublishNoreplace,
+            &stage_before,
+            None,
+            true,
+            |_parent_fd, src, _dst, _flags| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from(rustix::io::Errno::ACCESS))
+                } else {
+                    assert_eq!(
+                        std::fs::symlink_metadata(fixture.path().join(src))
+                            .expect("stat src during retry")
+                            .mode()
+                            & 0o7777,
+                        0o700
+                    );
+                    Err(std::io::Error::from(rustix::io::Errno::EXIST))
+                }
+            },
+        )
+        .expect_err("retry failure must propagate");
+
+        assert_eq!(attempts, 2);
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::symlink_metadata(&stage)
+                .expect("stat stage after error")
+                .mode()
+                & 0o7777,
+            0o555,
+            "failed retry must immediately re-seal stage root back to 0555"
+        );
+        let stage_after = atomic_path_entry_identity(&parent_dir, "stage-gen")
+            .expect("re-inspect stage")
+            .expect("stage still exists");
+        assert!(stage_after.fully_sealed);
+        assert!(stage_after.equivalent_after_namespace_rename(&stage_before));
+
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_path_sealed_dir_fallback_refuses_non_private_parent() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = tempfile::tempdir().expect("create non-private parent fixture");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("make parent group/world writable");
+        let stage = fixture.path().join("stage-gen");
+        std::fs::create_dir(&stage).expect("create stage directory");
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o555))
+            .expect("seal stage root");
+
+        let parent_file = std::fs::File::open(fixture.path()).expect("open parent");
+        let parent_dir =
+            cap_std::fs::Dir::from_std_file(parent_file.try_clone().expect("clone parent"));
+        let stage_before = atomic_path_entry_identity(&parent_dir, "stage-gen")
+            .expect("inspect stage")
+            .expect("stage exists");
+
+        let mut attempts = 0usize;
+        let err = atomic_path_rename_with_sealed_dir_fallback(
+            &parent_file,
+            "stage-gen",
+            "live-gen",
+            AtomicPathTransitionOperation::PublishNoreplace,
+            &stage_before,
+            None,
+            true,
+            |_parent_fd, _src, _dst, _flags| {
+                attempts += 1;
+                Err(std::io::Error::from(rustix::io::Errno::ACCESS))
+            },
+        )
+        .expect_err("non-private parent must never unseal stage");
+
+        assert_eq!(attempts, 1);
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::symlink_metadata(&stage)
+                .expect("stat stage")
+                .mode()
+                & 0o7777,
+            0o555
+        );
+
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_path_publish_noreplace_publishes_sealed_0555_generation_directory() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = tempfile::tempdir().expect("create sealed generation publish fixture");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("make transition parent private");
+        let stage = fixture.path().join(".generation-test.installing");
+        std::fs::create_dir(&stage).expect("create stage dir");
+        let ft_bin = stage.join("ft");
+        let manifest = stage.join("process-family.component-manifest.json");
+        std::fs::write(&ft_bin, b"ft-binary").expect("write ft");
+        std::fs::write(&manifest, b"{\"version\":\"test\"}\n").expect("write manifest");
+        std::fs::set_permissions(&ft_bin, std::fs::Permissions::from_mode(0o555)).expect("seal ft");
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o444))
+            .expect("seal manifest");
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o555))
+            .expect("seal stage dir");
+
+        let stage_id =
+            inspect_atomic_path_content_id(fixture.path(), ".generation-test.installing")
+                .expect("hash sealed stage directory");
+        let outcome = run_atomic_path_transition(
+            fixture.path(),
+            ".generation-test.installing",
+            "live-generation",
+            "deadbeefdeadbeefdeadbeefdeadbeef",
+            &stage_id,
+            "missing",
+            AtomicPathTransitionOperation::PublishNoreplace,
+        )
+        .expect("sealed 0555 generation directory must publish cleanly");
+        assert_eq!(outcome, AtomicPathTransitionOutcome::Applied);
+        assert!(!stage.exists());
+
+        let live = fixture.path().join("live-generation");
+        assert_eq!(
+            std::fs::symlink_metadata(&live).expect("stat live").mode() & 0o7777,
+            0o555
+        );
+        assert_eq!(std::fs::read(live.join("ft")).unwrap(), b"ft-binary");
+
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_path_sealed_dir_fallback_handles_exchange_of_two_sealed_dirs() {
+        use rustix::fs::renameat_with;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = tempfile::tempdir().expect("create sealed-dir exchange fixture");
+        std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("make transition parent private");
+        let stage = fixture.path().join("stage-app");
+        let target = fixture.path().join("live-app");
+        std::fs::create_dir(&stage).expect("create stage dir");
+        std::fs::create_dir(&target).expect("create target dir");
+        std::fs::write(stage.join("ver"), b"new").expect("write stage file");
+        std::fs::write(target.join("ver"), b"old").expect("write target file");
+        std::fs::set_permissions(stage.join("ver"), std::fs::Permissions::from_mode(0o444))
+            .expect("seal stage file");
+        std::fs::set_permissions(target.join("ver"), std::fs::Permissions::from_mode(0o444))
+            .expect("seal target file");
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o555))
+            .expect("seal stage dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555))
+            .expect("seal target dir");
+
+        let parent_file = std::fs::File::open(fixture.path()).expect("open parent");
+        let parent_dir =
+            cap_std::fs::Dir::from_std_file(parent_file.try_clone().expect("clone parent"));
+        let stage_before = atomic_path_entry_identity(&parent_dir, "stage-app")
+            .expect("inspect stage")
+            .expect("stage exists");
+        let target_before = atomic_path_entry_identity(&parent_dir, "live-app")
+            .expect("inspect target")
+            .expect("target exists");
+
+        let mut attempts = 0usize;
+        atomic_path_rename_with_sealed_dir_fallback(
+            &parent_file,
+            "stage-app",
+            "live-app",
+            AtomicPathTransitionOperation::Exchange,
+            &stage_before,
+            Some(&target_before),
+            true,
+            |parent_fd, src, dst, flags| {
+                attempts += 1;
+                let src_mode = std::fs::symlink_metadata(fixture.path().join(src))
+                    .expect("stat src")
+                    .mode()
+                    & 0o7777;
+                let dst_mode = std::fs::symlink_metadata(fixture.path().join(dst))
+                    .expect("stat dst")
+                    .mode()
+                    & 0o7777;
+                if src_mode & 0o200 == 0 || dst_mode & 0o200 == 0 {
+                    return Err(std::io::Error::from(rustix::io::Errno::ACCESS));
+                }
+                renameat_with(parent_fd, src, parent_fd, dst, flags).map_err(std::io::Error::from)
+            },
+        )
+        .expect("exchange of two sealed directories should succeed via fallback");
+
+        assert_eq!(attempts, 2);
+        assert_eq!(std::fs::read(target.join("ver")).unwrap(), b"new");
+        assert_eq!(std::fs::read(stage.join("ver")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::symlink_metadata(&target)
+                .expect("stat live")
+                .mode()
+                & 0o7777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&stage)
+                .expect("stat stage")
+                .mode()
+                & 0o7777,
+            0o555
+        );
+
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
