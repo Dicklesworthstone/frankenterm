@@ -1117,8 +1117,8 @@ extension TerminalSessionController {
         terminal?.input.retire()
     }
     func endMuxSearch(resumingView: Bool = true) {
+        guard muxSearchPresented else { return }
         muxSearchPresented = false
-        connection?.muxControl?.clearSearch()
         if resumingView { showView() }
     }
     func inspectOutput() {

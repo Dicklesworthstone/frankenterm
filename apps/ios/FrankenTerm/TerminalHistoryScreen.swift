@@ -147,6 +147,58 @@ private struct TerminalReadOnlyOutput: UIViewRepresentable {
     static func dismantleUIView(_ view: NativeTerminalCopyTextView, coordinator: ()) { view.clearSnapshot() }
 }
 
+/// A machine search shares the mux with fleet searches and context readers.
+/// Retire the old request immediately, even when the next one is debounced.
+@MainActor @Observable
+final class MuxOutputSearch {
+    private var id: UUID?
+    @ObservationIgnored private weak var owner: TerminalMuxControl?
+    private(set) var typing: Task<Void, Never>?
+    private(set) var busy = false
+
+    func clear() {
+        typing?.cancel()
+        typing = nil
+        busy = false
+        if let id { owner?.clearSearch(id) }
+        id = nil
+        owner = nil
+    }
+
+    func owns(_ request: UUID) -> Bool {
+        id == request && owner?.current.search?.id == request
+    }
+
+    func stop(_ request: UUID) {
+        guard owns(request) else { return }
+        owner?.cancelSearch(request)
+    }
+
+    func replace(_ query: TerminalMuxControl.SearchQuery, allPanes: Bool, on control: TerminalMuxControl,
+                 after delay: Duration, isLive: @escaping @MainActor () -> Bool) {
+        clear()
+        guard !query.text.isEmpty else { return }
+        typing = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard !Task.isCancelled, let self else { return }
+            self.typing = nil
+            guard isLive() else { return }
+            // A pane can close or become visible while the user is typing.
+            let state = control.current
+            var panes = state.shown.map { [$0] } ?? []
+            if allPanes {
+                panes += state.panes.map(\.paneId).filter { $0 != state.shown }
+            }
+            guard let request = control.searchIfIdle(query, panes: panes) else {
+                self.busy = true
+                return
+            }
+            self.owner = control
+            self.id = request
+        }
+    }
+}
+
 /// Searches a machine's scrollback where it lives, on the machine's mux
 /// server: the whole history of the pane on screen, or of every pane at once,
 /// newest matches first. A match opens the rows around it; Show Pane puts
@@ -159,7 +211,7 @@ struct MuxSearchScreen: View {
     @State private var scope = Scope.pane
     @State private var caseSensitive = false
     @State private var regex = false
-    @State private var typing: Task<Void, Never>?
+    @State private var search = MuxOutputSearch()
     @State private var opened: MuxSearchHit?
 
     enum Scope: Hashable { case pane, machine }
@@ -169,7 +221,13 @@ struct MuxSearchScreen: View {
     var body: some View {
         NavigationStack {
             List {
-                if let search = state?.search { results(search) } else { hint }
+                if let request = state?.search, search.owns(request.id) {
+                    results(request)
+                } else if search.typing != nil {
+                    ProgressView("Searching…")
+                } else if search.busy {
+                    Text("Another search is using this session. Submit your search again when it finishes.")
+                } else { hint }
             }
             .listStyle(.plain)
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always),
@@ -180,7 +238,7 @@ struct MuxSearchScreen: View {
             }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .onSubmit(of: .search) { run(after: .zero) }
-            .onChange(of: text) { run(after: .milliseconds(350)) }
+            .onChange(of: Array(text.utf8)) { run(after: .milliseconds(350)) }
             .onChange(of: scope) { run(after: .zero) }
             .onChange(of: caseSensitive) { run(after: .zero) }
             .onChange(of: regex) { run(after: .zero) }
@@ -199,12 +257,12 @@ struct MuxSearchScreen: View {
             }
         }
         .onAppear { session.beginMuxSearch() }
-        .onDisappear { session.endMuxSearch(); typing?.cancel() }
+        .onDisappear { search.clear(); session.endMuxSearch() }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { typing?.cancel(); session.endMuxSearch(); opened = nil; dismiss() }
+            if phase != .active { search.clear(); session.endMuxSearch(); opened = nil; dismiss() }
         }
         .onChange(of: session.phase) { _, phase in
-            if phase != .live { typing?.cancel(); session.endMuxSearch(); opened = nil; dismiss() }
+            if phase != .live { search.clear(); session.endMuxSearch(); opened = nil; dismiss() }
         }
     }
 
@@ -221,26 +279,14 @@ struct MuxSearchScreen: View {
 
     /// Runs the search `delay` after the last change to it; a new one replaces it.
     private func run(after delay: Duration) {
-        typing?.cancel()
-        guard scenePhase == .active, session.phase == .live else { return }
+        guard scenePhase == .active, session.phase == .live, let control = session.muxControl else {
+            search.clear()
+            return
+        }
         let query = text.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty, let control = session.muxControl, let state else {
-            session.muxControl?.clearSearch(); return
-        }
-        let panes: [Int]
-        switch scope {
-        case .pane: panes = state.shown.map { [$0] } ?? []
-        case .machine:
-            // The pane on screen answers first.
-            let all = state.panes.map(\.paneId)
-            if let shown = state.shown { panes = [shown] + all.filter { $0 != shown } } else { panes = all }
-        }
         let request = TerminalMuxControl.SearchQuery(text: query, caseSensitive: caseSensitive, regex: regex)
-        typing = Task {
-            if delay > .zero { try? await Task.sleep(for: delay) }
-            guard !Task.isCancelled, scenePhase == .active, session.phase == .live,
-                  session.muxControl === control else { return }
-            control.search(request, panes: panes)
+        search.replace(request, allPanes: scope == .machine, on: control, after: delay) {
+            scenePhase == .active && session.phase == .live && session.muxControl === control
         }
     }
 
@@ -258,7 +304,7 @@ struct MuxSearchScreen: View {
                 Text(summary(search, total: total)).font(.caption).foregroundStyle(.secondary)
                 if !search.pending.isEmpty {
                     Spacer()
-                    Button("Stop Search") { typing?.cancel(); session.muxControl?.cancelSearch(search.id) }
+                    Button("Stop Search") { self.search.stop(search.id) }
                         .accessibilityIdentifier("terminal.mux.search.stop")
                 }
             }
@@ -274,7 +320,10 @@ struct MuxSearchScreen: View {
                     Text("No matches in the last \(result.searchedRows.formatted()) rows.").font(.callout).foregroundStyle(.secondary)
                 }
                 ForEach(result.matches) { match in
-                    Button { opened = MuxSearchHit(searchID: search.id, pane: id, match: match, query: search.query) } label: {
+                    Button {
+                        guard self.search.owns(search.id) else { return }
+                        opened = MuxSearchHit(searchID: search.id, pane: id, match: match, query: search.query)
+                    } label: {
                         MuxSearchMatchRow(match: match, query: search.query)
                     }
                 }

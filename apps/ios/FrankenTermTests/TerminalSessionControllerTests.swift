@@ -165,6 +165,107 @@ private final class LoopbackRelay: @unchecked Sendable {
 
 @MainActor
 final class TerminalSessionControllerTests: XCTestCase {
+    func testMuxSearchEditsRetireOldActionsAndUseCurrentPanes() async throws {
+        let control = TerminalMuxControl()
+        let panes = [1, 2, 3].map { id in
+            TerminalMuxPane(paneId: id, tabId: 1, windowId: 1, tabTitle: "", title: "", workspace: "",
+                            workingDir: nil, size: .init(rows: 24, cols: 80), isActive: true, isZoomed: false)
+        }
+        control.publish(panes: panes, shown: 1)
+        let sheet = MuxOutputSearch()
+        let query = TerminalMuxControl.SearchQuery(text: "abc", caseSensitive: true, regex: false)
+        sheet.replace(query, allPanes: false, on: control, after: .zero) { true }
+        await sheet.typing?.value
+        let old = try XCTUnwrap(control.current.search)
+        XCTAssertEqual(old.panes, [1])
+        XCTAssertTrue(sheet.owns(old.id))
+
+        sheet.replace(query, allPanes: false, on: control, after: .seconds(60)) { true }
+        let pending = try XCTUnwrap(sheet.typing)
+        XCTAssertNil(control.current.search)
+        XCTAssertFalse(sheet.owns(old.id))
+        let next = TerminalMuxControl.SearchQuery(text: "def", caseSensitive: false, regex: true)
+        sheet.replace(next, allPanes: true, on: control, after: .zero) { true }
+        control.publish(panes: Array(panes.dropFirst()), shown: 3)
+        sheet.stop(old.id)
+        await pending.value
+        await sheet.typing?.value
+        let active = try XCTUnwrap(control.current.search)
+        XCTAssertEqual(active.query, next)
+        XCTAssertEqual(active.panes, [3, 2])
+        sheet.stop(old.id)
+        XCTAssertEqual(control.current.search?.pending, [2, 3])
+        sheet.stop(active.id)
+        XCTAssertTrue(control.current.search?.pending.isEmpty == true)
+        sheet.clear()
+        XCTAssertNil(control.current.search)
+    }
+
+    func testMuxSearchDismissalAndDisconnectPreserveOtherReaders() async throws {
+        let control = TerminalMuxControl()
+        let sheet = MuxOutputSearch()
+        let query = TerminalMuxControl.SearchQuery(text: "needle", caseSensitive: false, regex: false)
+        sheet.replace(query, allPanes: true, on: control, after: .zero) { false }
+        await sheet.typing?.value
+        XCTAssertNil(control.current.search)
+
+        sheet.replace(query, allPanes: true, on: control, after: .seconds(60)) { true }
+        let pending = try XCTUnwrap(sheet.typing)
+        sheet.clear()
+        await pending.value
+        XCTAssertNil(control.current.search)
+        let other = try XCTUnwrap(control.searchIfIdle(query, panes: []))
+        sheet.replace(query, allPanes: true, on: control, after: .zero) { true }
+        await sheet.typing?.value
+        XCTAssertTrue(sheet.busy)
+        XCTAssertFalse(sheet.owns(other))
+        sheet.clear()
+        XCTAssertEqual(control.current.search?.id, other)
+    }
+
+    func testMuxSearchReplacementFindsLiveShellOutput() async throws {
+        guard let command = ProcessInfo.processInfo.environment["FT_LIVE_MUX_COMMAND"] else {
+            throw XCTSkip("Set TEST_RUNNER_FT_LIVE_MUX_COMMAND to reach a disposable mux on the loopback host")
+        }
+        let live = try await liveScene(muxCommand: command)
+        let session = try await connect(live.scene, "alpha")
+        do {
+            let control = try XCTUnwrap(session.muxControl)
+            let run = UUID().uuidString.prefix(8)
+            // Only the shell output, never the echoed command, contains the full needle.
+            let needle = "FOUND-\(run)-42"
+            try await type("echo FOUND-\(run)-$((6*7)) | tee \(live.outPath)", into: shown(session))
+            _ = try await hostFile(live.outPath, containing: needle)
+            session.beginMuxSearch()
+            let sheet = MuxOutputSearch()
+            defer { sheet.clear(); session.endMuxSearch() }
+            let first = TerminalMuxControl.SearchQuery(text: "FOUND", caseSensitive: false, regex: false)
+            sheet.replace(first, allPanes: true, on: control, after: .zero) { session.phase == .live }
+            await sheet.typing?.value
+            let old = try XCTUnwrap(control.current.search)
+            let query = TerminalMuxControl.SearchQuery(text: needle, caseSensitive: true, regex: false)
+            sheet.replace(query, allPanes: false, on: control, after: .milliseconds(350)) { session.phase == .live }
+            sheet.stop(old.id)
+            await sheet.typing?.value
+            for _ in 0..<200 where control.current.search?.pending.isEmpty == false {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let result = try XCTUnwrap(control.current.search)
+            XCTAssertTrue(sheet.owns(result.id))
+            XCTAssertEqual(result.query, query)
+            XCTAssertNil(result.issue)
+            let pane = try XCTUnwrap(control.current.shown)
+            let answer = try XCTUnwrap(result.results[pane])
+            XCTAssertNil(answer.error)
+            XCTAssertTrue(answer.matches.contains { $0.text.contains(needle) })
+        } catch {
+            await live.scene.close()
+            throw error
+        }
+        await live.scene.close()
+        await assertReleased(session, connections: live.connections)
+    }
+
     func testRouteOrderUsesFirstHopReachabilityRatherThanDestination() {
         let routes: [TerminalSessionRoute] = [
             .init(id: "private-via-tailnet", credentialIDs: ["key"], host: "10.40.0.7", port: 22,
