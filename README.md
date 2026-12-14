@@ -4127,6 +4127,28 @@ Note the action discriminator (`#[serde(tag = "type", rename_all = "snake_case")
 
 `ft tx plan` validates. `ft tx run` prepares + commits. `ft tx run --fail-step tx-step:commit` triggers failure-injection (useful in test/dev). `ft tx rollback` runs the compensations for steps that committed. `ft tx show --include-contract` shows the receipts and full payload.
 
+When a step requires approval, an operator can inspect and grant its exact
+transaction scope:
+
+```bash
+ft tx approve --contract-file deploy-staging.json --step deploy --phase commit --dry-run --format json
+# Review the contract and gates, then use the complete hash from the preview:
+ft tx approve --contract-file deploy-staging.json --step deploy --phase commit --expected-hash '<contract_hash>'
+ft tx run --contract-file deploy-staging.json
+```
+
+Use `--actor robot` when authorizing `ft robot tx run` or mission dispatch,
+and `--actor mcp` for the MCP transaction's prepare gates. The default is
+`human`, matching `ft tx run`. Each grant covers one step and the entire
+immutable contract, including dependency edges and preconditions. Editing
+that contract invalidates the old grant. `--phase compensate` grants a
+separate approval for the declared undo; it never substitutes for durable
+proof that the forward effect occurred. Previewing or encountering a blocked
+transaction issues no approval, and an approval cannot override a denied
+policy, missing prerequisite evidence, or separate tool admission check.
+See the [CLI reference](docs/cli-reference.md) for the full command and recovery
+semantics.
+
 The complete shapes (including `TxIntent`, `MissionOwnership`, `CandidateAction`, `Approval*`, etc.) are in [`crates/frankenterm-core/src/plan.rs`](crates/frankenterm-core/src/plan.rs); the operating-envelope, blocker-radar, and herd-wave JSON schemas (which mission contracts *consume*) live under [`docs/json-schema/`](docs/json-schema/).
 
 ---

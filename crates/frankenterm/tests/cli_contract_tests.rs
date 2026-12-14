@@ -2213,6 +2213,82 @@ impl TxOwnedMux {
         serde_json::from_slice(&output.stdout).expect("ft transaction stdout should be valid JSON")
     }
 
+    fn approve_tx_step(
+        &self,
+        workspace: &str,
+        contract_path: &std::path::Path,
+        step_id: &str,
+        phase: &str,
+        actor: &str,
+        expected_hash: &str,
+    ) -> serde_json::Value {
+        let response = self.run_json(
+            workspace,
+            &[
+                "tx",
+                "approve",
+                "--step",
+                step_id,
+                "--phase",
+                phase,
+                "--actor",
+                actor,
+                "--expected-hash",
+                expected_hash,
+                "--contract-file",
+                contract_path.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let data = &response["data"];
+        assert_eq!(data["status"], "issued", "{response}");
+        assert_eq!(data["contract_hash"], expected_hash);
+        assert_eq!(data["step_id"], step_id);
+        assert_eq!(data["phase"], phase);
+        assert_eq!(data["actor"], actor);
+        assert_eq!(data["dry_run"], false);
+        assert_eq!(data["gate"]["step_id"], step_id);
+        assert_eq!(data["gate"]["preconditions_satisfied"], true);
+        assert_eq!(data["gate"]["policy_passed"], true);
+        assert_eq!(data["gate"]["reservation_available"], true);
+        assert_eq!(data["gate"]["target_liveness"], true);
+        assert_eq!(
+            data["gate"]["approval_satisfied"], false,
+            "the response retains evidence from the single pre-issuance policy evaluation"
+        );
+        assert!(
+            !data["approval"]["allow_once_code"]
+                .as_str()
+                .expect("issued receipt")
+                .is_empty()
+        );
+        assert!(
+            data["gate"]["required_approval"]["action_fingerprint"]
+                .as_str()
+                .is_some_and(|fingerprint| !fingerprint.is_empty())
+        );
+        response
+    }
+
+    fn approval_usage(workspace: &str) -> std::collections::BTreeMap<String, Option<i64>> {
+        let conn = rusqlite::Connection::open(
+            std::path::Path::new(workspace).join(".ft").join("ft.db"),
+        )
+        .expect("open approval evidence");
+        let mut query = conn
+            .prepare(
+                "SELECT action_fingerprint, used_at FROM approval_tokens ORDER BY action_fingerprint",
+            )
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+            .unwrap()
+    }
+
     fn approve_robot_run(workspace: &str, contract_path: &std::path::Path) {
         Self::approve_robot_actions(workspace, contract_path, None);
     }
@@ -5677,6 +5753,135 @@ fn contract_tx_compiled_diamond_rejects_invalid_graphs_before_admission() {
 
 #[cfg(unix)]
 #[test]
+fn contract_tx_approval_preview_and_refusals_never_issue() {
+    let (dir, ws) = setup_workspace();
+    let mux = TxOwnedMux::new(&dir);
+    let contract_path = write_default_tx_contract(&dir);
+    let contract = diamond_tx_contract();
+    let contract_bytes = serde_json::to_vec_pretty(&contract).unwrap();
+    let contract_hash = contract.compute_hash();
+    std::fs::write(&contract_path, &contract_bytes).unwrap();
+    let human = mux.run_json(
+        &ws,
+        &[
+            "tx", "approve", "--step", "step-root", "--phase", "commit",
+            "--dry-run", "--format", "json",
+        ],
+    );
+    assert_eq!(human["data"]["status"], "approval_not_required", "{human}");
+    assert_eq!(human["data"]["actor"], "human");
+    assert_eq!(human["data"]["surface"], "workflow");
+    assert_eq!(human["data"]["contract_hash"], contract_hash);
+    assert!(human["data"]["approval"].is_null());
+    assert!(human["data"]["gate"]["required_approval"].is_null());
+
+    let mut actor_fingerprints = Vec::new();
+    for actor in ["robot", "mcp"] {
+        let preview = mux.run_json(
+            &ws,
+            &[
+                "tx", "approve", "--step", "step-root", "--phase", "commit",
+                "--actor", actor, "--dry-run", "--format", "json",
+            ],
+        );
+        assert_eq!(preview["data"]["status"], "eligible_preview", "{preview}");
+        assert_eq!(preview["data"]["actor"], actor);
+        assert_eq!(preview["data"]["surface"], actor);
+        assert_eq!(preview["data"]["contract_hash"], contract_hash);
+        assert!(preview["data"]["approval"].is_null());
+        assert_eq!(preview["data"]["gate"]["approval_satisfied"], false);
+        actor_fingerprints.push(
+            preview["data"]["gate"]["required_approval"]["action_fingerprint"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_ne!(actor_fingerprints[0], actor_fingerprints[1]);
+    assert!(TxOwnedMux::approval_usage(&ws).is_empty());
+
+    let refuse = |args: &[&str], code: &str| {
+        let output = mux.command(&ws).args(args).output().unwrap();
+        assert!(!output.status.success(), "ft {}", args.join(" "));
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error_code"], code, "{response}");
+        assert!(TxOwnedMux::approval_usage(&ws).is_empty());
+        response
+    };
+    refuse(
+        &[
+            "tx", "approve", "--step", "step-root", "--phase", "commit",
+            "--actor", "robot", "--dry-run", "--expected-hash", "sha256:stale",
+            "--format", "json",
+        ],
+        "mission.tx.approval_hash_mismatch",
+    );
+    refuse(
+        &[
+            "tx", "approve", "--step", "unknown-step", "--phase", "commit",
+            "--actor", "robot", "--expected-hash", &contract_hash, "--format", "json",
+        ],
+        "mission.tx.approval_unknown_step",
+    );
+    let unnecessary = refuse(
+        &[
+            "tx", "approve", "--step", "step-root", "--phase", "commit",
+            "--expected-hash", &contract_hash, "--format", "json",
+        ],
+        "mission.tx.approval_refused",
+    );
+    assert_eq!(unnecessary["error"], "tx.approval.not_required");
+
+    let mut configuration = frankenterm_core::config::Config::default();
+    configuration.safety.rules = serde_json::from_value(serde_json::json!({
+        "rules": [{
+            "id": "tx-approval-denied",
+            "decision": "deny",
+            "match_on": {"actions": ["send_text"]}
+        }]
+    }))
+    .unwrap();
+    let config_path = dir.path().join("tx-approval-denied.toml");
+    std::fs::write(&config_path, configuration.to_toml().unwrap()).unwrap();
+    let blocked = mux.run_json(
+        &ws,
+        &[
+            "--config", config_path.to_str().unwrap(), "tx", "approve",
+            "--step", "step-root", "--phase", "commit", "--actor", "human",
+            "--dry-run", "--format", "json",
+        ],
+    );
+    assert_eq!(blocked["data"]["status"], "blocked_preview", "{blocked}");
+    assert_eq!(blocked["data"]["gate"]["policy_passed"], false);
+    assert!(blocked["data"]["approval"].is_null());
+    refuse(
+        &[
+            "--config", config_path.to_str().unwrap(), "tx", "approve",
+            "--step", "step-root", "--phase", "commit", "--actor", "human",
+            "--expected-hash", &contract_hash, "--format", "json",
+        ],
+        "mission.tx.approval_refused",
+    );
+    assert_eq!(std::fs::read(&contract_path).unwrap(), contract_bytes);
+
+    let mut without_undo = sample_tx_contract(MissionTxState::Planned);
+    without_undo.plan.compensations.clear();
+    without_undo.validate().unwrap();
+    std::fs::write(&contract_path, serde_json::to_vec_pretty(&without_undo).unwrap()).unwrap();
+    refuse(
+        &[
+            "tx", "approve", "--step", "tx-step:1", "--phase", "compensate",
+            "--actor", "robot", "--expected-hash", &without_undo.compute_hash(),
+            "--format", "json",
+        ],
+        "mission.tx.approval_missing_compensation",
+    );
+    mux.assert_effects(&[]);
+}
+
+#[cfg(unix)]
+#[test]
 fn contract_tx_compiled_diamond_preserves_the_graph_through_live_execution() {
     let (dir, ws) = setup_workspace();
     let mux = TxOwnedMux::new(&dir);
@@ -5692,7 +5897,41 @@ fn contract_tx_compiled_diamond_preserves_the_graph_through_live_execution() {
     assert_eq!(planned["ok"], true);
     assert_eq!(planned["data"]["step_count"], 4);
 
-    let executed = mux.run_json(&ws, &["tx", "run", "--format", "json"]);
+    let contract_hash = contract.compute_hash();
+    mux.approve_tx_step(
+        &ws, &contract_path, "step-root", "commit", "robot", &contract_hash,
+    );
+    let partial = mux.run_json(
+        &ws,
+        &["robot", "--format", "json", "tx", "run", "--dry-run"],
+    );
+    assert_eq!(partial["data"]["prepare_report"]["outcome"], "require_approval");
+    let partial_gates = partial["data"]["prepare_report"]["gate_inputs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(partial_gates.len(), 4);
+    for gate in partial_gates {
+        assert_eq!(gate["preconditions_satisfied"], true);
+        assert_eq!(gate["policy_passed"], true);
+        assert_eq!(gate["reservation_available"], true);
+        assert_eq!(gate["target_liveness"], true);
+        assert_eq!(
+            gate["approval_satisfied"],
+            gate["step_id"] == "step-root",
+            "one operator grant cannot authorize another step: {gate}"
+        );
+    }
+    for step_id in ["step-left", "step-right", "step-join"] {
+        mux.approve_tx_step(
+            &ws, &contract_path, step_id, "commit", "robot", &contract_hash,
+        );
+    }
+    let unused = TxOwnedMux::approval_usage(&ws);
+    assert_eq!(unused.len(), 4);
+    assert!(unused.values().all(Option::is_none));
+    mux.assert_effects(&[]);
+
+    let executed = mux.run_json(&ws, &["robot", "--format", "json", "tx", "run"]);
     assert_eq!(executed["ok"], true, "{executed}");
     assert_eq!(executed["data"]["final_state"], "committed");
     let committed = executed["data"]["commit_report"]["step_results"]
@@ -5711,6 +5950,23 @@ fn contract_tx_compiled_diamond_preserves_the_graph_through_live_execution() {
         "0\ttx-dag-commit:step-right",
         "0\ttx-dag-commit:step-join",
     ]);
+    let consumed = TxOwnedMux::approval_usage(&ws);
+    assert_eq!(consumed.len(), 4);
+    assert!(consumed.values().all(Option::is_some));
+    let spent = mux.run_json(
+        &ws,
+        &["robot", "--format", "json", "tx", "run", "--dry-run"],
+    );
+    assert_eq!(spent["data"]["prepare_report"]["outcome"], "require_approval");
+    assert!(
+        spent["data"]["prepare_report"]["gate_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|gate| gate["approval_satisfied"] == false),
+        "a claimed token cannot satisfy the same immutable action again: {spent}"
+    );
+    assert_eq!(TxOwnedMux::approval_usage(&ws), consumed);
 
     let shown = mux.run_json(
         &ws,
@@ -5735,11 +5991,71 @@ fn contract_tx_compiled_diamond_failure_undoes_dependents_before_predecessors() 
     let mux = TxOwnedMux::new(&dir);
     let contract_path = write_default_tx_contract(&dir);
     let contract = diamond_tx_contract();
+    let contract_hash = contract.compute_hash();
     let accepted_graph = serde_json::to_value(&contract.plan.compiled_plan).unwrap();
     std::fs::write(&contract_path, serde_json::to_vec_pretty(&contract).unwrap()).unwrap();
+
+    let mut undo_fingerprints = std::collections::BTreeMap::new();
+    for step in &contract.plan.steps {
+        let approved = mux.approve_tx_step(
+            &ws, &contract_path, &step.step_id.0, "compensate", "robot", &contract_hash,
+        );
+        undo_fingerprints.insert(
+            step.step_id.0.clone(),
+            approved["data"]["gate"]["required_approval"]["action_fingerprint"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let undo_only = mux.run_json(
+        &ws,
+        &["robot", "--format", "json", "tx", "run", "--dry-run"],
+    );
+    assert_eq!(
+        undo_only["data"]["prepare_report"]["outcome"], "require_approval",
+        "preapproved compensations cannot authorize forward effects: {undo_only}"
+    );
+    let forward_gates = undo_only["data"]["prepare_report"]["gate_inputs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(forward_gates.len(), contract.plan.steps.len());
+    for gate in forward_gates {
+        assert_eq!(gate["preconditions_satisfied"], true);
+        assert_eq!(gate["policy_passed"], true);
+        assert_eq!(gate["reservation_available"], true);
+        assert_eq!(gate["target_liveness"], true);
+        assert_eq!(gate["approval_satisfied"], false);
+        let step_id = gate["step_id"].as_str().unwrap();
+        assert_ne!(
+            gate["required_approval"]["action_fingerprint"].as_str().unwrap(),
+            undo_fingerprints[step_id],
+        );
+    }
+    let unused = TxOwnedMux::approval_usage(&ws);
+    assert_eq!(unused.len(), 4);
+    assert!(unused.values().all(Option::is_none));
+
+    let mut commit_fingerprints = std::collections::BTreeMap::new();
+    for step in &contract.plan.steps {
+        let approved = mux.approve_tx_step(
+            &ws, &contract_path, &step.step_id.0, "commit", "robot", &contract_hash,
+        );
+        commit_fingerprints.insert(
+            step.step_id.0.clone(),
+            approved["data"]["gate"]["required_approval"]["action_fingerprint"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_eq!(TxOwnedMux::approval_usage(&ws).len(), 8);
+    mux.assert_effects(&[]);
     let executed = mux.run_json(
         &ws,
-        &["tx", "run", "--format", "json", "--fail-step", "step-join"],
+        &[
+            "robot", "--format", "json", "tx", "run", "--fail-step", "step-join",
+        ],
     );
     assert_eq!(executed["ok"], true, "{executed}");
     assert_eq!(executed["data"]["final_state"], "rolled_back");
@@ -5760,6 +6076,15 @@ fn contract_tx_compiled_diamond_failure_undoes_dependents_before_predecessors() 
         "0\ttx-dag-undo:step-left",
         "0\ttx-dag-undo:step-root",
     ]);
+    let usage = TxOwnedMux::approval_usage(&ws);
+    for step_id in ["step-root", "step-left", "step-right"] {
+        assert!(usage[&commit_fingerprints[step_id]].is_some());
+        assert!(usage[&undo_fingerprints[step_id]].is_some());
+    }
+    assert!(
+        usage[&undo_fingerprints["step-join"]].is_none(),
+        "the undo for an uncommitted step must remain unused"
+    );
     let shown = mux.run_json(
         &ws,
         &["tx", "show", "--include-contract", "--format", "json"],
@@ -5794,7 +6119,15 @@ fn contract_tx_compiled_diamond_edits_require_a_new_plan_bound_approval() {
     let contract_path = write_default_tx_contract(&dir);
     let original = diamond_tx_contract();
     std::fs::write(&contract_path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
-    TxOwnedMux::approve_robot_run(&ws, &contract_path);
+    let original_hash = original.compute_hash();
+    for step in &original.plan.steps {
+        mux.approve_tx_step(
+            &ws, &contract_path, &step.step_id.0, "commit", "robot", &original_hash,
+        );
+    }
+    let original_usage = TxOwnedMux::approval_usage(&ws);
+    assert_eq!(original_usage.len(), 4);
+    assert!(original_usage.values().all(Option::is_none));
     let admitted = mux.run_json(
         &ws,
         &["robot", "--format", "json", "tx", "run", "--dry-run"],
@@ -5846,6 +6179,22 @@ fn contract_tx_compiled_diamond_edits_require_a_new_plan_bound_approval() {
         );
         assert_ne!(changed.compute_hash(), original.compute_hash());
         std::fs::write(&contract_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        let stale_grant = mux
+            .command(&ws)
+            .args([
+                "tx", "approve", "--step", "step-root", "--phase", "commit",
+                "--actor", "robot", "--expected-hash", &original_hash,
+                "--contract-file", contract_path.to_str().unwrap(), "--format", "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!stale_grant.status.success());
+        let stale_response: serde_json::Value =
+            serde_json::from_slice(&stale_grant.stdout).unwrap();
+        assert_eq!(
+            stale_response["error_code"], "mission.tx.approval_hash_mismatch",
+            "{edit}: {stale_response}"
+        );
         let refused = mux.run_json(
             &ws,
             &["robot", "--format", "json", "tx", "run", "--dry-run"],
@@ -5878,6 +6227,7 @@ fn contract_tx_compiled_diamond_edits_require_a_new_plan_bound_approval() {
                 .unwrap();
             assert_ne!(prior_fingerprint, changed_fingerprint, "{edit}");
         }
+        assert_eq!(TxOwnedMux::approval_usage(&ws), original_usage);
         mux.assert_effects(&[]);
     }
 }
@@ -5910,6 +6260,39 @@ fn contract_tx_compiled_diamond_unproven_context_refuses_all_live_effects() {
     contract.validate().unwrap();
     let accepted_graph = serde_json::to_value(&contract.plan.compiled_plan).unwrap();
     std::fs::write(&contract_path, serde_json::to_vec_pretty(&contract).unwrap()).unwrap();
+    let preview = mux.run_json(
+        &ws,
+        &[
+            "tx", "approve", "--step", "step-join", "--phase", "commit",
+            "--actor", "robot", "--dry-run", "--format", "json",
+        ],
+    );
+    assert_eq!(preview["data"]["status"], "blocked_preview", "{preview}");
+    assert_eq!(preview["data"]["gate"]["step_id"], "step-join");
+    assert_eq!(preview["data"]["gate"]["preconditions_satisfied"], false);
+    assert_eq!(
+        preview["data"]["gate"]["precondition_reason_code"],
+        "tx.prepare.precondition.context_fresh_unavailable"
+    );
+    assert!(preview["data"]["approval"].is_null());
+    let denied_grant = mux
+        .command(&ws)
+        .args([
+            "tx", "approve", "--step", "step-join", "--phase", "commit",
+            "--actor", "robot", "--expected-hash", &contract.compute_hash(),
+            "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied_grant.status.success());
+    let denied_approval: serde_json::Value =
+        serde_json::from_slice(&denied_grant.stdout).unwrap();
+    assert_eq!(denied_approval["error_code"], "mission.tx.approval_refused");
+    assert_eq!(
+        denied_approval["error"],
+        "tx.prepare.precondition.context_fresh_unavailable"
+    );
+    assert!(TxOwnedMux::approval_usage(&ws).is_empty());
     let refused = mux.run_json(&ws, &["tx", "run", "--format", "json"]);
     assert_eq!(refused["data"]["prepare_report"]["outcome"], "denied");
     let gates = refused["data"]["prepare_report"]["gate_inputs"]

@@ -145,6 +145,7 @@ Transaction-contract control is available to humans and robots alike:
 
 ```bash
 ft tx plan [--contract-file <path>] [-f <plain|json>]
+ft tx approve --step <step> --phase <commit|compensate> [--actor <human|robot|mcp>] [--expected-hash <hash>] [--dry-run] [--contract-file <path>] [-f <plain|json>]
 ft tx run [--contract-file <path>] [--fail-step <step>] [--paused] [--kill-switch <level>] [--dry-run] [-f <plain|json>]
 ft tx rollback [--contract-file <path>] [--fail-compensation-for-step <step>] [-f <plain|json>]
 ft tx show [--contract-file <path>] [--include-contract] [-f <plain|json>]
@@ -153,6 +154,35 @@ ft tx reconcile --step <step> --outcome <success|failed|compensated> --evidence 
 
 The contract defaults to `.ft/mission/tx-active.json` in the workspace. Robot
 callers use the same subcommands as `ft robot tx plan|run|rollback|show`.
+
+`ft tx approve` is an explicit operator grant for one transaction step. Select
+`commit` or `compensate` with the required `--phase` argument. Start with
+`--dry-run` to inspect the current contract hash and live prepare gates;
+the preview issues no approval. To grant an approval, repeat the command with
+the exact returned `--expected-hash` and without `--dry-run`. The command
+revalidates the contract and the nonapproval gates while holding its mutation
+guard. A denied policy, missing target, conflicting reservation, or unproven
+required precondition cannot be overridden by this grant.
+
+The `--actor` selects the execution surface being authorized: `human` for
+`ft tx run`, `robot` for `ft robot tx run` or mission dispatch, and `mcp` for
+the transaction's MCP prepare gates. It defaults to `human`. This grant does
+not replace the separate MCP tool admission check; a tool-level
+`RequireApproval` decision remains unsupported by that admission surface.
+Issuing a grant is an operator action; there is no `ft robot tx approve`
+command. Merely inspecting a failed run or using `ft approve <code>` does not
+create a transaction approval.
+
+Approvals bind the full immutable contract, selected step, actual action,
+execution surface, and phase. Changing an edge, precondition, action, or undo
+action requires a new grant. A commit approval cannot authorize compensation;
+use `--phase compensate` to approve the declared undo when its live policy
+requires approval. Undo may be approved before execution so automatic rollback
+can use it, but that grant does not establish that any forward effect occurred.
+Execution still checks durable outcomes before performing compensation.
+Approvals are consumed once by prepare; after an interrupted attempt,
+unresolved steps can require fresh grants even when their predecessors are
+already durably complete.
 
 `ft tx reconcile` settles an effect a crash left unknown, after a person has
 looked at what really happened. `ft tx run` and `ft tx rollback` refuse such a

@@ -6983,8 +6983,79 @@ enum SteerCommands {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TxApprovalActorArg {
+    Human,
+    Robot,
+    Mcp,
+}
+
+impl TxApprovalActorArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Robot => "robot",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    const fn actor_kind(self) -> frankenterm_core::policy::ActorKind {
+        match self {
+            Self::Human => frankenterm_core::policy::ActorKind::Human,
+            Self::Robot => frankenterm_core::policy::ActorKind::Robot,
+            Self::Mcp => frankenterm_core::policy::ActorKind::Mcp,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TxApprovalPhaseArg {
+    Commit,
+    Compensate,
+}
+
+impl From<TxApprovalPhaseArg> for frankenterm_core::plan::TxApprovalPhase {
+    fn from(value: TxApprovalPhaseArg) -> Self {
+        match value {
+            TxApprovalPhaseArg::Commit => Self::Commit,
+            TxApprovalPhaseArg::Compensate => Self::Compensate,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum TxCommands {
+    /// Grant one reviewed transaction step for an execution actor, or preview its gates
+    Approve {
+        /// Exact step ID from the transaction contract
+        #[arg(long)]
+        step: String,
+
+        /// Action phase to authorize
+        #[arg(long, value_enum)]
+        phase: TxApprovalPhaseArg,
+
+        /// Execution actor whose policy and approval scope to evaluate
+        #[arg(long, value_enum, default_value = "human")]
+        actor: TxApprovalActorArg,
+
+        /// Exact full contract hash reviewed by the operator; required for a grant
+        #[arg(long, required_unless_present = "dry_run")]
+        expected_hash: Option<String>,
+
+        /// Inspect the current contract hash and gates without issuing approval
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Tx contract JSON file (default: .ft/mission/tx-active.json)
+        #[arg(long)]
+        contract_file: Option<PathBuf>,
+
+        /// Output format: plain or json
+        #[arg(long, short = 'f', default_value = "plain", value_parser = ["plain", "json"])]
+        format: String,
+    },
+
     /// Validate and summarize a mission transaction contract
     Plan {
         /// Tx contract JSON file (default: .ft/mission/tx-active.json)
@@ -82950,6 +83021,305 @@ fn emit_mission_error_with_transaction_report(
     std::process::exit(err.exit_code);
 }
 
+struct TxApprovalCommandInput<'a> {
+    step_id: &'a str,
+    phase: frankenterm_core::plan::TxApprovalPhase,
+    actor: TxApprovalActorArg,
+    expected_hash: Option<&'a str>,
+    dry_run: bool,
+}
+
+/// An explicit operator grant. Execution paths only check and claim these
+/// approvals; they never invoke this command or mint a token on denial.
+async fn run_tx_approve_command(
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    config: &frankenterm_core::config::Config,
+    contract_path: &Path,
+    request: TxApprovalCommandInput<'_>,
+) -> Result<(serde_json::Value, Vec<String>), MissionCommandError> {
+    use frankenterm_core::plan::{
+        StorageBackedPrepareApprovalChecker, StorageBackedPrepareTargetLookup, TxApprovalPhase,
+        TxStepId, mission_tx_prepare_approval, mission_tx_prepare_gate_inputs_for_steps,
+    };
+
+    let invalid = |error_code: &'static str, message: String| MissionCommandError {
+        exit_code: MISSION_EXIT_VALIDATION,
+        error_code,
+        message,
+        hint: Some(
+            "Repeat this command with --dry-run to review the current contract hash and live gates."
+                .to_string(),
+        ),
+    };
+    if !request.dry_run && request.expected_hash.is_none() {
+        return Err(invalid(
+            "mission.tx.approval_hash_required",
+            "A grant requires --expected-hash with the exact reviewed contract hash.".to_string(),
+        ));
+    }
+    let contract_lock = if request.dry_run {
+        None
+    } else {
+        Some(lock_mission_tx_contract(&layout.root, contract_path)?)
+    };
+    let contract = match contract_lock.as_ref() {
+        Some(guard) => load_mission_tx_contract_from_guard(guard)?,
+        None => load_mission_tx_contract_from_path(contract_path)?,
+    };
+    let contract_hash = contract.compute_hash();
+    if request
+        .expected_hash
+        .is_some_and(|expected| expected != contract_hash)
+    {
+        return Err(invalid(
+            "mission.tx.approval_hash_mismatch",
+            "The supplied contract hash does not match the current transaction.".to_string(),
+        ));
+    }
+    let step_id = TxStepId(request.step_id.to_string());
+    if !contract.plan.steps.iter().any(|step| step.step_id == step_id) {
+        return Err(invalid(
+            "mission.tx.approval_unknown_step",
+            format!("Unknown transaction step: {}", request.step_id),
+        ));
+    }
+    if request.phase == TxApprovalPhase::Compensate
+        && !contract
+            .plan
+            .compensations
+            .iter()
+            .any(|compensation| compensation.for_step_id == step_id)
+    {
+        return Err(invalid(
+            "mission.tx.approval_missing_compensation",
+            format!("Step {} has no declared compensation.", request.step_id),
+        ));
+    }
+
+    let cx = frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
+    let storage = frankenterm_core::storage::StorageHandle::with_config_with_cx(
+        &cx,
+        &layout.db_path.to_string_lossy(),
+        frankenterm_core::storage::StorageConfig::from(config),
+    )
+    .await
+    .map_err(|error| MissionCommandError {
+        exit_code: MISSION_EXIT_IO,
+        error_code: "mission.tx.storage_unavailable",
+        message: format!("Unable to open the transaction approval database: {error}"),
+        hint: None,
+    })?;
+
+    // Keep storage shutdown outside the result block so every gate refusal and
+    // issuance failure releases the writer before returning to the CLI.
+    let result = async {
+        let policy = std::cell::RefCell::new(
+            with_persisted_kill_switch(
+                frankenterm_core::policy::PolicyEngine::from_safety_config(&config.safety)
+                    .with_tuning(&config.tuning),
+                &storage,
+                "tx",
+            )
+            .await,
+        );
+        let resolved_capabilities = resolve_tx_contract_capabilities(
+            &cx,
+            &contract,
+            &storage,
+            Some(layout.ipc_socket_path.as_path()),
+        )
+        .await;
+        let targets = StorageBackedPrepareTargetLookup::new(None, Some(&storage))
+            .with_resolved_capabilities(resolved_capabilities);
+        let context = mission_dispatch_prepare_context(&layout.root, request.actor.actor_kind());
+        let now_ms = mission_now_ms();
+
+        let (gate, approval) = if request.dry_run {
+            // Deliberately ignore existing approvals: this is a review of the
+            // action that a new grant would authorize, never a token claim.
+            let no_approvals = StorageBackedPrepareApprovalChecker::new(None);
+            let selected = std::collections::HashSet::from([request.step_id.to_string()]);
+            let gate = mission_tx_prepare_gate_inputs_for_steps(
+                &contract,
+                &policy,
+                &no_approvals,
+                &targets,
+                &context,
+                Some(&selected),
+                request.phase == TxApprovalPhase::Compensate,
+                now_ms,
+            )
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                invalid(
+                    "mission.tx.approval_gate_unavailable",
+                    "The selected transaction action produced no prepare gate.".to_string(),
+                )
+            })?;
+            (gate, None)
+        } else {
+            let prepared = mission_tx_prepare_approval(
+                &contract,
+                request.expected_hash.unwrap_or(""),
+                &step_id,
+                request.phase,
+                &policy,
+                &targets,
+                &context,
+                now_ms,
+            )
+            .map_err(|reason| invalid("mission.tx.approval_refused", reason))?;
+
+            // The guard remains held through the database write. Verify the
+            // pinned namespace and immutable content again after live lookup.
+            let guard = contract_lock.as_ref().ok_or_else(|| {
+                invalid(
+                    "mission.tx.approval_lock_required",
+                    "An approval grant requires the transaction contract lock.".to_string(),
+                )
+            })?;
+            let current = load_mission_tx_contract_from_guard(guard)?;
+            if current.compute_hash() != contract_hash {
+                return Err(invalid(
+                    "mission.tx.approval_hash_mismatch",
+                    "The transaction changed during approval review.".to_string(),
+                ));
+            }
+            let approvals = frankenterm_core::approval::ApprovalStore::new(
+                &storage,
+                config.safety.approval.clone(),
+                layout.root.to_string_lossy().to_string(),
+            );
+            let issued = approvals
+                .issue_for_tx_with_cx(&cx, &prepared)
+                .await
+                .map_err(|error| MissionCommandError {
+                    exit_code: MISSION_EXIT_IO,
+                    error_code: "mission.tx.approval_issue_failed",
+                    message: format!("Unable to issue transaction approval: {error}"),
+                    hint: None,
+                })?;
+            (prepared.gate().clone(), Some(issued))
+        };
+
+        let nonapproval_gates_passed = gate.preconditions_satisfied
+            && gate.policy_passed
+            && gate.reservation_available
+            && gate.target_liveness;
+        let status = if approval.is_some() {
+            "issued"
+        } else if !nonapproval_gates_passed {
+            "blocked_preview"
+        } else if gate.required_approval.is_none() {
+            "approval_not_required"
+        } else {
+            "eligible_preview"
+        };
+        let surface = match request.actor {
+            TxApprovalActorArg::Human => "workflow",
+            TxApprovalActorArg::Robot => "robot",
+            TxApprovalActorArg::Mcp => "mcp",
+        };
+        let mut plain_lines = vec![
+            format!("Tx approval: {status}"),
+            format!("  Transaction: {}", contract.intent.tx_id.0),
+            format!("  File: {}", contract_path.display()),
+            format!("  Contract hash: {contract_hash}"),
+            format!("  Step: {}", request.step_id),
+            format!("  Phase: {}", request.phase.as_str()),
+            format!("  Execution actor: {} ({surface})", request.actor.as_str()),
+            format!(
+                "  Gates: preconditions={} policy={} reservation={} target={}",
+                gate.preconditions_satisfied,
+                gate.policy_passed,
+                gate.reservation_available,
+                gate.target_liveness,
+            ),
+        ];
+        for reason in [
+            gate.precondition_reason_code.as_deref(),
+            gate.policy_reason_code.as_deref(),
+            gate.reservation_reason_code.as_deref(),
+            gate.liveness_reason_code.as_deref(),
+            gate.approval_reason_code.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            plain_lines.push(format!("  Gate reason: {reason}"));
+        }
+        if let Some(required) = gate.required_approval.as_ref() {
+            plain_lines.push(format!(
+                "  Action fingerprint: {}",
+                required.action_fingerprint
+            ));
+        }
+        if let Some(issued) = approval.as_ref() {
+            plain_lines.push(format!("  Approval receipt: {}", issued.allow_once_code));
+            plain_lines.push(format!("  Expires at: {}", issued.expires_at));
+            let runtime = match (request.actor, request.phase) {
+                (TxApprovalActorArg::Human, TxApprovalPhase::Commit) => "ft tx run",
+                (TxApprovalActorArg::Human, TxApprovalPhase::Compensate) => "ft tx rollback",
+                (TxApprovalActorArg::Robot, TxApprovalPhase::Commit) => "ft robot tx run",
+                (TxApprovalActorArg::Robot, TxApprovalPhase::Compensate) => "ft robot tx rollback",
+                (TxApprovalActorArg::Mcp, TxApprovalPhase::Commit) => "MCP wa.tx_run",
+                (TxApprovalActorArg::Mcp, TxApprovalPhase::Compensate) => "MCP wa.tx_rollback",
+            };
+            plain_lines.push(format!(
+                "  {runtime} claims this approval once for the matching action."
+            ));
+        } else {
+            plain_lines.push("  Preview only; no approval was issued.".to_string());
+        }
+        let data = serde_json::json!({
+            "command": "approve",
+            "contract_file": contract_path.display().to_string(),
+            "tx_id": contract.intent.tx_id.0,
+            "plan_id": contract.plan.plan_id.0,
+            "contract_hash": contract_hash,
+            "step_id": request.step_id,
+            "phase": request.phase.as_str(),
+            "actor": request.actor.as_str(),
+            "surface": surface,
+            "dry_run": request.dry_run,
+            "status": status,
+            "gate": gate,
+            "approval": approval.as_ref().map(|issued| serde_json::json!({
+                "allow_once_code": issued.allow_once_code,
+                "expires_at": issued.expires_at,
+                "summary": issued.summary,
+            })),
+        });
+        Ok((data, plain_lines))
+    }
+    .await;
+    let shutdown = storage.shutdown().await;
+    match (result, shutdown) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(MissionCommandError {
+            exit_code: MISSION_EXIT_IO,
+            error_code: "mission.tx.approval_storage_shutdown_failed",
+            message: if request.dry_run {
+                format!("Approval preview completed, but storage shutdown failed: {error}")
+            } else {
+                format!(
+                    "A scoped approval may already be active, but storage shutdown failed: {error}"
+                )
+            },
+            hint: if request.dry_run {
+                None
+            } else {
+                Some(
+                    "Inspect the stored approval state before issuing another grant."
+                        .to_string(),
+                )
+            },
+        }),
+        (Ok(data), Ok(())) => Ok(data),
+    }
+}
+
 async fn handle_tx_command(
     command: TxCommands,
     layout: &frankenterm_core::config::WorkspaceLayout,
@@ -82957,6 +83327,31 @@ async fn handle_tx_command(
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     match command {
+        TxCommands::Approve {
+            step,
+            phase,
+            actor,
+            expected_hash,
+            dry_run,
+            contract_file,
+            format,
+        } => {
+            let output_format = MissionCommandOutputFormat::from_flag(&format);
+            let contract_path = resolve_mission_tx_file_path(layout, contract_file);
+            let request = TxApprovalCommandInput {
+                step_id: &step,
+                phase: phase.into(),
+                actor,
+                expected_hash: expected_hash.as_deref(),
+                dry_run,
+            };
+            match run_tx_approve_command(layout, config, &contract_path, request).await {
+                Ok((data, plain_lines)) => {
+                    emit_mission_success(output_format, data, &plain_lines)?;
+                }
+                Err(error) => emit_mission_error(output_format, error),
+            }
+        }
         TxCommands::Plan {
             contract_file,
             format,
@@ -84138,8 +84533,7 @@ fn mission_assignment_report_error(
     }
 }
 
-/// Use the same live policy, approvals, target lookup and durable engine as tx run.
-#[cfg(feature = "subprocess-bridge")]
+/// Use the same execution actor and policy surface for dispatch and approval.
 fn mission_dispatch_prepare_context(
     workspace_root: &Path,
     actor: frankenterm_core::policy::ActorKind,
@@ -115519,6 +115913,93 @@ reason = "overly conservative pending threshold"
                 assert_eq!(format, "json");
             }
             _ => panic!("unexpected human tx show parse result"),
+        }
+    }
+
+    #[test]
+    fn human_tx_approve_requires_explicit_review_and_execution_context() {
+        let preview = Cli::try_parse_from([
+            "ft", "tx", "approve", "--step", "s1", "--phase", "commit", "--dry-run",
+        ])
+        .expect("a preview can reveal the current contract hash");
+        match preview.command.map(|command| *command) {
+            Some(Commands::Tx {
+                command:
+                    TxCommands::Approve {
+                        step,
+                        phase,
+                        actor,
+                        expected_hash,
+                        dry_run,
+                        contract_file,
+                        format,
+                    },
+            }) => {
+                assert_eq!(step, "s1");
+                assert_eq!(phase, TxApprovalPhaseArg::Commit);
+                assert_eq!(actor, TxApprovalActorArg::Human);
+                assert_eq!(expected_hash, None);
+                assert!(dry_run);
+                assert_eq!(contract_file, None);
+                assert_eq!(format, "plain");
+            }
+            _ => panic!("unexpected transaction approval preview"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "ft", "tx", "approve", "--step", "s1", "--phase", "commit",
+            ])
+            .is_err(),
+            "a grant requires the full reviewed hash"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ft", "tx", "approve", "--step", "s1", "--dry-run",
+            ])
+            .is_err(),
+            "the operator must choose an action phase"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ft", "robot", "tx", "approve", "--step", "s1", "--phase", "commit",
+                "--expected-hash", "sha256:reviewed",
+            ])
+            .is_err(),
+            "approval issuance is an explicit human command"
+        );
+        for (actor_name, expected_actor, expected_surface) in [
+            (
+                "human",
+                frankenterm_core::policy::ActorKind::Human,
+                frankenterm_core::policy::PolicySurface::Workflow,
+            ),
+            (
+                "robot",
+                frankenterm_core::policy::ActorKind::Robot,
+                frankenterm_core::policy::PolicySurface::Robot,
+            ),
+            (
+                "mcp",
+                frankenterm_core::policy::ActorKind::Mcp,
+                frankenterm_core::policy::PolicySurface::Mcp,
+            ),
+        ] {
+            let grant = Cli::try_parse_from([
+                "ft", "tx", "approve", "--step", "s1", "--phase", "compensate",
+                "--actor", actor_name, "--expected-hash", "sha256:reviewed",
+            ])
+            .expect("an explicit phase, actor and reviewed hash should parse");
+            let Some(Commands::Tx {
+                command: TxCommands::Approve { phase, actor, dry_run, .. },
+            }) = grant.command.map(|command| *command)
+            else {
+                panic!("unexpected transaction approval grant");
+            };
+            assert_eq!(phase, TxApprovalPhaseArg::Compensate);
+            assert!(!dry_run);
+            let context = mission_dispatch_prepare_context(Path::new("/workspace"), actor.actor_kind());
+            assert_eq!(context.actor, expected_actor);
+            assert_eq!(context.surface, expected_surface);
         }
     }
 
