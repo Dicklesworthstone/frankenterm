@@ -5044,6 +5044,7 @@ impl TermWindow {
             move || window.close()
         });
         tw.borrow_mut().window.replace(window.clone());
+        tw.borrow().sync_integrated_titlebar_height(&window);
 
         Self::apply_icon(&window)?;
 
@@ -8337,6 +8338,7 @@ impl TermWindow {
                 self.warm_scale_change_glyphs();
             }
             window.config_did_change(&config);
+            self.sync_integrated_titlebar_height(&window);
             window.invalidate();
         }
 
@@ -8347,6 +8349,27 @@ impl TermWindow {
 
         self.invalidate_modal();
         self.emit_window_event("window-config-reloaded", None);
+    }
+
+    pub(crate) fn sync_integrated_titlebar_height(&self, window: &Window) {
+        let wants_integrated_top_bar = self.show_tab_bar
+            && self.config.use_fancy_tab_bar
+            && !self.config.tab_bar_at_bottom
+            && self
+                .config
+                .window_decorations
+                .contains(::window::WindowDecorations::INTEGRATED_BUTTONS)
+            && self.config.integrated_title_button_style
+                == ::window::IntegratedTitleButtonStyle::MacOsNative;
+        if wants_integrated_top_bar {
+            if let Ok(height_px) = self.tab_bar_pixel_height() {
+                let dpi = (self.dimensions.dpi as f32).max(1.0);
+                let height_pt = height_px * 72.0 / dpi;
+                window.set_integrated_titlebar_height_points(height_pt);
+            }
+        } else {
+            window.set_integrated_titlebar_height_points(0.0);
+        }
     }
 
     fn invalidate_modal(&mut self) {

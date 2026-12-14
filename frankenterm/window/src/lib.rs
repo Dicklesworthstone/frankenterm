@@ -530,6 +530,17 @@ pub trait WindowOps {
     ) -> anyhow::Result<Option<os::parameters::Parameters>> {
         Ok(None)
     }
+
+    /// Returns the horizontal extent (in logical AppKit points from the left
+    /// edge of the window) occupied by native integrated titlebar buttons, when
+    /// visible and not in full screen.
+    fn titlebar_buttons_inset_points(&self) -> Option<f32> {
+        None
+    }
+
+    /// Informs the platform window of the integrated fancy tab bar height in
+    /// logical points so native titlebar buttons can be vertically centered.
+    fn set_integrated_titlebar_height_points(&self, _height_pt: f32) {}
 }
 
 #[derive(Debug, Clone, Default)]

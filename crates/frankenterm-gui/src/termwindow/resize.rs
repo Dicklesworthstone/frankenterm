@@ -1012,6 +1012,7 @@ impl super::TermWindow {
             self.flush_pending_live_resize_mux_tabs();
         }
         self.invalidate_fancy_tab_bar();
+        self.sync_integrated_titlebar_height(window);
         self.update_title();
 
         window.set_resize_increments(if self.config.use_resize_increments {

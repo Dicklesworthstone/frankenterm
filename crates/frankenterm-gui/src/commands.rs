@@ -484,14 +484,18 @@ impl CommandDef {
         let mut candidates_for_removal = vec![];
         #[allow(unexpected_cfgs)] // <https://github.com/SSheldon/rust-objc/issues/125>
         let frankenterm_perform_key_assignment_sel = sel!(frankentermPerformKeyAssignment:);
+        #[allow(unexpected_cfgs)]
+        let paste_sel = sel!(paste:);
 
         /// Mark menu items as candidates for removal
-        fn mark_candidates(menu: &Menu, candidates: &mut Vec<MenuItem>, action: SEL) {
+        fn mark_candidates(menu: &Menu, candidates: &mut Vec<MenuItem>, actions: &[SEL]) {
             for item in menu.items() {
                 if let Some(submenu) = item.get_sub_menu() {
-                    mark_candidates(&submenu, candidates, action);
+                    mark_candidates(&submenu, candidates, actions);
                 }
-                if item.get_action() == Some(action) {
+                if let Some(item_action) = item.get_action()
+                    && actions.contains(&item_action)
+                {
                     item.set_tag(0);
                     candidates.push(item);
                 }
@@ -503,7 +507,7 @@ impl CommandDef {
                 mark_candidates(
                     &existing,
                     &mut candidates_for_removal,
-                    frankenterm_perform_key_assignment_sel,
+                    &[frankenterm_perform_key_assignment_sel, paste_sel],
                 );
 
                 existing
@@ -616,19 +620,21 @@ impl CommandDef {
                     .map(|(key, _)| key_code_to_equivalent(key))
                     .unwrap_or_else(String::new);
 
+                let action_sel = menubar_action_selector(
+                    &cmd.action,
+                    frankenterm_perform_key_assignment_sel,
+                    paste_sel,
+                );
                 let represented_item = RepresentedItem::KeyAssignment(cmd.action.clone());
                 let item = match submenu.get_item_with_represented_item(&represented_item) {
                     Some(existing) => {
                         existing.set_title(&cmd.brief);
+                        existing.set_action(Some(action_sel));
                         existing.set_key_equivalent(&short_cut);
                         existing
                     }
                     None => {
-                        let item = MenuItem::new_with(
-                            &cmd.brief,
-                            Some(frankenterm_perform_key_assignment_sel),
-                            &short_cut,
-                        );
+                        let item = MenuItem::new_with(&cmd.brief, Some(action_sel), &short_cut);
                         submenu.add_item(&item);
                         item
                     }
@@ -672,6 +678,23 @@ impl CommandDef {
                 item.get_menu().map(|menu| menu.remove_item(&item));
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn menubar_action_selector(
+    action: &KeyAssignment,
+    default_sel: window::os::macos::menu::SEL,
+    paste_sel: window::os::macos::menu::SEL,
+) -> window::os::macos::menu::SEL {
+    if matches!(
+        action,
+        KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard)
+    ) {
+        paste_sel
+    } else {
+        default_sel
     }
 }
 
@@ -775,7 +798,11 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         ToggleFullScreen => CommandDef {
             brief: "Toggle full screen mode".into(),
             doc: "Switch between normal and full screen mode".into(),
-            keys: vec![(Modifiers::ALT, "Return".into())],
+            keys: vec![
+                #[cfg(target_os = "macos")]
+                (Modifiers::CTRL | Modifiers::SUPER, "f".into()),
+                (Modifiers::ALT, "Return".into()),
+            ],
             args: &[ArgType::ActiveWindow],
             menubar: &["View"],
             icon: Some("md_fullscreen"),
@@ -2414,5 +2441,62 @@ mod tests {
             .map(|cmd| cmd.brief.as_ref())
             .collect();
         assert_eq!(detach_briefs, vec!["Detach domain `ssh` - SSH"]);
+    }
+
+    #[test]
+    fn toggle_fullscreen_includes_macos_ctrl_cmd_f_in_view_menu() {
+        let def = derive_command_from_key_assignment(&KeyAssignment::ToggleFullScreen)
+            .expect("ToggleFullScreen command definition");
+        assert_eq!(def.menubar, &["View"]);
+        assert!(def.keys.contains(&(Modifiers::ALT, "Return".into())));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                def.keys.first(),
+                Some(&(Modifiers::CTRL | Modifiers::SUPER, "f".into())),
+                "macOS ToggleFullScreen should bind Ctrl+Cmd+F ahead of Alt+Return"
+            );
+
+            let config = ConfigHandle::default_config();
+            let defaults = CommandDef::default_key_assignments(&config);
+            assert!(
+                defaults.iter().any(|(mods, key, action)| {
+                    *mods == (Modifiers::CTRL | Modifiers::SUPER)
+                        && *key == window::KeyCode::Char('f')
+                        && *action == KeyAssignment::ToggleFullScreen
+                }),
+                "macOS default key assignments must bind Ctrl+Cmd+F to ToggleFullScreen"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(deprecated, unexpected_cfgs)]
+    fn macos_menubar_uses_standard_paste_selector_only_for_clipboard_paste() {
+        use window::os::macos::menu::{sel, sel_impl};
+        let default_sel = sel!(frankentermPerformKeyAssignment:);
+        let paste_sel = sel!(paste:);
+
+        assert_eq!(
+            menubar_action_selector(
+                &KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard),
+                default_sel,
+                paste_sel,
+            ),
+            paste_sel
+        );
+        assert_eq!(
+            menubar_action_selector(
+                &KeyAssignment::PasteFrom(ClipboardPasteSource::PrimarySelection),
+                default_sel,
+                paste_sel,
+            ),
+            default_sel
+        );
+        assert_eq!(
+            menubar_action_selector(&KeyAssignment::ToggleFullScreen, default_sel, paste_sel),
+            default_sel
+        );
     }
 }

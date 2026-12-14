@@ -432,6 +432,13 @@ impl MenuItem {
         }
     }
 
+    pub fn set_action(&self, action: Option<SEL>) {
+        unsafe {
+            let sel = action.unwrap_or_else(|| SEL::from_ptr(std::ptr::null()));
+            let _: () = msg_send![*self.item, setAction: sel];
+        }
+    }
+
     pub fn set_tool_tip(&self, tip: &str) {
         unsafe {
             let () = msg_send![*self.item, setToolTip:*nsstring(tip)];

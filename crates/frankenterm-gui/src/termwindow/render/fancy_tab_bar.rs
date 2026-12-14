@@ -10,7 +10,7 @@ use config::{Dimension, DimensionContext, TabBarColors};
 use frankenterm_font::LoadedFont;
 use std::rc::Rc;
 use wezterm_term::color::{ColorAttribute, ColorPalette};
-use window::{IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
+use window::{IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle, WindowOps};
 
 const X_BUTTON: &[Poly] = &[
     Poly {
@@ -50,6 +50,23 @@ const PLUS_BUTTON: &[Poly] = &[
     },
 ];
 
+pub(crate) const MACOS_TRAFFIC_LIGHT_FALLBACK_RIGHT_EDGE_PT: f32 = 68.0;
+pub(crate) const MACOS_TRAFFIC_LIGHT_TRAILING_MARGIN_PT: f32 = 8.0;
+
+pub(crate) fn macos_integrated_buttons_left_padding(
+    is_full_screen: bool,
+    measured_buttons_right_edge_pt: Option<f32>,
+) -> Dimension {
+    if is_full_screen {
+        Dimension::Cells(0.5)
+    } else {
+        let right_edge_pt = measured_buttons_right_edge_pt
+            .filter(|pt| pt.is_finite() && *pt > 0.0)
+            .unwrap_or(MACOS_TRAFFIC_LIGHT_FALLBACK_RIGHT_EDGE_PT);
+        Dimension::Points((right_edge_pt + MACOS_TRAFFIC_LIGHT_TRAILING_MARGIN_PT).ceil())
+    }
+}
+
 impl crate::TermWindow {
     pub fn invalidate_fancy_tab_bar(&mut self) {
         self.record_render_invalidation(
@@ -60,6 +77,20 @@ impl crate::TermWindow {
 
     pub fn build_fancy_tab_bar(&self, palette: &ColorPalette) -> anyhow::Result<ComputedElement> {
         let tab_bar_height = self.tab_bar_pixel_height()?;
+        let macos_native_integrated_top_bar = self
+            .config
+            .window_decorations
+            .contains(::window::WindowDecorations::INTEGRATED_BUTTONS)
+            && self.config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
+            && !self.config.tab_bar_at_bottom;
+        if macos_native_integrated_top_bar
+            && !self.window_state.contains(window::WindowState::FULL_SCREEN)
+            && let Some(window) = self.window.as_ref()
+        {
+            let dpi = self.dimensions.dpi.max(1) as f32;
+            let tab_bar_height_pt = tab_bar_height * 72.0 / dpi;
+            window.set_integrated_titlebar_height_points(tab_bar_height_pt);
+        }
         let font = self.fonts.title_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
         let items = self.tab_bar.items();
@@ -310,24 +341,6 @@ impl crate::TermWindow {
             - (1.5 * metrics.cell_size.width as f32))
             .max(0.);
 
-        // Reserve space for the native titlebar buttons
-        if self
-            .config
-            .window_decorations
-            .contains(::window::WindowDecorations::INTEGRATED_BUTTONS)
-            && self.config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
-            && !self.window_state.contains(window::WindowState::FULL_SCREEN)
-        {
-            left_status.push(
-                Element::new(&font, ElementContent::Text("".to_string())).margin(BoxDimension {
-                    left: Dimension::Cells(4.0), // FIXME: determine exact width of macos ... buttons
-                    right: Dimension::Cells(0.),
-                    top: Dimension::Cells(0.),
-                    bottom: Dimension::Cells(0.),
-                }),
-            );
-        }
-
         for item in items {
             match item.item {
                 TabBarItem::LeftStatus => left_status.push(item_to_elem(item)),
@@ -362,30 +375,29 @@ impl crate::TermWindow {
 
         let mut children = vec![];
 
-        if !left_status.is_empty() {
-            children.push(
-                Element::new(&font, ElementContent::Children(left_status))
-                    .colors(bar_colors.clone()),
-            );
-        }
-
         let window_buttons_at_left = self
             .config
             .window_decorations
             .contains(window::WindowDecorations::INTEGRATED_BUTTONS)
-            && (self.config.integrated_title_button_alignment
-                == IntegratedTitleButtonAlignment::Left
-                || self.config.integrated_title_button_style
-                    == IntegratedTitleButtonStyle::MacOsNative);
+            && if self.config.integrated_title_button_style
+                == IntegratedTitleButtonStyle::MacOsNative
+            {
+                !self.config.tab_bar_at_bottom
+            } else {
+                self.config.integrated_title_button_alignment
+                    == IntegratedTitleButtonAlignment::Left
+            };
 
         let left_padding = if window_buttons_at_left {
-            if self.config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
-            {
-                if !self.window_state.contains(window::WindowState::FULL_SCREEN) {
-                    Dimension::Pixels(70.0)
-                } else {
-                    Dimension::Cells(0.5)
-                }
+            if macos_native_integrated_top_bar {
+                let measured_right_edge_pt = self
+                    .window
+                    .as_ref()
+                    .and_then(|window| window.titlebar_buttons_inset_points());
+                macos_integrated_buttons_left_padding(
+                    self.window_state.contains(window::WindowState::FULL_SCREEN),
+                    measured_right_edge_pt,
+                )
             } else {
                 Dimension::Pixels(0.0)
             }
@@ -393,12 +405,32 @@ impl crate::TermWindow {
             Dimension::Cells(0.5)
         };
 
+        let (left_status_padding, left_eles_padding) =
+            if !left_status.is_empty() && macos_native_integrated_top_bar {
+                (left_padding, Dimension::Cells(0.5))
+            } else {
+                (Dimension::Pixels(0.0), left_padding)
+            };
+
+        if !left_status.is_empty() {
+            children.push(
+                Element::new(&font, ElementContent::Children(left_status))
+                    .colors(bar_colors.clone())
+                    .padding(BoxDimension {
+                        left: left_status_padding,
+                        right: Dimension::Cells(0.),
+                        top: Dimension::Cells(0.),
+                        bottom: Dimension::Cells(0.),
+                    }),
+            );
+        }
+
         children.push(
             Element::new(&font, ElementContent::Children(left_eles))
                 .vertical_align(VerticalAlign::Bottom)
                 .colors(bar_colors.clone())
                 .padding(BoxDimension {
-                    left: left_padding,
+                    left: left_eles_padding,
                     right: Dimension::Cells(0.),
                     top: Dimension::Cells(0.),
                     bottom: Dimension::Cells(0.),
@@ -529,4 +561,68 @@ fn make_x_button(
         top: Dimension::Cells(0.),
         bottom: Dimension::Cells(0.),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::DimensionContext;
+
+    #[test]
+    fn macos_integrated_padding_uses_dpi_scaled_points_and_collapses_in_fullscreen() {
+        let padding = macos_integrated_buttons_left_padding(false, Some(64.2));
+        assert_eq!(padding, Dimension::Points(73.0));
+
+        let ctx_1x = DimensionContext {
+            dpi: 72.0,
+            pixel_max: 1200.0,
+            pixel_cell: 9.0,
+        };
+        let ctx_2x = DimensionContext {
+            dpi: 144.0,
+            pixel_max: 2400.0,
+            pixel_cell: 18.0,
+        };
+        let px_1x = padding.evaluate_as_pixels(ctx_1x);
+        let px_2x = padding.evaluate_as_pixels(ctx_2x);
+        assert_eq!(px_1x, 73.0);
+        assert_eq!(px_2x, 146.0);
+        assert_eq!(
+            px_2x / 2.0,
+            px_1x,
+            "logical point inset must stay identical across 1x and 2x Retina displays"
+        );
+
+        // Changing font cell width must not shift the traffic-light inset.
+        let ctx_large_font = DimensionContext {
+            dpi: 144.0,
+            pixel_max: 2400.0,
+            pixel_cell: 32.0,
+        };
+        assert_eq!(padding.evaluate_as_pixels(ctx_large_font), px_2x);
+
+        // Fallback when window has no valid measured zoom button edge yet.
+        let expected_fallback = Dimension::Points(
+            (MACOS_TRAFFIC_LIGHT_FALLBACK_RIGHT_EDGE_PT + MACOS_TRAFFIC_LIGHT_TRAILING_MARGIN_PT)
+                .ceil(),
+        );
+        for invalid in [
+            None,
+            Some(0.0),
+            Some(-12.0),
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+        ] {
+            assert_eq!(
+                macos_integrated_buttons_left_padding(false, invalid),
+                expected_fallback
+            );
+        }
+
+        // Full screen collapses cleanly to a half-cell margin.
+        assert_eq!(
+            macos_integrated_buttons_left_padding(true, Some(64.2)),
+            Dimension::Cells(0.5)
+        );
+    }
 }

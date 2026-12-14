@@ -28,6 +28,7 @@ use cocoa::foundation::{
     NSArray, NSAutoreleasePool, NSFastEnumeration, NSInteger, NSNotFound, NSPoint, NSRect, NSSize,
     NSString, NSUInteger,
 };
+use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
 use config::window::WindowLevel;
 use config::{ConfigHandle, RgbaColor, SrgbaTuple};
 use core_foundation::base::{CFTypeID, TCFType};
@@ -40,7 +41,7 @@ use objc::declare::ClassDecl;
 use objc::rc::{StrongPtr, WeakPtr};
 use objc::runtime::{Class, Object, Protocol, Sel};
 use objc::*;
-use promise::Future;
+use promise::{Future, Promise};
 use raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, DisplayHandle, HandleError, HasDisplayHandle,
     HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
@@ -59,6 +60,68 @@ use wezterm_input_types::{is_ascii_control, IntegratedTitleButtonStyle, Keyboard
 const NSViewLayerContentsPlacementTopLeft: NSInteger = 11;
 #[allow(non_upper_case_globals)]
 const NSViewLayerContentsRedrawDuringViewResize: NSInteger = 2;
+/// `NSWindowCollectionBehaviorFullScreenPrimary` (`1 << 7`).
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: u64 = 1 << 7;
+
+fn collection_behavior_for_style_mask(current: u64, mask: NSWindowStyleMask) -> u64 {
+    if mask.contains(NSWindowStyleMask::NSResizableWindowMask) {
+        current | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY
+    } else {
+        current
+    }
+}
+
+fn centered_titlebar_button_y(
+    superview_bounds: NSRect,
+    button_height: f64,
+    superview_is_flipped: bool,
+    titlebar_height_pt: f64,
+) -> f64 {
+    let top_offset = ((titlebar_height_pt - button_height) / 2.0).max(0.0);
+    let (raw, min_y, max_y) = if superview_is_flipped {
+        let min_y = superview_bounds.origin.y;
+        let max_y = superview_bounds.origin.y + superview_bounds.size.height - button_height;
+        (min_y + top_offset, min_y, max_y)
+    } else {
+        let superview_top = superview_bounds.origin.y + superview_bounds.size.height;
+        let min_y = superview_bounds.origin.y;
+        let max_y = superview_top - button_height;
+        (superview_top - top_offset - button_height, min_y, max_y)
+    };
+    let clamped = if max_y >= min_y {
+        raw.clamp(min_y, max_y)
+    } else {
+        raw
+    };
+    clamped.round()
+}
+
+thread_local! {
+    static PREFETCHED_PASTE: RefCell<Option<anyhow::Result<String>>> = const { RefCell::new(None) };
+}
+
+struct PrefetchedPasteGuard;
+
+impl PrefetchedPasteGuard {
+    fn install(result: anyhow::Result<String>) -> Self {
+        PREFETCHED_PASTE.with(|slot| {
+            *slot.borrow_mut() = Some(result);
+        });
+        Self
+    }
+}
+
+impl Drop for PrefetchedPasteGuard {
+    fn drop(&mut self) {
+        PREFETCHED_PASTE.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+fn take_prefetched_paste() -> Option<anyhow::Result<String>> {
+    PREFETCHED_PASTE.with(|slot| slot.borrow_mut().take())
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -222,14 +285,107 @@ impl BackendImpl {
 #[cfg(test)]
 mod tests {
     use super::{
-        backing_dimensions_from_rect, caret_needs_announcing, covered_windows,
-        normalize_backing_dimension, nswindow_level_to_window_level, retitle, title_apply_delay,
-        window_level_to_nswindow_level, CoverFacts, HIDDEN_TITLE_INTERVAL,
+        backing_dimensions_from_rect, caret_needs_announcing, centered_titlebar_button_y,
+        collection_behavior_for_style_mask, covered_windows, decoration_to_mask, get_window_class,
+        normalize_backing_dimension, nswindow_level_to_window_level, retitle,
+        take_prefetched_paste, title_apply_delay, window_level_to_nswindow_level, CoverFacts,
+        PrefetchedPasteGuard, WindowView, HIDDEN_TITLE_INTERVAL,
+        NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY,
     };
-    use crate::{Point, Rect, Size};
+    use crate::{Point, Rect, Size, WindowDecorations};
+    use cocoa::appkit::NSWindowStyleMask;
     use cocoa::foundation::{NSPoint, NSRect, NSSize};
     use config::window::WindowLevel;
+    use objc::{sel, sel_impl};
     use std::time::{Duration, Instant};
+    use wezterm_input_types::IntegratedTitleButtonStyle;
+
+    #[test]
+    fn resizable_style_mask_adds_fullscreen_primary_collection_behavior() {
+        let resizable = decoration_to_mask(
+            WindowDecorations::INTEGRATED_BUTTONS | WindowDecorations::RESIZE,
+            IntegratedTitleButtonStyle::MacOsNative,
+        );
+        assert!(resizable.contains(NSWindowStyleMask::NSResizableWindowMask));
+        let updated = collection_behavior_for_style_mask(0, resizable);
+        assert_ne!(
+            updated & NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY,
+            0,
+            "resizable windows must include NSWindowCollectionBehaviorFullScreenPrimary"
+        );
+        // Existing collection behavior bits must be preserved.
+        let preserved = collection_behavior_for_style_mask(1 << 2, resizable);
+        assert_eq!(
+            preserved,
+            (1 << 2) | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY
+        );
+        // Non-resizable windows must not force full-screen primary.
+        let non_resizable =
+            NSWindowStyleMask::NSTitledWindowMask | NSWindowStyleMask::NSClosableWindowMask;
+        assert_eq!(collection_behavior_for_style_mask(0, non_resizable), 0);
+    }
+
+    #[test]
+    fn window_and_view_classes_register_paste_and_fullscreen_exit_selectors() {
+        assert!(
+            get_window_class().instance_method(sel!(paste:)).is_some(),
+            "FrankenTermWindow must implement paste: to forward to contentView"
+        );
+        let view_cls = WindowView::get_class();
+        assert!(
+            view_cls.instance_method(sel!(paste:)).is_some(),
+            "WindowView must implement standard AppKit paste: action"
+        );
+        assert!(
+            view_cls
+                .instance_method(sel!(windowDidExitFullScreen:))
+                .is_some(),
+            "WindowView must implement windowDidExitFullScreen: to realign integrated buttons"
+        );
+    }
+
+    #[test]
+    fn centered_titlebar_button_y_aligns_flipped_and_unflipped_superviews() {
+        let superview = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 40.0));
+        // Unflipped (bottom-up): top is 40, bar height 32, button height 12 ->
+        // top offset = (32 - 12)/2 = 10 -> y = 40 - 10 - 12 = 18.
+        assert_eq!(
+            centered_titlebar_button_y(superview, 12.0, false, 32.0),
+            18.0
+        );
+        // Flipped (top-down): top is 0, offset 10 -> y = 10.
+        assert_eq!(
+            centered_titlebar_button_y(superview, 12.0, true, 32.0),
+            10.0
+        );
+        // Clamped within a shorter 28pt titlebar container so buttons never clip.
+        let short_bar = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 28.0));
+        assert_eq!(
+            centered_titlebar_button_y(short_bar, 12.0, false, 60.0),
+            0.0
+        );
+        assert_eq!(
+            centered_titlebar_button_y(short_bar, 12.0, true, 60.0),
+            16.0
+        );
+    }
+
+    #[test]
+    fn prefetched_paste_guard_is_single_use_and_clears_on_drop() {
+        assert!(take_prefetched_paste().is_none());
+        {
+            let _guard = PrefetchedPasteGuard::install(Ok("hello".to_string()));
+            assert_eq!(take_prefetched_paste().unwrap().unwrap(), "hello");
+            assert!(take_prefetched_paste().is_none());
+        }
+        {
+            let _guard = PrefetchedPasteGuard::install(Ok("unconsumed".to_string()));
+        }
+        assert!(
+            take_prefetched_paste().is_none(),
+            "dropping PrefetchedPasteGuard must clear any unconsumed clipboard value"
+        );
+    }
 
     #[test]
     fn every_nswindow_level_maps_to_a_window_level() {
@@ -910,6 +1066,7 @@ impl Window {
                 ime_last_event: None,
                 live_resizing: false,
                 ime_text: String::new(),
+                integrated_titlebar_height_pt: None,
             }));
 
             let window: id = msg_send![get_window_class(), alloc];
@@ -1287,6 +1444,27 @@ impl WindowOps for Window {
     }
 
     fn get_clipboard(&self, _clipboard: Clipboard) -> Future<String> {
+        if let Some(prefetched) = take_prefetched_paste() {
+            return Future::result(prefetched);
+        }
+        if let Ok(reservation) = crate::reserve_window_main_thread(
+            promise::spawn::MainThreadServiceClass::Interactive,
+            4 * 1024,
+            "macOS clipboard read",
+        ) {
+            let mut promise = Promise::new();
+            let future = promise.get_future().unwrap();
+            reservation
+                .spawn(async move {
+                    promise.result(
+                        ClipboardContext::new()
+                            .read()
+                            .map_err(|e| anyhow!("Failed to get clipboard:{}", e)),
+                    );
+                })
+                .detach();
+            return future;
+        }
         Future::result(
             ClipboardContext::new()
                 .read()
@@ -1397,6 +1575,18 @@ impl WindowOps for Window {
             border_dimensions,
         }))
     }
+
+    fn titlebar_buttons_inset_points(&self) -> Option<f32> {
+        titlebar_buttons_inset_points_for_window(self.ns_window)
+    }
+
+    fn set_integrated_titlebar_height_points(&self, height_pt: f32) {
+        let height_pt = (height_pt.is_finite() && height_pt > 0.0).then_some(height_pt as f64);
+        Connection::with_window_inner(self.id, move |inner| {
+            inner.set_integrated_titlebar_height_points(height_pt);
+            Ok(())
+        });
+    }
 }
 
 /// Convert from a macOS screen coordinate with the origin in the bottom left
@@ -1464,12 +1654,37 @@ impl WindowInner {
         }
     }
 
+    fn integrated_titlebar_height_pt(&self) -> Option<f64> {
+        WindowView::get_this(unsafe { &**self.view })
+            .and_then(|window_view| window_view.inner.borrow().integrated_titlebar_height_pt)
+    }
+
+    fn set_integrated_titlebar_height_points(&mut self, height_pt: Option<f64>) {
+        if let Some(window_view) = WindowView::get_this(unsafe { &**self.view }) {
+            window_view.inner.borrow_mut().integrated_titlebar_height_pt = height_pt;
+        }
+        if !self.is_fullscreen() {
+            align_integrated_titlebar_buttons_for_window(
+                *self.window,
+                self.config.window_decorations,
+                self.config.integrated_title_button_style,
+                height_pt,
+            );
+        }
+    }
+
     fn apply_decorations(&mut self) {
         if !self.is_fullscreen() {
             apply_decorations_to_window(
                 &self.window,
                 self.config.window_decorations,
                 self.config.integrated_title_button_style,
+            );
+            align_integrated_titlebar_buttons_for_window(
+                *self.window,
+                self.config.window_decorations,
+                self.config.integrated_title_button_style,
+                self.integrated_titlebar_height_pt(),
             );
         }
     }
@@ -1525,6 +1740,12 @@ impl WindowInner {
                         self.config.integrated_title_button_style,
                     );
                     self.window.setFrame_display_(saved_rect, YES);
+                    align_integrated_titlebar_buttons_for_window(
+                        *self.window,
+                        self.config.window_decorations,
+                        self.config.integrated_title_button_style,
+                        self.integrated_titlebar_height_pt(),
+                    );
                     self.window.makeKeyAndOrderFront_(nil);
                     self.window.setOpaque_(NO);
                     current_app.setPresentationOptions_(
@@ -1662,6 +1883,12 @@ impl WindowInner {
                 &self.window,
                 self.config.window_decorations,
                 self.config.integrated_title_button_style,
+            );
+            align_integrated_titlebar_buttons_for_window(
+                *self.window,
+                self.config.window_decorations,
+                self.config.integrated_title_button_style,
+                self.integrated_titlebar_height_pt(),
             );
 
             self.update_titlebar_background();
@@ -2041,6 +2268,12 @@ fn apply_decorations_to_window(
     unsafe {
         window.setStyleMask_(mask);
 
+        let behavior: u64 = msg_send![**window, collectionBehavior];
+        let updated_behavior = collection_behavior_for_style_mask(behavior, mask);
+        if updated_behavior != behavior {
+            let _: () = msg_send![**window, setCollectionBehavior: updated_behavior];
+        }
+
         let hidden = if decorations.contains(WindowDecorations::TITLE)
             || decorations.contains(WindowDecorations::INTEGRATED_BUTTONS)
         {
@@ -2070,6 +2303,96 @@ fn apply_decorations_to_window(
             window.setTitlebarAppearsTransparent_(YES);
         } else {
             window.setTitlebarAppearsTransparent_(hidden);
+        }
+    }
+}
+
+fn titlebar_buttons_inset_points_for_window(window: id) -> Option<f32> {
+    if window.is_null() {
+        return None;
+    }
+    unsafe {
+        let style_mask = NSWindow::styleMask(window);
+        if style_mask.contains(NSWindowStyleMask::NSFullScreenWindowMask) {
+            return None;
+        }
+        let mut max_right_edge: Option<f32> = None;
+        for titlebar_button in &[
+            appkit::NSWindowButton::NSWindowCloseButton,
+            appkit::NSWindowButton::NSWindowMiniaturizeButton,
+            appkit::NSWindowButton::NSWindowZoomButton,
+        ] {
+            let button = window.standardWindowButton_(*titlebar_button);
+            if button.is_null() {
+                continue;
+            }
+            let hidden: BOOL = msg_send![button, isHidden];
+            if hidden == YES {
+                continue;
+            }
+            let bounds: NSRect = msg_send![button, bounds];
+            let rect_in_window: NSRect = msg_send![button, convertRect: bounds toView: nil];
+            let right_edge = (rect_in_window.origin.x + rect_in_window.size.width) as f32;
+            if right_edge.is_finite() && right_edge > 0.0 {
+                max_right_edge =
+                    Some(max_right_edge.map_or(right_edge, |prev| prev.max(right_edge)));
+            }
+        }
+        max_right_edge
+    }
+}
+
+fn align_integrated_titlebar_buttons_for_window(
+    window: id,
+    decorations: WindowDecorations,
+    integrated_title_button_style: IntegratedTitleButtonStyle,
+    integrated_height_pt: Option<f64>,
+) {
+    if window.is_null() {
+        return;
+    }
+    let Some(height_pt) = integrated_height_pt.filter(|h| h.is_finite() && *h > 0.0) else {
+        return;
+    };
+    let decorations = effective_decorations(decorations, integrated_title_button_style);
+    if !decorations.contains(WindowDecorations::INTEGRATED_BUTTONS) {
+        return;
+    }
+    unsafe {
+        let style_mask = NSWindow::styleMask(window);
+        if style_mask.contains(NSWindowStyleMask::NSFullScreenWindowMask) {
+            return;
+        }
+        for titlebar_button in &[
+            appkit::NSWindowButton::NSWindowCloseButton,
+            appkit::NSWindowButton::NSWindowMiniaturizeButton,
+            appkit::NSWindowButton::NSWindowZoomButton,
+        ] {
+            let button = window.standardWindowButton_(*titlebar_button);
+            if button.is_null() {
+                continue;
+            }
+            let hidden: BOOL = msg_send![button, isHidden];
+            if hidden == YES {
+                continue;
+            }
+            let superview: id = msg_send![button, superview];
+            if superview.is_null() {
+                continue;
+            }
+            let superview_bounds: NSRect = msg_send![superview, bounds];
+            let superview_flipped: BOOL = msg_send![superview, isFlipped];
+            let mut frame: NSRect = msg_send![button, frame];
+            let target_y = centered_titlebar_button_y(
+                superview_bounds,
+                frame.size.height,
+                superview_flipped == YES,
+                height_pt,
+            );
+            if target_y.is_finite() && (frame.origin.y - target_y).abs() > 0.5 {
+                frame.origin.y = target_y;
+                let () = msg_send![button, setFrameOrigin: frame.origin];
+            }
         }
     }
 }
@@ -2254,6 +2577,10 @@ struct Inner {
     live_resizing: bool,
 
     ime_text: String,
+
+    /// Logical point height of the integrated fancy tab bar for vertically
+    /// centering the native macOS traffic-light buttons.
+    integrated_titlebar_height_pt: Option<f64>,
 }
 
 #[repr(C)]
@@ -2590,6 +2917,18 @@ fn get_window_class() -> &'static Class {
             YES
         }
 
+        extern "C" fn paste(this: &mut Object, _sel: Sel, sender: id) {
+            unsafe {
+                let content_view: id = msg_send![this, contentView];
+                if !content_view.is_null() {
+                    let responds: BOOL = msg_send![content_view, respondsToSelector: sel!(paste:)];
+                    if responds == YES {
+                        let () = msg_send![content_view, paste: sender];
+                    }
+                }
+            }
+        }
+
         unsafe {
             cls.add_method(
                 sel!(canBecomeKeyWindow),
@@ -2599,6 +2938,7 @@ fn get_window_class() -> &'static Class {
                 sel!(canBecomeMainWindow),
                 yes as extern "C" fn(&mut Object, Sel) -> BOOL,
             );
+            cls.add_method(sel!(paste:), paste as extern "C" fn(&mut Object, Sel, id));
         }
 
         cls.register()
@@ -2931,6 +3271,24 @@ impl WindowView {
         }
     }
 
+    fn realign_integrated_buttons(&self) {
+        let params = self.inner.try_borrow().ok().and_then(|inner| {
+            if inner.fullscreen.is_some() {
+                return None;
+            }
+            let window = inner.window.as_ref()?.load();
+            Some((
+                window,
+                inner.config.window_decorations,
+                inner.config.integrated_title_button_style,
+                inner.integrated_titlebar_height_pt,
+            ))
+        });
+        if let Some((window, decorations, style, height_pt)) = params {
+            align_integrated_titlebar_buttons_for_window(*window, decorations, style, height_pt);
+        }
+    }
+
     extern "C" fn did_become_key(this: &mut Object, _sel: Sel, _id: id) {
         if let Some(this) = Self::get_this(this) {
             let mut inner = this.inner.borrow_mut();
@@ -2947,8 +3305,16 @@ impl WindowView {
             inner.events.dispatch(WindowEvent::FocusChanged(true));
             drop(inner);
             this.update_application_presentation(true);
+            this.realign_integrated_buttons();
         }
         // Becoming key usually brings the window to the front.
+        schedule_window_cover_refresh();
+    }
+
+    extern "C" fn did_exit_full_screen(this: &mut Object, _sel: Sel, _notification: id) {
+        if let Some(this) = Self::get_this(this) {
+            this.realign_integrated_buttons();
+        }
         schedule_window_cover_refresh();
     }
 
@@ -3000,6 +3366,28 @@ impl WindowView {
     // Don't use Cocoa native window tabbing
     extern "C" fn allow_automatic_tabbing(_this: &Object, _sel: Sel) -> BOOL {
         NO
+    }
+
+    extern "C" fn paste(this: &mut Object, _sel: Sel, _sender: id) {
+        if Self::get_this(this).is_none() {
+            return;
+        }
+        // Read NSPasteboard inside AppKit's standard `paste:` responder action
+        // BEFORE borrowing `this.inner` so macOS Pasteboard Privacy recognizes
+        // the user gesture and any modal approval dialog cannot trigger a
+        // re-entrant `RefCell` borrow panic.
+        let prefetched = ClipboardContext::new()
+            .read()
+            .map_err(|e| anyhow!("Failed to get clipboard:{}", e));
+        let _guard = PrefetchedPasteGuard::install(prefetched);
+        if let Some(this) = Self::get_this(this) {
+            this.inner
+                .borrow_mut()
+                .events
+                .dispatch(WindowEvent::PerformKeyAssignment(KeyAssignment::PasteFrom(
+                    ClipboardPasteSource::Clipboard,
+                )));
+        }
     }
 
     extern "C" fn frankenterm_perform_key_assignment(
@@ -3700,6 +4088,8 @@ impl WindowView {
             let mut inner = this.inner.borrow_mut();
             inner.screen_changed = true;
             inner.announced_text_cursor = None;
+            drop(inner);
+            this.realign_integrated_buttons();
         }
         schedule_window_cover_refresh();
     }
@@ -3801,6 +4191,8 @@ impl WindowView {
                 window_state: screen_state | level_state,
                 live_resizing,
             });
+            drop(inner);
+            this.realign_integrated_buttons();
         }
         schedule_window_cover_refresh();
     }
@@ -4081,6 +4473,11 @@ impl WindowView {
             );
 
             cls.add_method(
+                sel!(paste:),
+                Self::paste as extern "C" fn(&mut Object, Sel, id),
+            );
+
+            cls.add_method(
                 sel!(windowWillClose:),
                 Self::window_will_close as extern "C" fn(&mut Object, Sel, id),
             );
@@ -4165,6 +4562,10 @@ impl WindowView {
             cls.add_method(
                 sel!(windowDidBecomeKey:),
                 Self::did_become_key as extern "C" fn(&mut Object, Sel, id),
+            );
+            cls.add_method(
+                sel!(windowDidExitFullScreen:),
+                Self::did_exit_full_screen as extern "C" fn(&mut Object, Sel, id),
             );
             cls.add_method(
                 sel!(windowDidResignKey:),

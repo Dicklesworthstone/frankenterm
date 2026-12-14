@@ -121,7 +121,18 @@ impl crate::TermWindow {
     ) -> anyhow::Result<f32> {
         if config.use_fancy_tab_bar {
             let font = fontconfig.title_font()?;
-            Ok((font.metrics().cell_height.get() as f32 * 1.75).ceil())
+            let enforce_macos_integrated_min = cfg!(target_os = "macos")
+                && !config.tab_bar_at_bottom
+                && config
+                    .window_decorations
+                    .contains(::window::WindowDecorations::INTEGRATED_BUTTONS)
+                && config.integrated_title_button_style
+                    == ::window::IntegratedTitleButtonStyle::MacOsNative;
+            Ok(fancy_tab_bar_pixel_height(
+                font.metrics().cell_height.get() as f32,
+                fontconfig.get_dpi() as f32,
+                enforce_macos_integrated_min,
+            ))
         } else {
             Ok(render_metrics.cell_size.height as f32)
         }
@@ -129,5 +140,38 @@ impl crate::TermWindow {
 
     pub fn tab_bar_pixel_height(&self) -> anyhow::Result<f32> {
         Self::tab_bar_pixel_height_impl(&self.config, &self.fonts, &self.render_metrics)
+    }
+}
+
+pub(crate) const MACOS_INTEGRATED_FANCY_TAB_BAR_MIN_HEIGHT_PT: f32 = 28.0;
+
+pub(crate) fn fancy_tab_bar_pixel_height(
+    title_cell_height_px: f32,
+    dpi: f32,
+    enforce_macos_integrated_min_height: bool,
+) -> f32 {
+    let base = (title_cell_height_px * 1.75).ceil();
+    if enforce_macos_integrated_min_height && dpi.is_finite() && dpi > 0.0 {
+        let min_px = (MACOS_INTEGRATED_FANCY_TAB_BAR_MIN_HEIGHT_PT * (dpi / 72.0)).ceil();
+        base.max(min_px)
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_integrated_fancy_tab_bar_enforces_28pt_minimum_height() {
+        // Small title font (10px at 1x -> 18px base) clamps to 28px (28pt).
+        assert_eq!(fancy_tab_bar_pixel_height(10.0, 72.0, true), 28.0);
+        // At 2x Retina (144 dpi), 20px cell -> 35px base clamps to 56px (28pt).
+        assert_eq!(fancy_tab_bar_pixel_height(20.0, 144.0, true), 56.0);
+        // Larger font exceeds minimum and uses the scaled cell height.
+        assert_eq!(fancy_tab_bar_pixel_height(40.0, 144.0, true), 70.0);
+        // Non-integrated / non-macOS mode preserves original height.
+        assert_eq!(fancy_tab_bar_pixel_height(10.0, 72.0, false), 18.0);
     }
 }
