@@ -3876,6 +3876,7 @@ fn has_trauma_bypass_prefix(text: &str) -> bool {
 enum DcgDecision {
     Allow,
     Deny { rule_id: Option<String> },
+    Ask { rule_id: Option<String> },
 }
 
 #[derive(Debug)]
@@ -3893,8 +3894,10 @@ fn redact_dcg_error_detail(detail: &str) -> String {
 struct DcgHookOutput {
     #[serde(rename = "permissionDecision")]
     permission_decision: String,
-    #[serde(rename = "ruleId")]
-    rule_id: Option<String>,
+    // Rule metadata is advisory. An invalid optional value must not erase a
+    // valid deny/ask decision and trigger Opportunistic mode's error fallback.
+    #[serde(rename = "ruleId", default)]
+    rule_id: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -3997,6 +4000,16 @@ where
                         DcgDenyPolicy::RequireApproval => {
                             CommandGateOutcome::RequireApproval { reason, rule_id }
                         }
+                    }
+                }
+                Ok(DcgDecision::Ask { rule_id }) => {
+                    let rule = rule_id.unwrap_or_else(|| "unknown".to_string());
+                    CommandGateOutcome::RequireApproval {
+                        reason: format!(
+                            "Command safety gate requires operator review requested by dcg (rule {})",
+                            rule
+                        ),
+                        rule_id: format!("dcg.{}", rule),
                     }
                 }
                 Err(err) => match config.dcg_mode {
@@ -4172,7 +4185,13 @@ fn dcg_process_error(error: std::io::Error) -> DcgError {
 }
 
 fn parse_dcg_response(stdout: &[u8]) -> Result<DcgDecision, DcgError> {
-    let stdout = String::from_utf8_lossy(stdout);
+    if stdout.len() > DCG_STDOUT_LIMIT_BYTES {
+        return Err(DcgError::Failed(
+            "dcg response exceeds output limit".to_string(),
+        ));
+    }
+    let stdout = std::str::from_utf8(stdout)
+        .map_err(|_| DcgError::Failed("dcg response is not valid UTF-8".to_string()))?;
     if stdout.trim().is_empty() {
         return Ok(DcgDecision::Allow);
     }
@@ -4180,17 +4199,38 @@ fn parse_dcg_response(stdout: &[u8]) -> Result<DcgDecision, DcgError> {
     let parsed: DcgResponse = serde_json::from_str(stdout.trim())
         .map_err(|_| DcgError::Failed("dcg response is not valid decision JSON".to_string()))?;
 
-    if parsed
-        .hook_specific_output
-        .permission_decision
-        .eq_ignore_ascii_case("deny")
-    {
-        return Ok(DcgDecision::Deny {
-            rule_id: parsed.hook_specific_output.rule_id,
-        });
+    let response = parsed.hook_specific_output;
+    let rule_id = response.rule_id.as_str().and_then(sanitize_dcg_rule_id);
+    if response.permission_decision.eq_ignore_ascii_case("deny") {
+        Ok(DcgDecision::Deny { rule_id })
+    } else if response.permission_decision.eq_ignore_ascii_case("ask") {
+        // `ask` is a real review verdict, not helper unavailability. In
+        // particular, Opportunistic mode must not turn it into an allow.
+        Ok(DcgDecision::Ask { rule_id })
+    } else if response.permission_decision.eq_ignore_ascii_case("allow") {
+        Ok(DcgDecision::Allow)
+    } else {
+        Err(DcgError::Failed(
+            "dcg response has an unsupported permission decision".to_string(),
+        ))
     }
+}
 
-    Ok(DcgDecision::Allow)
+fn sanitize_dcg_rule_id(rule_id: &str) -> Option<String> {
+    const MAX_RULE_ID_BYTES: usize = 128;
+    if rule_id.is_empty()
+        || rule_id.len() > MAX_RULE_ID_BYTES
+        || !rule_id.as_bytes()[0].is_ascii_alphanumeric()
+        || !rule_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'_' | b'-'))
+    {
+        return None;
+    }
+    // Preserve useful rule identifiers without propagating explanatory text,
+    // control characters, or tokens recognized by the built-in secret filter.
+    let redacted = redact_dcg_error_detail(rule_id);
+    (redacted == rule_id).then_some(redacted)
 }
 
 // ============================================================================
@@ -10230,6 +10270,222 @@ mod tests {
         ));
     }
 
+    fn dcg_reply(decision: &str, rule_id: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "hookSpecificOutput": {
+                "permissionDecision": decision,
+                "ruleId": rule_id,
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn dcg_parser_accepts_documented_hook_decisions() {
+        for reply in [b"".as_slice(), b" \r\n\t".as_slice()] {
+            assert!(matches!(parse_dcg_response(reply), Ok(DcgDecision::Allow)));
+        }
+        for decision in ["allow", "ALLOW"] {
+            assert!(matches!(
+                parse_dcg_response(&dcg_reply(decision, serde_json::Value::Null)),
+                Ok(DcgDecision::Allow)
+            ));
+        }
+        for decision in ["deny", "DeNy"] {
+            assert!(matches!(
+                parse_dcg_response(&dcg_reply(decision, serde_json::json!("core.git:reset-hard"))),
+                Ok(DcgDecision::Deny { rule_id: Some(rule) })
+                    if rule == "core.git:reset-hard"
+            ));
+        }
+        for decision in ["ask", "ASK"] {
+            assert!(matches!(
+                parse_dcg_response(&dcg_reply(decision, serde_json::json!("core.git:review"))),
+                Ok(DcgDecision::Ask { rule_id: Some(rule) }) if rule == "core.git:review"
+            ));
+        }
+    }
+
+    #[test]
+    fn dcg_parser_rejects_unknown_malformed_and_non_utf8_replies() {
+        let invalid_replies: &[&[u8]] = &[
+            b"null",
+            b"[]",
+            b"{}",
+            br#"{"hookSpecificOutput":{}}"#,
+            br#"{"hookSpecificOutput":{"permissionDecision":true}}"#,
+            br#"{"hookSpecificOutput":{"permissionDecision":"audit"}}"#,
+            br#"{"hookSpecificOutput":{"permissionDecision":""}}"#,
+            br#"{"hookSpecificOutput":{"permissionDecision":"allow","permissionDecision":"deny"}}"#,
+            br#"{"hookSpecificOutput":{"permissionDecision":"allow"}} trailing"#,
+            b"\xff",
+            b"{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\",\"ruleId\":\"\xff\"}}",
+        ];
+        for reply in invalid_replies {
+            assert!(matches!(parse_dcg_response(reply), Err(DcgError::Failed(_))));
+        }
+        assert!(matches!(
+            parse_dcg_response(&vec![b' '; DCG_STDOUT_LIMIT_BYTES + 1]),
+            Err(DcgError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn dcg_parser_preserves_restrictive_verdicts_with_unusable_rule_metadata() {
+        let invalid_metadata = [
+            serde_json::Value::Null,
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["not", "an", "identifier"]),
+            serde_json::json!({ "unexpected": "object" }),
+            serde_json::json!(""),
+            serde_json::json!("rule with spaces"),
+            serde_json::json!("rule\nwith-control-character"),
+            serde_json::json!("../rule"),
+            serde_json::json!("règle"),
+            serde_json::json!("r".repeat(129)),
+            serde_json::json!(
+                "sk-ant-api03-abcdefghijklmnopqrstuvwxyz12345678901234567890"
+            ),
+        ];
+        for metadata in &invalid_metadata {
+            assert!(matches!(
+                parse_dcg_response(&dcg_reply("deny", metadata.clone())),
+                Ok(DcgDecision::Deny { rule_id: None })
+            ));
+            assert!(matches!(
+                parse_dcg_response(&dcg_reply("ask", metadata.clone())),
+                Ok(DcgDecision::Ask { rule_id: None })
+            ));
+        }
+    }
+
+    #[test]
+    fn dcg_parser_failure_diagnostics_never_echo_response_contents() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz12345678901234567890";
+        for reply in [
+            dcg_reply(secret, serde_json::Value::Null),
+            format!("invalid response containing {secret}").into_bytes(),
+        ] {
+            let detail = dcg_failure_detail(parse_dcg_response(&reply));
+            assert!(!detail.contains(secret));
+            assert!(!detail.contains("invalid response containing"));
+        }
+    }
+
+    #[test]
+    fn command_gate_dcg_ask_requires_review_in_every_external_mode() {
+        for mode in [DcgMode::Required, DcgMode::Opportunistic] {
+            for deny_policy in [DcgDenyPolicy::Deny, DcgDenyPolicy::RequireApproval] {
+                let config = CommandGateConfig {
+                    enabled: true,
+                    dcg_mode: mode,
+                    dcg_deny_policy: deny_policy,
+                };
+                let outcome = evaluate_command_gate_with_runner("git status", &config, |_| {
+                    parse_dcg_response(&dcg_reply("ask", serde_json::json!("core.git:review")))
+                });
+                assert!(matches!(
+                    outcome,
+                    CommandGateOutcome::RequireApproval { rule_id, .. }
+                        if rule_id == "dcg.core.git:review"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn command_gate_invalid_dcg_protocol_preserves_configured_fallback() {
+        for mode in [DcgMode::Required, DcgMode::Opportunistic] {
+            let config = CommandGateConfig {
+                enabled: true,
+                dcg_mode: mode,
+                dcg_deny_policy: DcgDenyPolicy::Deny,
+            };
+            for reply in [
+                b"malformed JSON".to_vec(),
+                dcg_reply("unsupported", serde_json::Value::Null),
+            ] {
+                let outcome = evaluate_command_gate_with_runner("git status", &config, |_| {
+                    parse_dcg_response(&reply)
+                });
+                match mode {
+                    DcgMode::Required => assert!(matches!(
+                        outcome,
+                        CommandGateOutcome::RequireApproval { rule_id, .. }
+                            if rule_id == "command_gate.dcg_unavailable"
+                    )),
+                    DcgMode::Opportunistic => {
+                        assert!(matches!(outcome, CommandGateOutcome::Allow));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_gate_invalid_rule_metadata_cannot_downgrade_deny_or_ask() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz12345678901234567890";
+        for mode in [DcgMode::Required, DcgMode::Opportunistic] {
+            for deny_policy in [DcgDenyPolicy::Deny, DcgDenyPolicy::RequireApproval] {
+                let config = CommandGateConfig {
+                    enabled: true,
+                    dcg_mode: mode,
+                    dcg_deny_policy: deny_policy,
+                };
+                for decision in ["deny", "ask"] {
+                    for metadata in [serde_json::json!(123), serde_json::json!(secret)] {
+                        let reply = dcg_reply(decision, metadata);
+                        let outcome =
+                            evaluate_command_gate_with_runner("git status", &config, |_| {
+                                parse_dcg_response(&reply)
+                            });
+                        let (reason, rule_id) = match outcome {
+                            CommandGateOutcome::Deny { reason, rule_id } => {
+                                assert_eq!(decision, "deny");
+                                assert_eq!(deny_policy, DcgDenyPolicy::Deny);
+                                (reason, rule_id)
+                            }
+                            CommandGateOutcome::RequireApproval { reason, rule_id } => {
+                                assert!(
+                                    decision == "ask" || deny_policy == DcgDenyPolicy::RequireApproval
+                                );
+                                (reason, rule_id)
+                            }
+                            CommandGateOutcome::Allow => {
+                                panic!("invalid optional metadata must not erase a safety verdict")
+                            }
+                        };
+                        assert_eq!(rule_id, "dcg.unknown");
+                        assert!(!reason.contains(secret));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_gate_later_allow_does_not_erase_dcg_review() {
+        let config = CommandGateConfig {
+            enabled: true,
+            dcg_mode: DcgMode::Opportunistic,
+            dcg_deny_policy: DcgDenyPolicy::Deny,
+        };
+        let mut calls = 0;
+        let outcome =
+            evaluate_command_gate_with_runner("git status\ngit diff", &config, |_| {
+                calls += 1;
+                let decision = if calls == 1 { "ask" } else { "allow" };
+                parse_dcg_response(&dcg_reply(decision, serde_json::Value::Null))
+            });
+        assert_eq!(calls, 2);
+        assert!(matches!(
+            outcome,
+            CommandGateOutcome::RequireApproval { rule_id, .. } if rule_id == "dcg.unknown"
+        ));
+    }
+
     fn dcg_failure_detail(result: Result<DcgDecision, DcgError>) -> String {
         match result {
             Err(DcgError::Failed(detail)) => detail,
@@ -10282,6 +10538,33 @@ mod tests {
         let mut dcg = crate::runtime_async::process::Command::new("sh");
         dcg.args(["-c", script]);
         run_dcg_with_command(command, &mut dcg, timeout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_reads_explicit_decisions_from_settled_children() {
+        for decision in ["allow", "deny", "ask"] {
+            let reply = String::from_utf8(dcg_reply(
+                decision,
+                serde_json::json!("core.git:review"),
+            ))
+            .unwrap();
+            // All interpolated values are fixed fixture data, not command text.
+            let script = format!("cat >/dev/null; printf '%s' '{reply}'");
+            let result = run_dcg_fixture("git status", &script, Duration::from_secs(5));
+            match decision {
+                "allow" => assert!(matches!(result, Ok(DcgDecision::Allow))),
+                "deny" => assert!(matches!(
+                    result,
+                    Ok(DcgDecision::Deny { rule_id: Some(rule) }) if rule == "core.git:review"
+                )),
+                "ask" => assert!(matches!(
+                    result,
+                    Ok(DcgDecision::Ask { rule_id: Some(rule) }) if rule == "core.git:review"
+                )),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[cfg(unix)]

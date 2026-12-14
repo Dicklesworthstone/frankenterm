@@ -3604,11 +3604,12 @@ impl TraumaGuardConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandGateConfig {
-    /// Enable command safety gate for SendText
+    /// Enable the command safety gate for SendText and ExecCommand.
     pub enabled: bool,
-    /// dcg integration mode
+    /// External dcg integration mode. The native guard runs in every mode.
     pub dcg_mode: DcgMode,
-    /// Policy when dcg denies a command
+    /// Policy when the native guard or dcg denies a command, except hard denies.
+    /// An explicit dcg `ask` always requires approval, independently of this policy.
     pub dcg_deny_policy: DcgDenyPolicy,
 }
 
@@ -3626,10 +3627,15 @@ impl Default for CommandGateConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DcgMode {
+    /// Disable the external helper while retaining the native guard.
     Disabled,
-    /// In-process command guard (zero-latency, no subprocess).
+    /// Use the in-process command guard without an external subprocess.
     Native,
+    /// Consult dcg when available, with native fallback on helper failure.
+    /// A valid dcg `ask` still requires approval.
     Opportunistic,
+    /// Require approval when dcg is unavailable, fails, exceeds its execution
+    /// budget, or returns an invalid response, as well as on a valid `ask`.
     Required,
 }
 
