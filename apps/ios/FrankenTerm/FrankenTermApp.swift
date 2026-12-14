@@ -5593,9 +5593,6 @@ private struct WorkspaceKeysSheet: View {
                             }
                             if let saved {
                                 Section {
-                                    ForEach(saved.deviceKeys) { key in
-                                        phoneKeyRow(key, workspace: saved)
-                                    }
                                     Button("Create Phone SSH Key", systemImage: "key.horizontal") {
                                         reviewed = nil; hostReview = nil
                                         deviceReview = model.reviewDeviceKeyChange(.generate, workspaceID: workspaceID)
@@ -5612,56 +5609,33 @@ private struct WorkspaceKeysSheet: View {
                                 } footer: {
                                     Text("A separate phone identity can be revoked on a server without revoking your Mac's key. Export its public enrollment request to FrankenTerm Export on your Mac, compare the fingerprint, and authorize selected server accounts. Use Save Results on the Mac, open that JSON here, then review and select the routes to use. Private keys stay in protected storage on this device. Up to 16 phone keys can be retained in a workspace.")
                                 }
-                            }
-                            Section {
-                                ForEach(document.credentials.filter { key in saved?.deviceKeys.contains(where: { $0.id == key.id }) != true }) { key in
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Text(verbatim: key.id).font(.headline)
-                                        Text(verbatim: key.algorithm).font(.caption).foregroundStyle(.secondary)
-                                        Text(verbatim: key.fingerprint).font(.system(.caption, design: .monospaced))
-                                            .textSelection(.enabled)
-                                        let pending = model.unconfirmedCredentialRevocations.contains(key.fingerprint)
-                                        let revoked = model.locallyRevokedFingerprints.contains(key.fingerprint)
-                                        if pending {
-                                            Label("Blocked in this app; saving needs retry", systemImage: "exclamationmark.shield")
-                                                .font(.callout)
-                                        } else if revoked {
-                                            Label("Revoked on this phone", systemImage: "key.slash").font(.callout)
-                                        } else if model.availableCredentials[workspaceID]?.contains(key.id) == true {
-                                            Label("Key present on this phone", systemImage: "key.fill").font(.callout)
-                                        } else {
-                                            Label("Key unavailable on this phone", systemImage: "key").font(.callout)
-                                        }
-                                        let routeCount = document.routes.filter { $0.credentialIDs.contains(key.id) }.count
-                                        Text("Used by \(routeCount) routes in this workspace").font(.caption).foregroundStyle(.secondary)
-                                        if let certificate = key.userCertificate {
-                                            certificateRenewalRow(key, certificate: certificate, blocked: revoked || pending)
-                                        }
-                                        Button("Import Matching Key…", systemImage: "square.and.arrow.down") {
-                                            reviewed = nil
-                                            model.beginCredentialImport(workspaceID: workspaceID, credentialID: key.id)
-                                        }.disabled(revoked || pending || model.credentialImport != nil)
-                                            .accessibilityIdentifier("keys.import.\(key.id)")
-                                        Button(pending ? "Retry Saving Revocation" : "Revoke on This Phone", role: .destructive) {
-                                            hostReview = nil
-                                            reviewed = model.reviewCredentialRevocation(workspaceID: workspaceID, credentialID: key.id)
-                                        }.disabled(revoked && !pending)
-                                    }.padding(.vertical, 6)
+                                ForEach(Array(saved.deviceKeys.enumerated()), id: \.element.id) { index, key in
+                                    phoneKeySection(key, index: index, total: saved.deviceKeys.count, workspace: saved)
                                 }
-                            } header: {
-                                Text(verbatim: document.name)
-                            } footer: {
-                                Text("Revocation blocks this fingerprint in every workspace on this phone, including later imports. It does not erase stored key material or revoke access on your Mac or SSH servers.")
+                            }
+                            let importedCredentials = document.credentials.filter { key in
+                                saved?.deviceKeys.contains(where: { $0.id == key.id }) != true
+                            }
+                            if importedCredentials.isEmpty {
+                                Section {
+                                    EmptyView()
+                                } header: {
+                                    Text(verbatim: document.name)
+                                } footer: {
+                                    Text("Revocation blocks this fingerprint in every workspace on this phone, including later imports. It does not erase stored key material or revoke access on your Mac or SSH servers.")
+                                }
+                            } else {
+                                ForEach(Array(importedCredentials.enumerated()), id: \.element.id) { index, key in
+                                    importedCredentialSection(key, isFirst: index == 0,
+                                                              isLast: index == importedCredentials.count - 1,
+                                                              document: document)
+                                }
                             }
                             if !document.hostTrust.isEmpty {
-                                Section {
-                                    ForEach(Self.endpoints(document)) { endpoint in
-                                        hostRow(endpoint, document: document)
-                                    }
-                                } header: {
-                                    Text("Host Keys")
-                                } footer: {
-                                    Text("Blocking a host key stops every workspace on this phone from accepting it from that host and port, including later imports. Your Mac and the server are unchanged.")
+                                let endpoints = Self.endpoints(document)
+                                ForEach(Array(endpoints.enumerated()), id: \.element.id) { index, endpoint in
+                                    hostSection(endpoint, isFirst: index == 0,
+                                                isLast: index == endpoints.count - 1, document: document)
                                 }
                             }
                         }.disabled(model.busy)
@@ -5848,45 +5822,90 @@ private struct WorkspaceKeysSheet: View {
         }
     }
 
-    private func certificateRenewalRow(_ key: WorkspaceDocument.Credential,
-                                       certificate: SSHUserCertificate, blocked: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("SSH User Certificate", systemImage: "checkmark.seal")
-                .font(.callout)
-            Text(verbatim: "Expires \(CertificateValidityLabel.date(certificate.validBefore))")
-                .font(.caption).foregroundStyle(.secondary)
-                .accessibilityIdentifier("keys.certificate.expiry.\(key.id)")
-            Button("Import Renewed Certificate…", systemImage: "arrow.clockwise") {
-                reviewed = nil; hostReview = nil; hostKeyCheck = nil; deviceReview = nil
-                certificateFile = model.reviewCertificateFile(workspaceID: workspaceID, credentialID: key.id)
-                choosingCertificateFile = certificateFile != nil
-            }.disabled(blocked || model.credentialImport != nil)
-                .accessibilityIdentifier("keys.certificate.renew.\(key.id)")
-            Text("Choose the public certificate renewed by the same authority for this key. Its accounts and permissions must match the current certificate.")
-                .font(.caption).foregroundStyle(.secondary)
+    @ViewBuilder
+    private func importedCredentialSection(_ key: WorkspaceDocument.Credential, isFirst: Bool, isLast: Bool,
+                                           document: WorkspaceDocument) -> some View {
+        let pending = model.unconfirmedCredentialRevocations.contains(key.fingerprint)
+        let revoked = model.locallyRevokedFingerprints.contains(key.fingerprint)
+        let routeCount = document.routes.filter { $0.credentialIDs.contains(key.id) }.count
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: key.id).font(.headline)
+                Text(verbatim: key.algorithm).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: key.fingerprint).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                if pending {
+                    Label("Blocked in this app; saving needs retry", systemImage: "exclamationmark.shield")
+                        .font(.callout)
+                } else if revoked {
+                    Label("Revoked on this phone", systemImage: "key.slash").font(.callout)
+                } else if model.availableCredentials[workspaceID]?.contains(key.id) == true {
+                    Label("Key present on this phone", systemImage: "key.fill").font(.callout)
+                } else {
+                    Label("Key unavailable on this phone", systemImage: "key").font(.callout)
+                }
+                Text("Used by \(routeCount) routes in this workspace").font(.caption).foregroundStyle(.secondary)
+            }.padding(.vertical, 4)
+            if let certificate = key.userCertificate {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("SSH User Certificate", systemImage: "checkmark.seal")
+                        .font(.callout)
+                    Text(verbatim: "Expires \(CertificateValidityLabel.date(certificate.validBefore))")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("keys.certificate.expiry.\(key.id)")
+                    Text("Choose the public certificate renewed by the same authority for this key. Its accounts and permissions must match the current certificate.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4)
+                Button("Import Renewed Certificate…", systemImage: "arrow.clockwise") {
+                    reviewed = nil; hostReview = nil; hostKeyCheck = nil; deviceReview = nil
+                    certificateFile = model.reviewCertificateFile(workspaceID: workspaceID, credentialID: key.id)
+                    choosingCertificateFile = certificateFile != nil
+                }.disabled(revoked || pending || model.credentialImport != nil)
+                    .accessibilityIdentifier("keys.certificate.renew.\(key.id)")
+            }
+            Button("Import Matching Key…", systemImage: "square.and.arrow.down") {
+                reviewed = nil
+                model.beginCredentialImport(workspaceID: workspaceID, credentialID: key.id)
+            }.disabled(revoked || pending || model.credentialImport != nil)
+                .accessibilityIdentifier("keys.import.\(key.id)")
+            Button(pending ? "Retry Saving Revocation" : "Revoke on This Phone", role: .destructive) {
+                hostReview = nil
+                reviewed = model.reviewCredentialRevocation(workspaceID: workspaceID, credentialID: key.id)
+            }.disabled(revoked && !pending)
+        } header: {
+            if isFirst { Text(verbatim: document.name) }
+        } footer: {
+            if isLast {
+                Text("Revocation blocks this fingerprint in every workspace on this phone, including later imports. It does not erase stored key material or revoke access on your Mac or SSH servers.")
+            }
         }
     }
 
-    private func phoneKeyRow(_ key: WorkspaceDeviceKey, workspace: InstalledWorkspace) -> some View {
+    @ViewBuilder
+    private func phoneKeySection(_ key: WorkspaceDeviceKey, index: Int, total: Int,
+                                 workspace: InstalledWorkspace) -> some View {
         let revoked = model.locallyRevokedFingerprints.contains(key.fingerprint)
         let pending = model.unconfirmedCredentialRevocations.contains(key.fingerprint)
         let assignments = workspace.deviceKeyAssignments.filter { $0.credentialID == key.id }
-        return VStack(alignment: .leading, spacing: 10) {
-            Label("Ed25519 phone key", systemImage: "iphone.gen3")
-                .font(.headline)
-            Text(verbatim: key.fingerprint).font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-            if pending {
-                Label("Blocked in this app; saving needs retry", systemImage: "exclamationmark.shield")
-            } else if revoked {
-                Label("Revoked on this phone", systemImage: "key.slash")
-            } else if model.availableCredentials[workspaceID]?.contains(key.id) == true {
-                Label("Private key protected on this phone", systemImage: "lock.shield")
-            } else {
-                Label("Private key unavailable on this phone", systemImage: "exclamationmark.triangle")
-            }
-            Text(assignments.isEmpty ? "Not assigned to a route" : "Chosen for \(assignments.count) routes")
-                .font(.caption).foregroundStyle(.secondary)
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Ed25519 phone key", systemImage: "iphone.gen3")
+                    .font(.headline)
+                Text(verbatim: key.fingerprint).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                if pending {
+                    Label("Blocked in this app; saving needs retry", systemImage: "exclamationmark.shield")
+                        .font(.callout)
+                } else if revoked {
+                    Label("Revoked on this phone", systemImage: "key.slash").font(.callout)
+                } else if model.availableCredentials[workspaceID]?.contains(key.id) == true {
+                    Label("Private key protected on this phone", systemImage: "lock.shield").font(.callout)
+                } else {
+                    Label("Private key unavailable on this phone", systemImage: "exclamationmark.triangle").font(.callout)
+                }
+                Text(assignments.isEmpty ? "Not assigned to a route" : "Chosen for \(assignments.count) routes")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(.vertical, 4)
             DisclosureGroup("Public Key") {
                 Text(verbatim: key.authorizedKey).font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled).padding(.top, 6)
@@ -5922,7 +5941,9 @@ private struct WorkspaceKeysSheet: View {
                 hostReview = nil; deviceReview = nil
                 reviewed = model.reviewCredentialRevocation(workspaceID: workspaceID, credentialID: key.id)
             }.disabled(revoked && !pending)
-        }.font(.callout).padding(.vertical, 6)
+        } header: {
+            Text(total > 1 ? "Phone Key \(index + 1) of \(total)" : "Phone Key")
+        }
     }
 
     /// One host and port, and each pinned key or authority there, once.
@@ -5951,7 +5972,9 @@ private struct WorkspaceKeysSheet: View {
         }
     }
 
-    private func hostRow(_ endpoint: HostEndpoint, document: WorkspaceDocument) -> some View {
+    @ViewBuilder
+    private func hostSection(_ endpoint: HostEndpoint, isFirst: Bool, isLast: Bool,
+                             document: WorkspaceDocument) -> some View {
         let scopes = model.localPolicies[workspaceID]?.revokedHostKeysByTrustScope ?? [:]
         let blocked = Set(endpoint.trusts.flatMap { (scopes[$0.canonicalTrustScope] ?? []).map(\.fingerprint) })
         let unsavedScopes = model.localPolicies[workspaceID]?.unsavedHostKeysByTrustScope ?? [:]
@@ -5961,18 +5984,13 @@ private struct WorkspaceKeysSheet: View {
         let sourcePolicies = endpoint.trusts.compactMap {
             try? WorkspaceHostRevocationPresentation(document: document, trustID: $0.id, historicalSources: sourceHistory)
         }
-        return VStack(alignment: .leading, spacing: 10) {
+        Section {
             Text(verbatim: "\(endpoint.trusts[0].displayHost) port \(endpoint.trusts[0].port)").font(.headline)
             ForEach(endpoint.trusts.filter { !$0.hasConfiguredIdentity }) { trust in
+                let route = model.hostKeyVerificationRoute(workspaceID: workspaceID, trustID: trust.id)
                 VStack(alignment: .leading, spacing: 6) {
                     Label("No verified host key", systemImage: "questionmark.shield").font(.callout)
-                    if let route = model.hostKeyVerificationRoute(workspaceID: workspaceID, trustID: trust.id) {
-                        Button("Check Host Key…", systemImage: "checkmark.shield") {
-                            reviewed = nil; hostReview = nil; deviceReview = nil
-                            guard let review = model.reviewHostKeyVerification(workspaceID: workspaceID, trustID: trust.id) else { return }
-                            if review.jumpAccounts.isEmpty { model.beginHostKeyVerification(review) }
-                            else { hostKeyCheck = review }
-                        }.accessibilityIdentifier("hostkeys.check.\(trust.id)")
+                    if let route {
                         Text(route.jumpRoutes.isEmpty
                             ? "Connects only to read the server's public host key. No credential is offered. Compare the fingerprint independently before trusting it."
                             : "Uses this route's already trusted jump hosts. Review their accounts before signing in; the destination receives no credential. Compare its fingerprint independently before trusting it.")
@@ -5981,9 +5999,22 @@ private struct WorkspaceKeysSheet: View {
                         Text("Make each jump host ready first, including its verified host key and permitted sign-in method, or import verified trust from your Mac.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                }.padding(.vertical, 4)
+                if route != nil {
+                    Button("Check Host Key…", systemImage: "checkmark.shield") {
+                        reviewed = nil; hostReview = nil; deviceReview = nil
+                        guard let review = model.reviewHostKeyVerification(workspaceID: workspaceID, trustID: trust.id) else { return }
+                        if review.jumpAccounts.isEmpty { model.beginHostKeyVerification(review) }
+                        else { hostKeyCheck = review }
+                    }.accessibilityIdentifier("hostkeys.check.\(trust.id)")
                 }
             }
             ForEach(endpoint.pins) { pin in
+                let isUnsaved = unsaved.contains(pin.key.fingerprint)
+                let isBlocked = blocked.contains(pin.key.fingerprint)
+                let isRevoked = revoked.contains(pin.key.fingerprint) || sourcePolicies.contains(where: {
+                    $0.trustID == pin.trustID && $0.deniesKnownKey(pin.key)
+                })
                 VStack(alignment: .leading, spacing: 6) {
                     if endpoint.trusts.contains(where: { $0.certificateAuthorities.contains(pin.key) }) {
                         Label("Host certificate authority", systemImage: "checkmark.seal").font(.callout)
@@ -5993,29 +6024,30 @@ private struct WorkspaceKeysSheet: View {
                     Text(verbatim: pin.key.algorithm).font(.caption).foregroundStyle(.secondary)
                     Text(verbatim: pin.key.fingerprint).font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
-                    if unsaved.contains(pin.key.fingerprint) {
+                    if isUnsaved {
                         // Refused until the app quits; a relaunch would trust it.
                         Label("Blocked until FrankenTerm quits. The block was not saved.",
                               systemImage: "exclamationmark.shield").font(.callout)
-                        Button("Save Block", role: .destructive) {
-                            reviewed = nil
-                            hostReview = model.reviewHostRevocation(workspaceID: workspaceID, trustID: pin.trustID,
-                                                                    key: pin.key)
-                        }.accessibilityIdentifier("hostkeys.save.\(pin.trustID)")
-                    } else if blocked.contains(pin.key.fingerprint) {
+                    } else if isBlocked {
                         Label("Blocked on this phone", systemImage: "xmark.shield").font(.callout)
-                    } else if revoked.contains(pin.key.fingerprint) || sourcePolicies.contains(where: {
-                        $0.trustID == pin.trustID && $0.deniesKnownKey(pin.key)
-                    }) {
+                    } else if isRevoked {
                         Label("Revoked by this workspace", systemImage: "xmark.shield").font(.callout)
                     } else {
                         Label("Trusted for this host", systemImage: "checkmark.shield").font(.callout)
-                        Button("Stop Trusting on This Phone", role: .destructive) {
-                            reviewed = nil
-                            hostReview = model.reviewHostRevocation(workspaceID: workspaceID, trustID: pin.trustID,
-                                                                    key: pin.key)
-                        }.accessibilityIdentifier("hostkeys.block.\(pin.trustID)")
                     }
+                }.padding(.vertical, 4)
+                if isUnsaved {
+                    Button("Save Block", role: .destructive) {
+                        reviewed = nil
+                        hostReview = model.reviewHostRevocation(workspaceID: workspaceID, trustID: pin.trustID,
+                                                                key: pin.key)
+                    }.accessibilityIdentifier("hostkeys.save.\(pin.trustID)")
+                } else if !isBlocked && !isRevoked {
+                    Button("Stop Trusting on This Phone", role: .destructive) {
+                        reviewed = nil
+                        hostReview = model.reviewHostRevocation(workspaceID: workspaceID, trustID: pin.trustID,
+                                                                key: pin.key)
+                    }.accessibilityIdentifier("hostkeys.block.\(pin.trustID)")
                 }
             }
             ForEach(sourcePolicies.filter(\.isVisible), id: \.trustID) { policy in
@@ -6025,18 +6057,24 @@ private struct WorkspaceKeysSheet: View {
                 if let route = model.hostKeyVerificationRoute(workspaceID: workspaceID, trustID: trust.id) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: "Phone verification · Route \(route.id)").font(.caption).foregroundStyle(.secondary)
-                        Button("Check for a Changed Host Key…", systemImage: "arrow.triangle.2.circlepath") {
-                            reviewed = nil; hostReview = nil; deviceReview = nil
-                            guard let review = model.reviewHostKeyVerification(workspaceID: workspaceID, trustID: trust.id) else { return }
-                            if review.jumpAccounts.isEmpty { model.beginHostKeyVerification(review) }
-                            else { hostKeyCheck = review }
-                        }.accessibilityIdentifier("hostkeys.replace.\(trust.id)")
                         Text("For a rebuilt server or a planned key rotation, check its current public key and compare the old and new fingerprints before changing this phone's verification.")
                             .font(.caption).foregroundStyle(.secondary)
-                    }
+                    }.padding(.vertical, 4)
+                    Button("Check for a Changed Host Key…", systemImage: "arrow.triangle.2.circlepath") {
+                        reviewed = nil; hostReview = nil; deviceReview = nil
+                        guard let review = model.reviewHostKeyVerification(workspaceID: workspaceID, trustID: trust.id) else { return }
+                        if review.jumpAccounts.isEmpty { model.beginHostKeyVerification(review) }
+                        else { hostKeyCheck = review }
+                    }.accessibilityIdentifier("hostkeys.replace.\(trust.id)")
                 }
             }
-        }.padding(.vertical, 6)
+        } header: {
+            if isFirst { Text("Host Keys") }
+        } footer: {
+            if isLast {
+                Text("Blocking a host key stops every workspace on this phone from accepting it from that host and port, including later imports. Your Mac and the server are unchanged.")
+            }
+        }
     }
 }
 
@@ -6195,21 +6233,29 @@ private struct WorkspaceDeviceKeyRoutesSheet: View {
                         if let message = model.credentialMessage {
                             Section { Text(verbatim: message) }
                         }
-                        Section {
-                            ForEach(routes) { route in
+                        if routes.isEmpty {
+                            Section {
+                                Text("No route currently permits this plain Ed25519 identity. Certificate and mandatory identity policies cannot be replaced by a generated key.")
+                            } header: { Text("Routes in \(imported.name)") } footer: {
+                                Text("A route choice replaces its imported public-key candidates only on this phone. Host verification, jump-host policies and permitted additional authentication methods still apply. Server authorization is verified during the next sign-in.")
+                            }
+                        } else {
+                            ForEach(Array(routes.enumerated()), id: \.element.id) { index, route in
                                 let chosen = assigned.contains { $0.routeID == route.id }
                                 let needsReview = (try? saved.deviceKeyAssignmentNeedsReview(routeID: route.id)) == true
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text(verbatim: "\(route.user)@\(route.host):\(route.port)")
-                                        .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                                    let machines = imported.machines.filter { $0.routeIDs.contains(route.id) }.map(\.name)
-                                    Text(verbatim: machines.isEmpty ? "Jump route · \(route.id)" : machines.joined(separator: ", "))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    if chosen {
-                                        Label(needsReview ? "Imported route changed — review required" : "This phone key is selected",
-                                              systemImage: needsReview ? "exclamationmark.shield" : "checkmark.circle")
-                                            .font(.callout)
-                                    }
+                                let machines = imported.machines.filter { $0.routeIDs.contains(route.id) }.map(\.name)
+                                Section {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(verbatim: "\(route.user)@\(route.host):\(route.port)")
+                                            .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                                        Text(verbatim: machines.isEmpty ? "Jump route · \(route.id)" : machines.joined(separator: ", "))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        if chosen {
+                                            Label(needsReview ? "Imported route changed — review required" : "This phone key is selected",
+                                                  systemImage: needsReview ? "exclamationmark.shield" : "checkmark.circle")
+                                                .font(.callout)
+                                        }
+                                    }.padding(.vertical, 4)
                                     if eligible.contains(route.id) {
                                         Button(needsReview && chosen ? "Review Updated Route" : "Use This Phone Key") {
                                             review = model.reviewDeviceKeyChange(.assign(credentialID: key.id, routeID: route.id),
@@ -6224,22 +6270,21 @@ private struct WorkspaceDeviceKeyRoutesSheet: View {
                                             review = model.reviewDeviceKeyChange(.remove(routeID: route.id), workspaceID: workspaceID)
                                         }.accessibilityIdentifier("keys.phone.unassign.\(route.id)")
                                     }
-                                }.padding(.vertical, 6)
+                                } header: {
+                                    if index == 0 { Text("Routes in \(imported.name)") }
+                                } footer: {
+                                    if index == routes.count - 1 {
+                                        Text("A route choice replaces its imported public-key candidates only on this phone. Host verification, jump-host policies and permitted additional authentication methods still apply. Server authorization is verified during the next sign-in.")
+                                    }
+                                }
                             }
-                            if routes.isEmpty {
-                                Text("No route currently permits this plain Ed25519 identity. Certificate and mandatory identity policies cannot be replaced by a generated key.")
-                            }
-                        } header: { Text("Routes in \(imported.name)") } footer: {
-                            Text("A route choice replaces its imported public-key candidates only on this phone. Host verification, jump-host policies and permitted additional authentication methods still apply. Server authorization is verified during the next sign-in.")
                         }
                         if !removedChoices.isEmpty {
                             Section {
                                 ForEach(removedChoices, id: \.routeID) { choice in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text(verbatim: choice.routeID).font(.caption.monospaced())
-                                        Button("Forget This Removed Route's Key Choice") {
-                                            review = model.reviewDeviceKeyChange(.remove(routeID: choice.routeID), workspaceID: workspaceID)
-                                        }
+                                    Text(verbatim: choice.routeID).font(.caption.monospaced())
+                                    Button("Forget This Removed Route's Key Choice") {
+                                        review = model.reviewDeviceKeyChange(.remove(routeID: choice.routeID), workspaceID: workspaceID)
                                     }
                                 }
                             } header: { Text("Removed Routes") } footer: {
