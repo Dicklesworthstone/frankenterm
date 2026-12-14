@@ -2486,6 +2486,7 @@ pub struct TermWindow {
     /// here to call `begin_gesture` once per gesture rather than
     /// per `resize` event.
     quad_buffer_in_resize_gesture: bool,
+    live_resize_mux_throttle: resize::LiveResizeMuxThrottle,
     shape_cache: RefCell<LfuCache<ShapeCacheKey, Rc<CachedShape>>>,
     line_to_ele_shape_cache: RefCell<LfuCache<LineToEleShapeCacheKey, LineToElementShapeItem>>,
 
@@ -4925,6 +4926,7 @@ impl TermWindow {
             sync_output_state: Arc::new(Mutex::new(SyncOutputState::default())),
             quad_buffer_policy: render::elastic_buffer::ElasticBuffer::new(0),
             quad_buffer_in_resize_gesture: false,
+            live_resize_mux_throttle: resize::LiveResizeMuxThrottle::default(),
             shape_cache: RefCell::new(LfuCache::new(
                 "shape_cache.hit.rate",
                 "shape_cache.miss.rate",

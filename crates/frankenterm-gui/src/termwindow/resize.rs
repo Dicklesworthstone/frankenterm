@@ -23,6 +23,99 @@ use wezterm_term::TerminalSize;
 /// a native scale-change-to-present experiment qualifies a replacement.
 const SCALE_CHANGE_GLYPH_WARMUP_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// Minimum interval between active-tab mux `tab.resize` dispatches during an
+/// interactive `live_resizing` drag. Inactive tabs are deferred until the live
+/// resize gesture ends so each drag step does not broadcast an N-tab resize
+/// storm over the mux connection.
+const LIVE_RESIZE_MUX_THROTTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveResizeCommitAction {
+    None,
+    ActiveTabOnly(TerminalSize),
+    AllTabs(TerminalSize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LiveResizeMuxThrottle {
+    last_active_dispatch: Option<std::time::Instant>,
+    last_active_size: Option<TerminalSize>,
+    pending_size: Option<TerminalSize>,
+    trailing_flush_scheduled: bool,
+    generation: u64,
+}
+
+impl LiveResizeMuxThrottle {
+    fn has_pending(&self) -> bool {
+        self.pending_size.is_some()
+    }
+
+    fn on_grid_size_change(
+        &mut self,
+        size: TerminalSize,
+        live_resizing: bool,
+        now: std::time::Instant,
+    ) -> (LiveResizeCommitAction, Option<(u64, std::time::Duration)>) {
+        if !live_resizing {
+            self.generation = self.generation.wrapping_add(1);
+            self.last_active_dispatch = None;
+            self.last_active_size = None;
+            self.pending_size = None;
+            self.trailing_flush_scheduled = false;
+            return (LiveResizeCommitAction::AllTabs(size), None);
+        }
+
+        self.pending_size = Some(size);
+        let elapsed = self
+            .last_active_dispatch
+            .map(|last| now.saturating_duration_since(last));
+        if elapsed.is_none_or(|elapsed| elapsed >= LIVE_RESIZE_MUX_THROTTLE_INTERVAL) {
+            self.last_active_dispatch = Some(now);
+            self.last_active_size = Some(size);
+            self.trailing_flush_scheduled = false;
+            (LiveResizeCommitAction::ActiveTabOnly(size), None)
+        } else if !self.trailing_flush_scheduled {
+            self.trailing_flush_scheduled = true;
+            let delay =
+                LIVE_RESIZE_MUX_THROTTLE_INTERVAL.saturating_sub(elapsed.unwrap_or_default());
+            (LiveResizeCommitAction::None, Some((self.generation, delay)))
+        } else {
+            (LiveResizeCommitAction::None, None)
+        }
+    }
+
+    fn on_trailing_flush(
+        &mut self,
+        generation: u64,
+        now: std::time::Instant,
+    ) -> LiveResizeCommitAction {
+        if generation != self.generation {
+            return LiveResizeCommitAction::None;
+        }
+        self.trailing_flush_scheduled = false;
+        let Some(size) = self.pending_size else {
+            return LiveResizeCommitAction::None;
+        };
+        if self.last_active_size == Some(size) {
+            return LiveResizeCommitAction::None;
+        }
+        self.last_active_dispatch = Some(now);
+        self.last_active_size = Some(size);
+        LiveResizeCommitAction::ActiveTabOnly(size)
+    }
+
+    fn finish_gesture(&mut self) -> LiveResizeCommitAction {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_active_dispatch = None;
+        self.last_active_size = None;
+        self.trailing_flush_scheduled = false;
+        self.pending_size.take().map_or(
+            LiveResizeCommitAction::None,
+            LiveResizeCommitAction::AllTabs,
+        )
+    }
+}
+
 /// Put visible work ahead of hidden tabs on the shared mux connection. Keep
 /// every tab's resize and preserve the relative order of the remaining tabs.
 /// A missing active index falls back to the original order.
@@ -361,12 +454,18 @@ impl super::TermWindow {
             self.end_quad_resize_gesture();
         }
         if dimensions.pixel_width == 0 || dimensions.pixel_height == 0 {
+            if !live_resizing {
+                self.flush_pending_live_resize_mux_tabs();
+            }
             // on windows, this can happen when minimizing the window.
             // NOP!
             log::trace!("new dimensions are zero: NOP!");
             return;
         }
         if self.dimensions == dimensions && self.window_state == window_state {
+            if !live_resizing {
+                self.flush_pending_live_resize_mux_tabs();
+            }
             // It didn't really change
             log::trace!("dimensions didn't change NOP!");
             return;
@@ -643,6 +742,78 @@ impl super::TermWindow {
         }
     }
 
+    fn apply_mux_tab_resize(&mut self, action: LiveResizeCommitAction) {
+        let (size, active_only) = match action {
+            LiveResizeCommitAction::None => return,
+            LiveResizeCommitAction::ActiveTabOnly(size) => (size, true),
+            LiveResizeCommitAction::AllTabs(size) => (size, false),
+        };
+        if let Some(mux) = Mux::try_get() {
+            // Capture without the `mux.windows` read guard held: it takes
+            // pane_authority, tabs and windows itself, the reverse of the
+            // mux's write order.
+            if mux.get_window(self.mux_window_id).is_some() {
+                self.capture_remote_viewports_before_resize(&mux);
+            }
+            if let Some(window) = mux.get_window(self.mux_window_id) {
+                if active_only {
+                    if let Some(tab) = window.get_active() {
+                        tab.resize(size);
+                    }
+                } else {
+                    for index in resize_tab_indices(window.len(), window.get_active_idx()) {
+                        if let Some(tab) = window.get_by_idx(index) {
+                            tab.resize(size);
+                        }
+                    }
+                }
+            }
+        }
+        self.resize_overlays();
+    }
+
+    fn flush_pending_live_resize_mux_tabs(&mut self) {
+        let action = self.live_resize_mux_throttle.finish_gesture();
+        self.apply_mux_tab_resize(action);
+    }
+
+    fn flush_live_resize_trailing(&mut self, generation: u64) {
+        if !self.quad_buffer_in_resize_gesture {
+            return;
+        }
+        let action = self
+            .live_resize_mux_throttle
+            .on_trailing_flush(generation, std::time::Instant::now());
+        self.apply_mux_tab_resize(action);
+    }
+
+    fn schedule_live_resize_trailing_flush(
+        &self,
+        window: &Window,
+        generation: u64,
+        delay: std::time::Duration,
+    ) {
+        let window = window.clone();
+        match promise::spawn::try_reserve_main_thread(
+            promise::spawn::MainThreadServiceClass::Input,
+            4 * 1024,
+        ) {
+            promise::spawn::MainThreadReservationOutcome::Reserved(reservation) => {
+                reservation
+                    .spawn_local(async move {
+                        promise::spawn::sleep(delay).await;
+                        window.notify(super::TermWindowNotif::Apply(Box::new(move |tw| {
+                            tw.flush_live_resize_trailing(generation);
+                        })));
+                    })
+                    .detach();
+            }
+            rejected => {
+                log::debug!("not scheduling live-resize trailing flush: {rejected:?}");
+            }
+        }
+    }
+
     pub fn apply_dimensions(
         &mut self,
         dimensions: &Dimensions,
@@ -827,22 +998,18 @@ impl super::TermWindow {
             // The same transition already retired coordinate-dependent quads
             // above; record the additional cause without invalidating twice.
             self.record_render_invalidation(RenderInvalidationCause::TerminalGrid);
-            if let Some(mux) = Mux::try_get() {
-                // Capture without the `mux.windows` read guard held: it takes
-                // pane_authority, tabs and windows itself, the reverse of the
-                // mux's write order.
-                if mux.get_window(self.mux_window_id).is_some() {
-                    self.capture_remote_viewports_before_resize(&mux);
-                }
-                if let Some(window) = mux.get_window(self.mux_window_id) {
-                    for index in resize_tab_indices(window.len(), window.get_active_idx()) {
-                        if let Some(tab) = window.get_by_idx(index) {
-                            tab.resize(size);
-                        }
-                    }
-                }
+            let (action, trailing) = self.live_resize_mux_throttle.on_grid_size_change(
+                size,
+                self.quad_buffer_in_resize_gesture,
+                std::time::Instant::now(),
+            );
+            self.apply_mux_tab_resize(action);
+            if let Some((generation, delay)) = trailing {
+                self.schedule_live_resize_trailing_flush(window, generation, delay);
             }
-            self.resize_overlays();
+        } else if !self.quad_buffer_in_resize_gesture && self.live_resize_mux_throttle.has_pending()
+        {
+            self.flush_pending_live_resize_mux_tabs();
         }
         self.invalidate_fancy_tab_bar();
         self.update_title();
@@ -1986,5 +2153,112 @@ mod tests {
                 "new-generation line shape {index} was crowded out by stale entries"
             );
         }
+    }
+
+    fn test_terminal_size(rows: usize, cols: usize) -> super::TerminalSize {
+        super::TerminalSize {
+            rows,
+            cols,
+            pixel_height: rows * 16,
+            pixel_width: cols * 8,
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn live_resize_throttle_coalesces_active_tab_and_converges_all_tabs_at_gesture_end() {
+        let mut throttle = super::LiveResizeMuxThrottle::default();
+        let t0 = std::time::Instant::now();
+        let s1 = test_terminal_size(24, 80);
+        let s2 = test_terminal_size(25, 82);
+        let s3 = test_terminal_size(26, 84);
+        let s4 = test_terminal_size(27, 86);
+
+        // Leading edge dispatches to the active tab only, deferring inactive tabs.
+        assert_eq!(
+            throttle.on_grid_size_change(s1, true, t0),
+            (super::LiveResizeCommitAction::ActiveTabOnly(s1), None)
+        );
+        assert!(throttle.has_pending());
+
+        // Second step inside the throttle window schedules one trailing flush.
+        let (action, trailing) =
+            throttle.on_grid_size_change(s2, true, t0 + std::time::Duration::from_millis(10));
+        assert_eq!(action, super::LiveResizeCommitAction::None);
+        let (gen1, delay) = trailing.expect("first coalesced step schedules trailing flush");
+        assert_eq!(delay, std::time::Duration::from_millis(40));
+
+        // Third step in the same window updates pending size without scheduling a second timer.
+        assert_eq!(
+            throttle.on_grid_size_change(s3, true, t0 + std::time::Duration::from_millis(25)),
+            (super::LiveResizeCommitAction::None, None)
+        );
+
+        // Trailing flush dispatches the newest coalesced size to the active tab only.
+        assert_eq!(
+            throttle.on_trailing_flush(gen1, t0 + std::time::Duration::from_millis(50)),
+            super::LiveResizeCommitAction::ActiveTabOnly(s3)
+        );
+        // Inactive tabs still need convergence when the drag ends.
+        assert!(throttle.has_pending());
+
+        // Repeating the same trailing generation is a no-op once dispatched.
+        assert_eq!(
+            throttle.on_trailing_flush(gen1, t0 + std::time::Duration::from_millis(55)),
+            super::LiveResizeCommitAction::None
+        );
+
+        // Another step after the interval dispatches immediately to the active tab.
+        assert_eq!(
+            throttle.on_grid_size_change(s4, true, t0 + std::time::Duration::from_millis(110)),
+            (super::LiveResizeCommitAction::ActiveTabOnly(s4), None)
+        );
+
+        // Ending the live resize gesture converges all tabs to the final size.
+        assert_eq!(
+            throttle.finish_gesture(),
+            super::LiveResizeCommitAction::AllTabs(s4)
+        );
+        assert!(!throttle.has_pending());
+        assert_eq!(
+            throttle.finish_gesture(),
+            super::LiveResizeCommitAction::None
+        );
+    }
+
+    #[test]
+    fn live_resize_throttle_invalidates_stale_trailing_flush_after_gesture_end_or_non_live_resize()
+    {
+        let mut throttle = super::LiveResizeMuxThrottle::default();
+        let t0 = std::time::Instant::now();
+        let s1 = test_terminal_size(24, 80);
+        let s2 = test_terminal_size(25, 81);
+        let s3 = test_terminal_size(30, 100);
+
+        assert_eq!(
+            throttle.on_grid_size_change(s1, true, t0),
+            (super::LiveResizeCommitAction::ActiveTabOnly(s1), None)
+        );
+        let (_, trailing) =
+            throttle.on_grid_size_change(s2, true, t0 + std::time::Duration::from_millis(5));
+        let (stale_gen, _) = trailing.expect("trailing flush scheduled");
+
+        // Gesture ends before the trailing timer fires: all tabs converge immediately.
+        assert_eq!(
+            throttle.finish_gesture(),
+            super::LiveResizeCommitAction::AllTabs(s2)
+        );
+        // Stale trailing callback is ignored.
+        assert_eq!(
+            throttle.on_trailing_flush(stale_gen, t0 + std::time::Duration::from_millis(50)),
+            super::LiveResizeCommitAction::None
+        );
+
+        // Non-live resize always dispatches immediately to all tabs and clears state.
+        assert_eq!(
+            throttle.on_grid_size_change(s3, false, t0 + std::time::Duration::from_millis(60)),
+            (super::LiveResizeCommitAction::AllTabs(s3), None)
+        );
+        assert!(!throttle.has_pending());
     }
 }
