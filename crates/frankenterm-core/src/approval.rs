@@ -22,13 +22,14 @@ fn approval_cancelled_error(operation: &'static str, detail: impl Into<String>) 
 
 /// Workspace- and action-scoped approval context.
 ///
-/// Fields are `pub(crate)` because `action_fingerprint` is
-/// computed by [`Self::from_input`] as the SHA256 of the
-/// canonical `PolicyInput`. External code that writes
-/// `scope.action_fingerprint = "different_hash"` after
-/// construction would bypass the scope-matching check at
-/// the consume site. Read via accessors; construct via
-/// `from_input` only.
+/// [`Self::from_input`] derives the base fingerprint from the canonical
+/// `PolicyInput`. [`crate::plan::mission_tx_approval_scope`] additionally binds
+/// it to the complete immutable transaction, selected step, action and phase.
+/// Transaction grants use the validated [`crate::plan::TxPreparedApproval`]
+/// produced by [`crate::plan::mission_tx_prepare_approval`].
+///
+/// Fields remain `pub(crate)` so external callers can read these bindings
+/// through accessors but cannot replace their derived fingerprints.
 #[derive(Debug, Clone)]
 pub struct ApprovalScope {
     /// Workspace identifier
@@ -306,8 +307,12 @@ impl<'a> ApprovalStore<'a> {
     /// Tokens are scoped to a `panes` row (and consumed by pane id), so a
     /// pane the watcher never recorded cannot hold one. Say so instead of
     /// surfacing the foreign-key failure.
-    async fn require_registered_pane(&self, cx: &crate::cx::Cx, input: &PolicyInput) -> Result<()> {
-        let Some(pane_id) = input.pane_id else {
+    async fn require_registered_pane(
+        &self,
+        cx: &crate::cx::Cx,
+        pane_id: Option<u64>,
+    ) -> Result<()> {
+        let Some(pane_id) = pane_id else {
             return Ok(());
         };
         if self.storage.get_pane_with_cx(cx, pane_id).await?.is_some() {
@@ -346,7 +351,7 @@ impl<'a> ApprovalStore<'a> {
         cx.checkpoint().map_err(|err| {
             approval_cancelled_error("approval.issue", format!("pre-start: {err}"))
         })?;
-        self.require_registered_pane(cx, input).await?;
+        self.require_registered_pane(cx, input.pane_id).await?;
 
         let now = now_ms();
         let code = generate_allow_once_code(DEFAULT_CODE_LEN);
@@ -413,7 +418,7 @@ impl<'a> ApprovalStore<'a> {
         cx.checkpoint().map_err(|err| {
             approval_cancelled_error("approval.issue_for_plan", format!("pre-start: {err}"))
         })?;
-        self.require_registered_pane(cx, input).await?;
+        self.require_registered_pane(cx, input.pane_id).await?;
 
         let now = now_ms();
         let code = generate_allow_once_code(DEFAULT_CODE_LEN);
@@ -448,6 +453,68 @@ impl<'a> ApprovalStore<'a> {
             allow_once_full_hash: code_hash,
             expires_at,
             summary: summary_text,
+            command: format!("ft approve {code}"),
+        })
+    }
+
+    /// Grant one transaction effect using a validated, live prepare decision.
+    ///
+    /// The prepared value binds the complete immutable contract, exact step,
+    /// execution phase and policy input. Its scope cannot be supplied as an
+    /// arbitrary fingerprint. This method is for an explicit operator grant;
+    /// a failed transaction or dry-run must never call it automatically because
+    /// the matching executor can claim the token as soon as it is issued.
+    ///
+    /// Admission shares the existing atomic workspace token limit. A cancelled
+    /// caller cannot enqueue a token before its initial checkpoint; as with the
+    /// other issuers, cancellation after enqueue may leave a committed token.
+    pub async fn issue_for_tx_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        prepared: &crate::plan::TxPreparedApproval,
+    ) -> Result<ApprovalRequest> {
+        cx.checkpoint().map_err(|err| {
+            approval_cancelled_error("approval.issue_for_tx", format!("pre-start: {err}"))
+        })?;
+        let scope = prepared.scope();
+        if scope.workspace_id() != self.workspace_id.as_str() {
+            return Err(Error::Policy(
+                "transaction approval was prepared for another workspace".to_string(),
+            ));
+        }
+        let plan_version = i32::try_from(prepared.contract_version()).map_err(|_| {
+            Error::Policy("transaction approval version exceeds storage range".to_string())
+        })?;
+        self.require_registered_pane(cx, scope.pane_id()).await?;
+
+        let now = now_ms();
+        let code = generate_allow_once_code(DEFAULT_CODE_LEN);
+        let code_hash = hash_allow_once_code(&code);
+        let expires_at = now.saturating_add(expiry_ms(self.config.token_expiry_secs));
+        let summary = prepared.summary().to_string();
+        let approval_record = ApprovalTokenRecord {
+            id: 0,
+            code_hash: code_hash.clone(),
+            created_at: now,
+            expires_at,
+            used_at: None,
+            workspace_id: self.workspace_id.clone(),
+            action_kind: scope.action_kind().to_string(),
+            pane_id: scope.pane_id(),
+            action_fingerprint: scope.action_fingerprint().to_string(),
+            plan_hash: Some(prepared.contract_hash().to_string()),
+            plan_version: Some(plan_version),
+            risk_summary: Some(summary.clone()),
+        };
+        self.storage
+            .issue_approval_token_with_cx(cx, approval_record, self.config.max_active_tokens)
+            .await?;
+
+        Ok(ApprovalRequest {
+            allow_once_code: code.clone(),
+            allow_once_full_hash: code_hash,
+            expires_at,
+            summary,
             command: format!("ft approve {code}"),
         })
     }
@@ -1071,6 +1138,164 @@ mod tests {
                 is_reserved: Some(false),
                 ..PaneCapabilities::prompt()
             })
+    }
+
+    fn tx_approval_contract() -> crate::plan::MissionTxContract {
+        use crate::plan::{
+            MissionActorRole, MissionTxContract, MissionTxState, StepAction, TxCompensation,
+            TxId, TxIntent, TxOutcome, TxPlan, TxStep, TxStepId,
+        };
+        use crate::tx_plan_compiler::{
+            CompensatingAction, CompensationKind, Precondition, PreconditionKind, StepRisk,
+            TxPlan as CheckedPlan, TxStep as CheckedStep,
+        };
+
+        let checked = CheckedPlan::from_steps(
+            "plan:approval",
+            ["step-a", "step-b"]
+                .into_iter()
+                .map(|id| CheckedStep {
+                    id: id.to_string(),
+                    bead_id: format!("bead-{id}"),
+                    agent_id: format!("agent-{id}"),
+                    description: "Send the reviewed text".to_string(),
+                    depends_on: if id == "step-b" {
+                        vec!["step-a".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    preconditions: vec![Precondition {
+                        kind: PreconditionKind::PolicyApproved,
+                        description: "Require current policy approval".to_string(),
+                        required: true,
+                    }],
+                    compensations: vec![CompensatingAction {
+                        step_id: id.to_string(),
+                        description: "Restore the reviewed value".to_string(),
+                        action_type: CompensationKind::Rollback,
+                    }],
+                    risk: StepRisk::High,
+                    score: 1.0,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let steps = checked
+            .steps
+            .iter()
+            .map(|step| TxStep {
+                step_id: TxStepId(step.id.clone()),
+                ordinal: 0,
+                action: StepAction::SendText {
+                    pane_id: 1,
+                    text: "same reviewed text".to_string(),
+                    paste_mode: Some(false),
+                },
+                description: step.description.clone(),
+            })
+            .collect::<Vec<_>>();
+        // Identical text isolates the step and phase bindings in the tests.
+        let compensations = steps
+            .iter()
+            .map(|step| TxCompensation {
+                for_step_id: step.step_id.clone(),
+                action: step.action.clone(),
+            })
+            .collect();
+        let tx_id = TxId("tx:approval".to_string());
+        MissionTxContract {
+            tx_version: crate::plan::MISSION_TX_SCHEMA_VERSION,
+            intent: TxIntent {
+                tx_id: tx_id.clone(),
+                requested_by: MissionActorRole::Operator,
+                summary: "Review the complete assignment plan".to_string(),
+                correlation_id: "approval-test".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            },
+            plan: TxPlan::from_compiled(tx_id, checked, steps, Vec::new(), compensations)
+                .unwrap(),
+            lifecycle_state: MissionTxState::Planned,
+            outcome: TxOutcome::Pending,
+            receipts: Vec::new(),
+        }
+    }
+
+    struct TxApprovalPolicy;
+
+    impl crate::plan::TxPreparePolicyAuthorizer for TxApprovalPolicy {
+        fn authorize_prepare(&self, _input: &PolicyInput) -> PolicyDecision {
+            PolicyDecision::require_approval("Review this transaction effect")
+        }
+    }
+
+    struct TxApprovalTargets {
+        observed_at_ms: i64,
+    }
+
+    impl crate::plan::TxPrepareTargetLookup for TxApprovalTargets {
+        fn lookup_target(
+            &self,
+            pane_id: u64,
+        ) -> std::result::Result<Option<crate::plan::TxPrepareTargetSnapshot>, String> {
+            Ok(Some(crate::plan::TxPrepareTargetSnapshot {
+                pane_id,
+                capabilities: PaneCapabilities::prompt(),
+                last_seen_at_ms: Some(self.observed_at_ms),
+                observed: true,
+                known_dead: false,
+                domain: Some("local".to_string()),
+                pane_title: None,
+                pane_cwd: None,
+                reserved_by: None,
+                reservation_lookup_error: None,
+            }))
+        }
+    }
+
+    fn prepare_tx_approval(
+        contract: &crate::plan::MissionTxContract,
+        step_id: &str,
+        phase: crate::plan::TxApprovalPhase,
+    ) -> crate::plan::TxPreparedApproval {
+        let now = now_ms();
+        let context = crate::plan::TxPrepareEvaluationContext::new("ws")
+            .with_actor(ActorKind::Robot)
+            .with_surface(PolicySurface::Robot);
+        crate::plan::mission_tx_prepare_approval(
+            contract,
+            &contract.compute_hash(),
+            &crate::plan::TxStepId(step_id.to_string()),
+            phase,
+            &TxApprovalPolicy,
+            &TxApprovalTargets {
+                observed_at_ms: now,
+            },
+            &context,
+            now,
+        )
+        .unwrap()
+    }
+
+    async fn register_tx_approval_pane(storage: &StorageHandle) {
+        let now = now_ms();
+        storage
+            .upsert_pane(PaneRecord {
+                pane_id: 1,
+                pane_uuid: None,
+                domain: "local".to_string(),
+                window_id: None,
+                tab_id: None,
+                title: None,
+                cwd: None,
+                tty_name: None,
+                first_seen_at: now,
+                last_seen_at: now,
+                observed: true,
+                ignore_reason: None,
+                last_decision_at: None,
+            })
+            .await
+            .unwrap();
     }
 
     fn parse_decision_context(serialized: Option<&str>) -> crate::policy::DecisionContext {
@@ -1829,6 +2054,247 @@ mod tests {
             });
             assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
             storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tx_approval_issuer_persists_exact_scope_and_claims_once() {
+        use crate::plan::{
+            StorageBackedPrepareApprovalChecker, TxApprovalPhase, TxPrepareApprovalChecker,
+        };
+
+        run_async_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = StorageHandle::new(&dir.path().join("ft.db").to_string_lossy())
+                .await
+                .unwrap();
+            register_tx_approval_pane(&storage).await;
+            let contract = tx_approval_contract();
+            let prepared = prepare_tx_approval(&contract, "step-a", TxApprovalPhase::Commit);
+            let store = ApprovalStore::new(&storage, ApprovalConfig::default(), "ws");
+            let cx = crate::cx::for_testing();
+            let request = store.issue_for_tx_with_cx(&cx, &prepared).await.unwrap();
+            let record = storage
+                .get_approval_token_with_cx(&cx, &request.allow_once_full_hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.allow_once_code.len(), DEFAULT_CODE_LEN);
+            assert_eq!(
+                hash_allow_once_code(&request.allow_once_code),
+                request.allow_once_full_hash
+            );
+            assert_eq!(record.workspace_id, prepared.scope().workspace_id());
+            assert_eq!(record.action_kind, prepared.scope().action_kind());
+            assert_eq!(record.pane_id, prepared.scope().pane_id());
+            assert_eq!(
+                record.action_fingerprint,
+                prepared.scope().action_fingerprint()
+            );
+            assert_eq!(record.plan_hash.as_deref(), Some(prepared.contract_hash()));
+            assert_eq!(
+                record.plan_version,
+                Some(i32::try_from(prepared.contract_version()).unwrap())
+            );
+            assert_eq!(record.risk_summary.as_deref(), Some(prepared.summary()));
+            assert_eq!(request.summary, prepared.summary());
+            assert_eq!(record.expires_at, request.expires_at);
+            assert!(record.expires_at > record.created_at);
+            assert!(record.used_at.is_none());
+
+            let checker = StorageBackedPrepareApprovalChecker::new(Some(&storage));
+            let now = now_ms();
+            assert!(checker.has_active_approval(prepared.scope(), now).unwrap());
+            assert!(checker.claim_approval(prepared.scope(), now).unwrap());
+            assert!(!checker.claim_approval(prepared.scope(), now).unwrap());
+            assert!(!checker.has_active_approval(prepared.scope(), now).unwrap());
+            assert!(
+                storage
+                    .get_approval_token_with_cx(&cx, &request.allow_once_full_hash)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .used_at
+                    .is_some()
+            );
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tx_approval_issuer_cannot_authorize_another_step_phase_or_graph() {
+        use crate::plan::{
+            StorageBackedPrepareApprovalChecker, TxApprovalPhase, TxPrepareApprovalChecker,
+        };
+        use crate::tx_plan_compiler::{Precondition, PreconditionKind, TxPlan as CheckedPlan};
+
+        run_async_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = StorageHandle::new(&dir.path().join("ft.db").to_string_lossy())
+                .await
+                .unwrap();
+            register_tx_approval_pane(&storage).await;
+            let contract = tx_approval_contract();
+            let prepared = prepare_tx_approval(&contract, "step-a", TxApprovalPhase::Commit);
+            let store = ApprovalStore::new(&storage, ApprovalConfig::default(), "ws");
+            store
+                .issue_for_tx_with_cx(&crate::cx::for_testing(), &prepared)
+                .await
+                .unwrap();
+
+            let other_step = prepare_tx_approval(&contract, "step-b", TxApprovalPhase::Commit);
+            let other_phase =
+                prepare_tx_approval(&contract, "step-a", TxApprovalPhase::Compensate);
+            let mut changed_edge = contract.clone();
+            let mut checked = changed_edge.plan.compiled_plan.take().unwrap();
+            checked.steps[1].depends_on.clear();
+            changed_edge.plan.compiled_plan =
+                Some(CheckedPlan::from_steps(&checked.plan_id, checked.steps).unwrap());
+            let changed_edge =
+                prepare_tx_approval(&changed_edge, "step-a", TxApprovalPhase::Commit);
+
+            let mut changed_requirement = contract.clone();
+            let mut checked = changed_requirement.plan.compiled_plan.take().unwrap();
+            checked.steps[1].preconditions.push(Precondition {
+                kind: PreconditionKind::TargetReachable {
+                    target_id: "pane:1".to_string(),
+                },
+                description: "Check this successor's live pane".to_string(),
+                required: true,
+            });
+            changed_requirement.plan.compiled_plan =
+                Some(CheckedPlan::from_steps(&checked.plan_id, checked.steps).unwrap());
+            let changed_requirement =
+                prepare_tx_approval(&changed_requirement, "step-a", TxApprovalPhase::Commit);
+
+            let checker = StorageBackedPrepareApprovalChecker::new(Some(&storage));
+            let now = now_ms();
+            for other in [&other_step, &other_phase, &changed_edge, &changed_requirement] {
+                assert_ne!(
+                    other.scope().action_fingerprint(),
+                    prepared.scope().action_fingerprint()
+                );
+                assert!(!checker.has_active_approval(other.scope(), now).unwrap());
+                assert!(!checker.claim_approval(other.scope(), now).unwrap());
+            }
+            // Refusing a different scope does not spend the reviewed grant.
+            assert!(checker.claim_approval(prepared.scope(), now).unwrap());
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tx_approval_issuer_rejects_wrong_workspace_missing_pane_and_cancellation() {
+        run_async_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = StorageHandle::new(&dir.path().join("ft.db").to_string_lossy())
+                .await
+                .unwrap();
+            let contract = tx_approval_contract();
+            let prepared =
+                prepare_tx_approval(&contract, "step-a", crate::plan::TxApprovalPhase::Commit);
+            let cx = crate::cx::for_testing();
+            let wrong_workspace = ApprovalStore::new(&storage, ApprovalConfig::default(), "other");
+            let error = wrong_workspace
+                .issue_for_tx_with_cx(&cx, &prepared)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Policy(_)));
+            assert!(error.to_string().contains("another workspace"));
+
+            let store = ApprovalStore::new(&storage, ApprovalConfig::default(), "ws");
+            let error = store.issue_for_tx_with_cx(&cx, &prepared).await.unwrap_err();
+            assert!(error.to_string().contains("pane 1 is not recorded"));
+            assert!(error.to_string().contains("ft watch"));
+            register_tx_approval_pane(&storage).await;
+            let cancelled = crate::cx::for_testing();
+            cancelled.cancel_with(
+                crate::outcome::CancelKind::User,
+                Some("cancel transaction approval before admission"),
+            );
+            let error = store
+                .issue_for_tx_with_cx(&cancelled, &prepared)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                Error::RuntimeOperation {
+                    operation: "approval.issue_for_tx",
+                    source: RuntimeOperationSource::Cancelled(_),
+                }
+            ));
+            for workspace in ["ws", "other"] {
+                assert_eq!(
+                    storage
+                        .count_active_approvals_with_cx(&cx, workspace, now_ms())
+                        .await
+                        .unwrap(),
+                    0
+                );
+            }
+            storage.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tx_approval_issuer_shares_capacity_and_refuses_expired_claims() {
+        use crate::plan::{
+            StorageBackedPrepareApprovalChecker, TxApprovalPhase, TxPrepareApprovalChecker,
+        };
+
+        run_async_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("ft.db");
+            let storage = StorageHandle::new(&db_path.to_string_lossy()).await.unwrap();
+            let second = StorageHandle::new(&db_path.to_string_lossy()).await.unwrap();
+            register_tx_approval_pane(&storage).await;
+            let config = ApprovalConfig {
+                max_active_tokens: 1,
+                ..ApprovalConfig::default()
+            };
+            let plain = ApprovalStore::new(&storage, config.clone(), "ws");
+            let planned = ApprovalStore::new(&second, config, "ws");
+            let cx = crate::cx::for_testing();
+            let contract = tx_approval_contract();
+            let prepared = prepare_tx_approval(&contract, "step-a", TxApprovalPhase::Commit);
+            let input = PolicyInput::new(ActionKind::Spawn, ActorKind::Robot);
+
+            let plain_request = plain.issue_with_cx(&cx, &input, None).await.unwrap();
+            assert!(matches!(
+                planned.issue_for_tx_with_cx(&cx, &prepared).await,
+                Err(Error::Policy(_))
+            ));
+            assert!(
+                plain
+                    .consume_with_cx(&cx, &plain_request.allow_once_code, &input)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let request = planned.issue_for_tx_with_cx(&cx, &prepared).await.unwrap();
+            assert!(matches!(
+                plain.issue_with_cx(&cx, &input, None).await,
+                Err(Error::Policy(_))
+            ));
+            let checker = StorageBackedPrepareApprovalChecker::new(Some(&storage));
+            let expired_at = request.expires_at.saturating_add(1);
+            assert!(
+                !checker
+                    .has_active_approval(prepared.scope(), expired_at)
+                    .unwrap()
+            );
+            assert!(!checker.claim_approval(prepared.scope(), expired_at).unwrap());
+            assert!(
+                storage
+                    .get_approval_token_with_cx(&cx, &request.allow_once_full_hash)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .used_at
+                    .is_none()
+            );
+            storage.shutdown().await.unwrap();
+            second.shutdown().await.unwrap();
         });
     }
 

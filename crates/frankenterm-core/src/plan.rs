@@ -4514,6 +4514,87 @@ pub struct TxPrepareApprovalRequirement {
     pub reason_code: Option<String>,
 }
 
+/// Which effect an operator is approving within an immutable transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxApprovalPhase {
+    Commit,
+    Compensate,
+}
+
+impl TxApprovalPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Compensate => "compensate",
+        }
+    }
+}
+
+/// A live policy approval requirement bound to a validated transaction.
+///
+/// Only [`mission_tx_prepare_approval`] can construct this value. The private
+/// scope cannot be supplied by a caller or deserialized from a saved preview.
+/// An approval store may issue a token from this value without accepting an
+/// arbitrary fingerprint. Execution still rechecks live gates, dependencies,
+/// and durable effects before consuming that token or dispatching an action.
+#[derive(Debug)]
+pub struct TxPreparedApproval {
+    scope: ApprovalScope,
+    gate: TxPrepareGateInput,
+    contract_hash: String,
+    contract_version: u32,
+    tx_id: TxId,
+    step_id: TxStepId,
+    phase: TxApprovalPhase,
+    summary: String,
+}
+
+impl TxPreparedApproval {
+    #[must_use]
+    pub fn scope(&self) -> &ApprovalScope {
+        &self.scope
+    }
+
+    /// Evidence from the same live evaluation that derived the scope.
+    /// Existing tokens were not queried, so the approval gate is unsatisfied.
+    #[must_use]
+    pub fn gate(&self) -> &TxPrepareGateInput {
+        &self.gate
+    }
+
+    #[must_use]
+    pub fn contract_hash(&self) -> &str {
+        &self.contract_hash
+    }
+
+    #[must_use]
+    pub const fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+
+    #[must_use]
+    pub fn tx_id(&self) -> &TxId {
+        &self.tx_id
+    }
+
+    #[must_use]
+    pub fn step_id(&self) -> &TxStepId {
+        &self.step_id
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> TxApprovalPhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+}
+
 /// Input for a single prepare-phase gate evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxPrepareGateInput {
@@ -5520,6 +5601,129 @@ where
             }
         })
         .collect()
+}
+
+/// Prepare one operator approval from the full contract and fresh live gates.
+///
+/// The expected hash is the immutable contract the operator reviewed. Policy
+/// must run under the same actor, surface, workspace, and workflow context as
+/// execution. This evaluates only the selected effect while retaining the
+/// original graph as approval authority. It neither reads nor claims existing
+/// approval tokens and does not require predecessors to have run: rollback
+/// may be approved before a forward effect exists. The execution engine owns
+/// those durable eligibility checks.
+#[allow(clippy::too_many_arguments)]
+pub fn mission_tx_prepare_approval<P, T>(
+    contract: &MissionTxContract,
+    expected_hash: &str,
+    step_id: &TxStepId,
+    phase: TxApprovalPhase,
+    policy: &P,
+    targets: &T,
+    context: &TxPrepareEvaluationContext,
+    now_ms: i64,
+) -> Result<TxPreparedApproval, String>
+where
+    P: TxPreparePolicyAuthorizer,
+    T: TxPrepareTargetLookup,
+{
+    struct NoActiveApprovals;
+    impl TxPrepareApprovalChecker for NoActiveApprovals {
+        fn has_active_approval(
+            &self,
+            _scope: &ApprovalScope,
+            _now_ms: i64,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    if now_ms < 0 {
+        return Err("tx.approval.invalid_timestamp".to_string());
+    }
+    if context.workspace_id.trim().is_empty() {
+        return Err("tx.approval.workspace_missing".to_string());
+    }
+    contract
+        .validate()
+        .map_err(|error| format!("tx.approval.contract_invalid: {error}"))?;
+    let contract_hash = contract.compute_hash();
+    if expected_hash != contract_hash {
+        return Err("tx.approval.contract_hash_mismatch".to_string());
+    }
+    if !contract.plan.steps.iter().any(|step| step.step_id == *step_id) {
+        return Err("tx.approval.step_not_found".to_string());
+    }
+    let compensation = phase == TxApprovalPhase::Compensate;
+    if compensation
+        && !contract
+            .plan
+            .compensations
+            .iter()
+            .any(|action| action.for_step_id == *step_id)
+    {
+        return Err("tx.approval.compensation_missing".to_string());
+    }
+
+    let selected_step_ids = HashSet::from([step_id.0.clone()]);
+    let gates = mission_tx_prepare_gate_inputs_for_steps(
+        contract,
+        policy,
+        &NoActiveApprovals,
+        targets,
+        context,
+        Some(&selected_step_ids),
+        compensation,
+        now_ms,
+    );
+    let [gate] = gates.as_slice() else {
+        return Err("tx.approval.step_not_found".to_string());
+    };
+    for (passed, reason, fallback) in [
+        (
+            gate.preconditions_satisfied,
+            gate.precondition_reason_code.as_deref(),
+            "tx.approval.precondition_unverified",
+        ),
+        (
+            gate.policy_passed,
+            gate.policy_reason_code.as_deref(),
+            "tx.approval.policy_denied",
+        ),
+        (
+            gate.reservation_available,
+            gate.reservation_reason_code.as_deref(),
+            "tx.approval.reservation_unavailable",
+        ),
+        (
+            gate.target_liveness,
+            gate.liveness_reason_code.as_deref(),
+            "tx.approval.target_unavailable",
+        ),
+    ] {
+        if !passed {
+            return Err(reason.unwrap_or(fallback).to_string());
+        }
+    }
+    let requirement = gate
+        .required_approval
+        .as_ref()
+        .ok_or_else(|| "tx.approval.not_required".to_string())?;
+    Ok(TxPreparedApproval {
+        scope: ApprovalScope {
+            workspace_id: requirement.workspace_id.clone(),
+            action_kind: requirement.action_kind.clone(),
+            pane_id: requirement.pane_id,
+            action_fingerprint: requirement.action_fingerprint.clone(),
+        },
+        gate: gate.clone(),
+        contract_hash,
+        contract_version: contract.tx_version,
+        tx_id: contract.intent.tx_id.clone(),
+        step_id: step_id.clone(),
+        phase,
+        summary: contract.intent.summary.clone(),
+    })
 }
 
 /// Bind an action approval to the complete immutable checked contract and its
@@ -12704,6 +12908,386 @@ mod tests {
             forward_scope.action_fingerprint,
             rollback_scope.action_fingerprint
         );
+    }
+
+    #[test]
+    fn tx_approval_preparation_uses_the_selected_live_scope_and_full_graph() {
+        let contract = checked_diamond_tx_contract();
+        let contract_hash = contract.compute_hash();
+        let step_id = TxStepId("tx-step:4".to_string());
+        let policy = MockPolicyAuthorizer::allow_all().with_pane_decision(
+            4,
+            PolicyDecision::require_approval_with_rule("review join", "policy.test.join"),
+        );
+        let targets = MockTargetLookup::default()
+            .with_snapshot(live_target_snapshot(1, 1_700_000_000_000))
+            .with_snapshot(live_target_snapshot(4, 1_700_000_000_000));
+        let context = sample_prepare_context();
+        let prepared = mission_tx_prepare_approval(
+            &contract,
+            &contract_hash,
+            &step_id,
+            TxApprovalPhase::Commit,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        assert_eq!(prepared.contract_hash(), contract_hash);
+        assert_eq!(prepared.contract_version(), contract.tx_version);
+        assert_eq!(prepared.tx_id(), &contract.intent.tx_id);
+        assert_eq!(prepared.step_id(), &step_id);
+        assert_eq!(prepared.phase(), TxApprovalPhase::Commit);
+        assert_eq!(prepared.summary(), contract.intent.summary);
+        assert_eq!(prepared.gate().step_id, step_id);
+        assert!(!prepared.gate().approval_satisfied);
+        assert!(prepared.gate().required_approval.is_some());
+        assert_eq!(targets.lookup_count(1), 1);
+        assert_eq!(targets.lookup_count(4), 1);
+        assert_eq!(targets.lookup_count(2), 0);
+        assert_eq!(targets.lookup_count(3), 0);
+
+        let mut approvals = MockApprovalChecker::default();
+        approvals.grant(prepared.scope());
+        let selected = HashSet::from([step_id.0.clone()]);
+        let gates = mission_tx_prepare_gate_inputs_for_steps(
+            &contract,
+            &policy,
+            &approvals,
+            &targets,
+            &context,
+            Some(&selected),
+            false,
+            1_700_000_000_000,
+        );
+        assert_eq!(gates.len(), 1);
+        assert!(gates[0].approval_satisfied);
+        assert_eq!(
+            gates[0]
+                .required_approval
+                .as_ref()
+                .unwrap()
+                .action_fingerprint,
+            prepared.scope().action_fingerprint
+        );
+        let repeated = mission_tx_prepare_approval(
+            &contract,
+            &contract_hash,
+            &step_id,
+            TxApprovalPhase::Commit,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            MockApprovalChecker::scope_key(repeated.scope()),
+            MockApprovalChecker::scope_key(prepared.scope())
+        );
+        assert_eq!(contract.compute_hash(), contract_hash);
+        assert_eq!(contract.lifecycle_state, MissionTxState::Planned);
+    }
+
+    #[test]
+    fn tx_approval_preparation_rejects_changed_or_invalid_authority_before_live_reads() {
+        let contract = checked_diamond_tx_contract();
+        let contract_hash = contract.compute_hash();
+        let step_id = TxStepId("tx-step:4".to_string());
+        let policy = MockPolicyAuthorizer::allow_all();
+        let targets = MockTargetLookup::default();
+        let context = sample_prepare_context();
+
+        let mut edge_changed = contract.clone();
+        edge_changed.plan.compiled_plan.as_mut().unwrap().steps[3]
+            .depends_on
+            .pop();
+        recheck_tx_graph(&mut edge_changed);
+        let mut condition_changed = contract.clone();
+        let graph = condition_changed.plan.compiled_plan.as_mut().unwrap();
+        graph.steps[0].preconditions[0].required = false;
+        recheck_tx_graph(&mut condition_changed);
+        let mut action_changed = contract.clone();
+        action_changed.plan.steps[0].action = StepAction::SendText {
+            pane_id: 1,
+            text: "different predecessor effect".to_string(),
+            paste_mode: Some(false),
+        };
+        for changed in [edge_changed, condition_changed, action_changed] {
+            let error = mission_tx_prepare_approval(
+                &changed,
+                &contract_hash,
+                &step_id,
+                TxApprovalPhase::Commit,
+                &policy,
+                &targets,
+                &context,
+                1_700_000_000_000,
+            )
+            .unwrap_err();
+            assert_eq!(error, "tx.approval.contract_hash_mismatch");
+        }
+
+        let mut invalid = contract.clone();
+        invalid
+            .plan
+            .compiled_plan
+            .as_mut()
+            .unwrap()
+            .execution_order
+            .reverse();
+        let error = mission_tx_prepare_approval(
+            &invalid,
+            &contract_hash,
+            &step_id,
+            TxApprovalPhase::Commit,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("tx.approval.contract_invalid:"));
+
+        for (selected, now_ms, evaluation_context, expected) in [
+            (
+                TxStepId("tx-step:absent".to_string()),
+                1_700_000_000_000,
+                context.clone(),
+                "tx.approval.step_not_found",
+            ),
+            (
+                step_id.clone(),
+                -1,
+                context.clone(),
+                "tx.approval.invalid_timestamp",
+            ),
+            (
+                step_id.clone(),
+                1_700_000_000_000,
+                TxPrepareEvaluationContext::new(" "),
+                "tx.approval.workspace_missing",
+            ),
+        ] {
+            let error = mission_tx_prepare_approval(
+                &contract,
+                &contract_hash,
+                &selected,
+                TxApprovalPhase::Commit,
+                &policy,
+                &targets,
+                &evaluation_context,
+                now_ms,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+        }
+        let mut no_undo = sample_tx_contract(MissionTxState::Planned);
+        no_undo.plan.compensations.clear();
+        let error = mission_tx_prepare_approval(
+            &no_undo,
+            &no_undo.compute_hash(),
+            &no_undo.plan.steps[0].step_id,
+            TxApprovalPhase::Compensate,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(error, "tx.approval.compensation_missing");
+        assert!(targets.lookup_counts.borrow().is_empty());
+    }
+
+    #[test]
+    fn tx_approval_preparation_requires_all_nonapproval_gates() {
+        use crate::tx_plan_compiler::{Precondition, PreconditionKind};
+
+        let contract = checked_diamond_tx_contract();
+        let step_id = TxStepId("tx-step:4".to_string());
+        let policy = MockPolicyAuthorizer::allow_all().with_pane_decision(
+            4,
+            PolicyDecision::require_approval_with_rule("review join", "policy.test.join"),
+        );
+        let targets = || {
+            MockTargetLookup::default()
+                .with_snapshot(live_target_snapshot(1, 1_700_000_000_000))
+                .with_snapshot(live_target_snapshot(4, 1_700_000_000_000))
+        };
+        let mut stale = targets();
+        stale.snapshots.get_mut(&4).unwrap().last_seen_at_ms = Some(1_699_999_969_999);
+        let mut mismatched = targets();
+        mismatched.snapshots.get_mut(&4).unwrap().pane_id = 99;
+        let mut reserved = targets();
+        reserved.snapshots.get_mut(&4).unwrap().reserved_by = Some("another-workflow".to_string());
+        for (evaluation_policy, evidence, expected) in [
+            (
+                MockPolicyAuthorizer::allow_all(),
+                targets(),
+                "tx.approval.not_required",
+            ),
+            (
+                MockPolicyAuthorizer::allow_all().with_pane_decision(
+                    4,
+                    PolicyDecision::deny_with_rule("blocked", "policy.test.blocked"),
+                ),
+                targets(),
+                "policy.test.blocked",
+            ),
+            (policy.clone(), stale, "tx.prepare.target_stale:4"),
+            (policy.clone(), mismatched, "tx.prepare.target_mismatch:4"),
+            (policy.clone(), reserved, "tx.prepare.reservation_conflict:4"),
+        ] {
+            let error = mission_tx_prepare_approval(
+                &contract,
+                &contract.compute_hash(),
+                &step_id,
+                TxApprovalPhase::Commit,
+                &evaluation_policy,
+                &evidence,
+                &sample_prepare_context(),
+                1_700_000_000_000,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+        }
+
+        for (kind, expected) in [
+            (
+                PreconditionKind::ContextFresh { max_age_ms: 100 },
+                "tx.prepare.precondition.context_fresh_unavailable",
+            ),
+            (
+                PreconditionKind::ReservationHeld {
+                    paths: vec!["src/lib.rs".to_string()],
+                },
+                "tx.prepare.precondition.reservation_held_unavailable",
+            ),
+            (
+                PreconditionKind::ApprovalRequired {
+                    approver: "named-operator".to_string(),
+                },
+                "tx.prepare.precondition.named_approval_unavailable",
+            ),
+        ] {
+            let mut unsupported = contract.clone();
+            unsupported.plan.preconditions.clear();
+            unsupported.plan.compiled_plan.as_mut().unwrap().steps[3]
+                .preconditions
+                .push(Precondition {
+                    kind,
+                    description: "Require evidence beyond a policy token".to_string(),
+                    required: true,
+                });
+            recheck_tx_graph(&mut unsupported);
+            let error = mission_tx_prepare_approval(
+                &unsupported,
+                &unsupported.compute_hash(),
+                &step_id,
+                TxApprovalPhase::Commit,
+                &policy,
+                &targets(),
+                &sample_prepare_context(),
+                1_700_000_000_000,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[test]
+    fn tx_approval_preparation_can_preapprove_the_actual_compensation_effect() {
+        let mut contract = checked_diamond_tx_contract();
+        contract.plan.compensations[3].action = StepAction::SendText {
+            pane_id: 44,
+            text: "undo on a separate target".to_string(),
+            paste_mode: Some(false),
+        };
+        let contract_hash = contract.compute_hash();
+        let step_id = TxStepId("tx-step:4".to_string());
+        let policy = MockPolicyAuthorizer::allow_all()
+            .with_pane_decision(
+                4,
+                PolicyDecision::require_approval_with_rule("review join", "policy.test.join"),
+            )
+            .with_pane_decision(
+                44,
+                PolicyDecision::require_approval_with_rule("review rollback", "policy.test.undo"),
+            );
+        let targets = MockTargetLookup::default()
+            .with_snapshot(live_target_snapshot(1, 1_700_000_000_000))
+            .with_snapshot(live_target_snapshot(4, 1_700_000_000_000))
+            .with_snapshot(live_target_snapshot(44, 1_700_000_000_000));
+        let context = sample_prepare_context();
+        let commit = mission_tx_prepare_approval(
+            &contract,
+            &contract_hash,
+            &step_id,
+            TxApprovalPhase::Commit,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let compensation = mission_tx_prepare_approval(
+            &contract,
+            &contract_hash,
+            &step_id,
+            TxApprovalPhase::Compensate,
+            &policy,
+            &targets,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(contract.lifecycle_state, MissionTxState::Planned);
+        assert_eq!(compensation.phase(), TxApprovalPhase::Compensate);
+        assert_eq!(compensation.scope().pane_id(), Some(44));
+        assert_ne!(
+            commit.scope().action_fingerprint(),
+            compensation.scope().action_fingerprint()
+        );
+
+        let mut approvals = MockApprovalChecker::default();
+        approvals.grant(compensation.scope());
+        let selected = HashSet::from([step_id.0.clone()]);
+        for is_compensation in [false, true] {
+            let gates = mission_tx_prepare_gate_inputs_for_steps(
+                &contract,
+                &policy,
+                &approvals,
+                &targets,
+                &context,
+                Some(&selected),
+                is_compensation,
+                1_700_000_000_000,
+            );
+            assert_eq!(gates[0].approval_satisfied, is_compensation);
+        }
+
+        // A failed forward condition must not prevent approving a safe undo.
+        contract.plan.preconditions = vec![TxPrecondition::Custom {
+            check: "forward-only evidence is unavailable".to_string(),
+        }];
+        let undo_target = MockTargetLookup::default()
+            .with_snapshot(live_target_snapshot(44, 1_700_000_000_000));
+        let prepared = mission_tx_prepare_approval(
+            &contract,
+            &contract.compute_hash(),
+            &step_id,
+            TxApprovalPhase::Compensate,
+            &policy,
+            &undo_target,
+            &context,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(prepared.scope().pane_id(), Some(44));
+        assert_eq!(undo_target.lookup_count(1), 0);
+        assert_eq!(undo_target.lookup_count(44), 1);
     }
 
     #[test]
