@@ -60,6 +60,13 @@ fn release_ends_selection_drag(press: MousePress, active_button: Option<MousePre
     Some(press) == active_button
 }
 
+fn should_prompt_rename_tab_on_click(
+    tab_bar_double_click_rename: bool,
+    click_streak: Option<usize>,
+) -> bool {
+    tab_bar_double_click_rename && click_streak == Some(2)
+}
+
 pub(super) fn selection_gesture_button(
     event: &WMEK,
     held_buttons: &[MousePress],
@@ -587,6 +594,13 @@ impl super::TermWindow {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.activate_tab(tab_idx as isize).ok();
+                    let click_streak = self.last_mouse_click.as_ref().map(|c| c.streak);
+                    if should_prompt_rename_tab_on_click(
+                        self.config.tab_bar_double_click_rename,
+                        click_streak,
+                    ) {
+                        self.show_prompt_rename_tab(Some(tab_idx));
+                    }
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
@@ -1303,10 +1317,26 @@ fn mouse_press_to_tmb(press: &MousePress) -> TMB {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_mouse_stable_row, release_ends_selection_drag, selection_gesture_button};
+    use super::{
+        checked_mouse_stable_row, release_ends_selection_drag, selection_gesture_button,
+        should_prompt_rename_tab_on_click,
+    };
     use crate::termwindow::should_preserve_selection_during_dirty_line_update as preserve_drag;
     use wezterm_term::StableRowIndex;
     use window::{MouseEventKind, MousePress};
+
+    #[test]
+    fn tab_bar_double_click_rename_trigger_requires_streak_two_and_opt_in_enabled() {
+        assert!(!should_prompt_rename_tab_on_click(true, None));
+        assert!(!should_prompt_rename_tab_on_click(true, Some(1)));
+        assert!(should_prompt_rename_tab_on_click(true, Some(2)));
+        assert!(!should_prompt_rename_tab_on_click(true, Some(3)));
+
+        assert!(!should_prompt_rename_tab_on_click(false, None));
+        assert!(!should_prompt_rename_tab_on_click(false, Some(1)));
+        assert!(!should_prompt_rename_tab_on_click(false, Some(2)));
+        assert!(!should_prompt_rename_tab_on_click(false, Some(3)));
+    }
 
     #[test]
     fn mouse_stable_row_conversion_fails_closed_at_domain_boundaries() {

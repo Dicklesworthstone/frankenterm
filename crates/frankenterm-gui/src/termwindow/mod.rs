@@ -9039,6 +9039,55 @@ impl TermWindow {
         );
     }
 
+    pub(crate) fn show_prompt_rename_tab(&mut self, tab_idx: Option<usize>) {
+        let mux = match Mux::try_get() {
+            Some(mux) => mux,
+            None => {
+                log::error!("cannot start rename tab overlay without an active mux");
+                return;
+            }
+        };
+        let tab = match tab_idx {
+            Some(idx) => {
+                let Some(window) = mux.get_window(self.mux_window_id) else {
+                    return;
+                };
+                match window.get_by_idx(idx).cloned() {
+                    Some(tab) => tab,
+                    None => return,
+                }
+            }
+            None => match mux.get_active_tab_for_window(self.mux_window_id) {
+                Some(tab) => tab,
+                None => return,
+            },
+        };
+
+        let explicit_title = tab.get_title();
+        let active_pane_title = tab.get_active_pane().map(|pane| pane.get_title());
+        let initial_title = crate::overlay::prompt::resolve_initial_rename_title(
+            &explicit_title,
+            active_pane_title.as_deref(),
+        );
+
+        let (overlay, ticket, future) = match start_overlay(self, &tab, move |tab_id, term| {
+            crate::overlay::prompt::show_rename_tab_overlay(term, tab_id, initial_title)
+        }) {
+            Ok(overlay) => overlay,
+            Err(err) => {
+                log::error!("failed to start rename tab overlay: {err:#}");
+                return;
+            }
+        };
+        self.assign_overlay_with_ticket(tab.tab_id(), overlay, ticket);
+        schedule_existing_termwindow_future(
+            promise::spawn::MainThreadServiceClass::Interactive,
+            8 * 1024,
+            "rename tab overlay",
+            future,
+        );
+    }
+
     fn tab_unify_identity(tab: &Tab) -> Option<TabIdentity> {
         let mut panes: Vec<Arc<dyn Pane>> = tab
             .iter_panes_ignoring_zoom()
@@ -10906,6 +10955,7 @@ impl TermWindow {
                 }
             }
             PromptInputLine(args) => self.show_prompt_input_line(args),
+            PromptRenameTab => self.show_prompt_rename_tab(None),
             InputSelector(args) => self.show_input_selector(args),
             Confirmation(args) => self.show_confirmation(args),
         };

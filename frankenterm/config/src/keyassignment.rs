@@ -707,6 +707,10 @@ pub enum KeyAssignment {
     UnifyWindowsOnActiveDomain,
     UnifyAllWindows,
     PromptInputLine(PromptInputLine),
+    /// Open an inline prompt to rename the active tab (Enter confirms, Esc
+    /// cancels without changing the title, Enter on empty input clears the
+    /// explicit title back to the automatic active-pane title).
+    PromptRenameTab,
     InputSelector(InputSelector),
     Confirmation(Confirmation),
 }
@@ -1324,5 +1328,16 @@ mod tests {
         let dbg = format!("{:?}", trigger);
         assert!(dbg.contains("Down"));
         assert!(dbg.contains("Left"));
+    }
+
+    #[test]
+    fn prompt_rename_tab_round_trips_via_dynamic() {
+        use frankenterm_dynamic::{FromDynamic, FromDynamicOptions, ToDynamic, Value};
+
+        assert!(KeyAssignment::variants().contains(&"PromptRenameTab"));
+        let dyn_val = KeyAssignment::PromptRenameTab.to_dynamic();
+        assert_eq!(dyn_val, Value::String("PromptRenameTab".to_string()));
+        let decoded = KeyAssignment::from_dynamic(&dyn_val, FromDynamicOptions::default()).unwrap();
+        assert_eq!(decoded, KeyAssignment::PromptRenameTab);
     }
 }

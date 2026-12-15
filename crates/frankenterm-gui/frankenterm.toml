@@ -35,6 +35,7 @@ skip_close_confirmation_for_processes_named = []
 enable_tab_bar = true
 hide_tab_bar_if_only_one_tab = false
 tab_bar_at_bottom = false
+tab_bar_double_click_rename = true
 
 # --- Keys ---
 

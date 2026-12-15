@@ -931,6 +931,11 @@ pub struct Config {
     #[dynamic(default)]
     pub hide_tab_bar_if_only_one_tab: bool,
 
+    /// If true, double-clicking a tab in the tab bar opens an inline rename
+    /// prompt pre-filled with the tab's current title.
+    #[dynamic(default = "default_true")]
+    pub tab_bar_double_click_rename: bool,
+
     #[dynamic(default)]
     pub enable_scroll_bar: bool,
 
@@ -4915,5 +4920,35 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn tab_bar_double_click_rename_defaults_true_and_supports_opt_out() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.tab_bar_double_click_rename);
+
+        let mut opt_out = std::collections::BTreeMap::new();
+        opt_out.insert(
+            Value::String("tab_bar_double_click_rename".into()),
+            Value::Bool(false),
+        );
+        let cfg = Config::from_dynamic(
+            &Value::Object(opt_out.into()),
+            FromDynamicOptions::default(),
+        )
+        .unwrap();
+        assert!(!cfg.tab_bar_double_click_rename);
+
+        let mut explicit_on = std::collections::BTreeMap::new();
+        explicit_on.insert(
+            Value::String("tab_bar_double_click_rename".into()),
+            Value::Bool(true),
+        );
+        let cfg = Config::from_dynamic(
+            &Value::Object(explicit_on.into()),
+            FromDynamicOptions::default(),
+        )
+        .unwrap();
+        assert!(cfg.tab_bar_double_click_rename);
     }
 }

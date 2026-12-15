@@ -4065,6 +4065,19 @@ mod tests {
                 "{triple}: {:?}",
                 config.window_decorations
             );
+            assert!(
+                config.tab_bar_double_click_rename,
+                "{triple}: bundled config must enable tab_bar_double_click_rename"
+            );
+            assert!(
+                config.keys.iter().any(|binding| {
+                    binding.key.key.resolve(config::KeyMapPreference::Mapped)
+                        == ::window::KeyCode::Char('r')
+                        && binding.key.mods == ::window::Modifiers::LEADER
+                        && binding.action == config::keyassignment::KeyAssignment::PromptRenameTab
+                }),
+                "{triple}: bundled config must bind LEADER r to PromptRenameTab"
+            );
             let shell = config.default_prog.as_ref().and_then(|prog| prog.first());
             if integrated_buttons {
                 let shell = shell.expect("Windows starts PowerShell");

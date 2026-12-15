@@ -1316,6 +1316,7 @@ pub mod command_rules {
                 ..Default::default()
             }),
             CloseCurrentTab { confirm: true },
+            PromptRenameTab,
             CloseCurrentPane { confirm: true },
             ResetTerminal,
             // ----------------- Edit
@@ -1494,6 +1495,16 @@ pub mod command_rules {
                 )),
                 "CurrentPaneDomain detach depends on the active pane domain being detachable; \
                  generated domain-specific detach entries carry that runtime capability check"
+            );
+        }
+
+        #[test]
+        fn prompt_rename_tab_is_a_default_palette_action() {
+            assert!(
+                compute_default_actions()
+                    .iter()
+                    .any(|action| matches!(action, PromptRenameTab)),
+                "PromptRenameTab must be registered in default command palette actions"
             );
         }
     }

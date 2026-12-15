@@ -89,6 +89,7 @@ config.status_update_interval = 5000
 
 config.keys = {
   { key = 'w', mods = 'LEADER', action = act.ShowLauncherArgs { flags = 'FUZZY|DOMAINS|WORKSPACES' } },
+  { key = 'r', mods = 'LEADER', action = act.PromptRenameTab },
   { key = 'LeftArrow',  mods = 'SHIFT|CTRL',  action = act.ActivateTabRelative(-1) },
   { key = 'RightArrow', mods = 'SHIFT|CTRL',  action = act.ActivateTabRelative(1) },
   { key = 'PageUp',     mods = 'CTRL|SHIFT',  action = act.MoveTabRelative(-1) },
@@ -205,6 +206,7 @@ config.tab_bar_at_bottom = false
 config.hide_tab_bar_if_only_one_tab = false
 config.tab_max_width = 120
 config.show_tab_index_in_tab_bar = true
+config.tab_bar_double_click_rename = true
 
 config.window_close_confirmation = 'NeverPrompt'
 config.skip_close_confirmation_for_processes_named = {

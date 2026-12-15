@@ -948,6 +948,14 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &[],
             icon: None,
         },
+        PromptRenameTab => CommandDef {
+            brief: "Rename Tab".into(),
+            doc: "Open an inline prompt to rename the active tab (Enter confirms, Esc cancels, empty resets to automatic title)".into(),
+            keys: vec![],
+            args: &[ArgType::ActiveTab],
+            menubar: &["Shell"],
+            icon: Some("cod_edit"),
+        },
         QuickSelect => CommandDef {
             brief: "Enter QuickSelect mode".into(),
             doc: "Activates the quick selection UI for the current pane".into(),
@@ -2497,6 +2505,24 @@ mod tests {
         assert_eq!(
             menubar_action_selector(&KeyAssignment::ToggleFullScreen, default_sel, paste_sel),
             default_sel
+        );
+    }
+
+    #[test]
+    fn prompt_rename_tab_is_exposed_in_command_palette_and_shell_menu() {
+        let def = derive_command_from_key_assignment(&KeyAssignment::PromptRenameTab)
+            .expect("PromptRenameTab command definition");
+        assert_eq!(def.brief, "Rename Tab");
+        assert_eq!(def.args, &[ArgType::ActiveTab]);
+        assert_eq!(def.menubar, &["Shell"]);
+        assert_eq!(def.icon, Some("cod_edit"));
+
+        let expanded = CommandDef::expanded_commands(&ConfigHandle::default_config());
+        assert!(
+            expanded.iter().any(
+                |cmd| cmd.brief == "Rename Tab" && cmd.action == KeyAssignment::PromptRenameTab
+            ),
+            "Command palette expanded commands must include Rename Tab"
         );
     }
 }

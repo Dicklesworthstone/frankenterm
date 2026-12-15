@@ -621,6 +621,7 @@ enable_scroll_bar = true
 enable_tab_bar = true
 hide_tab_bar_if_only_one_tab = true
 tab_bar_at_bottom = false
+tab_bar_double_click_rename = false
 initial_rows = 40
 initial_cols = 120
 window_close_confirmation = "AlwaysPrompt"
@@ -655,6 +656,7 @@ harfbuzz_features = ["calt=0", "clig=0", "liga=0"]
         assert_eq!(cfg.color_scheme.as_deref(), Some("Builtin Dark"));
         assert_eq!(cfg.font_dirs, vec![std::path::PathBuf::from("fonts")]);
         assert!(cfg.enable_scroll_bar);
+        assert!(!cfg.tab_bar_double_click_rename);
         assert_eq!(cfg.initial_rows, 40);
         assert_eq!(cfg.initial_cols, 120);
         assert!(matches!(
