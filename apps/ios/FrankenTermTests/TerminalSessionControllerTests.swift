@@ -1826,6 +1826,44 @@ extension TerminalSessionControllerTests {
         await assertReleased(session, connections: live.connections)
     }
 
+    func testCancelledToolbarPasteCannotEraseImmediateRetryWhileInactive() async throws {
+        let live = try await liveScene(), scene = live.scene, path = live.outPath
+        addTeardownBlock { await scene.close() }
+        let session = try await connect(scene, "alpha")
+        let terminal = try shown(session)
+        defer { terminal.removeFromSuperview() }
+        let run = UUID().uuidString.prefix(8)
+        try await type("echo READY-\(run) > \(path)", into: terminal)
+        let ready = try await hostFile(path, containing: "READY-\(run)")
+        XCTAssertEqual(ready, "READY-\(run)\n")
+
+        // Both callbacks target the same visit during the Allow Paste alert.
+        // Retry before the cancelled worker gets a turn to unwind.
+        let target = try XCTUnwrap(scene.toolbarPasteTarget)
+        scene.setForeground(false)
+        scene.deliverToolbarPaste(["echo STALE-\(run) >> \(path); "], to: target)
+        session.cancelInFlightPaste()
+        scene.deliverToolbarPaste(["echo RETRY-\(run)-$((40+2))"], to: target)
+        scene.setForeground(true)
+        XCTAssertEqual(scene.toolbarPasteTarget, target)
+
+        let preview = try await rows(of: terminal) {
+            $0.joined().contains("RETRY-\(run)") || session.interactionProblem != nil
+        }
+        XCTAssertNil(session.interactionProblem)
+        XCTAssertTrue(preview.joined().contains("RETRY-\(run)"))
+        XCTAssertFalse(preview.joined().contains("STALE-\(run)"))
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), ready)
+
+        // Only a single, still-unsubmitted paste can produce the exact line
+        // once we type the redirection and Return.
+        try await type(" >> \(path); echo DONE-\(run) >> \(path)", into: terminal)
+        let output = try await hostFile(path, containing: "DONE-\(run)")
+        XCTAssertEqual(output, ready + "RETRY-\(run)-42\nDONE-\(run)\n")
+        await scene.close()
+        await assertReleased(session, connections: live.connections)
+    }
+
     func testToolbarPasteDuringRedrawOwnsInputUntilTheCaretReturns() async throws {
         let live = try await liveScene(), scene = live.scene
         let session = try await connect(scene, "alpha")
