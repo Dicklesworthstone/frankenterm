@@ -553,6 +553,10 @@ SEE ALSO:
         /// Allow metrics endpoint to bind on non-localhost addresses (DANGEROUS)
         #[arg(long)]
         dangerous_bind_any: bool,
+
+        /// Internal: marks a re-exec'd background watcher child
+        #[arg(long = "internal-daemon-child", hide = true, requires = "foreground")]
+        daemon_child: bool,
     },
 
     /// Distributed mode commands (requires --features distributed)
@@ -11304,6 +11308,16 @@ enum NotifyChannel {
     Webhook,
     Desktop,
     Email,
+}
+
+impl NotifyChannel {
+    const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::Desktop => "desktop",
+            Self::Email => "email",
+        }
+    }
 }
 
 /// Apply an explicit channel selection without discarding sender credentials.
@@ -48956,6 +48970,678 @@ struct WatcherWebOptions {
     session_auth: Option<frankenterm_core::web::WebSessionAuth>,
 }
 
+const WATCH_DAEMON_CHILD_FLAG: &str = "--internal-daemon-child";
+const WATCH_DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const WATCH_DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WATCH_DAEMON_FAILURE_LOG_TAIL_BYTES: usize = 8 * 1024;
+const WATCH_DAEMON_FAILURE_LOG_TAIL_LINES: usize = 20;
+
+fn os_arg_starts_with(arg: &std::ffi::OsStr, prefix: &str) -> bool {
+    arg.as_encoded_bytes().starts_with(prefix.as_bytes())
+}
+
+/// Returns true only when argv explicitly launches the re-exec'd `ft watch`
+/// daemon child (`watch` subcommand with both `--foreground` and
+/// `--internal-daemon-child` present as options, and no help/version request).
+///
+/// Runs before spawning the CLI worker thread so `setsid(2)` executes while
+/// single-threaded without reading or inheriting any environment variable that
+/// would leak into watcher descendants.
+fn should_detach_watch_daemon_session<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter();
+    let mut skip_next_value = false;
+    let mut in_watch = false;
+
+    for raw in iter.by_ref() {
+        let arg = raw.as_ref();
+        if skip_next_value {
+            skip_next_value = false;
+            continue;
+        }
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" {
+            return false;
+        }
+        if arg == "--config" || arg == "-c" || arg == "--workspace" {
+            skip_next_value = true;
+            continue;
+        }
+        if os_arg_starts_with(arg, "--config=") || os_arg_starts_with(arg, "--workspace=") {
+            continue;
+        }
+        if os_arg_starts_with(arg, "--") {
+            continue;
+        }
+        if let Some(short) = arg.to_str()
+            && short.starts_with('-')
+            && short.len() > 1
+        {
+            if let Some(rest) = short.strip_prefix("-c") {
+                if rest.is_empty() {
+                    skip_next_value = true;
+                }
+                continue;
+            }
+            let mut chars = short[1..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'v' => {}
+                    'c' => {
+                        if chars.peek().is_none() {
+                            skip_next_value = true;
+                        }
+                        break;
+                    }
+                    'h' | 'V' => return false,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if arg == "watch" {
+            in_watch = true;
+            break;
+        }
+        return false;
+    }
+
+    if !in_watch {
+        return false;
+    }
+
+    let mut found_foreground = false;
+    let mut found_daemon_child = false;
+    let mut skip_next_watch_value = false;
+    for raw in iter {
+        let arg = raw.as_ref();
+        if skip_next_watch_value {
+            skip_next_watch_value = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" {
+            return false;
+        }
+        if arg == "--config"
+            || arg == "-c"
+            || arg == "--workspace"
+            || arg == "--poll-interval"
+            || arg == "--notify-filter"
+            || arg == "--notify-via"
+            || arg == "--metrics-bind"
+            || arg == "--metrics-prefix"
+            || arg == "--web-port"
+            || arg == "--web-ui-dir"
+            || arg == "--web-auth-token-env"
+        {
+            skip_next_watch_value = true;
+            continue;
+        }
+        if let Some(short) = arg.to_str()
+            && short.starts_with('-')
+            && !short.starts_with("--")
+            && short.len() > 1
+        {
+            let mut chars = short[1..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'v' => {}
+                    'c' => {
+                        if chars.peek().is_none() {
+                            skip_next_watch_value = true;
+                        }
+                        break;
+                    }
+                    'h' | 'V' => return false,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if arg == "--foreground" {
+            found_foreground = true;
+        } else if arg == WATCH_DAEMON_CHILD_FLAG {
+            found_daemon_child = true;
+        }
+    }
+
+    found_foreground && found_daemon_child
+}
+
+#[cfg(unix)]
+fn detach_daemonized_watch_session_if_requested() -> anyhow::Result<()> {
+    if should_detach_watch_daemon_session(std::env::args_os().skip(1)) {
+        // Start a new session and process group before any threads are spawned
+        // so the daemon detaches from its launcher's controlling terminal and
+        // process group without requiring `unsafe` pre_exec.
+        rustix::process::setsid().map_err(|error| {
+            anyhow::anyhow!("failed to detach daemon session (setsid): {error}")
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn detach_daemonized_watch_session_if_requested() -> anyhow::Result<()> {
+    Ok(())
+}
+
+struct WatchDaemonLaunchSpec<'a> {
+    verbose: u8,
+    config: Option<&'a str>,
+    workspace_root: &'a Path,
+    auto_handle: bool,
+    poll_interval: u64,
+    no_patterns: bool,
+    notify_only: bool,
+    notify_filter: &'a [String],
+    notify_via: &'a [NotifyChannel],
+    metrics: bool,
+    metrics_bind: Option<&'a str>,
+    metrics_prefix: Option<&'a str>,
+    #[cfg(feature = "web")]
+    web: bool,
+    #[cfg(feature = "web")]
+    web_port: Option<u16>,
+    #[cfg(feature = "web")]
+    web_ui_dir: Option<&'a Path>,
+    #[cfg(feature = "web")]
+    web_auth_token_env: Option<&'a str>,
+    dangerous_disable_lock: bool,
+    dangerous_bind_any: bool,
+}
+
+fn push_os_flag_value(
+    args: &mut Vec<std::ffi::OsString>,
+    flag_prefix: &str,
+    value: &std::ffi::OsStr,
+) {
+    let mut combined = std::ffi::OsString::with_capacity(flag_prefix.len() + value.len());
+    combined.push(flag_prefix);
+    combined.push(value);
+    args.push(combined);
+}
+
+/// Build the canonical argv passed to the re-exec'd background watcher child.
+///
+/// Reconstructs every global and `watch` CLI option from parsed state using
+/// `--flag=value` forms so leading-dash values and non-UTF-8 paths round-trip
+/// cleanly, pins the resolved workspace root, and injects `--foreground` and
+/// `--internal-daemon-child` exactly once.
+fn build_daemonized_watch_args(spec: &WatchDaemonLaunchSpec<'_>) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    for _ in 0..spec.verbose {
+        args.push(std::ffi::OsString::from("-v"));
+    }
+    if let Some(config) = spec.config {
+        push_os_flag_value(&mut args, "--config=", std::ffi::OsStr::new(config));
+    }
+    push_os_flag_value(&mut args, "--workspace=", spec.workspace_root.as_os_str());
+    args.push(std::ffi::OsString::from("watch"));
+    args.push(std::ffi::OsString::from("--foreground"));
+    args.push(std::ffi::OsString::from(WATCH_DAEMON_CHILD_FLAG));
+    if spec.auto_handle {
+        args.push(std::ffi::OsString::from("--auto-handle"));
+    }
+    args.push(std::ffi::OsString::from(format!(
+        "--poll-interval={}",
+        spec.poll_interval
+    )));
+    if spec.no_patterns {
+        args.push(std::ffi::OsString::from("--no-patterns"));
+    }
+    if spec.notify_only {
+        args.push(std::ffi::OsString::from("--notify-only"));
+    }
+    for filter in spec.notify_filter {
+        push_os_flag_value(&mut args, "--notify-filter=", std::ffi::OsStr::new(filter));
+    }
+    for channel in spec.notify_via {
+        args.push(std::ffi::OsString::from(format!(
+            "--notify-via={}",
+            channel.as_cli_value()
+        )));
+    }
+    if spec.metrics {
+        args.push(std::ffi::OsString::from("--metrics"));
+    }
+    if let Some(bind) = spec.metrics_bind {
+        push_os_flag_value(&mut args, "--metrics-bind=", std::ffi::OsStr::new(bind));
+    }
+    if let Some(prefix) = spec.metrics_prefix {
+        push_os_flag_value(&mut args, "--metrics-prefix=", std::ffi::OsStr::new(prefix));
+    }
+    #[cfg(feature = "web")]
+    {
+        if spec.web {
+            args.push(std::ffi::OsString::from("--web"));
+        }
+        if let Some(port) = spec.web_port {
+            args.push(std::ffi::OsString::from(format!("--web-port={port}")));
+        }
+        if let Some(ui_dir) = spec.web_ui_dir {
+            push_os_flag_value(&mut args, "--web-ui-dir=", ui_dir.as_os_str());
+        }
+        if let Some(token_env) = spec.web_auth_token_env {
+            push_os_flag_value(
+                &mut args,
+                "--web-auth-token-env=",
+                std::ffi::OsStr::new(token_env),
+            );
+        }
+    }
+    if spec.dangerous_disable_lock {
+        args.push(std::ffi::OsString::from("--dangerous-disable-lock"));
+    }
+    if spec.dangerous_bind_any {
+        args.push(std::ffi::OsString::from("--dangerous-bind-any"));
+    }
+    args
+}
+
+/// Choose the file that receives the daemonized watcher's redirected stdout
+/// and stderr.
+///
+/// By default this is `layout.log_path` (`.ft/logs/ft-watch.log`). When
+/// `general.log_file` is explicitly configured to the exact same path, use a
+/// sibling `.stdio.log` so tracing's file layer and stderr layer do not
+/// interleave duplicate lines into the same file.
+fn daemon_stdio_log_path(
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    configured_log_file: Option<&Path>,
+) -> PathBuf {
+    if configured_log_file.is_some_and(|configured| configured == layout.log_path) {
+        layout.ft_dir.join("logs").join("ft-watch.stdio.log")
+    } else {
+        layout.log_path.clone()
+    }
+}
+
+fn open_daemon_stdio_log(path: &Path) -> anyhow::Result<(fs::File, fs::File, u64)> {
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Invalid daemon log path {}", path.display()))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    let existed = parent.exists();
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create daemon log directory {}", parent.display()))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!("Failed to secure daemon log directory {}", parent.display())
+        })?;
+    }
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+        .with_context(|| format!("Failed to open daemon log directory {}", parent.display()))?;
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts
+        .create(true)
+        .append(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let stdout_file = dir
+        .open_with(file_name, &open_opts)
+        .with_context(|| format!("Failed to open daemon log file {}", path.display()))?
+        .into_std();
+    let meta = stdout_file
+        .metadata()
+        .with_context(|| format!("Failed to inspect daemon log file {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "Daemon log path {} is not a regular file",
+        path.display()
+    );
+    let initial_offset = meta.len();
+    let stderr_file = stdout_file
+        .try_clone()
+        .with_context(|| format!("Failed to duplicate daemon log handle {}", path.display()))?;
+    Ok((stdout_file, stderr_file, initial_offset))
+}
+
+fn read_daemon_startup_log_tail(path: &Path, initial_offset: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len <= initial_offset {
+        return None;
+    }
+    let max_bytes = u64::try_from(WATCH_DAEMON_FAILURE_LOG_TAIL_BYTES).unwrap_or(u64::MAX);
+    let start_offset = initial_offset.max(file_len.saturating_sub(max_bytes));
+    file.seek(std::io::SeekFrom::Start(start_offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(WATCH_DAEMON_FAILURE_LOG_TAIL_LINES)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(lines.join("\n"))
+}
+
+fn validate_watcher_startup_config(
+    config: &frankenterm_core::config::Config,
+    notify_only: bool,
+    notify_filter: &[String],
+    notify_via: &[NotifyChannel],
+) -> anyhow::Result<()> {
+    let mut effective = config.clone();
+    let notify_only = notify_only || effective.notifications.notify_only;
+    if notify_only && !effective.notifications.enabled {
+        effective.notifications.enabled = true;
+    }
+    if !notify_filter.is_empty() {
+        effective.notifications.include = notify_filter.to_vec();
+    }
+    if !notify_via.is_empty() {
+        apply_notification_channel_override(&mut effective.notifications, notify_via);
+    }
+    if effective.notifications.enabled
+        && let Err(err) = effective.notifications.validate()
+    {
+        anyhow::bail!("Invalid notification configuration: {err}");
+    }
+    effective
+        .alerts
+        .validate()
+        .map_err(|error| anyhow::anyhow!("Invalid usage alert configuration: {error}"))?;
+    effective
+        .storage
+        .compile_retention_policy()
+        .map_err(|error| anyhow::anyhow!("invalid startup retention policy: {error}"))?;
+    Ok(())
+}
+
+fn ipc_token_allows_read(token: &frankenterm_core::config::IpcAuthToken, now_ms: u64) -> bool {
+    !token.token.is_empty()
+        && token
+            .expires_at_ms
+            .is_none_or(|expires_at| now_ms < expires_at)
+        && (token.scopes.is_empty()
+            || token
+                .scopes
+                .iter()
+                .copied()
+                .any(|scope| scope.allows(frankenterm_core::config::IpcScope::Read)))
+}
+
+fn select_daemon_ipc_read_auth(
+    ipc: &frankenterm_core::config::IpcConfig,
+    environment_token: Option<&str>,
+    now_ms: u64,
+) -> Option<WatcherControlAuthSelection> {
+    if !ipc.enabled {
+        return None;
+    }
+    let environment_token = environment_token.filter(|token| !token.is_empty());
+    if ipc.tokens.is_empty() {
+        return Some(if environment_token.is_some() {
+            WatcherControlAuthSelection::Environment
+        } else {
+            WatcherControlAuthSelection::Unauthenticated
+        });
+    }
+    if let Some(presented) = environment_token
+        && ipc.tokens.iter().any(|candidate| {
+            candidate.token == presented && ipc_token_allows_read(candidate, now_ms)
+        })
+    {
+        return Some(WatcherControlAuthSelection::Environment);
+    }
+    ipc.tokens
+        .iter()
+        .position(|candidate| ipc_token_allows_read(candidate, now_ms))
+        .map(WatcherControlAuthSelection::Configured)
+}
+
+#[cfg(any(unix, windows))]
+async fn probe_daemon_ipc_ready(
+    cx: &frankenterm_core::cx::Cx,
+    socket_path: &Path,
+    ipc: &frankenterm_core::config::IpcConfig,
+) -> bool {
+    let environment_token = std::env::var("FT_IPC_TOKEN").ok();
+    let auth = select_daemon_ipc_read_auth(ipc, environment_token.as_deref(), now_ms());
+    let require_ok = auth.is_some();
+    let client = match auth {
+        Some(WatcherControlAuthSelection::Environment) => {
+            frankenterm_core::ipc::IpcClient::new(socket_path)
+        }
+        Some(WatcherControlAuthSelection::Configured(index)) => {
+            frankenterm_core::ipc::IpcClient::with_token(
+                socket_path,
+                ipc.tokens[index].token.clone(),
+            )
+        }
+        Some(WatcherControlAuthSelection::Unauthenticated) | None => {
+            let mut client = frankenterm_core::ipc::IpcClient::new(socket_path);
+            client.set_token(None);
+            client
+        }
+    };
+    match frankenterm_core::runtime_async::timeout_with_cx(
+        cx,
+        Duration::from_millis(250),
+        client.ping_with_cx(cx),
+    )
+    .await
+    {
+        Ok(Ok(response)) => !require_ok || response.ok,
+        _ => false,
+    }
+}
+
+/// Spawn a detached background `ft watch --foreground` process and wait until
+/// it proves startup readiness (lock acquisition and IPC readiness) or fails.
+#[cfg(any(unix, windows))]
+async fn spawn_daemonized_watcher(
+    cx: &frankenterm_core::cx::Cx,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    config: &frankenterm_core::config::Config,
+    configured_log_file: Option<&Path>,
+    spec: &WatchDaemonLaunchSpec<'_>,
+) -> anyhow::Result<()> {
+    validate_watcher_startup_config(
+        config,
+        spec.notify_only,
+        spec.notify_filter,
+        spec.notify_via,
+    )?;
+
+    if !spec.dangerous_disable_lock {
+        match check_watcher_running_with_cx(
+            cx,
+            layout.lock_path.clone(),
+            "watcher-daemon preflight",
+        )
+        .await?
+        {
+            frankenterm_core::lock::LockStatus::Free => {}
+            frankenterm_core::lock::LockStatus::HeldKnown(meta) => {
+                anyhow::bail!(
+                    "Another watcher is already running (pid: {}, started: {}). \
+                     Use --dangerous-disable-lock to override (NOT RECOMMENDED).",
+                    meta.pid,
+                    meta.started_at_human
+                );
+            }
+            frankenterm_core::lock::LockStatus::HeldUnknown => {
+                anyhow::bail!(
+                    "Another watcher is already running (metadata unavailable). \
+                     Use --dangerous-disable-lock to override (NOT RECOMMENDED)."
+                );
+            }
+            frankenterm_core::lock::LockStatus::ProbeUnavailable => {
+                anyhow::bail!(
+                    "Failed to acquire watcher lock: watcher lock could not be probed safely."
+                );
+            }
+        }
+    }
+
+    let stdio_log_path = daemon_stdio_log_path(layout, configured_log_file);
+    let (stdout_file, stderr_file, initial_log_offset) = open_daemon_stdio_log(&stdio_log_path)?;
+    let exe = std::env::current_exe()
+        .context("Failed to resolve current ft executable for daemonization")?;
+    let child_args = build_daemonized_watch_args(spec);
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&child_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .context("Failed to spawn background watcher daemon")?;
+    let child_pid = child.id();
+
+    let started = Instant::now();
+    let deadline = started + WATCH_DAEMON_STARTUP_TIMEOUT;
+    let mut ipc_ready = false;
+
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("Failed to poll background watcher daemon status")?
+        {
+            let tail = read_daemon_startup_log_tail(&stdio_log_path, initial_log_offset);
+            if let Some(tail) = tail {
+                anyhow::bail!(
+                    "Watcher daemon exited immediately with {status} (see log: {}).\n{tail}",
+                    stdio_log_path.display()
+                );
+            }
+            anyhow::bail!(
+                "Watcher daemon exited immediately with {status} (see log: {}).",
+                stdio_log_path.display()
+            );
+        }
+
+        if !spec.dangerous_disable_lock {
+            let status = check_watcher_running_with_cx(
+                cx,
+                layout.lock_path.clone(),
+                "watcher-daemon startup readiness",
+            )
+            .await?;
+            if let frankenterm_core::lock::LockStatus::HeldKnown(meta) = status
+                && meta.pid == child_pid
+            {
+                if !config.ipc.enabled {
+                    if child
+                        .try_wait()
+                        .context("Failed to confirm background watcher daemon liveness")?
+                        .is_none()
+                    {
+                        break;
+                    }
+                } else if probe_daemon_ipc_ready(cx, &layout.ipc_socket_path, &config.ipc).await {
+                    let still_running = child
+                        .try_wait()
+                        .context("Failed to confirm background watcher daemon liveness")?
+                        .is_none();
+                    if still_running {
+                        ipc_ready = true;
+                        break;
+                    }
+                }
+            }
+        } else if config.ipc.enabled {
+            if probe_daemon_ipc_ready(cx, &layout.ipc_socket_path, &config.ipc).await
+                && child
+                    .try_wait()
+                    .context("Failed to confirm background watcher daemon liveness")?
+                    .is_none()
+            {
+                ipc_ready = true;
+                break;
+            }
+        } else if started.elapsed() >= Duration::from_millis(250) {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_daemon_startup_log_tail(&stdio_log_path, initial_log_offset);
+            if let Some(tail) = tail {
+                anyhow::bail!(
+                    "Timed out after {}s waiting for watcher daemon (pid {child_pid}) to become ready (see log: {}).\n{tail}",
+                    WATCH_DAEMON_STARTUP_TIMEOUT.as_secs(),
+                    stdio_log_path.display()
+                );
+            }
+            anyhow::bail!(
+                "Timed out after {}s waiting for watcher daemon (pid {child_pid}) to become ready (see log: {}).",
+                WATCH_DAEMON_STARTUP_TIMEOUT.as_secs(),
+                stdio_log_path.display()
+            );
+        }
+
+        frankenterm_core::runtime_async::sleep_with_cx(
+            cx,
+            remaining.min(WATCH_DAEMON_POLL_INTERVAL),
+        )
+        .await
+        .map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::anyhow!(
+                "Watcher daemon startup cancelled while waiting for pid {child_pid}: {error}"
+            )
+        })?;
+    }
+
+    let display_log_path = configured_log_file.unwrap_or(&layout.log_path);
+    println!(
+        "Watcher daemon started (pid {child_pid}) in {}",
+        layout.root.display()
+    );
+    println!("  Log file: {}", display_log_path.display());
+    if stdio_log_path != display_log_path {
+        println!("  Stdio log: {}", stdio_log_path.display());
+    }
+    if config.ipc.enabled && ipc_ready {
+        println!("  IPC socket: {}", layout.ipc_socket_path.display());
+    }
+    println!("  Stop with: ft stop --workspace {}", layout.root.display());
+    Ok(())
+}
+
 /// Run the observation watcher daemon with crash-loop backoff.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 async fn run_watcher_with_backoff(
@@ -48964,7 +49650,7 @@ async fn run_watcher_with_backoff(
     config: &frankenterm_core::config::Config,
     config_path: Option<&Path>,
     auto_handle: bool,
-    foreground: bool,
+    daemon_mode: bool,
     poll_interval: u64,
     no_patterns: bool,
     notify_only: bool,
@@ -48984,7 +49670,7 @@ async fn run_watcher_with_backoff(
             config,
             config_path,
             auto_handle,
-            foreground,
+            daemon_mode,
             poll_interval,
             no_patterns,
             notify_only,
@@ -49337,7 +50023,7 @@ async fn run_watcher(
     config: &frankenterm_core::config::Config,
     config_path: Option<&Path>,
     auto_handle: bool,
-    _foreground: bool,
+    daemon_mode: bool,
     poll_interval: u64,
     no_patterns: bool,
     notify_only: bool,
@@ -49407,6 +50093,11 @@ async fn run_watcher(
         .map_err(|error| anyhow::anyhow!("Invalid usage alert configuration: {error}"))?;
     // Print resolved paths for diagnostic visibility
     tracing::info!(
+        mode = if daemon_mode {
+            "daemon"
+        } else {
+            "foreground"
+        },
         workspace = %layout.root.display(),
         db_path = %layout.db_path.display(),
         lock_path = %layout.lock_path.display(),
@@ -51543,6 +52234,11 @@ fn send_backup_notification(
 const CLI_THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() {
+    if let Err(error) = detach_daemonized_watch_session_if_requested() {
+        eprintln!("ft watch: {error}");
+        std::process::exit(1);
+    }
+
     let cli = std::thread::Builder::new()
         .name("ft-cli".to_owned())
         .stack_size(CLI_THREAD_STACK_BYTES)
@@ -52331,9 +53027,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             notify_only,
             notify_filter,
             notify_via,
-            metrics: _metrics,
-            metrics_bind: _metrics_bind,
-            metrics_prefix: _metrics_prefix,
+            metrics,
+            metrics_bind,
+            metrics_prefix,
             #[cfg(feature = "web")]
             web,
             #[cfg(feature = "web")]
@@ -52344,14 +53040,8 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             web_auth_token_env,
             dangerous_disable_lock,
             dangerous_bind_any,
+            daemon_child,
         }) => {
-            // Install panic hook so panics write a bounded, redacted crash bundle under
-            // `layout.crash_dir` (required for crash-only diagnosability + E2E coverage).
-            frankenterm_core::crash::install_panic_hook(&frankenterm_core::crash::CrashConfig {
-                crash_dir: Some(layout.crash_dir.clone()),
-                include_backtrace: true,
-            });
-
             #[cfg(feature = "web")]
             let web_options = WatcherWebOptions {
                 enabled: web,
@@ -52362,13 +53052,69 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             #[cfg(not(feature = "web"))]
             let web_options = WatcherWebOptions::default();
 
+            if !foreground {
+                #[cfg(any(unix, windows))]
+                {
+                    let launch_spec = WatchDaemonLaunchSpec {
+                        verbose,
+                        config: cli_config_arg.as_deref(),
+                        workspace_root: &layout.root,
+                        auto_handle,
+                        poll_interval,
+                        no_patterns,
+                        notify_only,
+                        notify_filter: &notify_filter,
+                        notify_via: &notify_via,
+                        metrics,
+                        metrics_bind: metrics_bind.as_deref(),
+                        metrics_prefix: metrics_prefix.as_deref(),
+                        #[cfg(feature = "web")]
+                        web,
+                        #[cfg(feature = "web")]
+                        web_port,
+                        #[cfg(feature = "web")]
+                        web_ui_dir: web_ui_dir.as_deref(),
+                        #[cfg(feature = "web")]
+                        web_auth_token_env: web_auth_token_env.as_deref(),
+                        dangerous_disable_lock,
+                        dangerous_bind_any,
+                    };
+                    Box::pin(spawn_daemonized_watcher(
+                        cx,
+                        &layout,
+                        &config,
+                        log_file_path.as_deref(),
+                        &launch_spec,
+                    ))
+                    .await?;
+                    return Ok(());
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    tracing::warn!(
+                        "Background daemonization is not supported on this platform; running watcher in foreground"
+                    );
+                    eprintln!(
+                        "Warning: background daemonization is not supported on this platform; running watcher in foreground."
+                    );
+                }
+            }
+            let _ = (metrics, &metrics_bind, &metrics_prefix);
+
+            // Install panic hook so panics write a bounded, redacted crash bundle under
+            // `layout.crash_dir` (required for crash-only diagnosability + E2E coverage).
+            frankenterm_core::crash::install_panic_hook(&frankenterm_core::crash::CrashConfig {
+                crash_dir: Some(layout.crash_dir.clone()),
+                include_backtrace: true,
+            });
+
             Box::pin(run_watcher_with_backoff(
                 cx,
                 &layout,
                 &config,
                 resolved_config_path.as_deref(),
                 auto_handle,
-                foreground,
+                daemon_child,
                 poll_interval,
                 no_patterns,
                 notify_only,
@@ -107813,6 +108559,290 @@ mod tests {
             .expect_err("a different backend cannot authorize a clean session");
             assert!(error.to_string().contains("shutdown flush identity"));
         });
+    }
+
+    #[test]
+    fn daemonized_watch_args_preserve_all_flags_dedup_and_roundtrip() {
+        let workspace_root = PathBuf::from("/tmp/ft-daemon-ws");
+        let filters = vec!["codex.*".to_string(), "claude.*".to_string()];
+        let via = vec![NotifyChannel::Webhook, NotifyChannel::Desktop];
+        #[cfg(feature = "web")]
+        let web_ui_dir = PathBuf::from("/tmp/ft-browser-ui");
+
+        let spec = WatchDaemonLaunchSpec {
+            verbose: 2,
+            config: Some("/tmp/ft.toml"),
+            workspace_root: &workspace_root,
+            auto_handle: true,
+            poll_interval: 2000,
+            no_patterns: true,
+            notify_only: true,
+            notify_filter: &filters,
+            notify_via: &via,
+            metrics: true,
+            metrics_bind: Some("127.0.0.1:9191"),
+            // Leading-dash value matching `--foreground` must survive roundtrip
+            // without being misinterpreted as the flag.
+            metrics_prefix: Some("--foreground"),
+            #[cfg(feature = "web")]
+            web: true,
+            #[cfg(feature = "web")]
+            web_port: Some(8088),
+            #[cfg(feature = "web")]
+            web_ui_dir: Some(&web_ui_dir),
+            #[cfg(feature = "web")]
+            web_auth_token_env: Some("FT_WEB_SECRET"),
+            dangerous_disable_lock: true,
+            dangerous_bind_any: true,
+        };
+
+        let child_args = build_daemonized_watch_args(&spec);
+        // Verify `--foreground` and `--internal-daemon-child` are injected exactly once.
+        assert_eq!(
+            child_args
+                .iter()
+                .filter(|arg| *arg == "--foreground")
+                .count(),
+            1,
+            "expected exactly one --foreground flag in {child_args:?}"
+        );
+        assert_eq!(
+            child_args
+                .iter()
+                .filter(|arg| *arg == WATCH_DAEMON_CHILD_FLAG)
+                .count(),
+            1,
+            "expected exactly one {WATCH_DAEMON_CHILD_FLAG} flag in {child_args:?}"
+        );
+        assert!(
+            should_detach_watch_daemon_session(&child_args),
+            "generated daemon argv must request session detach: {child_args:?}"
+        );
+
+        let mut full_argv = vec![std::ffi::OsString::from("ft")];
+        full_argv.extend(child_args);
+        let parsed = Cli::try_parse_from(&full_argv)
+            .unwrap_or_else(|err| panic!("failed to re-parse {full_argv:?}: {err}"));
+        assert_eq!(parsed.verbose, 2);
+        assert_eq!(parsed.config.as_deref(), Some("/tmp/ft.toml"));
+        assert_eq!(parsed.workspace.as_deref(), Some("/tmp/ft-daemon-ws"));
+        match parsed.command.as_deref() {
+            Some(Commands::Watch {
+                auto_handle,
+                foreground,
+                poll_interval,
+                no_patterns,
+                notify_only,
+                notify_filter,
+                notify_via,
+                metrics,
+                metrics_bind,
+                metrics_prefix,
+                #[cfg(feature = "web")]
+                web,
+                #[cfg(feature = "web")]
+                web_port,
+                #[cfg(feature = "web")]
+                    web_ui_dir: parsed_ui_dir,
+                #[cfg(feature = "web")]
+                web_auth_token_env,
+                dangerous_disable_lock,
+                dangerous_bind_any,
+                daemon_child,
+            }) => {
+                assert!(*auto_handle);
+                assert!(*foreground);
+                assert!(*daemon_child);
+                assert_eq!(*poll_interval, 2000);
+                assert!(*no_patterns);
+                assert!(*notify_only);
+                assert_eq!(notify_filter, &filters);
+                assert_eq!(notify_via, &via);
+                assert!(*metrics);
+                assert_eq!(metrics_bind.as_deref(), Some("127.0.0.1:9191"));
+                assert_eq!(metrics_prefix.as_deref(), Some("--foreground"));
+                #[cfg(feature = "web")]
+                {
+                    assert!(*web);
+                    assert_eq!(*web_port, Some(8088));
+                    assert_eq!(parsed_ui_dir.as_deref(), Some(web_ui_dir.as_path()));
+                    assert_eq!(web_auth_token_env.as_deref(), Some("FT_WEB_SECRET"));
+                }
+                assert!(*dangerous_disable_lock);
+                assert!(*dangerous_bind_any);
+            }
+            _ => panic!("expected Commands::Watch for {full_argv:?}"),
+        }
+    }
+
+    #[test]
+    fn should_detach_watch_daemon_session_handles_edge_cases() {
+        assert!(should_detach_watch_daemon_session([
+            "watch",
+            "--foreground",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+        assert!(should_detach_watch_daemon_session([
+            "-vv",
+            "-c",
+            "/tmp/ft.toml",
+            "--workspace=/tmp/ws",
+            "watch",
+            "--poll-interval=1000",
+            "--foreground",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+        // Normal foreground invocation must never detach.
+        assert!(!should_detach_watch_daemon_session([
+            "watch",
+            "--foreground",
+        ]));
+        // Missing --foreground must not detach.
+        assert!(!should_detach_watch_daemon_session([
+            "watch",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+        // Help/version must not detach.
+        assert!(!should_detach_watch_daemon_session([
+            "watch",
+            "--foreground",
+            WATCH_DAEMON_CHILD_FLAG,
+            "--help",
+        ]));
+        // Non-watch subcommands must never detach even if the flag string appears.
+        assert!(!should_detach_watch_daemon_session([
+            "robot",
+            "send",
+            "--foreground",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+        // Flag string passed as an option value must not trigger detach.
+        assert!(!should_detach_watch_daemon_session([
+            "watch",
+            "--foreground",
+            "--metrics-prefix",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+        // Flag after `--` terminator must not trigger detach.
+        assert!(!should_detach_watch_daemon_session([
+            "watch",
+            "--foreground",
+            "--",
+            WATCH_DAEMON_CHILD_FLAG,
+        ]));
+    }
+
+    #[test]
+    fn select_daemon_ipc_read_auth_accepts_read_tokens_and_skips_expired() {
+        use frankenterm_core::config::{IpcAuthToken, IpcConfig, IpcScope};
+
+        let mut ipc = IpcConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_daemon_ipc_read_auth(&ipc, None, 1_000),
+            Some(WatcherControlAuthSelection::Unauthenticated)
+        );
+
+        ipc.tokens = vec![
+            IpcAuthToken {
+                token: "expired-read".to_string(),
+                scopes: vec![IpcScope::Read],
+                expires_at_ms: Some(500),
+            },
+            IpcAuthToken {
+                token: String::new(),
+                scopes: vec![IpcScope::Read],
+                expires_at_ms: None,
+            },
+            IpcAuthToken {
+                token: "valid-read".to_string(),
+                scopes: vec![IpcScope::Read],
+                expires_at_ms: Some(2_000),
+            },
+        ];
+        // A Read-only token is rejected for write control, but accepted for readiness Ping.
+        assert!(select_watcher_control_auth(&ipc, None, 1_000).is_err());
+        assert_eq!(
+            select_daemon_ipc_read_auth(&ipc, None, 1_000),
+            Some(WatcherControlAuthSelection::Configured(2))
+        );
+        assert_eq!(
+            select_daemon_ipc_read_auth(&ipc, Some("valid-read"), 1_000),
+            Some(WatcherControlAuthSelection::Environment)
+        );
+        assert_eq!(
+            select_daemon_ipc_read_auth(&ipc, Some("wrong-token"), 1_000),
+            Some(WatcherControlAuthSelection::Configured(2))
+        );
+        assert_eq!(select_daemon_ipc_read_auth(&ipc, None, 3_000), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_daemon_stdio_log_secures_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("logs").join("ft-watch.log");
+        let (stdout, stderr, offset) = open_daemon_stdio_log(&log_path).unwrap();
+        assert_eq!(offset, 0);
+        drop((stdout, stderr));
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.path().join("victim.log");
+        fs::write(&target, "do not touch").unwrap();
+        let link_path = dir.path().join("logs").join("symlink.log");
+        symlink(&target, &link_path).unwrap();
+        let err = open_daemon_stdio_log(&link_path).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to open daemon log file"),
+            "unexpected error for symlinked log path: {err:#}"
+        );
+    }
+
+    #[test]
+    fn daemon_stdio_log_path_avoids_duplicating_configured_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = frankenterm_core::config::Config::default();
+        let layout = config.workspace_layout(Some(dir.path())).unwrap();
+
+        assert_eq!(daemon_stdio_log_path(&layout, None), layout.log_path);
+
+        let custom = dir.path().join("custom.log");
+        assert_eq!(
+            daemon_stdio_log_path(&layout, Some(custom.as_path())),
+            layout.log_path
+        );
+
+        let same_as_layout = layout.log_path.clone();
+        let resolved = daemon_stdio_log_path(&layout, Some(same_as_layout.as_path()));
+        assert_ne!(resolved, layout.log_path);
+        assert!(resolved.ends_with("ft-watch.stdio.log"));
+    }
+
+    #[test]
+    fn read_daemon_startup_log_tail_reads_only_new_output_and_bounds_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ft-watch.log");
+        fs::write(&log_path, "old line 1\nold line 2\n").unwrap();
+        let offset = fs::metadata(&log_path).unwrap().len();
+
+        assert_eq!(read_daemon_startup_log_tail(&log_path, offset), None);
+
+        let mut file = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        for idx in 1..=25 {
+            writeln!(file, "new failure line {idx}").unwrap();
+        }
+        drop(file);
+
+        let tail = read_daemon_startup_log_tail(&log_path, offset).expect("new log tail");
+        assert!(!tail.contains("old line"));
+        assert!(!tail.contains("new failure line 5\n"));
+        assert!(tail.contains("new failure line 6"));
+        assert!(tail.contains("new failure line 25"));
     }
 
     fn test_health_snapshot_with_swarm_capacity(
