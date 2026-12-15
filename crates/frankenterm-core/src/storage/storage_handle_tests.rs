@@ -351,12 +351,14 @@ fn event_delivery_lease_clock_starts_at_writer_dispatch_after_queue_delay() {
         let dispatch_floor_ms = now_ms_strict().expect("clock before dispatch");
         let mut should_break = false;
         let mut mmap_mirror = None;
+        let mut scrollback_rings = ScrollbackRingManager::disabled();
         let mut segment_redactors = SegmentRedactionState::default();
         dispatch_write_command_raw(
             &backend,
             command,
             &mut should_break,
             &mut mmap_mirror,
+            &mut scrollback_rings,
             &mut segment_redactors,
         );
 
@@ -406,12 +408,14 @@ fn event_delivery_handled_timestamp_starts_at_writer_dispatch_after_queue_delay(
         let dispatch_floor_ms = now_ms_strict().expect("clock before finalization dispatch");
         let mut should_break = false;
         let mut mmap_mirror = None;
+        let mut scrollback_rings = ScrollbackRingManager::disabled();
         let mut segment_redactors = SegmentRedactionState::default();
         dispatch_write_command_raw(
             &backend,
             command,
             &mut should_break,
             &mut mmap_mirror,
+            &mut scrollback_rings,
             &mut segment_redactors,
         );
 
@@ -1710,10 +1714,12 @@ fn writer_loop_does_not_dispatch_commands_queued_after_shutdown() {
     let terminal_drain_wakeup = WriterWakeup::new();
     let terminal_state = AtomicU8::new(WRITER_TERMINAL_HEALTHY);
     let terminal_admission_gate = AtomicUsize::new(0);
+    let mut scrollback_rings = ScrollbackRingManager::disabled();
     writer_loop(
         &backend,
         &mut rx,
         &mut mmap_mirror,
+        &mut scrollback_rings,
         &queued_depth,
         &terminal_drain_wakeup,
         &terminal_state,
@@ -2341,6 +2347,7 @@ fn storage_handle_with_small_queue_handles_burst() {
             group_commit_adaptive: false,
             reservation_config: PaneReservationConfig::default(),
             redaction_config: crate::config::RedactionConfig::default(),
+            ..StorageConfig::default()
         };
         let handle: StorageHandle = StorageHandle::with_config(&db_path, config).await.unwrap();
 
@@ -2375,6 +2382,7 @@ fn storage_handle_reopen_preserves_synchronous_fts_indexing() {
             group_commit_adaptive: false,
             reservation_config: PaneReservationConfig::default(),
             redaction_config: crate::config::RedactionConfig::default(),
+            ..StorageConfig::default()
         };
         let fts_trigger_count = |conn: &Connection| -> i64 {
             conn.query_row(

@@ -195,7 +195,13 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -211,7 +217,13 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -231,7 +243,13 @@ fn background_owner_bounds_turns_rotates_panes_and_amortizes_integrity() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -254,7 +272,13 @@ fn background_error_restores_inline_and_retries_incrementally() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -270,7 +294,13 @@ fn background_error_restores_inline_and_retries_incrementally() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -301,7 +331,13 @@ fn background_error_restores_inline_and_retries_incrementally() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -321,12 +357,24 @@ fn background_error_restores_inline_and_retries_incrementally() {
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -357,7 +405,13 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -370,7 +424,13 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -397,7 +457,13 @@ fn periodic_background_integrity_failure_requires_rebuild_without_rebuilding_liv
     with_fts_backend(&mut conn, |backend| {
         assert!(
             owner
-                .turn(backend, &mut mirror, &mut redactors, &mut io_gate)
+                .turn(
+                    backend,
+                    &mut mirror,
+                    &mut ScrollbackRingManager::disabled(),
+                    &mut redactors,
+                    &mut io_gate,
+                )
                 .is_none()
         );
         Ok(())
@@ -534,9 +600,10 @@ fn stopping_unactivated_owner_preserves_inline_authority() {
                 .restore_inline(
                     backend,
                     &mut None,
+                    &mut ScrollbackRingManager::disabled(),
                     &mut SegmentRedactionState::default(),
                     &mut StorageIoWriterGate::default(),
-                    true
+                    true,
                 )
                 .is_none()
         );

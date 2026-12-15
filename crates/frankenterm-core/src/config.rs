@@ -1822,22 +1822,26 @@ pub struct StorageConfig {
     /// When empty, all events use `retention_days` as a flat policy.
     pub retention_tiers: Vec<RetentionTier>,
 
-    /// br-ft-z4u60 substrate-pass: intended per-pane mmap-backed scrollback
-    /// size cap, in megabytes.
+    /// Per-pane crash-safe v2 scrollback ring cap, in megabytes.
     ///
-    /// RESERVED / not yet consulted in the production core-ingest path: the
-    /// builder that would apply this cap, `MmapScrollback::with_cap_mb`
-    /// (crates/frankenterm-core/src/scrollback_mmap_writer.rs), currently has
-    /// no callers, and the per-pane mmap writer is not wired into core ingest
-    /// (capture is governed by `config.snapshots`). Once wired it is meant to
-    /// bound the per-pane `.bin` file at
-    /// `~/.local/share/ft/scrollback/<pane_uuid>.bin` and govern when the write
-    /// cursor wraps. (ft-3csof: corrected from an earlier docstring that claimed
-    /// the writer already honours it.)
+    /// Enforced by [`crate::storage::StorageHandle`] on the active per-pane
+    /// capture path after redaction and pane/history authority checks.
     ///
-    /// `0` disables the cap (writer falls back to the file's
-    /// existing size or a system default).
-    /// Default: `50` (per the bead's "default 50MB" spec).
+    /// - Omitted / default: `50` MiB (`DEFAULT_CAP_MB`).
+    /// - `0`: explicitly **disabled** — no per-pane scrollback `.bin` files are
+    ///   created or written, and the backend reports `Disabled` (never silently
+    ///   substitutes the 50 MiB default).
+    /// - `1..=1023` (`MAX_CAP_MB`): active per-pane ring capacity
+    ///   (`cap_mb * 1_048_576` bytes). On reopen after a capacity change,
+    ///   authenticated v2 files are rebuilt crash-safely into a sibling staged
+    ///   file preserving the newest valid suffix and recording an explicit loss
+    ///   marker when records are evicted; legacy v1 or corrupt files are
+    ///   rejected untouched and reported unavailable.
+    /// - `> 1023`: exceeds the v2 ring format ceiling (`MAX_CAP_BYTES`), so the
+    ///   scrollback ring backend reports `Unavailable` before capture rather
+    ///   than silently clamping.
+    ///
+    /// Changes require a watcher restart.
     #[serde(default = "default_scrollback_mmap_cap_mb")]
     pub scrollback_mmap_cap_mb: u32,
 
@@ -1846,9 +1850,85 @@ pub struct StorageConfig {
     pub cold: StorageColdConfig,
 }
 
-/// Default per-pane mmap scrollback cap (br-ft-z4u60 spec).
+/// Default per-pane mmap scrollback cap (50 MiB).
 const fn default_scrollback_mmap_cap_mb() -> u32 {
-    50
+    crate::scrollback_mmap_writer::DEFAULT_CAP_MB
+}
+
+/// Effective policy state derived from `storage.scrollback_mmap_cap_mb` before
+/// capture begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollbackMmapPolicyState {
+    /// Per-pane v2 scrollback ring files are active and bounded by `effective_cap_bytes`.
+    Active,
+    /// Explicitly disabled via `scrollback_mmap_cap_mb = 0`; no ring files are created.
+    Disabled,
+    /// Configured value cannot be enforced by the v2 scrollback ring backend.
+    Unavailable,
+}
+
+/// Operator-facing summary of the configured per-pane scrollback ring policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollbackMmapPolicySummary {
+    /// Backend identifier (`"v2_per_pane_ring"`).
+    pub backend: String,
+    /// Whether the configured limit is active, explicitly disabled, or unavailable.
+    pub state: ScrollbackMmapPolicyState,
+    /// Raw `storage.scrollback_mmap_cap_mb` value from config.
+    pub configured_cap_mb: u32,
+    /// Effective per-pane byte limit when `state == Active`.
+    pub effective_cap_bytes: Option<u64>,
+    /// Unambiguous contract for `scrollback_mmap_cap_mb = 0`.
+    pub zero_behavior: String,
+    /// Contract for reopening after changing the configured limit.
+    pub resize_behavior: String,
+    /// Contract for pre-existing files on disk.
+    pub existing_file_behavior: String,
+    /// Explanation when `state != Active`.
+    pub reason: Option<String>,
+}
+
+impl StorageConfig {
+    /// Resolve the effective per-pane scrollback ring policy from
+    /// `scrollback_mmap_cap_mb` before storage capture begins.
+    #[must_use]
+    pub fn effective_scrollback_mmap_policy(&self) -> ScrollbackMmapPolicySummary {
+        let cap_mb = self.scrollback_mmap_cap_mb;
+        let max_cap_mb = crate::scrollback_mmap_writer::MAX_CAP_MB;
+        let (state, effective_cap_bytes, reason) = if cap_mb == 0 {
+            (
+                ScrollbackMmapPolicyState::Disabled,
+                None,
+                Some("storage.scrollback_mmap_cap_mb = 0 explicitly disables per-pane scrollback ring files".to_string()),
+            )
+        } else if cap_mb > max_cap_mb {
+            (
+                ScrollbackMmapPolicyState::Unavailable,
+                None,
+                Some(format!(
+                    "storage.scrollback_mmap_cap_mb = {cap_mb} exceeds v2 ring maximum of {max_cap_mb} MiB ({} bytes)",
+                    crate::scrollback_mmap_writer::MAX_CAP_BYTES
+                )),
+            )
+        } else {
+            (
+                ScrollbackMmapPolicyState::Active,
+                Some(u64::from(cap_mb) * 1024 * 1024),
+                None,
+            )
+        };
+        ScrollbackMmapPolicySummary {
+            backend: "v2_per_pane_ring".to_string(),
+            state,
+            configured_cap_mb: cap_mb,
+            effective_cap_bytes,
+            zero_behavior: "0 disables per-pane scrollback ring persistence (no .bin files created; never substitutes the 50 MiB default)".to_string(),
+            resize_behavior: "changing the cap requires restart; on reopen, authenticated v2 ring files are rebuilt crash-safely keeping the newest valid suffix with an explicit loss marker if records are evicted".to_string(),
+            existing_file_behavior: "authenticated v2 files matching pane identity are reused (or rebuilt on cap change); legacy v1, corrupt, symlinked, or foreign-pane files are rejected untouched and reported unavailable".to_string(),
+            reason,
+        }
+    }
 }
 
 /// Optional deferred indexing owned by each storage writer. The default keeps
@@ -5538,6 +5618,14 @@ impl Config {
                     reason: "Recorder retention changes require a watcher restart".to_string(),
                 });
             }
+        }
+
+        if self.storage.scrollback_mmap_cap_mb != new_config.storage.scrollback_mmap_cap_mb {
+            forbidden.push(ForbiddenChange {
+                name: "storage.scrollback_mmap_cap_mb".to_string(),
+                reason: "Per-pane scrollback ring cap changes require a watcher restart"
+                    .to_string(),
+            });
         }
 
         if self.alerts != new_config.alerts {
@@ -11559,8 +11647,47 @@ retention_tiers = []
         assert_eq!(custom_cfg.scrollback_mmap_cap_mb, 200);
 
         let zero_cfg: StorageConfig = toml::from_str("scrollback_mmap_cap_mb = 0\n").unwrap();
-        // 0 disables the cap per the field doc.
+        // 0 explicitly disables per-pane scrollback ring persistence.
         assert_eq!(zero_cfg.scrollback_mmap_cap_mb, 0);
+
+        let default_policy = default_cfg.effective_scrollback_mmap_policy();
+        assert_eq!(default_policy.state, ScrollbackMmapPolicyState::Active);
+        assert_eq!(default_policy.effective_cap_bytes, Some(50 * 1024 * 1024));
+        assert!(default_policy.reason.is_none());
+
+        let custom_policy = custom_cfg.effective_scrollback_mmap_policy();
+        assert_eq!(custom_policy.state, ScrollbackMmapPolicyState::Active);
+        assert_eq!(custom_policy.effective_cap_bytes, Some(200 * 1024 * 1024));
+
+        let zero_policy = zero_cfg.effective_scrollback_mmap_policy();
+        assert_eq!(zero_policy.state, ScrollbackMmapPolicyState::Disabled);
+        assert_eq!(zero_policy.effective_cap_bytes, None);
+        assert!(zero_policy.reason.is_some());
+
+        let oversized_cfg: StorageConfig =
+            toml::from_str("scrollback_mmap_cap_mb = 2048\n").unwrap();
+        let oversized_policy = oversized_cfg.effective_scrollback_mmap_policy();
+        assert_eq!(
+            oversized_policy.state,
+            ScrollbackMmapPolicyState::Unavailable
+        );
+        assert_eq!(oversized_policy.effective_cap_bytes, None);
+        assert!(oversized_policy.reason.is_some());
+
+        let mut base = Config::default();
+        let mut updated = base.clone();
+        updated.storage.scrollback_mmap_cap_mb = 16;
+        let diff = base.diff_for_hot_reload(&updated);
+        assert!(!diff.allowed);
+        assert!(
+            diff.forbidden
+                .iter()
+                .any(|c| c.name == "storage.scrollback_mmap_cap_mb"),
+            "expected scrollback_mmap_cap_mb change to require restart, got {:?}",
+            diff.forbidden
+        );
+        base.storage.scrollback_mmap_cap_mb = 16;
+        assert!(base.diff_for_hot_reload(&updated).allowed);
     }
 
     #[test]

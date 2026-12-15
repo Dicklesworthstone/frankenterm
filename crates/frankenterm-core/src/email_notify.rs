@@ -894,7 +894,7 @@ mod tests {
         let original = EmailNotifyConfig {
             username: Some("smtp-private-user".to_string()),
             password: Some("smtp-private-password".to_string()),
-            ..config(587, EmailTlsMode::StartTls)
+            ..super::transport_tests::config(587, EmailTlsMode::StartTls)
         };
         let fingerprint = |config| {
             EmailNotifier::new(config)
@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn email_routing_fingerprint_uses_normalized_mailboxes() {
-        let original = config(2525, EmailTlsMode::None);
+        let original = super::transport_tests::config(2525, EmailTlsMode::None);
         let mut padded = original.clone();
         padded.from = format!(" {} ", padded.from);
         padded.to = padded
@@ -1512,7 +1512,7 @@ mod transport_tests {
 
     const SENTINEL: &str = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-    fn config(port: u16, tls: EmailTlsMode) -> EmailNotifyConfig {
+    pub(super) fn config(port: u16, tls: EmailTlsMode) -> EmailNotifyConfig {
         EmailNotifyConfig {
             enabled: true,
             smtp_host: "127.0.0.1".to_string(),

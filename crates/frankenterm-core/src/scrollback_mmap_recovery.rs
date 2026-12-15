@@ -2121,6 +2121,7 @@ mod tests {
                 inode: 0,
             },
             completeness: LinearRecordCompleteness::Complete,
+            retention: None,
         }
     }
 

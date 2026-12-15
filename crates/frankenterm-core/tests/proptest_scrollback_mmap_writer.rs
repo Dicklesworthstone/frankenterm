@@ -1,7 +1,7 @@
 use frankenterm_core::scrollback_mmap_format::{HEADER_SIZE, RecordKind};
 use frankenterm_core::scrollback_mmap_writer::{
-    LinearRecordReadLimits, MmapScrollback, MmapScrollbackConfig, V2_RECORD_HEADER_SIZE,
-    read_linear_records,
+    LinearRecordReadLimits, MmapScrollback, MmapScrollbackConfig, MmapScrollbackError,
+    V2_RECORD_HEADER_SIZE, read_linear_records,
 };
 use proptest::prelude::*;
 use sha2::{Digest as _, Sha256};
@@ -119,13 +119,16 @@ proptest! {
         } else {
             hex::encode(Sha256::digest(pane_uuid.as_bytes()))
         };
-        let expected_cap = if cap_mb == 0 {
-            50 * 1024 * 1024
-        } else {
-            u64::from(cap_mb) * 1024 * 1024
-        };
+        let expected_cap = u64::from(cap_mb) * 1024 * 1024;
 
         prop_assert_eq!(config.cap_bytes, expected_cap);
+        if cap_mb == 0 {
+            prop_assert!(matches!(
+                MmapScrollback::open(config.clone()),
+                Err(MmapScrollbackError::Disabled)
+            ));
+            prop_assert!(!config.bin_path().exists());
+        }
         prop_assert_eq!(config.sync_every_appends, sync_every);
         prop_assert!(config.bin_path().starts_with(dir.path()));
         prop_assert!(config.lock_path().starts_with(dir.path()));

@@ -50232,6 +50232,40 @@ async fn run_watcher(
     let storage =
         StorageHandle::with_config_with_cx(&watch_storage_cx, &db_path, storage_config).await?;
     tracing::info!(db_path = %db_path, "Storage initialized");
+    let scrollback_status = storage.scrollback_mmap_status();
+    match scrollback_status.state {
+        frankenterm_core::storage::ScrollbackMmapBackendState::Active => {
+            tracing::info!(
+                backend = %scrollback_status.backend,
+                configured_cap_mb = ?scrollback_status.configured_cap_mb,
+                effective_cap_bytes = ?scrollback_status.effective_cap_bytes,
+                base_dir = ?scrollback_status.base_dir,
+                zero_behavior = %scrollback_status.zero_behavior,
+                resize_behavior = %scrollback_status.resize_behavior,
+                existing_file_behavior = %scrollback_status.existing_file_behavior,
+                "Per-pane scrollback ring backend active before capture"
+            );
+        }
+        frankenterm_core::storage::ScrollbackMmapBackendState::Disabled => {
+            tracing::info!(
+                backend = %scrollback_status.backend,
+                configured_cap_mb = ?scrollback_status.configured_cap_mb,
+                reason = ?scrollback_status.reason,
+                zero_behavior = %scrollback_status.zero_behavior,
+                "Per-pane scrollback ring backend explicitly disabled before capture"
+            );
+        }
+        frankenterm_core::storage::ScrollbackMmapBackendState::Unavailable => {
+            tracing::warn!(
+                backend = %scrollback_status.backend,
+                configured_cap_mb = ?scrollback_status.configured_cap_mb,
+                base_dir = ?scrollback_status.base_dir,
+                reason = ?scrollback_status.reason,
+                existing_file_behavior = %scrollback_status.existing_file_behavior,
+                "Per-pane scrollback ring backend unavailable before capture; continuing with SQLite storage only"
+            );
+        }
+    }
     let scheduler_storage = storage.clone();
 
     // Detect prior unclean sessions on startup (wa-2l27x.5)
@@ -65961,7 +65995,13 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
         }
 
         Some(Commands::Tx { command }) => {
-            handle_tx_command(command, &layout, &config, resolved_config_path.as_deref()).await?;
+            Box::pin(handle_tx_command(
+                command,
+                &layout,
+                &config,
+                resolved_config_path.as_deref(),
+            ))
+            .await?;
         }
 
         Some(Commands::Status {
@@ -121478,6 +121518,7 @@ recorder_backend = "rusqlite"
                     inode: 0,
                 },
                 completeness: LinearRecordCompleteness::Complete,
+                retention: None,
             },
             DEFAULT_REPLAY_CHUNK_BYTES,
             frankenterm_core::scrollback_mmap_recovery::LegacyRecoveryLimits::DEFAULT,
@@ -121521,6 +121562,7 @@ recorder_backend = "rusqlite"
                     declared_cursor_bytes: 47,
                     reason: LinearRecordTerminalReason::PhysicalRecordPayloadTruncated,
                 },
+                retention: None,
             },
             DEFAULT_REPLAY_CHUNK_BYTES,
             LegacyRecoveryLimits::DEFAULT,

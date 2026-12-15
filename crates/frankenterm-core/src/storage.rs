@@ -1886,6 +1886,25 @@ pub struct StorageConfig {
     /// utilization `rho >= 1` collapses to flush-every-command. Production opt-in
     /// is via the `FT_MOONSHOT_GROUP_COMMIT_ADAPTIVE` env var.
     pub group_commit_adaptive: bool,
+    /// Raw configured `storage.scrollback_mmap_cap_mb` value when derived from
+    /// `[storage]` config (`None` when configured directly in bytes).
+    pub scrollback_mmap_configured_cap_mb: Option<u32>,
+    /// Per-pane crash-safe v2 scrollback ring capacity in bytes.
+    ///
+    /// `None` or `Some(0)` explicitly disables per-pane scrollback ring files
+    /// (zero `.bin` files created; never silently substitutes the 50 MiB default).
+    /// Non-zero values are validated against `[MIN_CAP_BYTES, MAX_CAP_BYTES]`;
+    /// out-of-range values mark the ring backend `Unavailable` before capture.
+    pub scrollback_mmap_cap_bytes: Option<u64>,
+    /// Optional explicit base directory for per-pane scrollback `.bin` files.
+    /// When `None`, derived from `db_path` (`<parent>/scrollback` for `ft.db`,
+    /// `<parent>/<stem>.scrollback` for other on-disk databases, or `Unavailable`
+    /// for in-memory databases).
+    pub scrollback_mmap_dir: Option<PathBuf>,
+    /// Policy when opening an existing v2 scrollback file whose capacity differs
+    /// from the configured cap. Defaults to crash-safe rebuild preserving the
+    /// newest valid suffix (`ExistingFilePolicy::RebuildV2OnCapacityChange`).
+    pub scrollback_mmap_existing_file_policy: crate::scrollback_mmap_writer::ExistingFilePolicy,
 }
 
 impl Default for StorageConfig {
@@ -1899,7 +1918,52 @@ impl Default for StorageConfig {
             background_fts: crate::config::StorageFtsConfig::default(),
             group_commit_events: false,
             group_commit_adaptive: false,
+            scrollback_mmap_configured_cap_mb: Some(crate::scrollback_mmap_writer::DEFAULT_CAP_MB),
+            scrollback_mmap_cap_bytes: Some(crate::scrollback_mmap_writer::DEFAULT_CAP_BYTES),
+            scrollback_mmap_dir: None,
+            scrollback_mmap_existing_file_policy:
+                crate::scrollback_mmap_writer::ExistingFilePolicy::RebuildV2OnCapacityChange,
         }
+    }
+}
+
+impl StorageConfig {
+    /// Configure the per-pane v2 scrollback ring cap in MiB.
+    ///
+    /// `0` explicitly disables per-pane scrollback ring persistence and never
+    /// substitutes the 50 MiB default.
+    #[must_use]
+    pub const fn with_scrollback_mmap_cap_mb(mut self, cap_mb: u32) -> Self {
+        self.scrollback_mmap_configured_cap_mb = Some(cap_mb);
+        self.scrollback_mmap_cap_bytes = Some((cap_mb as u64).saturating_mul(1024 * 1024));
+        self
+    }
+
+    /// Configure the per-pane v2 scrollback ring cap directly in bytes.
+    ///
+    /// `0` explicitly disables per-pane scrollback ring persistence.
+    #[must_use]
+    pub const fn with_scrollback_mmap_cap_bytes(mut self, cap_bytes: u64) -> Self {
+        self.scrollback_mmap_configured_cap_mb = None;
+        self.scrollback_mmap_cap_bytes = Some(cap_bytes);
+        self
+    }
+
+    /// Override the directory used for per-pane scrollback `.bin` files.
+    #[must_use]
+    pub fn with_scrollback_mmap_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.scrollback_mmap_dir = Some(dir.into());
+        self
+    }
+
+    /// Configure how pre-existing v2 scrollback files are handled on capacity mismatch.
+    #[must_use]
+    pub const fn with_scrollback_mmap_existing_file_policy(
+        mut self,
+        policy: crate::scrollback_mmap_writer::ExistingFilePolicy,
+    ) -> Self {
+        self.scrollback_mmap_existing_file_policy = policy;
+        self
     }
 }
 
@@ -1918,6 +1982,10 @@ impl From<&crate::config::StorageConfig> for StorageConfig {
             write_queue_size: (app.writer_queue_size as usize).max(1),
             read_pool_size: (app.read_pool_size as usize).max(1),
             background_fts: app.fts.clone(),
+            scrollback_mmap_configured_cap_mb: Some(app.scrollback_mmap_cap_mb),
+            scrollback_mmap_cap_bytes: Some(
+                u64::from(app.scrollback_mmap_cap_mb).saturating_mul(1024 * 1024),
+            ),
             ..StorageConfig::default()
         }
     }
@@ -2311,6 +2379,664 @@ fn is_linger_eligible(cmd: &WriteCommand) -> bool {
     matches!(
         cmd,
         WriteCommand::AppendSegment { .. } | WriteCommand::RecordEvent { .. }
+    )
+}
+
+/// Runtime state of the per-pane v2 scrollback ring backend or an individual pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollbackMmapBackendState {
+    /// Enforcing the configured per-pane capacity limit on live capture.
+    Active,
+    /// Explicitly disabled (`scrollback_mmap_cap_mb = 0` / `cap_bytes = 0`).
+    Disabled,
+    /// Cannot enforce the configured setting (preflight failure, unsupported
+    /// cap, in-memory DB without explicit dir, corrupt/v1 file, or write error).
+    Unavailable,
+}
+
+/// Live status of one pane's per-pane scrollback ring writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneScrollbackMmapStatus {
+    pub pane_id: u64,
+    pub pane_key: String,
+    pub state: ScrollbackMmapBackendState,
+    pub bin_path: Option<PathBuf>,
+    pub cap_bytes: Option<u64>,
+    pub retention: Option<crate::scrollback_mmap_writer::MmapScrollbackRetentionState>,
+    pub resized_on_open: Option<crate::scrollback_mmap_writer::MmapScrollbackResizeSummary>,
+    pub last_error: Option<String>,
+}
+
+/// Operator-facing status of the per-pane v2 scrollback ring backend, available
+/// before capture begins and updated continuously during capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollbackMmapBackendStatus {
+    pub backend: String,
+    pub state: ScrollbackMmapBackendState,
+    pub configured_cap_mb: Option<u32>,
+    pub effective_cap_bytes: Option<u64>,
+    pub base_dir: Option<PathBuf>,
+    pub existing_file_policy: crate::scrollback_mmap_writer::ExistingFilePolicy,
+    pub zero_behavior: String,
+    pub resize_behavior: String,
+    pub existing_file_behavior: String,
+    pub reason: Option<String>,
+    pub active_panes: usize,
+    pub unavailable_panes: usize,
+    pub total_appended_records: u64,
+    pub total_evicted_records: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ScrollbackMmapActiveRuntime {
+    base_dir: PathBuf,
+    cap_bytes: u64,
+    existing_file_policy: crate::scrollback_mmap_writer::ExistingFilePolicy,
+}
+
+#[derive(Debug, Clone)]
+struct ScrollbackMmapTelemetry {
+    status: ScrollbackMmapBackendStatus,
+    panes: HashMap<u64, PaneScrollbackMmapStatus>,
+}
+
+impl ScrollbackMmapTelemetry {
+    fn new(status: ScrollbackMmapBackendStatus) -> Self {
+        Self {
+            status,
+            panes: HashMap::new(),
+        }
+    }
+
+    fn snapshot_status(&self) -> ScrollbackMmapBackendStatus {
+        let mut status = self.status.clone();
+        status.active_panes = self
+            .panes
+            .values()
+            .filter(|pane| pane.state == ScrollbackMmapBackendState::Active)
+            .count();
+        status.unavailable_panes = self
+            .panes
+            .values()
+            .filter(|pane| pane.state == ScrollbackMmapBackendState::Unavailable)
+            .count();
+        status
+    }
+}
+
+struct ActivePaneScrollbackWriter {
+    pane_key: String,
+    writer: crate::scrollback_mmap_writer::MmapScrollback,
+}
+
+/// Writer-thread owner for per-pane v2 crash-safe scrollback ring files.
+struct ScrollbackRingManager {
+    runtime: Option<ScrollbackMmapActiveRuntime>,
+    telemetry: Option<Arc<Mutex<ScrollbackMmapTelemetry>>>,
+    writers: HashMap<u64, ActivePaneScrollbackWriter>,
+    /// `(pane_id -> pane_key)` entries that failed open/write or suffered a
+    /// retroactive split-secret scrub; kept fail-closed without inventing
+    /// continuity until a new capture identity replaces the pane.
+    unavailable: HashMap<u64, String>,
+}
+
+impl ScrollbackRingManager {
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            runtime: None,
+            telemetry: None,
+            writers: HashMap::new(),
+            unavailable: HashMap::new(),
+        }
+    }
+
+    fn new(
+        runtime: Option<ScrollbackMmapActiveRuntime>,
+        telemetry: Arc<Mutex<ScrollbackMmapTelemetry>>,
+    ) -> Self {
+        Self {
+            runtime,
+            telemetry: Some(telemetry),
+            writers: HashMap::new(),
+            unavailable: HashMap::new(),
+        }
+    }
+
+    fn update_telemetry(&self, f: impl FnOnce(&mut ScrollbackMmapTelemetry)) {
+        if let Some(slot) = &self.telemetry {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut guard);
+        }
+    }
+
+    fn mark_pane_unavailable(
+        &mut self,
+        pane_id: u64,
+        pane_key: String,
+        bin_path: Option<PathBuf>,
+        cap_bytes: Option<u64>,
+        retention: Option<crate::scrollback_mmap_writer::MmapScrollbackRetentionState>,
+        resized_on_open: Option<crate::scrollback_mmap_writer::MmapScrollbackResizeSummary>,
+        reason: String,
+    ) {
+        self.unavailable.insert(pane_id, pane_key.clone());
+        self.update_telemetry(|telemetry| {
+            telemetry.panes.insert(
+                pane_id,
+                PaneScrollbackMmapStatus {
+                    pane_id,
+                    pane_key,
+                    state: ScrollbackMmapBackendState::Unavailable,
+                    bin_path,
+                    cap_bytes,
+                    retention,
+                    resized_on_open,
+                    last_error: Some(reason),
+                },
+            );
+        });
+    }
+
+    fn append_committed(&mut self, committed: &CommittedAppendSegment) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let pane_id = committed.segment.pane_id;
+        let pane_key = committed.pane_scrollback_key.as_str();
+
+        if committed.retained_tail_moved {
+            let existing = self.writers.remove(&pane_id);
+            let (bin_path, retention, resized_on_open) = match existing {
+                Some(active) => (
+                    Some(active.writer.path().to_path_buf()),
+                    Some(active.writer.retention_state()),
+                    active.writer.resized_on_open(),
+                ),
+                None => (
+                    Some(
+                        crate::scrollback_mmap_writer::MmapScrollbackConfig::new(
+                            &runtime.base_dir,
+                            pane_key,
+                        )
+                        .bin_path(),
+                    ),
+                    None,
+                    None,
+                ),
+            };
+            tracing::warn!(
+                pane_id,
+                pane_key,
+                "disabled per-pane scrollback ring writer after cross-append redaction updated a prior segment"
+            );
+            self.mark_pane_unavailable(
+                pane_id,
+                pane_key.to_string(),
+                bin_path,
+                Some(runtime.cap_bytes),
+                retention,
+                resized_on_open,
+                "disabled after cross-append redaction retroactively scrubbed a prior segment"
+                    .to_string(),
+            );
+            return;
+        }
+
+        if self
+            .unavailable
+            .get(&pane_id)
+            .is_some_and(|failed_key| failed_key == pane_key)
+        {
+            return;
+        }
+
+        if self
+            .writers
+            .get(&pane_id)
+            .is_some_and(|active| active.pane_key != pane_key)
+        {
+            if let Some(mut previous) = self.writers.remove(&pane_id) {
+                let _ = previous.writer.flush_pending_redaction();
+                let _ = previous.writer.sync();
+            }
+        }
+        if self
+            .unavailable
+            .get(&pane_id)
+            .is_some_and(|failed_key| failed_key != pane_key)
+        {
+            self.unavailable.remove(&pane_id);
+        }
+
+        if !self.writers.contains_key(&pane_id) {
+            let cfg = crate::scrollback_mmap_writer::MmapScrollbackConfig::new(
+                &runtime.base_dir,
+                pane_key,
+            )
+            .with_cap_bytes(runtime.cap_bytes)
+            .with_existing_file_policy(runtime.existing_file_policy);
+            let bin_path = cfg.bin_path();
+            match crate::scrollback_mmap_writer::MmapScrollback::open(cfg) {
+                Ok(writer) => {
+                    let retention = writer.retention_state();
+                    let resized_on_open = writer.resized_on_open();
+                    if let Some(summary) = resized_on_open {
+                        tracing::info!(
+                            pane_id,
+                            pane_key,
+                            previous_capacity_bytes = summary.previous_capacity_bytes,
+                            new_capacity_bytes = summary.new_capacity_bytes,
+                            preserved_records = summary.preserved_records,
+                            dropped_records = summary.dropped_records,
+                            truncated_payload_bytes = summary.truncated_payload_bytes,
+                            "rebuilt per-pane v2 scrollback ring to match configured cap"
+                        );
+                    }
+                    self.update_telemetry(|telemetry| {
+                        telemetry.panes.insert(
+                            pane_id,
+                            PaneScrollbackMmapStatus {
+                                pane_id,
+                                pane_key: pane_key.to_string(),
+                                state: ScrollbackMmapBackendState::Active,
+                                bin_path: Some(writer.path().to_path_buf()),
+                                cap_bytes: Some(runtime.cap_bytes),
+                                retention: Some(retention),
+                                resized_on_open,
+                                last_error: None,
+                            },
+                        );
+                    });
+                    self.writers.insert(
+                        pane_id,
+                        ActivePaneScrollbackWriter {
+                            pane_key: pane_key.to_string(),
+                            writer,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        pane_id,
+                        pane_key,
+                        path = %bin_path.display(),
+                        error = %error,
+                        "failed to open per-pane scrollback ring writer; marking pane unavailable"
+                    );
+                    self.mark_pane_unavailable(
+                        pane_id,
+                        pane_key.to_string(),
+                        Some(bin_path),
+                        Some(runtime.cap_bytes),
+                        None,
+                        None,
+                        error.to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let append_outcome = {
+            let Some(active) = self.writers.get_mut(&pane_id) else {
+                return;
+            };
+            active
+                .writer
+                .append(
+                    crate::scrollback_mmap_format::RecordKind::Text,
+                    committed.segment.content.as_bytes(),
+                )
+                .map(|report| {
+                    (
+                        report,
+                        active.writer.path().to_path_buf(),
+                        active.writer.retention_state(),
+                        active.writer.resized_on_open(),
+                    )
+                })
+        };
+
+        match append_outcome {
+            Ok((report, bin_path, retention, resized_on_open)) => {
+                self.update_telemetry(|telemetry| {
+                    if report.payload_bytes > 0 {
+                        telemetry.status.total_appended_records =
+                            telemetry.status.total_appended_records.saturating_add(1);
+                    }
+                    telemetry.status.total_evicted_records = telemetry
+                        .status
+                        .total_evicted_records
+                        .saturating_add(report.evicted_records);
+                    telemetry.panes.insert(
+                        pane_id,
+                        PaneScrollbackMmapStatus {
+                            pane_id,
+                            pane_key: pane_key.to_string(),
+                            state: ScrollbackMmapBackendState::Active,
+                            bin_path: Some(bin_path),
+                            cap_bytes: Some(runtime.cap_bytes),
+                            retention: Some(retention),
+                            resized_on_open,
+                            last_error: None,
+                        },
+                    );
+                });
+            }
+            Err(error) => {
+                let (bin_path, retention, resized_on_open) = match self.writers.remove(&pane_id) {
+                    Some(active) => (
+                        Some(active.writer.path().to_path_buf()),
+                        Some(active.writer.retention_state()),
+                        active.writer.resized_on_open(),
+                    ),
+                    None => (None, None, None),
+                };
+                tracing::warn!(
+                    pane_id,
+                    pane_key,
+                    error = %error,
+                    "per-pane scrollback ring write failed; marking pane unavailable"
+                );
+                self.mark_pane_unavailable(
+                    pane_id,
+                    pane_key.to_string(),
+                    bin_path,
+                    Some(runtime.cap_bytes),
+                    retention,
+                    resized_on_open,
+                    error.to_string(),
+                );
+            }
+        }
+    }
+
+    fn flush_pane(&mut self, pane_id: u64) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let Some(active) = self.writers.get_mut(&pane_id) else {
+            return;
+        };
+        let pane_key = active.pane_key.clone();
+        let flush_result = active
+            .writer
+            .flush_pending_redaction()
+            .and_then(|report| active.writer.sync().map(|()| report));
+        match flush_result {
+            Ok(report) => {
+                let bin_path = active.writer.path().to_path_buf();
+                let retention = active.writer.retention_state();
+                let resized_on_open = active.writer.resized_on_open();
+                self.update_telemetry(|telemetry| {
+                    if let Some(report) = report {
+                        if report.payload_bytes > 0 {
+                            telemetry.status.total_appended_records =
+                                telemetry.status.total_appended_records.saturating_add(1);
+                        }
+                        telemetry.status.total_evicted_records = telemetry
+                            .status
+                            .total_evicted_records
+                            .saturating_add(report.evicted_records);
+                    }
+                    telemetry.panes.insert(
+                        pane_id,
+                        PaneScrollbackMmapStatus {
+                            pane_id,
+                            pane_key,
+                            state: ScrollbackMmapBackendState::Active,
+                            bin_path: Some(bin_path),
+                            cap_bytes: Some(runtime.cap_bytes),
+                            retention: Some(retention),
+                            resized_on_open,
+                            last_error: None,
+                        },
+                    );
+                });
+            }
+            Err(error) => {
+                let (bin_path, retention, resized_on_open) = match self.writers.remove(&pane_id) {
+                    Some(removed) => (
+                        Some(removed.writer.path().to_path_buf()),
+                        Some(removed.writer.retention_state()),
+                        removed.writer.resized_on_open(),
+                    ),
+                    None => (None, None, None),
+                };
+                tracing::warn!(
+                    pane_id,
+                    pane_key,
+                    error = %error,
+                    "per-pane scrollback ring flush/sync failed; marking pane unavailable"
+                );
+                self.mark_pane_unavailable(
+                    pane_id,
+                    pane_key,
+                    bin_path,
+                    Some(runtime.cap_bytes),
+                    retention,
+                    resized_on_open,
+                    error.to_string(),
+                );
+            }
+        }
+    }
+
+    fn flush_all(&mut self) {
+        let pane_ids: Vec<u64> = self.writers.keys().copied().collect();
+        for pane_id in pane_ids {
+            self.flush_pane(pane_id);
+            self.writers.remove(&pane_id);
+        }
+    }
+
+    fn drop_all_without_flush(&mut self) {
+        self.writers.clear();
+    }
+}
+
+fn is_in_memory_db_path(db_path: &str) -> bool {
+    let trimmed = db_path.trim();
+    trimmed == ":memory:"
+        || trimmed.starts_with("file::memory:")
+        || (trimmed.starts_with("file:") && trimmed.contains("mode=memory"))
+}
+
+fn derive_scrollback_mmap_base_dir(db_path: &str) -> Option<PathBuf> {
+    if is_in_memory_db_path(db_path) {
+        return None;
+    }
+    let path = Path::new(db_path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path.file_name().and_then(|name| name.to_str()) == Some("ft.db") {
+        Some(parent.join("scrollback"))
+    } else {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("ft");
+        Some(parent.join(format!("{stem}.scrollback")))
+    }
+}
+
+fn resolve_scrollback_mmap_runtime(
+    db_path: &str,
+    config: &StorageConfig,
+) -> (
+    Option<ScrollbackMmapActiveRuntime>,
+    ScrollbackMmapBackendStatus,
+) {
+    let zero_behavior = "0 disables per-pane scrollback ring persistence (no .bin files created; never substitutes the 50 MiB default)".to_string();
+    let resize_behavior = match config.scrollback_mmap_existing_file_policy {
+        crate::scrollback_mmap_writer::ExistingFilePolicy::RebuildV2OnCapacityChange => {
+            "changing the cap requires restart; on reopen, authenticated v2 ring files are rebuilt crash-safely keeping the newest valid suffix with an explicit loss marker if records are evicted".to_string()
+        }
+        crate::scrollback_mmap_writer::ExistingFilePolicy::RejectMismatch => {
+            "existing files whose capacity differs from the configured cap are rejected untouched and reported unavailable".to_string()
+        }
+    };
+    let existing_file_behavior = "authenticated v2 files matching pane identity are reused (or rebuilt on cap change per policy); legacy v1, corrupt, symlinked, or foreign-pane files are rejected untouched and reported unavailable".to_string();
+
+    let cap_bytes = config.scrollback_mmap_cap_bytes.unwrap_or(0);
+    if cap_bytes == 0 {
+        let reason = if config.scrollback_mmap_configured_cap_mb == Some(0) {
+            "storage.scrollback_mmap_cap_mb = 0 explicitly disables per-pane scrollback ring files"
+                .to_string()
+        } else {
+            "per-pane scrollback ring explicitly disabled (cap_bytes = 0)".to_string()
+        };
+        return (
+            None,
+            ScrollbackMmapBackendStatus {
+                backend: "v2_per_pane_ring".to_string(),
+                state: ScrollbackMmapBackendState::Disabled,
+                configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+                effective_cap_bytes: None,
+                base_dir: None,
+                existing_file_policy: config.scrollback_mmap_existing_file_policy,
+                zero_behavior,
+                resize_behavior,
+                existing_file_behavior,
+                reason: Some(reason),
+                active_panes: 0,
+                unavailable_panes: 0,
+                total_appended_records: 0,
+                total_evicted_records: 0,
+            },
+        );
+    }
+
+    if cap_bytes < crate::scrollback_mmap_writer::MIN_CAP_BYTES {
+        return (
+            None,
+            ScrollbackMmapBackendStatus {
+                backend: "v2_per_pane_ring".to_string(),
+                state: ScrollbackMmapBackendState::Unavailable,
+                configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+                effective_cap_bytes: None,
+                base_dir: None,
+                existing_file_policy: config.scrollback_mmap_existing_file_policy,
+                zero_behavior,
+                resize_behavior,
+                existing_file_behavior,
+                reason: Some(format!(
+                    "configured scrollback ring cap {cap_bytes} bytes is below minimum {} bytes",
+                    crate::scrollback_mmap_writer::MIN_CAP_BYTES
+                )),
+                active_panes: 0,
+                unavailable_panes: 0,
+                total_appended_records: 0,
+                total_evicted_records: 0,
+            },
+        );
+    }
+
+    if cap_bytes > crate::scrollback_mmap_writer::MAX_CAP_BYTES {
+        return (
+            None,
+            ScrollbackMmapBackendStatus {
+                backend: "v2_per_pane_ring".to_string(),
+                state: ScrollbackMmapBackendState::Unavailable,
+                configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+                effective_cap_bytes: None,
+                base_dir: None,
+                existing_file_policy: config.scrollback_mmap_existing_file_policy,
+                zero_behavior,
+                resize_behavior,
+                existing_file_behavior,
+                reason: Some(format!(
+                    "configured scrollback ring cap {cap_bytes} bytes exceeds v2 ring maximum {} bytes ({} MiB)",
+                    crate::scrollback_mmap_writer::MAX_CAP_BYTES,
+                    crate::scrollback_mmap_writer::MAX_CAP_MB
+                )),
+                active_panes: 0,
+                unavailable_panes: 0,
+                total_appended_records: 0,
+                total_evicted_records: 0,
+            },
+        );
+    }
+
+    let base_dir = config
+        .scrollback_mmap_dir
+        .clone()
+        .or_else(|| derive_scrollback_mmap_base_dir(db_path));
+    let Some(base_dir) = base_dir else {
+        return (
+            None,
+            ScrollbackMmapBackendStatus {
+                backend: "v2_per_pane_ring".to_string(),
+                state: ScrollbackMmapBackendState::Unavailable,
+                configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+                effective_cap_bytes: None,
+                base_dir: None,
+                existing_file_policy: config.scrollback_mmap_existing_file_policy,
+                zero_behavior,
+                resize_behavior,
+                existing_file_behavior,
+                reason: Some(
+                    "in-memory SQLite database has no on-disk scrollback directory; configure scrollback_mmap_dir or use an on-disk db_path".to_string(),
+                ),
+                active_panes: 0,
+                unavailable_panes: 0,
+                total_appended_records: 0,
+                total_evicted_records: 0,
+            },
+        );
+    };
+
+    if let Err(error) = crate::scrollback_mmap_writer::preflight_scrollback_base_dir(&base_dir) {
+        return (
+            None,
+            ScrollbackMmapBackendStatus {
+                backend: "v2_per_pane_ring".to_string(),
+                state: ScrollbackMmapBackendState::Unavailable,
+                configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+                effective_cap_bytes: None,
+                base_dir: Some(base_dir),
+                existing_file_policy: config.scrollback_mmap_existing_file_policy,
+                zero_behavior,
+                resize_behavior,
+                existing_file_behavior,
+                reason: Some(format!("scrollback directory preflight failed: {error}")),
+                active_panes: 0,
+                unavailable_panes: 0,
+                total_appended_records: 0,
+                total_evicted_records: 0,
+            },
+        );
+    }
+
+    (
+        Some(ScrollbackMmapActiveRuntime {
+            base_dir: base_dir.clone(),
+            cap_bytes,
+            existing_file_policy: config.scrollback_mmap_existing_file_policy,
+        }),
+        ScrollbackMmapBackendStatus {
+            backend: "v2_per_pane_ring".to_string(),
+            state: ScrollbackMmapBackendState::Active,
+            configured_cap_mb: config.scrollback_mmap_configured_cap_mb,
+            effective_cap_bytes: Some(cap_bytes),
+            base_dir: Some(base_dir),
+            existing_file_policy: config.scrollback_mmap_existing_file_policy,
+            zero_behavior,
+            resize_behavior,
+            existing_file_behavior,
+            reason: None,
+            active_panes: 0,
+            unavailable_panes: 0,
+            total_appended_records: 0,
+            total_evicted_records: 0,
+        },
     )
 }
 
@@ -3545,6 +4271,8 @@ pub struct StorageHandle {
     redactor: Arc<Redactor>,
     /// Optional mmap mirror directory for segment fast-path reads.
     mmap_mirror_dir: Option<Arc<PathBuf>>,
+    /// Live status and per-pane telemetry for the v2 crash-safe scrollback ring writer.
+    scrollback_mmap_telemetry: Arc<Mutex<ScrollbackMmapTelemetry>>,
     /// Durable writer join authority and terminal receipt, shared by clones.
     writer_join_state: Arc<WriterJoinAuthority>,
     /// Semantic budget state for hybrid search guardrails/telemetry.
@@ -3563,6 +4291,39 @@ pub struct StorageHandle {
 }
 
 impl StorageHandle {
+    /// Report the effective per-pane v2 scrollback ring backend, limit, policy
+    /// contracts, and live counters (available both before and during capture).
+    #[must_use]
+    pub fn scrollback_mmap_status(&self) -> ScrollbackMmapBackendStatus {
+        self.scrollback_mmap_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_status()
+    }
+
+    /// Report live per-pane v2 scrollback ring status, retention window, resize
+    /// receipt, and any failure reason for `pane_id`.
+    #[must_use]
+    pub fn scrollback_mmap_pane_status(&self, pane_id: u64) -> Option<PaneScrollbackMmapStatus> {
+        self.scrollback_mmap_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .panes
+            .get(&pane_id)
+            .cloned()
+    }
+
+    /// Base directory hosting per-pane v2 scrollback `.bin` files, if configured.
+    #[must_use]
+    pub fn scrollback_mmap_dir(&self) -> Option<PathBuf> {
+        self.scrollback_mmap_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status
+            .base_dir
+            .clone()
+    }
+
     /// Latest finite receipt from this handle's writer-owned FTS maintenance.
     #[must_use]
     pub fn fts_background_status(&self) -> FtsBackgroundStatus {
@@ -4435,6 +5196,12 @@ impl StorageHandle {
             )
         });
         let mmap_runtime_for_writer = mmap_runtime.clone();
+        let (scrollback_active_runtime, scrollback_initial_status) =
+            resolve_scrollback_mmap_runtime(db_path, &config);
+        let scrollback_mmap_telemetry = Arc::new(Mutex::new(ScrollbackMmapTelemetry::new(
+            scrollback_initial_status,
+        )));
+        let scrollback_telemetry_for_writer = Arc::clone(&scrollback_mmap_telemetry);
         let semantic_budget_state = Arc::new(Mutex::new(SemanticBudgetState::new(
             SemanticBudgetConfig::default(),
         )));
@@ -4464,10 +5231,15 @@ impl StorageHandle {
                 });
                 let backend = init_result;
                 let mut mmap_mirror = init_mmap_mirror_store(mmap_runtime_for_writer.as_ref());
+                let mut scrollback_rings = ScrollbackRingManager::new(
+                    scrollback_active_runtime,
+                    scrollback_telemetry_for_writer,
+                );
                 writer_loop(
                     backend.as_ref(),
                     &mut write_rx,
                     &mut mmap_mirror,
+                    &mut scrollback_rings,
                     &queued_depth_for_writer,
                     &terminal_drain_wakeup_for_writer,
                     &terminal_state_for_writer,
@@ -4493,6 +5265,7 @@ impl StorageHandle {
             reservation_config: config.reservation_config,
             redactor,
             mmap_mirror_dir: mmap_runtime.map(|runtime| Arc::new(runtime.base_dir)),
+            scrollback_mmap_telemetry,
             writer_join_state: Arc::new(WriterJoinAuthority::new(writer_handle)),
             semantic_budget_state,
             fts_sync_cursor: Arc::new(Mutex::new(None)),
@@ -14252,6 +15025,7 @@ fn dispatch_write_command_batch(
     mut batch: VecDeque<WriteCommand>,
     should_break: &mut bool,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
     io_gate: &mut StorageIoWriterGate,
     group_commit_events: bool,
@@ -14303,6 +15077,7 @@ fn dispatch_write_command_batch(
             &mut pending_io,
             should_break,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
             io_gate,
             group_commit_events,
@@ -14321,6 +15096,7 @@ fn dispatch_write_command_batch(
                 cmd,
                 should_break,
                 mmap_mirror,
+                scrollback_rings,
                 segment_redactors,
             ) {
                 *should_break |= interruption.terminate_epoch;
@@ -14350,6 +15126,7 @@ fn dispatch_write_command_batch(
         &mut pending_io,
         should_break,
         mmap_mirror,
+        scrollback_rings,
         segment_redactors,
         io_gate,
         group_commit_events,
@@ -14370,6 +15147,7 @@ fn flush_storage_io_pending_commands(
     pending_io: &mut HashMap<u64, WriteCommand>,
     should_break: &mut bool,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
     io_gate: &mut StorageIoWriterGate,
     group_commit_events: bool,
@@ -14431,6 +15209,7 @@ fn flush_storage_io_pending_commands(
                 backend,
                 &mut pending_append_segments,
                 mmap_mirror,
+                scrollback_rings,
                 segment_redactors,
             ) {
                 // The flushed appends were already failed inside the flush.
@@ -14454,6 +15233,7 @@ fn flush_storage_io_pending_commands(
                 backend,
                 &mut pending_event_gap,
                 mmap_mirror,
+                scrollback_rings,
                 segment_redactors,
             ) {
                 *should_break |= interruption.terminate_epoch;
@@ -14480,6 +15260,7 @@ fn flush_storage_io_pending_commands(
                         *unexpected,
                         should_break,
                         mmap_mirror,
+                        scrollback_rings,
                         segment_redactors,
                     ) {
                         *should_break |= interruption.terminate_epoch;
@@ -14500,6 +15281,7 @@ fn flush_storage_io_pending_commands(
                         *unexpected,
                         should_break,
                         mmap_mirror,
+                        scrollback_rings,
                         segment_redactors,
                     ) {
                         *should_break |= interruption.terminate_epoch;
@@ -14518,6 +15300,7 @@ fn flush_storage_io_pending_commands(
                     cmd,
                     should_break,
                     mmap_mirror,
+                    scrollback_rings,
                     segment_redactors,
                 ) {
                     *should_break |= interruption.terminate_epoch;
@@ -14536,6 +15319,7 @@ fn flush_storage_io_pending_commands(
         backend,
         &mut pending_append_segments,
         mmap_mirror,
+        scrollback_rings,
         segment_redactors,
     ) {
         *should_break |= interruption.terminate_epoch;
@@ -14550,6 +15334,7 @@ fn flush_storage_io_pending_commands(
         backend,
         &mut pending_event_gap,
         mmap_mirror,
+        scrollback_rings,
         segment_redactors,
     ) {
         *should_break |= interruption.terminate_epoch;
@@ -14672,6 +15457,7 @@ fn flush_event_gap_group_recovering(
     backend: &dyn StorageBackend,
     pending_event_gap: &mut Vec<PendingEventOrGap>,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
 ) -> Option<WriterDispatchInterruption> {
     if pending_event_gap.is_empty() {
@@ -14690,6 +15476,7 @@ fn flush_event_gap_group_recovering(
             pending.into_write_command(),
             &mut should_break,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
         );
     }
@@ -14713,7 +15500,7 @@ fn flush_event_gap_group_recovering(
                 .as_ref()
                 .err()
                 .is_some_and(is_writer_backend_epoch_poisoned);
-            dispatch_event_gap_group_commit_result(result, group);
+            dispatch_event_gap_group_commit_result(result, group, scrollback_rings);
             terminal.then(WriterDispatchInterruption::backend_epoch_poisoned)
         }
         Err(_) => {
@@ -14813,6 +15600,7 @@ fn event_gap_group_commit_inner(
 fn dispatch_event_gap_group_commit_result(
     result: Result<Vec<EventGapCommitResult>>,
     group: Vec<PendingEventOrGap>,
+    scrollback_rings: &mut ScrollbackRingManager,
 ) {
     match result {
         Ok(results) => {
@@ -14847,12 +15635,14 @@ fn dispatch_event_gap_group_commit_result(
                     }
                     (
                         PendingEventOrGap::Gap {
+                            pane_id,
                             capture_hold,
                             respond,
                             ..
                         },
                         EventGapCommitResult::Gap(gap),
                     ) => {
+                        scrollback_rings.flush_pane(pane_id);
                         respond.respond_best_effort(Ok(gap));
                         drop(capture_hold);
                     }
@@ -14991,6 +15781,7 @@ fn flush_append_segment_group_recovering(
     backend: &dyn StorageBackend,
     pending_append_segments: &mut Vec<PendingAppendSegmentWrite>,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
 ) -> Option<WriterDispatchInterruption> {
     if pending_append_segments.is_empty() {
@@ -15007,6 +15798,7 @@ fn flush_append_segment_group_recovering(
             cmd.into_write_command(),
             &mut should_break,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
         );
     }
@@ -15030,7 +15822,12 @@ fn flush_append_segment_group_recovering(
                 .as_ref()
                 .err()
                 .is_some_and(is_writer_backend_epoch_poisoned);
-            dispatch_append_segment_group_commit_result(result, group, mmap_mirror);
+            dispatch_append_segment_group_commit_result(
+                result,
+                group,
+                mmap_mirror,
+                scrollback_rings,
+            );
             terminal.then(WriterDispatchInterruption::backend_epoch_poisoned)
         }
         Err(_) => {
@@ -15053,6 +15850,7 @@ fn dispatch_append_segment_group_commit_result(
     result: Result<Vec<CommittedAppendSegment>>,
     group: Vec<PendingAppendSegmentWrite>,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
 ) {
     match result {
         Ok(committed_segments) => {
@@ -15084,6 +15882,7 @@ fn dispatch_append_segment_group_commit_result(
                     disable_mmap_mirror_after_retained_tail_move(mmap_mirror, pane_id);
                 }
                 mirror_segment_into_mmap(mmap_mirror, &committed.segment);
+                scrollback_rings.append_committed(&committed);
                 let reply_started = reply_trace.as_ref().map(|trace| trace.started.elapsed());
                 respond.respond_best_effort(Ok(committed.segment));
                 if let (Some(trace), Some(reply_started)) = (reply_trace, reply_started) {
@@ -15373,6 +16172,7 @@ fn dispatch_write_command_raw_recovering(
     cmd: WriteCommand,
     should_break: &mut bool,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
 ) -> Option<WriterDispatchInterruption> {
     let _writer_authority = WriterDispatchAuthority::enter();
@@ -15386,7 +16186,14 @@ fn dispatch_write_command_raw_recovering(
     let outcome = catch_recoverable(
         RecoverablePanicSite::StorageWriter,
         std::panic::AssertUnwindSafe(|| {
-            dispatch_write_command_raw(backend, cmd, should_break, mmap_mirror, segment_redactors);
+            dispatch_write_command_raw(
+                backend,
+                cmd,
+                should_break,
+                mmap_mirror,
+                scrollback_rings,
+                segment_redactors,
+            );
         }),
     );
     match outcome {
@@ -15764,6 +16571,7 @@ impl BackgroundFtsOwner {
         action: BackgroundFtsAction,
         backend: &dyn StorageBackend,
         mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        scrollback_rings: &mut ScrollbackRingManager,
         segment_redactors: &mut SegmentRedactionState,
         io_gate: &mut StorageIoWriterGate,
     ) -> (Result<FtsSyncTurn>, Option<WriterDispatchInterruption>) {
@@ -15774,6 +16582,7 @@ impl BackgroundFtsOwner {
             VecDeque::from([WriteCommand::BackgroundFts { action, respond }]),
             &mut should_break,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
             io_gate,
             false,
@@ -15791,6 +16600,7 @@ impl BackgroundFtsOwner {
         &mut self,
         backend: &dyn StorageBackend,
         mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        scrollback_rings: &mut ScrollbackRingManager,
         segment_redactors: &mut SegmentRedactionState,
         io_gate: &mut StorageIoWriterGate,
     ) -> Option<WriterDispatchInterruption> {
@@ -15803,6 +16613,7 @@ impl BackgroundFtsOwner {
             },
             backend,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
             io_gate,
         );
@@ -15863,7 +16674,14 @@ impl BackgroundFtsOwner {
         if restore_inline {
             // Keep the owner alive to observe a subsequent explicit rebuild.
             // New appends use inline triggers while catch-up cannot proceed.
-            return self.restore_inline(backend, mmap_mirror, segment_redactors, io_gate, false);
+            return self.restore_inline(
+                backend,
+                mmap_mirror,
+                scrollback_rings,
+                segment_redactors,
+                io_gate,
+                false,
+            );
         }
         interruption
     }
@@ -15872,6 +16690,7 @@ impl BackgroundFtsOwner {
         &mut self,
         backend: &dyn StorageBackend,
         mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+        scrollback_rings: &mut ScrollbackRingManager,
         segment_redactors: &mut SegmentRedactionState,
         io_gate: &mut StorageIoWriterGate,
         stopping: bool,
@@ -15892,6 +16711,7 @@ impl BackgroundFtsOwner {
             BackgroundFtsAction::RestoreInline,
             backend,
             mmap_mirror,
+            scrollback_rings,
             segment_redactors,
             io_gate,
         );
@@ -15935,10 +16755,12 @@ impl BackgroundFtsOwner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     backend: &dyn StorageBackend,
     rx: &mut mpsc::Receiver<WriteCommand>,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     queued_depth: &AtomicUsize,
     terminal_drain_wakeup: &WriterWakeup,
     terminal_state: &AtomicU8,
@@ -16063,6 +16885,7 @@ fn writer_loop(
                     batch,
                     &mut should_break,
                     mmap_mirror,
+                    scrollback_rings,
                     &mut segment_redactors,
                     &mut io_gate,
                     group_commit_events,
@@ -16085,6 +16908,7 @@ fn writer_loop(
                     // and clear in-memory redaction state without issuing even
                     // one more backend call on this connection.
                     *mmap_mirror = None;
+                    scrollback_rings.drop_all_without_flush();
                     segment_redactors.panes.clear();
                     close_and_drain_writer_queue(
                         rx,
@@ -16147,8 +16971,13 @@ fn writer_loop(
         if let Some(owner) = background_fts.as_mut()
             && Instant::now() >= owner.next_turn
             && !writer_wakeup.senders_gone.load(AtomicOrdering::Acquire)
-            && let Some(interruption) =
-                owner.turn(backend, mmap_mirror, &mut segment_redactors, &mut io_gate)
+            && let Some(interruption) = owner.turn(
+                backend,
+                mmap_mirror,
+                scrollback_rings,
+                &mut segment_redactors,
+                &mut io_gate,
+            )
             && interruption.terminate_epoch
         {
             terminal_state.store(
@@ -16157,6 +16986,7 @@ fn writer_loop(
             );
             close_writer_terminal_admissions(terminal_admission_gate, terminal_drain_wakeup);
             *mmap_mirror = None;
+            scrollback_rings.drop_all_without_flush();
             segment_redactors.panes.clear();
             close_and_drain_writer_queue(
                 rx,
@@ -16171,11 +17001,13 @@ fn writer_loop(
 
     if terminal_state.load(AtomicOrdering::Acquire) != WRITER_TERMINAL_BACKEND_EPOCH_POISONED {
         flush_segment_redactors(backend, mmap_mirror, &mut segment_redactors);
+        scrollback_rings.flush_all();
         if let Some(owner) = background_fts.as_mut()
             && owner
                 .restore_inline(
                     backend,
                     mmap_mirror,
+                    scrollback_rings,
                     &mut segment_redactors,
                     &mut io_gate,
                     true,
@@ -17139,10 +17971,12 @@ mod writer_epoch_transaction_tests {
                 .expect("queue shutdown tail");
 
             let mut mmap_mirror = None;
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             writer_loop(
                 &backend,
                 &mut rx,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 queued_depth.as_ref(),
                 terminal_drain_wakeup.as_ref(),
                 terminal_state.as_ref(),
@@ -17230,10 +18064,12 @@ mod writer_epoch_transaction_tests {
             }
 
             let mut mmap_mirror = None;
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             writer_loop(
                 &backend,
                 &mut rx,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 queued_depth.as_ref(),
                 terminal_drain_wakeup.as_ref(),
                 terminal_state.as_ref(),
@@ -18326,7 +19162,13 @@ mod writer_io_scheduler_tests {
             for pane_id in [81, 82] {
                 assert!(sorted_segment_contents(backend.as_ref(), pane_id).is_empty());
             }
-            dispatch_append_segment_group_commit_result(result, group, &mut None);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_append_segment_group_commit_result(
+                result,
+                group,
+                &mut None,
+                &mut scrollback_rings,
+            );
             for receiver in receivers {
                 let result = crate::runtime_async::oneshot_recv(receiver)
                     .await
@@ -18825,11 +19667,13 @@ mod writer_io_scheduler_tests {
                 capture_hold: None,
                 respond: second_tx,
             });
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             let interruption = dispatch_write_command_batch(
                 &backend,
                 batch,
                 &mut should_break,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 &mut segment_redactors,
                 &mut gate,
                 false,
@@ -18923,10 +19767,17 @@ mod writer_io_scheduler_tests {
                     captured_at: 123,
                 },
                 retained_tail_moved: false,
+                pane_scrollback_key: "pane-id:77".to_string(),
             }];
             let mut mmap_mirror = None;
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
 
-            dispatch_append_segment_group_commit_result(Ok(committed), group, &mut mmap_mirror);
+            dispatch_append_segment_group_commit_result(
+                Ok(committed),
+                group,
+                &mut mmap_mirror,
+                &mut scrollback_rings,
+            );
 
             let first_result = crate::runtime_async::oneshot_recv(first_rx)
                 .await
@@ -19230,11 +20081,13 @@ mod writer_io_scheduler_tests {
                 respond: barrier_tail_tx,
             });
 
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             let interruption = dispatch_write_command_batch(
                 &backend,
                 batch,
                 &mut should_break,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 &mut segment_redactors,
                 &mut gate,
                 false,
@@ -19341,11 +20194,13 @@ mod writer_io_scheduler_tests {
                 respond: release_tx,
             });
 
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             let interruption = dispatch_write_command_batch(
                 &backend,
                 batch,
                 &mut should_break,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 &mut segment_redactors,
                 &mut gate,
                 false,
@@ -19452,10 +20307,12 @@ mod writer_io_scheduler_tests {
                 .expect("queue shutdown tail");
 
             let mut mmap_mirror = None;
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             writer_loop(
                 &backend,
                 &mut rx,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 queued_depth.as_ref(),
                 terminal_drain_wakeup.as_ref(),
                 terminal_state.as_ref(),
@@ -19583,7 +20440,8 @@ mod writer_io_scheduler_tests {
                 &mut segment_redactors,
             )
             .expect("event group commit should succeed");
-            dispatch_event_gap_group_commit_result(Ok(result), group);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_event_gap_group_commit_result(Ok(result), group, &mut scrollback_rings);
 
             let outcome1 = crate::runtime_async::oneshot_recv(rx1)
                 .await
@@ -19670,7 +20528,8 @@ mod writer_io_scheduler_tests {
                 &mut segment_redactors,
             )
             .expect("deduplicated event group should commit");
-            dispatch_event_gap_group_commit_result(Ok(result), group);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_event_gap_group_commit_result(Ok(result), group, &mut scrollback_rings);
 
             let first = crate::runtime_async::oneshot_recv(first_rx)
                 .await
@@ -19737,7 +20596,8 @@ mod writer_io_scheduler_tests {
                 &mut segment_redactors,
             )
             .expect("mixed group commit should succeed");
-            dispatch_event_gap_group_commit_result(Ok(result), group);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_event_gap_group_commit_result(Ok(result), group, &mut scrollback_rings);
 
             let outcome1 = crate::runtime_async::oneshot_recv(rx1)
                 .await
@@ -19804,7 +20664,8 @@ mod writer_io_scheduler_tests {
                 vec!["BEGIN IMMEDIATE".to_string(), "ROLLBACK".to_string()],
                 "a mid-group failure must roll the whole transaction back"
             );
-            dispatch_event_gap_group_commit_result(result, group);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_event_gap_group_commit_result(result, group, &mut scrollback_rings);
 
             // The first event "succeeded" in-transaction but the rollback undid
             // it, so its caller is told the write failed — never a false Ok.
@@ -20009,7 +20870,8 @@ mod writer_io_scheduler_tests {
                 "a failed COMMIT must be followed by ROLLBACK, never a silent partial commit"
             );
             assert!(take_writer_backend_epoch_poisoned_signal());
-            dispatch_event_gap_group_commit_result(result, group);
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
+            dispatch_event_gap_group_commit_result(result, group, &mut scrollback_rings);
 
             assert!(
                 crate::runtime_async::oneshot_recv(rx1)
@@ -20041,12 +20903,14 @@ mod writer_io_scheduler_tests {
                 respond: WriterResultResponder::new(tx),
             }];
             let mut mmap_mirror = None;
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             let mut segment_redactors = SegmentRedactionState::default();
 
             let message = flush_event_gap_group_recovering(
                 &backend,
                 &mut pending,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 &mut segment_redactors,
             );
             assert!(message.is_none(), "singleton dispatch should succeed");
@@ -20094,11 +20958,13 @@ mod writer_io_scheduler_tests {
                 respond: tx3,
             });
 
+            let mut scrollback_rings = ScrollbackRingManager::disabled();
             let interruption = dispatch_write_command_batch(
                 &backend,
                 batch,
                 &mut should_break,
                 &mut mmap_mirror,
+                &mut scrollback_rings,
                 &mut segment_redactors,
                 &mut gate,
                 true,
@@ -21087,6 +21953,7 @@ fn dispatch_write_command_raw(
     cmd: WriteCommand,
     should_break: &mut bool,
     mmap_mirror: &mut Option<mmap_store::MmapScrollbackStore>,
+    scrollback_rings: &mut ScrollbackRingManager,
     segment_redactors: &mut SegmentRedactionState,
 ) {
     frankenterm_core_replay_types::simulation_guard::SimulationGuard::assert_not_simulating(
@@ -21155,6 +22022,7 @@ fn dispatch_write_command_raw(
                     disable_mmap_mirror_after_retained_tail_move(mmap_mirror, pane_id);
                 }
                 mirror_segment_into_mmap(mmap_mirror, &committed.segment);
+                scrollback_rings.append_committed(&committed);
                 committed.segment
             });
             let reply_started = reply_trace.as_ref().map(|trace| trace.started.elapsed());
@@ -21190,6 +22058,9 @@ fn dispatch_write_command_raw(
             let result =
                 flush_segment_redactor_for_pane(backend, mmap_mirror, segment_redactors, pane_id)
                     .and_then(|()| record_gap_backend(backend, pane_id, &reason, explicit_bounds));
+            if result.is_ok() {
+                scrollback_rings.flush_pane(pane_id);
+            }
             respond_oneshot_best_effort(respond, result);
             drop(capture_hold);
         }
@@ -22090,6 +22961,7 @@ fn dispatch_write_command_raw(
         WriteCommand::Shutdown { respond } => {
             let respond = WriterShutdownResponder::new(respond);
             flush_segment_redactors(backend, mmap_mirror, segment_redactors);
+            scrollback_rings.flush_all();
             respond_oneshot_best_effort(respond, ());
             *should_break = true;
         }
@@ -23054,6 +23926,7 @@ fn append_segment_backend(
 struct CommittedAppendSegment {
     segment: Segment,
     retained_tail_moved: bool,
+    pane_scrollback_key: String,
 }
 
 /// Opt-in timings of the verified transaction call, excluding caller queueing,
@@ -23276,9 +24149,13 @@ fn append_segment_commit_with_capture_backend(
                 &segment_redactors.catalog_version,
             )?;
             capture_identity::record_segment_capture_backend(backend, &segment, capture_uuid)?;
+            let pane_scrollback_key = capture_uuid
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("pane-id:{pane_id}"));
             Ok(CommittedAppendSegment {
                 segment,
                 retained_tail_moved,
+                pane_scrollback_key,
             })
         },
     );
@@ -23414,9 +24291,13 @@ fn append_segment_group_commit_inner(
             insert_recorder_delivery_backend(backend, &segment, delivery, now)?;
         }
         capture_identity::record_segment_capture_backend(backend, &segment, capture_uuid)?;
+        let pane_scrollback_key = capture_uuid
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("pane-id:{}", write.pane_id));
         committed_segments.push(CommittedAppendSegment {
             segment,
             retained_tail_moved,
+            pane_scrollback_key,
         });
     }
 
@@ -52489,6 +53370,7 @@ fn storage_handle_writer_queue_processes_all() {
             group_commit_adaptive: false,
             reservation_config: PaneReservationConfig::default(),
             redaction_config: crate::config::RedactionConfig::default(),
+            ..StorageConfig::default()
         };
         let storage = StorageHandle::with_config(&db_path_str, config)
             .await

@@ -16,20 +16,31 @@ use crate::system_symlinks::resolve_system_symlinks;
 use cap_fs_ext::{DirExt as _, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir as CapDir, OpenOptions as CapOpenOptions};
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_CAP_BYTES: u64 = 50 * 1024 * 1024;
+/// Default per-pane scrollback mmap ring capacity in MiB.
+pub const DEFAULT_CAP_MB: u32 = 50;
+/// Default per-pane scrollback mmap ring capacity in bytes (50 MiB).
+pub const DEFAULT_CAP_BYTES: u64 = (DEFAULT_CAP_MB as u64) * 1024 * 1024;
 pub const HARD_MAX_LINEAR_RECORD_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const HARD_MAX_LINEAR_RECORDS: usize = 1_048_576;
 pub const HARD_MAX_LINEAR_RECORD_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_CAP_BYTES: u64 = HARD_MAX_LINEAR_RECORD_FILE_BYTES - HEADER_SIZE as u64;
+/// Minimum non-zero v2 ring capacity in bytes (one 64-byte record header plus 1 payload byte).
+pub const MIN_CAP_BYTES: u64 = V2_RECORD_HEADER_SIZE as u64 + 1;
+/// Maximum v2 ring capacity in bytes (fits within [`HARD_MAX_LINEAR_RECORD_FILE_BYTES`]).
+pub const MAX_CAP_BYTES: u64 = HARD_MAX_LINEAR_RECORD_FILE_BYTES - HEADER_SIZE as u64;
+/// Maximum whole-MiB value accepted by `storage.scrollback_mmap_cap_mb` (1023 MiB).
+pub const MAX_CAP_MB: u32 = (MAX_CAP_BYTES / (1024 * 1024)) as u32;
 const DEFAULT_SYNC_EVERY_APPENDS: u64 = 64;
 const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+static RESIZE_STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
 // Fresh files use an integrity-checked v2 ring profile inside the existing
 // 256-byte envelope. Keeping the outer `FormatVersion::V1` value lets the
@@ -120,6 +131,101 @@ pub struct LinearRecordReadLimits {
     pub max_payload_bytes: u64,
 }
 
+/// Why retained scrollback history is no longer contiguous from sequence 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollbackLossReason {
+    /// Oldest ring records were evicted when the fixed-size ring wrapped.
+    RingWrapEviction,
+    /// A single incoming payload exceeded the ring capacity and was tail-truncated.
+    PayloadTruncatedToCap,
+    /// Oldest records were dropped while rebuilding the ring for a smaller capacity.
+    CapacityShrinkEviction,
+}
+
+impl ScrollbackLossReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RingWrapEviction => "ring_wrap_eviction",
+            Self::PayloadTruncatedToCap => "payload_truncated_to_cap",
+            Self::CapacityShrinkEviction => "capacity_shrink_eviction",
+        }
+    }
+}
+
+/// Explicit loss marker surfaced whenever leading records or payload bytes are
+/// dropped due to ring capacity enforcement or cap shrinkage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollbackLossMarker {
+    pub reason: ScrollbackLossReason,
+    /// Total leading records no longer present in the ring.
+    pub dropped_records: u64,
+    /// Sequence number of the oldest surviving record, if any record is retained.
+    pub oldest_retained_sequence: Option<u64>,
+    /// Physical byte offset inside the ring body (`0..capacity_bytes`) of the
+    /// oldest surviving record.
+    pub oldest_retained_offset_bytes: u64,
+    /// Monotone ring wrap generation (`0` before the first wrap).
+    pub wrap_generation: u64,
+    /// Leading payload bytes dropped from an oversized single record, if any.
+    pub truncated_payload_bytes: u64,
+}
+
+/// Observable retention accounting for an integrity-checked v2 ring file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmapScrollbackRetentionState {
+    pub capacity_bytes: u64,
+    pub physical_file_bytes: u64,
+    pub used_bytes: u64,
+    pub record_count: u32,
+    pub next_sequence: u64,
+    pub oldest_retained_sequence: Option<u64>,
+    pub oldest_retained_offset_bytes: u64,
+    pub write_cursor_bytes: u64,
+    pub wrap_generation: u64,
+    pub evicted_records: u64,
+    pub loss_marker: Option<ScrollbackLossMarker>,
+}
+
+/// Summary recorded when an existing authenticated v2 ring file is rebuilt to
+/// a different capacity on open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmapScrollbackResizeSummary {
+    pub previous_capacity_bytes: u64,
+    pub new_capacity_bytes: u64,
+    pub preserved_records: u64,
+    pub dropped_records: u64,
+    pub truncated_payload_bytes: u64,
+}
+
+/// Policy when opening an existing per-pane `.bin` file whose physical capacity
+/// differs from the configured cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingFilePolicy {
+    /// Fail closed with [`MmapScrollbackError::ExistingFileShapeMismatch`] and
+    /// leave pre-existing evidence untouched.
+    #[default]
+    RejectMismatch,
+    /// For an authenticated v2 ring file owned by the same pane UUID, stage a
+    /// new private ring at the configured capacity, copy the newest valid suffix
+    /// with monotone sequence numbers and explicit loss accounting, fsync, and
+    /// atomically rename into place. Legacy v1, corrupt, symlink, non-private,
+    /// or foreign-UUID files are still rejected untouched.
+    RebuildV2OnCapacityChange,
+}
+
+impl ExistingFilePolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RejectMismatch => "reject_mismatch",
+            Self::RebuildV2OnCapacityChange => "rebuild_v2_on_capacity_change",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct LinearRecordSnapshot {
     pub header: ScrollbackHeader,
@@ -131,6 +237,9 @@ pub struct LinearRecordSnapshot {
     /// record; callers must preserve this status instead of presenting the
     /// salvaged prefix as a complete export.
     pub completeness: LinearRecordCompleteness,
+    /// Authenticated v2 retention window, oldest retained offset/sequence, and
+    /// explicit loss marker (`None` for legacy v1 files).
+    pub retention: Option<MmapScrollbackRetentionState>,
 }
 
 impl fmt::Debug for LinearRecordSnapshot {
@@ -142,6 +251,7 @@ impl fmt::Debug for LinearRecordSnapshot {
             .field("payload_bytes", &self.payload_bytes)
             .field("source_identity", &self.source_identity)
             .field("completeness", &self.completeness)
+            .field("retention", &self.retention)
             .finish()
     }
 }
@@ -263,6 +373,7 @@ pub struct MmapScrollbackConfig {
     pub cap_bytes: u64,
     pub sync_every_appends: u64,
     pub sync_interval: Duration,
+    pub existing_file_policy: ExistingFilePolicy,
 }
 
 impl MmapScrollbackConfig {
@@ -274,22 +385,30 @@ impl MmapScrollbackConfig {
             cap_bytes: DEFAULT_CAP_BYTES,
             sync_every_appends: DEFAULT_SYNC_EVERY_APPENDS,
             sync_interval: DEFAULT_SYNC_INTERVAL,
+            existing_file_policy: ExistingFilePolicy::RejectMismatch,
         }
     }
 
+    /// Configure the per-pane ring capacity in MiB.
+    ///
+    /// `0` explicitly records a disabled cap (`cap_bytes = 0`) and never
+    /// silently substitutes [`DEFAULT_CAP_BYTES`]. Opening a writer with
+    /// `cap_bytes == 0` fails with [`MmapScrollbackError::Disabled`].
     #[must_use]
-    pub fn with_cap_mb(mut self, cap_mb: u32) -> Self {
-        self.cap_bytes = if cap_mb == 0 {
-            DEFAULT_CAP_BYTES
-        } else {
-            u64::from(cap_mb) * 1024 * 1024
-        };
+    pub const fn with_cap_mb(mut self, cap_mb: u32) -> Self {
+        self.cap_bytes = (cap_mb as u64).saturating_mul(1024 * 1024);
         self
     }
 
     #[must_use]
     pub const fn with_cap_bytes(mut self, cap_bytes: u64) -> Self {
         self.cap_bytes = cap_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_existing_file_policy(mut self, policy: ExistingFilePolicy) -> Self {
+        self.existing_file_policy = policy;
         self
     }
 
@@ -325,6 +444,12 @@ pub struct MmapAppendReport {
     pub redaction: BytesRedactionEvidence,
     pub write_cursor_bytes: u64,
     pub synced: bool,
+    pub evicted_records: u64,
+    pub oldest_retained_sequence: Option<u64>,
+    pub oldest_retained_offset_bytes: u64,
+    pub wrap_generation: u64,
+    pub truncated_payload_bytes: usize,
+    pub loss_marker: Option<ScrollbackLossMarker>,
 }
 
 pub struct MmapScrollback {
@@ -356,12 +481,17 @@ pub struct MmapScrollback {
     write_poisoned: bool,
     used_bytes: u64,
     prewrite_sync_required: bool,
+    resized_on_open: Option<MmapScrollbackResizeSummary>,
+    last_loss_reason: Option<ScrollbackLossReason>,
+    last_truncated_payload_bytes: u64,
     #[cfg(test)]
     sync_observer: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     #[cfg(test)]
     state_slot_partial_write_failure_after: Option<usize>,
     #[cfg(test)]
     state_slot_repair_write_failure: bool,
+    #[cfg(test)]
+    record_write_failure: Option<(std::io::ErrorKind, Option<usize>)>,
 }
 
 impl fmt::Debug for MmapScrollback {
@@ -386,6 +516,7 @@ impl fmt::Debug for MmapScrollback {
             .field("write_poisoned", &self.write_poisoned)
             .field("used_bytes", &self.used_bytes)
             .field("prewrite_sync_required", &self.prewrite_sync_required)
+            .field("resized_on_open", &self.resized_on_open)
             .finish()
     }
 }
@@ -516,6 +647,8 @@ impl MmapScrollback {
             .len();
 
         let target_len = HEADER_SIZE as u64 + cap_bytes;
+        let mut data_identity = opened_data.identity;
+        let mut resized_on_open = None;
         let (header, v2_state, active_state_slot, used_bytes) = if opened_data.created {
             if metadata_len != 0 {
                 return Err(MmapScrollbackError::UnsafeReadSource {
@@ -542,7 +675,7 @@ impl MmapScrollback {
             // authenticated-state invariant has passed. In particular, never
             // `set_len` a short, long, differently configured, or legacy-v1
             // file in place.
-            if metadata_len != target_len {
+            if metadata_len < HEADER_SIZE as u64 {
                 return Err(MmapScrollbackError::ExistingFileShapeMismatch {
                     path: path.clone(),
                     configured_capacity_bytes: cap_bytes,
@@ -564,7 +697,24 @@ impl MmapScrollback {
                     reason: "existing scrollback header does not match its configured filename",
                 });
             }
-            if decoded.capacity_bytes != cap_bytes {
+            if decoded.flags.bits() & V2_RING_FLAG == 0 {
+                if metadata_len != target_len || decoded.capacity_bytes != cap_bytes {
+                    return Err(MmapScrollbackError::ExistingFileShapeMismatch {
+                        path: path.clone(),
+                        configured_capacity_bytes: cap_bytes,
+                        expected_file_bytes: target_len,
+                        actual_file_bytes: metadata_len,
+                    });
+                }
+                return Err(MmapScrollbackError::LegacyV1ReadOnly { path: path.clone() });
+            }
+            let existing_expected_len = (HEADER_SIZE as u64)
+                .checked_add(decoded.capacity_bytes)
+                .ok_or_else(|| MmapScrollbackError::V2Integrity {
+                    path: path.clone(),
+                    reason: "existing v2 capacity length overflow",
+                })?;
+            if metadata_len != existing_expected_len {
                 return Err(MmapScrollbackError::ExistingFileShapeMismatch {
                     path: path.clone(),
                     configured_capacity_bytes: cap_bytes,
@@ -572,13 +722,47 @@ impl MmapScrollback {
                     actual_file_bytes: metadata_len,
                 });
             }
-            if decoded.flags.bits() & V2_RING_FLAG == 0 {
-                return Err(MmapScrollbackError::LegacyV1ReadOnly { path: path.clone() });
+            if decoded.capacity_bytes != cap_bytes {
+                if config.existing_file_policy != ExistingFilePolicy::RebuildV2OnCapacityChange {
+                    return Err(MmapScrollbackError::ExistingFileShapeMismatch {
+                        path: path.clone(),
+                        configured_capacity_bytes: cap_bytes,
+                        expected_file_bytes: target_len,
+                        actual_file_bytes: metadata_len,
+                    });
+                }
+                let rebuilt = rebuild_v2_file_for_capacity(
+                    &base_directory,
+                    base_directory_identity,
+                    &data_leaf,
+                    &path,
+                    file,
+                    &bytes,
+                    decoded,
+                    cap_bytes,
+                )?;
+                file = rebuilt.file;
+                data_identity = rebuilt.identity;
+                resized_on_open = Some(rebuilt.summary);
+                (rebuilt.header, rebuilt.state, 0, rebuilt.used_bytes)
+            } else {
+                let loaded = load_v2_writer_state(&mut file, &path, &bytes, decoded, cap_bytes)?;
+                decoded.write_cursor_bytes = u64::from(loaded.state.tail);
+                (decoded, loaded.state, loaded.slot_index, loaded.used_bytes)
             }
-            let loaded = load_v2_writer_state(&mut file, &path, &bytes, decoded, cap_bytes)?;
-            decoded.write_cursor_bytes = u64::from(loaded.state.tail);
-            (decoded, loaded.state, loaded.slot_index, loaded.used_bytes)
         };
+
+        let last_loss_reason = resized_on_open.and_then(|summary| {
+            if summary.truncated_payload_bytes > 0 {
+                Some(ScrollbackLossReason::PayloadTruncatedToCap)
+            } else if summary.dropped_records > 0 {
+                Some(ScrollbackLossReason::CapacityShrinkEviction)
+            } else {
+                None
+            }
+        });
+        let last_truncated_payload_bytes =
+            resized_on_open.map_or(0, |summary| summary.truncated_payload_bytes);
 
         let mut writer = Self {
             file,
@@ -599,12 +783,17 @@ impl MmapScrollback {
             write_poisoned: false,
             used_bytes,
             prewrite_sync_required: false,
+            resized_on_open,
+            last_loss_reason,
+            last_truncated_payload_bytes,
             #[cfg(test)]
             sync_observer: None,
             #[cfg(test)]
             state_slot_partial_write_failure_after: None,
             #[cfg(test)]
             state_slot_repair_write_failure: false,
+            #[cfg(test)]
+            record_write_failure: None,
         };
         if opened_data.created {
             writer.header.last_msync_at_epoch_ms = epoch_millis(SystemTime::now());
@@ -616,7 +805,7 @@ impl MmapScrollback {
             &data_leaf,
             &writer.path,
             &writer.file,
-            opened_data.identity,
+            data_identity,
         )?;
         revalidate_writer_file(
             &base_directory,
@@ -644,6 +833,26 @@ impl MmapScrollback {
         self.header
     }
 
+    /// Snapshot the current authenticated v2 retention window, oldest retained
+    /// offset/sequence, and explicit loss marker.
+    #[must_use]
+    pub const fn retention_state(&self) -> MmapScrollbackRetentionState {
+        build_v2_retention_state(
+            self.header.capacity_bytes,
+            self.v2_state,
+            self.used_bytes,
+            self.last_loss_reason,
+            self.last_truncated_payload_bytes,
+        )
+    }
+
+    /// If opening this writer rebuilt an existing v2 ring file to match a
+    /// changed capacity, returns the resize summary.
+    #[must_use]
+    pub const fn resized_on_open(&self) -> Option<MmapScrollbackResizeSummary> {
+        self.resized_on_open
+    }
+
     pub fn append(
         &mut self,
         record_kind: RecordKind,
@@ -660,12 +869,19 @@ impl MmapScrollback {
             if !payload.is_empty() && self.redactor.pending_bytes() > 0 {
                 self.pending_record_kind.get_or_insert(record_kind);
             }
+            let retention = self.retention_state();
             return Ok(MmapAppendReport {
                 record_kind,
                 payload_bytes: 0,
                 redaction: redacted.evidence,
                 write_cursor_bytes: self.header.write_cursor_bytes,
                 synced: false,
+                evicted_records: 0,
+                oldest_retained_sequence: retention.oldest_retained_sequence,
+                oldest_retained_offset_bytes: retention.oldest_retained_offset_bytes,
+                wrap_generation: retention.wrap_generation,
+                truncated_payload_bytes: 0,
+                loss_marker: retention.loss_marker,
             });
         }
 
@@ -704,7 +920,9 @@ impl MmapScrollback {
         redacted: RedactionResult,
     ) -> Result<MmapAppendReport, MmapScrollbackError> {
         self.ensure_ready_for_input()?;
+        let original_payload_len = redacted.bytes.len();
         let payload = fit_payload_to_capacity(redacted.bytes, self.header.capacity_bytes)?;
+        let truncated_payload_bytes = original_payload_len.saturating_sub(payload.len());
         let payload_len =
             u32::try_from(payload.len()).map_err(|_| MmapScrollbackError::RecordTooLarge {
                 payload_bytes: payload.len(),
@@ -715,6 +933,11 @@ impl MmapScrollback {
         let original_used_bytes = self.used_bytes;
         let (mut prepared_state, prepared_used_bytes, evicted) =
             self.plan_append_position(total_len)?;
+        let evicted_records = u64::from(
+            original_state
+                .record_count
+                .saturating_sub(prepared_state.record_count),
+        );
 
         // Exhausted authenticated counters must fail before publishing an
         // eviction or writing an unreferenced body. These values normally take
@@ -799,18 +1022,37 @@ impl MmapScrollback {
         );
         let offset = HEADER_SIZE as u64 + start_cursor;
 
-        if let Err(source) = self
-            .file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.file.write_all(&record))
-            .and_then(|()| self.file.write_all(&payload))
-        {
+        let record_write = (|| -> std::io::Result<()> {
+            self.file.seek(SeekFrom::Start(offset))?;
+            #[cfg(test)]
+            if let Some((kind, partial_bytes)) = self.record_write_failure.take() {
+                if let Some(prefix_len) = partial_bytes {
+                    let mut combined = Vec::with_capacity(record.len() + payload.len());
+                    combined.extend_from_slice(&record);
+                    combined.extend_from_slice(&payload);
+                    let len = prefix_len.min(combined.len());
+                    if len > 0 {
+                        self.file.write_all(&combined[..len])?;
+                    }
+                }
+                return Err(std::io::Error::new(
+                    kind,
+                    "injected scrollback record write failure",
+                ));
+            }
+            self.file.write_all(&record)?;
+            self.file.write_all(&payload)
+        })();
+        if let Err(source) = record_write {
             if !evicted {
                 self.v2_state = original_state;
                 self.used_bytes = original_used_bytes;
             } else {
                 self.v2_state = rollback_state;
                 self.used_bytes = rollback_used_bytes;
+                if evicted_records > 0 {
+                    self.last_loss_reason = Some(ScrollbackLossReason::RingWrapEviction);
+                }
             }
             return Err(MmapScrollbackError::WriteRecord {
                 path: self.path.clone(),
@@ -894,8 +1136,17 @@ impl MmapScrollback {
             return Err(error);
         }
 
+        if truncated_payload_bytes > 0 {
+            self.last_loss_reason = Some(ScrollbackLossReason::PayloadTruncatedToCap);
+            self.last_truncated_payload_bytes =
+                u64::try_from(truncated_payload_bytes).unwrap_or(u64::MAX);
+        } else if evicted_records > 0 {
+            self.last_loss_reason = Some(ScrollbackLossReason::RingWrapEviction);
+        }
+
         self.appends_since_sync = self.appends_since_sync.saturating_add(1);
         let synced = self.sync_if_due()?;
+        let retention = self.retention_state();
 
         Ok(MmapAppendReport {
             record_kind,
@@ -903,6 +1154,12 @@ impl MmapScrollback {
             redaction: redacted.evidence,
             write_cursor_bytes: self.header.write_cursor_bytes,
             synced,
+            evicted_records,
+            oldest_retained_sequence: retention.oldest_retained_sequence,
+            oldest_retained_offset_bytes: retention.oldest_retained_offset_bytes,
+            wrap_generation: retention.wrap_generation,
+            truncated_payload_bytes,
+            loss_marker: retention.loss_marker,
         })
     }
 
@@ -1980,12 +2237,20 @@ fn read_linear_records_from_file(
                     } else {
                         LinearRecordCompleteness::Complete
                     };
+                    let retention = build_v2_retention_state(
+                        header.capacity_bytes,
+                        state,
+                        decoded.used_bytes,
+                        None,
+                        0,
+                    );
                     return Ok(LinearRecordSnapshot {
                         header: decoded_header,
                         records: decoded.records,
                         payload_bytes: decoded.payload_bytes,
                         source_identity,
                         completeness,
+                        retention: Some(retention),
                     });
                 }
                 Err(error @ MmapScrollbackError::ReadLimitExceeded { .. }) => {
@@ -2136,6 +2401,7 @@ fn read_linear_records_from_file(
         payload_bytes,
         source_identity,
         completeness,
+        retention: None,
     })
 }
 
@@ -2521,6 +2787,68 @@ fn validate_owner_against_directory(
     Ok(())
 }
 
+/// Preflight whether `base_dir` can safely host per-pane scrollback `.bin` files
+/// without creating or mutating any files on disk.
+pub fn preflight_scrollback_base_dir(base_dir: &Path) -> Result<(), MmapScrollbackError> {
+    let resolved = resolve_system_symlinks(base_dir);
+    if resolved
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(MmapScrollbackError::UnsafeReadSource {
+            path: base_dir.to_path_buf(),
+            reason: "scrollback path contains a parent component",
+        });
+    }
+    match open_resolved_directory_tree_nofollow(&resolved) {
+        Ok(dir) => {
+            let meta = dir
+                .dir_metadata()
+                .map_err(|source| MmapScrollbackError::Metadata {
+                    path: base_dir.to_path_buf(),
+                    source,
+                })?;
+            validate_effective_uid_cap_directory(&meta, base_dir)?;
+            #[cfg(unix)]
+            {
+                let mode = cap_std::fs::MetadataExt::mode(&meta) & 0o7777;
+                if mode != 0o700 && mode != 0o755 {
+                    return Err(MmapScrollbackError::UnsafeReadSource {
+                        path: base_dir.to_path_buf(),
+                        reason: "scrollback directory mode is not 0700 or the exact migratable legacy mode 0755",
+                    });
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut ancestor: &Path = resolved.as_ref();
+            while let Some(parent) = ancestor.parent() {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                match open_resolved_directory_tree_nofollow(parent) {
+                    Ok(_) => return Ok(()),
+                    Err(parent_err) if parent_err.kind() == std::io::ErrorKind::NotFound => {
+                        ancestor = parent;
+                    }
+                    Err(parent_err) => {
+                        return Err(MmapScrollbackError::Open {
+                            path: base_dir.to_path_buf(),
+                            source: parent_err,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(source) => Err(MmapScrollbackError::Open {
+            path: base_dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// Opens `path` from its root without following a symlink, except the
 /// system's own among its ancestors (`/var` and `/tmp` on macOS), which
 /// [`resolve_system_symlinks`] rewrites first.
@@ -2658,6 +2986,8 @@ fn sync_directory_for_publication(
 
 #[derive(Debug, thiserror::Error)]
 pub enum MmapScrollbackError {
+    #[error("scrollback mmap backend is disabled (configured cap is 0 bytes)")]
+    Disabled,
     #[error("scrollback mmap cap must be at least {minimum} bytes, got {actual}")]
     CapTooSmall { minimum: u64, actual: u64 },
     #[error("scrollback mmap cap must be at most {maximum} bytes, got {actual}")]
@@ -2976,10 +3306,12 @@ where
 }
 
 fn normalize_cap_bytes(cap_bytes: u64) -> Result<u64, MmapScrollbackError> {
-    let minimum = V2_RECORD_HEADER_SIZE as u64 + 1;
-    if cap_bytes < minimum {
+    if cap_bytes == 0 {
+        return Err(MmapScrollbackError::Disabled);
+    }
+    if cap_bytes < MIN_CAP_BYTES {
         Err(MmapScrollbackError::CapTooSmall {
-            minimum,
+            minimum: MIN_CAP_BYTES,
             actual: cap_bytes,
         })
     } else if cap_bytes > MAX_CAP_BYTES {
@@ -2990,6 +3322,349 @@ fn normalize_cap_bytes(cap_bytes: u64) -> Result<u64, MmapScrollbackError> {
     } else {
         Ok(cap_bytes)
     }
+}
+
+const fn build_v2_retention_state(
+    capacity_bytes: u64,
+    state: V2RingState,
+    used_bytes: u64,
+    explicit_loss_reason: Option<ScrollbackLossReason>,
+    truncated_payload_bytes: u64,
+) -> MmapScrollbackRetentionState {
+    let retained_count = state.record_count as u64;
+    let evicted_records = state.next_sequence.saturating_sub(retained_count);
+    let oldest_retained_sequence = if state.record_count > 0 {
+        Some(evicted_records)
+    } else {
+        None
+    };
+    let oldest_retained_offset_bytes = state.head as u64;
+    let loss_marker = if evicted_records > 0 || truncated_payload_bytes > 0 {
+        let reason = match explicit_loss_reason {
+            Some(reason) => reason,
+            None if truncated_payload_bytes > 0 => ScrollbackLossReason::PayloadTruncatedToCap,
+            None => ScrollbackLossReason::RingWrapEviction,
+        };
+        Some(ScrollbackLossMarker {
+            reason,
+            dropped_records: evicted_records,
+            oldest_retained_sequence,
+            oldest_retained_offset_bytes,
+            wrap_generation: state.generation,
+            truncated_payload_bytes,
+        })
+    } else {
+        None
+    };
+    MmapScrollbackRetentionState {
+        capacity_bytes,
+        physical_file_bytes: HEADER_SIZE as u64 + capacity_bytes,
+        used_bytes,
+        record_count: state.record_count,
+        next_sequence: state.next_sequence,
+        oldest_retained_sequence,
+        oldest_retained_offset_bytes,
+        write_cursor_bytes: state.tail as u64,
+        wrap_generation: state.generation,
+        evicted_records,
+        loss_marker,
+    }
+}
+
+struct RebuiltV2File {
+    file: crate::lock::FlockedFile,
+    identity: LinearRecordSourceIdentity,
+    header: ScrollbackHeader,
+    state: V2RingState,
+    used_bytes: u64,
+    summary: MmapScrollbackResizeSummary,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_v2_file_for_capacity(
+    base_directory: &CapDir,
+    base_directory_identity: LinearRecordSourceIdentity,
+    data_leaf: &Path,
+    display_path: &Path,
+    mut old_file: crate::lock::FlockedFile,
+    old_header_bytes: &[u8; HEADER_SIZE],
+    old_header: ScrollbackHeader,
+    new_cap_bytes: u64,
+) -> Result<RebuiltV2File, MmapScrollbackError> {
+    let old_cap_bytes = old_header.capacity_bytes;
+    let loaded = load_v2_writer_state(
+        &mut old_file,
+        display_path,
+        old_header_bytes,
+        old_header,
+        old_cap_bytes,
+    )?;
+    let decoded = decode_v2_records_for_state(
+        &mut old_file,
+        display_path,
+        old_header,
+        loaded.state,
+        LinearRecordReadLimits {
+            max_file_bytes: HEADER_SIZE as u64 + old_cap_bytes,
+            max_records: HARD_MAX_LINEAR_RECORDS,
+            max_payload_bytes: HARD_MAX_LINEAR_RECORD_PAYLOAD_BYTES,
+        },
+        true,
+    )?;
+
+    let first_old_seq = loaded
+        .state
+        .next_sequence
+        .checked_sub(u64::from(loaded.state.record_count))
+        .ok_or_else(|| MmapScrollbackError::V2Integrity {
+            path: display_path.to_path_buf(),
+            reason: "v2 sequence/count accounting underflow during resize",
+        })?;
+    let total_existing_records = decoded.records.len();
+
+    let mut kept_rev: Vec<(RecordKind, Vec<u8>, u64)> = Vec::new();
+    let mut kept_bytes = 0u64;
+    let mut truncated_payload_bytes = 0u64;
+    for (idx, (kind, payload)) in decoded.records.into_iter().enumerate().rev() {
+        let seq = first_old_seq + u64::try_from(idx).unwrap_or(0);
+        let rec_len = (V2_RECORD_HEADER_SIZE as u64)
+            .checked_add(u64::try_from(payload.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| MmapScrollbackError::V2Integrity {
+                path: display_path.to_path_buf(),
+                reason: "v2 record length overflow during resize",
+            })?;
+        if kept_bytes
+            .checked_add(rec_len)
+            .is_some_and(|next| next <= new_cap_bytes)
+        {
+            kept_bytes += rec_len;
+            kept_rev.push((kind, payload, seq));
+        } else {
+            if kept_rev.is_empty() {
+                let original_len = payload.len();
+                let fitted = fit_payload_to_capacity(payload, new_cap_bytes)?;
+                truncated_payload_bytes =
+                    u64::try_from(original_len.saturating_sub(fitted.len())).unwrap_or(u64::MAX);
+                kept_bytes =
+                    V2_RECORD_HEADER_SIZE as u64 + u64::try_from(fitted.len()).unwrap_or(u64::MAX);
+                kept_rev.push((kind, fitted, seq));
+            }
+            break;
+        }
+    }
+    kept_rev.reverse();
+
+    let preserved_records = u64::try_from(kept_rev.len()).unwrap_or(u64::MAX);
+    let dropped_records = u64::try_from(total_existing_records)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(preserved_records);
+    let write_generation =
+        if dropped_records > 0 {
+            loaded.state.generation.checked_add(1).ok_or_else(|| {
+                MmapScrollbackError::V2Integrity {
+                    path: display_path.to_path_buf(),
+                    reason: "v2 ring generation exhausted during resize",
+                }
+            })?
+        } else {
+            loaded.state.generation
+        };
+    let final_generation = if !kept_rev.is_empty() && kept_bytes == new_cap_bytes {
+        write_generation
+            .checked_add(1)
+            .ok_or_else(|| MmapScrollbackError::V2Integrity {
+                path: display_path.to_path_buf(),
+                reason: "v2 ring generation exhausted during full resize",
+            })?
+    } else {
+        write_generation
+    };
+    let new_cap_u32 =
+        u32::try_from(new_cap_bytes).map_err(|_| MmapScrollbackError::CapTooLarge {
+            maximum: u64::from(u32::MAX),
+            actual: new_cap_bytes,
+        })?;
+    let tail_u32 = if kept_bytes == new_cap_bytes {
+        0
+    } else {
+        u32::try_from(kept_bytes).map_err(|_| MmapScrollbackError::V2Integrity {
+            path: display_path.to_path_buf(),
+            reason: "v2 resized tail does not fit ring offset",
+        })?
+    };
+    let new_state = V2RingState {
+        slot_epoch: 1,
+        head: 0,
+        tail: tail_u32,
+        wrap_at: new_cap_u32,
+        generation: final_generation,
+        next_sequence: loaded.state.next_sequence,
+        record_count: u32::try_from(kept_rev.len()).map_err(|_| {
+            MmapScrollbackError::V2Integrity {
+                path: display_path.to_path_buf(),
+                reason: "v2 resized record count overflow",
+            }
+        })?,
+    };
+    let mut new_header = old_header;
+    new_header.capacity_bytes = new_cap_bytes;
+    new_header.flags = HeaderFlags::from_bits(V2_RING_FLAG);
+    new_header.last_msync_at_epoch_ms = epoch_millis(SystemTime::now());
+    let mut header_bytes = encode_v2_base_header(new_header);
+    let slot = encode_v2_state_slot(&header_bytes, new_state);
+    header_bytes[V2_STATE_SLOTS_OFFSET..V2_STATE_SLOTS_OFFSET + V2_STATE_SLOT_SIZE]
+        .copy_from_slice(&slot);
+
+    let nonce = RESIZE_STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_name = format!(
+        "{}.resize-{}-{}.tmp",
+        data_leaf.to_string_lossy(),
+        std::process::id(),
+        nonce
+    );
+    let tmp_leaf = PathBuf::from(&tmp_name);
+    let tmp_display = display_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&tmp_leaf);
+
+    let mut stage_opts = CapOpenOptions::new();
+    stage_opts
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        stage_opts.mode(0o600);
+    }
+    let mut staged = base_directory
+        .open_with(&tmp_leaf, &stage_opts)
+        .map_err(|source| MmapScrollbackError::Open {
+            path: tmp_display.clone(),
+            source,
+        })?
+        .into_std();
+
+    let stage_result = (|| -> Result<LinearRecordSourceIdentity, MmapScrollbackError> {
+        let new_file_len = HEADER_SIZE as u64 + new_cap_bytes;
+        staged
+            .set_len(new_file_len)
+            .map_err(|source| MmapScrollbackError::SetLen {
+                path: tmp_display.clone(),
+                len: new_file_len,
+                source,
+            })?;
+        staged
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| staged.write_all(&header_bytes))
+            .map_err(|source| MmapScrollbackError::WriteHeader {
+                path: tmp_display.clone(),
+                source,
+            })?;
+        let mut cursor = HEADER_SIZE as u64;
+        for (kind, payload, seq) in &kept_rev {
+            let payload_len =
+                u32::try_from(payload.len()).map_err(|_| MmapScrollbackError::RecordTooLarge {
+                    payload_bytes: payload.len(),
+                    capacity_bytes: new_cap_bytes,
+                })?;
+            let rec_header = encode_v2_record_header(
+                new_header.pane_uuid,
+                *kind,
+                payload_len,
+                write_generation,
+                *seq,
+                payload,
+            );
+            staged
+                .seek(SeekFrom::Start(cursor))
+                .and_then(|_| staged.write_all(&rec_header))
+                .and_then(|()| staged.write_all(payload))
+                .map_err(|source| MmapScrollbackError::WriteRecord {
+                    path: tmp_display.clone(),
+                    source,
+                })?;
+            cursor += V2_RECORD_HEADER_SIZE as u64 + u64::from(payload_len);
+        }
+        staged
+            .sync_all()
+            .map_err(|source| MmapScrollbackError::Sync {
+                path: tmp_display.clone(),
+                source,
+            })?;
+        let meta = staged
+            .metadata()
+            .map_err(|source| MmapScrollbackError::Metadata {
+                path: tmp_display.clone(),
+                source,
+            })?;
+        validate_private_std_file(&meta, &tmp_display)?;
+        Ok(metadata_identity(&meta))
+    })();
+
+    let staged_identity = match stage_result {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(staged);
+            let _ = base_directory.remove_file(&tmp_leaf);
+            return Err(error);
+        }
+    };
+
+    match staged.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(source) => {
+            drop(staged);
+            let _ = base_directory.remove_file(&tmp_leaf);
+            return Err(MmapScrollbackError::Lock {
+                path: tmp_display,
+                source,
+            });
+        }
+    }
+    let staged_flocked = crate::lock::FlockedFile::new(staged, "scrollback_writer_data");
+
+    #[cfg(windows)]
+    drop(old_file);
+
+    if let Err(source) = base_directory.rename(&tmp_leaf, base_directory, data_leaf) {
+        drop(staged_flocked);
+        let _ = base_directory.remove_file(&tmp_leaf);
+        return Err(MmapScrollbackError::Open {
+            path: display_path.to_path_buf(),
+            source,
+        });
+    }
+    #[cfg(not(windows))]
+    drop(old_file);
+
+    sync_directory_for_publication(base_directory, base_directory_identity).map_err(|source| {
+        MmapScrollbackError::Sync {
+            path: display_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+            source,
+        }
+    })?;
+
+    new_header.write_cursor_bytes = u64::from(new_state.tail);
+    Ok(RebuiltV2File {
+        file: staged_flocked,
+        identity: staged_identity,
+        header: new_header,
+        state: new_state,
+        used_bytes: kept_bytes,
+        summary: MmapScrollbackResizeSummary {
+            previous_capacity_bytes: old_cap_bytes,
+            new_capacity_bytes: new_cap_bytes,
+            preserved_records,
+            dropped_records,
+            truncated_payload_bytes,
+        },
+    })
 }
 
 fn fit_payload_to_capacity(
@@ -4646,5 +5321,356 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, MmapScrollbackError::CapTooLarge { .. }));
+    }
+
+    #[test]
+    fn with_cap_mb_zero_is_explicitly_disabled_and_never_substitutes_default() {
+        let dir = test_dir("cap-zero-disabled");
+        let config = MmapScrollbackConfig::new(&dir, "pane-zero").with_cap_mb(0);
+        assert_eq!(config.cap_bytes, 0);
+
+        let err = MmapScrollback::open(config.clone()).unwrap_err();
+        assert!(
+            matches!(err, MmapScrollbackError::Disabled),
+            "expected Disabled error, got {err:?}"
+        );
+        assert!(
+            !config.bin_path().exists(),
+            "disabled writer must not create a .bin file"
+        );
+        assert!(
+            !config.lock_path().exists(),
+            "disabled writer must not create a .bin.lock file"
+        );
+    }
+
+    #[test]
+    fn wrap_past_small_cap_bounds_storage_and_reports_explicit_loss_markers_across_restart() {
+        let dir = test_dir("wrap-loss-markers");
+        // Capacity holds ~3 small numbered lines (each record = 64B header + ~12B payload = 76B).
+        let cap_bytes = 260u64;
+        let config = MmapScrollbackConfig::new(&dir, "pane-wrap-lines")
+            .with_cap_bytes(cap_bytes)
+            .with_sync_every_appends(1);
+        let path = config.bin_path();
+
+        let mut writer = MmapScrollback::open(config.clone()).unwrap();
+        let mut saw_eviction = false;
+        let mut last_report = None;
+        for idx in 0..12u32 {
+            let line = format!("line-{idx:04}\n");
+            let report = writer.append(RecordKind::Text, line.as_bytes()).unwrap();
+            if report.evicted_records > 0 {
+                saw_eviction = true;
+            }
+            last_report = Some(report);
+        }
+        writer.flush_pending_redaction().unwrap();
+        writer.sync().unwrap();
+
+        let live_state = writer.retention_state();
+        let last_report = last_report.expect("at least one append report");
+        assert!(saw_eviction, "writing 12 lines into 260B must wrap/evict");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            HEADER_SIZE as u64 + cap_bytes,
+            "physical file must stay strictly bounded at HEADER_SIZE + cap_bytes"
+        );
+        assert_eq!(live_state.capacity_bytes, cap_bytes);
+        assert_eq!(live_state.next_sequence, 12);
+        assert!(live_state.evicted_records > 0);
+        assert!(live_state.wrap_generation > 0);
+        let oldest_seq = live_state
+            .oldest_retained_sequence
+            .expect("surviving records must have oldest_retained_sequence");
+        assert_eq!(oldest_seq, live_state.evicted_records);
+        assert_eq!(
+            oldest_seq + u64::from(live_state.record_count),
+            live_state.next_sequence
+        );
+        let live_loss = live_state
+            .loss_marker
+            .expect("eviction must publish an explicit loss marker");
+        assert_eq!(live_loss.reason, ScrollbackLossReason::RingWrapEviction);
+        assert_eq!(live_loss.dropped_records, live_state.evicted_records);
+        assert_eq!(live_loss.oldest_retained_sequence, Some(oldest_seq));
+        assert_eq!(
+            live_loss.oldest_retained_offset_bytes,
+            live_state.oldest_retained_offset_bytes
+        );
+        assert_eq!(last_report.loss_marker, Some(live_loss));
+        drop(writer);
+
+        // Cold read after restart must match exact surviving suffix and retention/loss metadata.
+        let snapshot = read_linear_records(&path, test_read_limits()).unwrap();
+        assert_eq!(snapshot.completeness, LinearRecordCompleteness::Complete);
+        let cold_retention = snapshot
+            .retention
+            .expect("v2 snapshot must report retention state");
+        assert_eq!(cold_retention.capacity_bytes, cap_bytes);
+        assert_eq!(cold_retention.next_sequence, 12);
+        assert_eq!(cold_retention.evicted_records, live_state.evicted_records);
+        assert_eq!(cold_retention.oldest_retained_sequence, Some(oldest_seq));
+        assert_eq!(
+            cold_retention.oldest_retained_offset_bytes,
+            live_state.oldest_retained_offset_bytes
+        );
+        assert_eq!(cold_retention.wrap_generation, live_state.wrap_generation);
+        let cold_loss = cold_retention
+            .loss_marker
+            .expect("restarted read must still expose explicit loss marker");
+        assert_eq!(cold_loss.reason, ScrollbackLossReason::RingWrapEviction);
+        assert_eq!(cold_loss.dropped_records, live_state.evicted_records);
+
+        let expected: Vec<String> = (oldest_seq..12).map(|i| format!("line-{i:04}\n")).collect();
+        let actual: Vec<String> = snapshot
+            .records
+            .iter()
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+
+        // Reopen writer and append one more line; continuity advances from seq 12, never resets.
+        let mut reopened = MmapScrollback::open(config).unwrap();
+        assert_eq!(reopened.retention_state().next_sequence, 12);
+        reopened.append(RecordKind::Text, b"line-0012\n").unwrap();
+        reopened.sync().unwrap();
+        assert_eq!(reopened.retention_state().next_sequence, 13);
+        drop(reopened);
+
+        let after_reopen = read_linear_records(&path, test_read_limits()).unwrap();
+        let after_retention = after_reopen.retention.unwrap();
+        assert_eq!(after_retention.next_sequence, 13);
+        let last_line = String::from_utf8(after_reopen.records.last().unwrap().1.clone()).unwrap();
+        assert_eq!(last_line, "line-0012\n");
+    }
+
+    #[test]
+    fn rebuild_on_capacity_change_shrinks_safely_preserves_newest_suffix_and_isolates_panes() {
+        let dir = test_dir("resize-shrink");
+        let pane_a_cfg = MmapScrollbackConfig::new(&dir, "pane-alpha")
+            .with_cap_bytes(1024)
+            .with_sync_every_appends(1);
+        let pane_b_cfg = MmapScrollbackConfig::new(&dir, "pane-beta")
+            .with_cap_bytes(1024)
+            .with_sync_every_appends(1);
+
+        let mut writer_a = MmapScrollback::open(pane_a_cfg.clone()).unwrap();
+        let mut writer_b = MmapScrollback::open(pane_b_cfg.clone()).unwrap();
+        for idx in 0..8u32 {
+            writer_a
+                .append(RecordKind::Text, format!("alpha-{idx:02}\n").as_bytes())
+                .unwrap();
+        }
+        writer_b
+            .append(RecordKind::Text, b"beta-untouched\n")
+            .unwrap();
+        writer_a.sync().unwrap();
+        writer_b.sync().unwrap();
+        drop(writer_a);
+        drop(writer_b);
+
+        // Lower pane A's cap to 240 bytes (~3 records fit).
+        let shrunk_a_cfg = MmapScrollbackConfig::new(&dir, "pane-alpha")
+            .with_cap_bytes(240)
+            .with_existing_file_policy(ExistingFilePolicy::RebuildV2OnCapacityChange)
+            .with_sync_every_appends(1);
+        let mut writer_a = MmapScrollback::open(shrunk_a_cfg.clone()).unwrap();
+        let resize = writer_a
+            .resized_on_open()
+            .expect("shrinking capacity must report resize summary");
+        assert_eq!(resize.previous_capacity_bytes, 1024);
+        assert_eq!(resize.new_capacity_bytes, 240);
+        assert!(resize.dropped_records > 0);
+        assert!(resize.preserved_records > 0);
+        assert_eq!(resize.preserved_records + resize.dropped_records, 8);
+        assert_eq!(
+            std::fs::metadata(shrunk_a_cfg.bin_path()).unwrap().len(),
+            HEADER_SIZE as u64 + 240
+        );
+
+        let retention = writer_a.retention_state();
+        assert_eq!(retention.next_sequence, 8);
+        assert_eq!(retention.evicted_records, resize.dropped_records);
+        let loss = retention
+            .loss_marker
+            .expect("shrink eviction must record loss marker");
+        assert_eq!(loss.reason, ScrollbackLossReason::CapacityShrinkEviction);
+        assert_eq!(loss.dropped_records, resize.dropped_records);
+
+        writer_a.append(RecordKind::Text, b"alpha-08\n").unwrap();
+        writer_a.sync().unwrap();
+        drop(writer_a);
+
+        // Verify pane A contains strictly the newest suffix + newly appended line.
+        let snap_a = read_linear_records(&shrunk_a_cfg.bin_path(), test_read_limits()).unwrap();
+        assert_eq!(snap_a.completeness, LinearRecordCompleteness::Complete);
+        let ret_a = snap_a.retention.unwrap();
+        assert_eq!(ret_a.capacity_bytes, 240);
+        assert_eq!(ret_a.next_sequence, 9);
+        let texts_a: Vec<String> = snap_a
+            .records
+            .iter()
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .collect();
+        let oldest = ret_a.oldest_retained_sequence.unwrap();
+        let expected_a: Vec<String> = (oldest..9).map(|i| format!("alpha-{i:02}\n")).collect();
+        assert_eq!(texts_a, expected_a);
+
+        // Verify pane B remained completely isolated and unmodified.
+        let snap_b = read_linear_records(&pane_b_cfg.bin_path(), test_read_limits()).unwrap();
+        assert_eq!(snap_b.header.capacity_bytes, 1024);
+        assert_eq!(
+            snap_b.records,
+            vec![(RecordKind::Text, b"beta-untouched\n".to_vec())]
+        );
+    }
+
+    #[test]
+    fn rebuild_policy_still_rejects_corrupt_v2_file_untouched() {
+        let dir = test_dir("resize-rejects-corrupt");
+        let cfg = MmapScrollbackConfig::new(&dir, "pane-corrupt")
+            .with_cap_bytes(512)
+            .with_sync_every_appends(1);
+        let mut writer = MmapScrollback::open(cfg.clone()).unwrap();
+        writer.append(RecordKind::Text, b"valid-line\n").unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        // Corrupt the first record payload byte.
+        let path = cfg.bin_path();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[HEADER_SIZE + V2_RECORD_HEADER_SIZE] ^= 0xFF;
+        write_private(&path, &raw);
+        let corrupt_snapshot = std::fs::read(&path).unwrap();
+
+        let err = MmapScrollback::open(
+            MmapScrollbackConfig::new(&dir, "pane-corrupt")
+                .with_cap_bytes(256)
+                .with_existing_file_policy(ExistingFilePolicy::RebuildV2OnCapacityChange),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, MmapScrollbackError::V2Integrity { .. }),
+            "expected V2Integrity error, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt_snapshot,
+            "corrupt file must remain untouched on failed rebuild"
+        );
+    }
+
+    #[test]
+    fn injected_write_failure_storage_full_and_crash_at_wrap_recover_bounded_without_stale_data() {
+        let dir = test_dir("fault-inject-wrap");
+        // Capacity holds 3 records of ~76 bytes (240B total).
+        let cap_bytes = 240u64;
+        let cfg = MmapScrollbackConfig::new(&dir, "pane-faults")
+            .with_cap_bytes(cap_bytes)
+            .with_sync_every_appends(1);
+        let path = cfg.bin_path();
+
+        let mut writer = MmapScrollback::open(cfg.clone()).unwrap();
+        for idx in 0..3u32 {
+            writer
+                .append(RecordKind::Text, format!("keep-{idx:02}\n").as_bytes())
+                .unwrap();
+        }
+        writer.sync().unwrap();
+
+        // 1. Inject StorageFull during a wrap append (eviction commits+syncs first,
+        //    then partial body write fails with StorageFull before state publication).
+        writer.record_write_failure = Some((std::io::ErrorKind::StorageFull, Some(24)));
+        let err = writer
+            .append(RecordKind::Text, b"boom-full-03\n")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                MmapScrollbackError::WriteRecord { source, .. }
+                    if source.kind() == std::io::ErrorKind::StorageFull
+            ),
+            "expected StorageFull WriteRecord error, got {err:?}"
+        );
+
+        // Even right after the StorageFull wrap failure, on-disk recovery must see ONLY
+        // valid surviving records (no partial/stale payload, no invented continuity).
+        let after_full = read_linear_records(&path, test_read_limits()).unwrap();
+        assert_eq!(after_full.completeness, LinearRecordCompleteness::Complete);
+        assert!(
+            !after_full
+                .records
+                .iter()
+                .any(|(_, b)| b.starts_with(b"boom-full")),
+            "failed write payload must never appear in recovered history"
+        );
+        // `keep-00..02\n` are 72B each (0..216 in 240B). Wrapping `boom-full-03\n`
+        // (77B > 72B) to offset 0 must evict both `keep-00\n` and `keep-01\n`
+        // before writing, so only `keep-02\n` survives at sequence 2.
+        assert_eq!(
+            after_full.records,
+            vec![(RecordKind::Text, b"keep-02\n".to_vec())]
+        );
+        let ret_after_full = after_full.retention.unwrap();
+        assert_eq!(ret_after_full.next_sequence, 3);
+        assert_eq!(ret_after_full.oldest_retained_sequence, Some(2));
+        assert_eq!(ret_after_full.evicted_records, 2);
+        assert!(ret_after_full.loss_marker.is_some());
+
+        // 2. Inject a generic failed write (ErrorKind::Other) on the next append.
+        writer.record_write_failure = Some((std::io::ErrorKind::Other, Some(12)));
+        let err = writer
+            .append(RecordKind::Text, b"boom-io-03\n")
+            .unwrap_err();
+        assert!(matches!(
+            &err,
+            MmapScrollbackError::WriteRecord { source, .. }
+                if source.kind() == std::io::ErrorKind::Other
+        ));
+
+        // 3. Inject a crash mid-state-slot-publication at wrap:
+        //    succeed one real append so wrap completes, then tear the next state publication.
+        writer.append(RecordKind::Text, b"real-03\n").unwrap();
+        writer.sync().unwrap();
+        writer.state_slot_partial_write_failure_after = Some(16);
+        let err = writer
+            .append(RecordKind::Text, b"torn-wrap-04\n")
+            .unwrap_err();
+        assert!(matches!(err, MmapScrollbackError::WriteHeader { .. }));
+        drop(writer);
+
+        // Cold recovery after the torn wrap state publication must fall back cleanly to
+        // the prior authenticated slot and flag Incomplete(V2NewerStateInvalid).
+        let recovered = read_linear_records(&path, test_read_limits()).unwrap();
+        assert!(matches!(
+            recovered.completeness,
+            LinearRecordCompleteness::Incomplete {
+                reason: LinearRecordTerminalReason::V2NewerStateInvalid,
+                ..
+            }
+        ));
+        assert!(
+            !recovered
+                .records
+                .iter()
+                .any(|(_, b)| b.starts_with(b"torn-wrap") || b.starts_with(b"boom-")),
+            "torn or failed payloads must never leak into recovered records"
+        );
+        let recovered_texts: Vec<String> = recovered
+            .records
+            .iter()
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .collect();
+        // Either keep-02 + real-03 (eviction committed before torn publish) or keep-01 + keep-02 + real-03;
+        // never stale/out-of-order/torn data.
+        assert!(
+            recovered_texts.last().map(String::as_str) == Some("real-03\n"),
+            "newest durable record must be real-03, got {recovered_texts:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            HEADER_SIZE as u64 + cap_bytes
+        );
     }
 }
