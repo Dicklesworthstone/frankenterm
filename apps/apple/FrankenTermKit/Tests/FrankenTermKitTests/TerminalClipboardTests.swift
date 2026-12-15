@@ -184,6 +184,87 @@ final class TerminalClipboardReviewTests: XCTestCase {
 
 @MainActor
 final class TerminalInFlightPasteGateTests: XCTestCase {
+    func testExpiredPasteDoesNotBlockFirstRetryAfterReactivation() throws {
+        let gate = TerminalInFlightPasteGate()
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID())
+        let earlier = ContinuousClock.now.advanced(by: .seconds(-11))
+        let old = try gate.begin(text: "expired", identity: session, now: earlier)
+        XCTAssertFalse(gate.isWaiting)
+        XCTAssertNil(gate.pending)
+        let retry = try gate.begin(text: "retry", identity: session)
+        XCTAssertTrue(gate.isWaiting)
+        XCTAssertNil(gate.takeReadyPaste(for: session, requestID: old))
+        XCTAssertEqual(gate.takeReadyPaste(for: session, requestID: retry), "retry")
+        XCTAssertFalse(gate.isWaiting)
+    }
+
+    func testCancelledWorkerCannotEraseImmediateRetryOnSameVisit() async throws {
+        let gate = TerminalInFlightPasteGate()
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID(), paneID: 3)
+        var deliveries: [String] = []
+        try gate.begin(text: "first", identity: session) { _ in
+            XCTFail("A cancelled paste must not activate the keyboard")
+        }
+        let firstID = try XCTUnwrap(gate.pending?.id)
+        gate.cancel()
+        // No suspension until both workers are queued on the main actor.
+        try gate.begin(text: "retry", identity: session) { id in
+            XCTAssertNotEqual(firstID, id)
+            XCTAssertNil(gate.takeReadyPaste(for: session), "An unscoped callback cannot claim a worker's paste")
+            XCTAssertNil(gate.takeReadyPaste(for: session, requestID: firstID))
+            if let text = gate.takeReadyPaste(for: session, requestID: id) {
+                deliveries.append(text)
+            }
+            XCTAssertNil(gate.takeReadyPaste(for: session, requestID: id))
+        }
+        await gate.waitForResume()
+        XCTAssertEqual(deliveries, ["retry"])
+        XCTAssertNil(gate.pending)
+    }
+
+    func testBackgroundDuringActivationJoinsCancelledWorkerBeforeRetry() async throws {
+        let gate = TerminalInFlightPasteGate()
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID())
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (activation, finish) = AsyncStream<Void>.makeStream()
+        var events: [String] = []
+        try gate.begin(text: "old", identity: session) { id in
+            signal.yield(())
+            signal.finish()
+            for await _ in activation {}
+            XCTAssertTrue(Task.isCancelled)
+            XCTAssertNil(gate.takeReadyPaste(for: session, requestID: id))
+            events.append("retired")
+        }
+        for await _ in started {}
+        gate.setPhase(.background)
+        XCTAssertNil(gate.pending)
+        gate.setPhase(.active)
+        try gate.begin(text: "new", identity: session) { id in
+            if let text = gate.takeReadyPaste(for: session, requestID: id) {
+                events.append(text)
+            }
+        }
+        finish.finish()
+        await gate.waitForResume()
+        XCTAssertEqual(events, ["retired", "new"])
+        XCTAssertNil(gate.pending)
+    }
+
+    func testWorkerLeavingWithoutDeliveryReleasesOnlyItsPaste() async throws {
+        let gate = TerminalInFlightPasteGate()
+        let session = TerminalSessionIdentity(sessionIncarnation: UUID())
+        gate.setPhase(.inactive)
+        try gate.begin(text: "offline", identity: session) { id in
+            XCTAssertNil(gate.takeReadyPaste(for: session, requestID: id))
+        }
+        await gate.waitForResume()
+        XCTAssertNil(gate.pending)
+        gate.setPhase(.active)
+        let next = try gate.begin(text: "fresh", identity: session)
+        XCTAssertEqual(gate.takeReadyPaste(for: session, requestID: next), "fresh")
+    }
+
     func testInFlightPasteSurvivesTransientInactiveAndDeliversToSameSessionWithinTimeout() throws {
         let gate = try TerminalInFlightPasteGate(timeout: .seconds(10))
         let routing = TerminalMuxInputRouting()

@@ -966,7 +966,6 @@ final class TerminalSessionController {
     @ObservationIgnored private var localInputReset: Task<Void, Never>?
     @ObservationIgnored private var pasteActivation: Task<Void, Never>?
     @ObservationIgnored private let inFlightPasteGate = TerminalInFlightPasteGate()
-    @ObservationIgnored private var inFlightPasteResume: Task<Void, Never>?
     @ObservationIgnored private var tapActivation: Task<Void, Never>?
     @ObservationIgnored private var pointerFocusActivation: Task<Void, Never>?
     @ObservationIgnored private weak var focus: (any TerminalSessionFocus)?
@@ -1138,7 +1137,7 @@ extension TerminalSessionController {
         interactionProblem = nil; clipboard?.requestCopy()
     }
     func paste() {
-        guard !isViewingOnly, !stopped, phase == .live, hasFocusedPresentation, !clipboardIsPresenting, !localInputNeedsDecision else { return }
+        guard canPasteIntoSelection, !localInputNeedsDecision, !inFlightPasteGate.isWaiting else { return }
         connection?.muxControl?.inputRouting.discardPointers()
         interactionProblem = nil; clipboard?.requestPaste()
     }
@@ -1156,21 +1155,20 @@ extension TerminalSessionController {
 
     func paste(items: [String]) {
         guard canPasteIntoSelection else { return }
-        do { paste(text: try TerminalPasteReview.joinedText(items)) }
-        catch { inputFailed(error) }
+        do {
+            paste(text: try TerminalPasteReview.joinedText(items))
+        } catch { inputFailed(error) }
     }
 
     /// The system paste control may need to activate a hidden keyboard. An
     /// already-active keyboard owns its paste synchronously, even during redraw.
     func paste(text: String) {
-        guard !text.isEmpty, canPasteIntoSelection, pasteActivation == nil,
+        guard !text.isEmpty, canPasteIntoSelection, pasteActivation == nil, !inFlightPasteGate.isWaiting,
               let view = terminal, view.isSceneActive, let source = pump?.source,
               !view.input.isWaitingForPasteProjection else { return }
         connection?.muxControl?.inputRouting.discardPointers()
         interactionProblem = nil
-        if view.input.canRequestPaste {
-            if clipboard?.paste(text: text) == true { return }
-        }
+        if view.input.canRequestPaste, clipboard?.paste(text: text) == true { return }
 
         // Activation can suspend. Bound and validate the value before retaining
         // it for a first frame, using the same policy as the native responder.
@@ -1224,15 +1222,10 @@ extension TerminalSessionController {
     /// timeout while general delayed taps still cancel via sceneActivityGeneration.
     func setSceneLifecyclePhase(_ lifecyclePhase: TerminalSceneLifecyclePhase) {
         inFlightPasteGate.setPhase(lifecyclePhase)
-        if lifecyclePhase == .background {
-            cancelInFlightPaste()
-        }
     }
 
     func cancelInFlightPaste() {
         inFlightPasteGate.cancel()
-        inFlightPasteResume?.cancel()
-        inFlightPasteResume = nil
     }
 
     /// Preserves ONLY an explicit user-initiated paste (from `PasteButton` or
@@ -1244,16 +1237,18 @@ extension TerminalSessionController {
         enqueueInFlightAllowPaste(text: text, from: view)
     }
 
+    private func retainsPasteTarget(_ view: NativeTerminalView) -> Bool {
+        !isViewingOnly && !stopped && phase == .live && terminal === view
+            && !clipboardIsPresenting && !overviewBlocking && !paneNavigationBusy && pasteRoutingIsCurrent
+            && inFlightPasteGate.phase != .background
+            && focus?.retainsSelectionDuringTransientDeactivation(controllerID: id, machineID: target.machineID) == true
+    }
+
     private func enqueueInFlightAllowPaste(text: String, from view: NativeTerminalView) {
-        guard !text.isEmpty, !isViewingOnly, !stopped, phase == .live,
-              terminal === view, !clipboardIsPresenting, !overviewBlocking,
-              !paneNavigationBusy, pasteRoutingIsCurrent,
-              focus?.retainsSelectionDuringTransientDeactivation(controllerID: id, machineID: target.machineID) == true,
-              let source = pump?.source,
-              let identity = currentSessionIdentity,
-              inFlightPasteGate.phase != .background,
-              inFlightPasteResume == nil,
-              !view.input.isWaitingForPasteProjection else { return }
+        if let pasteActivation, !pasteActivation.isCancelled { return }
+        guard !text.isEmpty, retainsPasteTarget(view),
+              let source = pump?.source, let identity = currentSessionIdentity,
+              !inFlightPasteGate.isWaiting, !view.input.isWaitingForPasteProjection else { return }
         connection?.muxControl?.inputRouting.discardPointers()
         interactionProblem = nil
         if inFlightPasteGate.phase == .active, view.isSceneActive,
@@ -1261,58 +1256,39 @@ extension TerminalSessionController {
             return
         }
         do {
-            _ = try inFlightPasteGate.begin(text: text, identity: identity)
+            try inFlightPasteGate.begin(text: text, identity: identity) { [weak self, weak view] requestID in
+                guard let self, let view else { return }
+                await self.resumePaste(requestID, in: view, source: source, identity: identity)
+            }
         } catch {
             interactionProblem = Self.describe(error)
-            return
-        }
-        let expectedDestination = displayedMuxDestination
-        inFlightPasteResume = Task { [weak self, weak view] in
-            guard let self else { return }
-            defer {
-                self.inFlightPasteResume = nil
-            }
-            @MainActor func stillValidForInFlightPaste() -> Bool {
-                guard !Task.isCancelled, let view, !self.stopped, self.phase == .live,
-                      !self.isViewingOnly, !self.clipboardIsPresenting, !self.overviewBlocking,
-                      !self.paneNavigationBusy, self.pasteRoutingIsCurrent,
-                      self.terminal === view, self.pump?.source == source,
-                      self.displayedMuxDestination == expectedDestination,
-                      self.currentSessionIdentity == identity,
-                      self.inFlightPasteGate.phase != .background,
-                      self.focus?.retainsSelectionDuringTransientDeactivation(
-                          controllerID: self.id, machineID: self.target.machineID
-                      ) == true else {
-                    return false
-                }
-                return self.inFlightPasteGate.hasPendingPaste(for: identity)
-            }
-
-            var requestedActivation = false
-            while stillValidForInFlightPaste() {
-                guard let view else { break }
-                if self.inFlightPasteGate.phase == .active,
-                   self.canPasteIntoSelection,
-                   view.isSceneActive {
-                    if !view.input.canRequestPaste, !requestedActivation {
-                        requestedActivation = true
-                        await self.focus?.activateKeyboard(showKeyboard: false, source: source)
-                        continue
-                    }
-                    if self.clipboard?.canDeliverPaste == true {
-                        if let readyText = self.inFlightPasteGate.takeReadyPaste(for: identity) {
-                            _ = self.clipboard?.paste(text: readyText)
-                        }
-                        return
-                    }
-                } else {
-                    requestedActivation = false
-                }
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
-            }
-            self.inFlightPasteGate.cancel()
         }
     }
+
+    private func resumePaste(_ requestID: UUID, in view: NativeTerminalView, source: TerminalSource,
+                             identity: TerminalSessionIdentity) async {
+        var requestedActivation = false
+        while !Task.isCancelled, retainsPasteTarget(view), pump?.source == source,
+              currentSessionIdentity == identity, inFlightPasteGate.pending?.id == requestID,
+              inFlightPasteGate.hasPendingPaste(for: identity) {
+            if inFlightPasteGate.phase == .active, canPasteIntoSelection, view.isSceneActive {
+                if !view.input.canRequestPaste, !requestedActivation {
+                    requestedActivation = true
+                    await focus?.activateKeyboard(showKeyboard: false, source: source)
+                    continue
+                }
+                if let clipboard, clipboard.canDeliverPaste,
+                   let text = inFlightPasteGate.takeReadyPaste(for: identity, requestID: requestID) {
+                    clipboard.paste(text: text)
+                    return
+                }
+            } else {
+                requestedActivation = false
+            }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        }
+    }
+
     func composeCommand() {
         guard !isViewingOnly, !stopped, phase == .live, hasFocusedPresentation, !clipboardIsPresenting,
               !overviewBlocking, !paneNavigationBusy else { return }
@@ -2911,7 +2887,7 @@ extension TerminalSessionController {
         if let inputNoticeDismissal { await inputNoticeDismissal.value }
         if let localInputReset { await localInputReset.value; self.localInputReset = nil }
         if let pasteActivation { await pasteActivation.value }
-        if let inFlightPasteResume { await inFlightPasteResume.value; self.inFlightPasteResume = nil }
+        await inFlightPasteGate.waitForResume()
         if let tapActivation { await tapActivation.value }
         if let pointerFocusActivation { await pointerFocusActivation.value; self.pointerFocusActivation = nil }
         if let paneHandoff { await paneHandoff.value; self.paneHandoff = nil }

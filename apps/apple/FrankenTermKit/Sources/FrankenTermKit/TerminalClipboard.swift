@@ -233,6 +233,7 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
     public nonisolated var debugDescription: String { "TerminalInFlightPasteGate([redacted])" }
 
     private let timeout: Duration
+    private var worker: (id: UUID, task: Task<Void, Never>)?
 
     public init() {
         self.timeout = Self.defaultTimeout
@@ -272,6 +273,32 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
         return id
     }
 
+    /// A cancelled keyboard activation may still be unwinding when the user
+    /// retries. Join it before activating again, even on the same pane visit.
+    public func begin(text: String, identity: TerminalSessionIdentity,
+                      resume: @escaping @MainActor (UUID) async -> Void) throws {
+        let id = try begin(text: text, identity: identity)
+        let previous = worker?.task
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                if self.pending?.id == id { self.pending = nil }
+                if self.worker?.id == id { self.worker = nil }
+            }
+            guard !Task.isCancelled, self.pending?.id == id,
+                  self.hasPendingPaste(for: identity) else { return }
+            await resume(id)
+        }
+        worker = (id, task)
+    }
+
+    /// Teardown joins the most recent worker, including any cancelled
+    /// predecessor it is waiting on.
+    public func waitForResume() async {
+        while let worker { await worker.task.value }
+    }
+
     /// Transition the scene lifecycle phase.
     /// - `.inactive`: rotates `sceneActivityGeneration` (cancelling general
     ///   delayed taps) while preserving an unexpired in-flight paste.
@@ -288,7 +315,7 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
         phase = newPhase
         switch newPhase {
         case .background:
-            pending = nil
+            cancel()
         case .inactive, .active:
             expireIfNeeded(now: now)
         }
@@ -299,13 +326,21 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
     public func activeIdentityChanged(_ current: TerminalSessionIdentity?) {
         guard let pending else { return }
         if current != pending.identity {
-            self.pending = nil
+            cancel()
         }
     }
 
     /// Immediately cancel any pending in-flight paste.
     public func cancel() {
         pending = nil
+        worker?.task.cancel()
+    }
+
+    /// Keyboard activation can outlive the deadline. A new paste must not
+    /// depend on the old worker waking up to discard an expired request.
+    public var isWaiting: Bool {
+        expireIfNeeded(now: .now)
+        return pending != nil
     }
 
     /// Returns whether an unexpired pending paste matches `identity`.
@@ -319,18 +354,21 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
 
     /// Single-use consumption: returns the pending paste text ONLY when the
     /// scene is `.active`, `currentIdentity` matches identically, and `now` is
-    /// strictly before `expiresAt`. Clears on delivery, mismatch, or expiry.
+    /// strictly before `expiresAt`. Asynchronous callers must present the
+    /// worker's ID, even when two requests target the same visit.
     public func takeReadyPaste(
         for currentIdentity: TerminalSessionIdentity,
+        requestID: UUID? = nil,
         now: ContinuousClock.Instant = ContinuousClock.now
     ) -> String? {
         guard let current = pending else { return nil }
-        if now >= current.expiresAt {
-            pending = nil
+        if let requestID {
+            guard requestID == current.id else { return nil }
+        } else if worker?.id == current.id {
             return nil
         }
-        guard current.identity == currentIdentity else {
-            pending = nil
+        guard now < current.expiresAt, current.identity == currentIdentity else {
+            cancel()
             return nil
         }
         guard phase == .active else {
@@ -342,7 +380,7 @@ public final class TerminalInFlightPasteGate: CustomDebugStringConvertible {
 
     private func expireIfNeeded(now: ContinuousClock.Instant) {
         if let current = pending, now >= current.expiresAt {
-            pending = nil
+            cancel()
         }
     }
 }
