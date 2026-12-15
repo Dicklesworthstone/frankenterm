@@ -19,6 +19,16 @@ public enum NativeSSHError: Error, Equatable, Sendable, LocalizedError {
         return false
     }
 
+    /// Only for an optional discovery command, before an SSH shell or a mux
+    /// stream exists. These outcomes say nothing about direct shell support.
+    package var isDiscoveryChannelFailure: Bool {
+        switch self {
+        case .timedOut: true
+        case .native(let code): code == FTSSH_CHANNEL || code == FTSSH_IO
+        default: false
+        }
+    }
+
     /// The approved server explicitly refused an unsigned public-key offer.
     /// No signing callback ran. Only this evidence permits another configured
     /// credential to be considered; signed/partial/unknown failures never do.

@@ -117,6 +117,7 @@ private final class LoopbackRelay: @unchecked Sendable {
     }
 
     func stall() { queue.sync { stalledUpload = false; stalled = true } }
+    func resumeForwarding() { queue.sync { stalled = false } }
     var observedStalledUpload: Bool { queue.sync { stalledUpload } }
 
     /// Drops every relayed connection and resets each new one partway
@@ -693,6 +694,46 @@ extension TerminalSessionControllerTests {
         try await type("echo PREPARED-$((40+2)) > \(live.outPath)", into: terminal)
         let output = try await hostFile(live.outPath, containing: "PREPARED-42")
         XCTAssertTrue(output.contains("PREPARED-42"))
+        await scene.close()
+        await assertReleased(session, connections: live.connections)
+    }
+
+    func testSelectingStalePreparedMachineRecoversFromSilentOptionalExec() async throws {
+        guard let port = ProcessInfo.processInfo.environment["FT_LIVE_SSH_PORT"].flatMap(UInt16.init) else {
+            throw XCTSkip("Set TEST_RUNNER_FT_LIVE_SSH_PORT for the loopback SSH server")
+        }
+        let relay = try LoopbackRelay(to: port)
+        try await relay.up()
+        defer { relay.down() }
+        let live = try await liveScene(relayPort: relay.port)
+        let scene = live.scene
+        defer { scene.requestClose() }
+        scene.connect("beta")
+        let session = try XCTUnwrap(scene.sessions["beta"])
+        for _ in 0..<400 where session.phase != .ready && !session.settled {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(session.phase, .ready)
+        // Lose the first channel request on the idle, authenticated transport.
+        // Fresh SSH connections can still reach the same pinned server.
+        relay.stall()
+        scene.select("beta")
+        for _ in 0..<200 where !relay.observedStalledUpload {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        relay.resumeForwarding()
+        XCTAssertTrue(relay.observedStalledUpload)
+        for _ in 0..<360 where session.terminal == nil && !session.settled {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(scene.selectedSession === session)
+        XCTAssertTrue(session.shellOnly, "Only optional discovery may fall back, before any shell is requested")
+        let terminal = try shown(session)
+        defer { terminal.removeFromSuperview() }
+        let marker = "RECOVERED-" + UUID().uuidString
+        try await type("echo \(marker)-$((6*7)) > \(live.outPath)", into: terminal)
+        let output = try await hostFile(live.outPath, containing: marker)
+        XCTAssertTrue(output.contains("\(marker)-42"))
         await scene.close()
         await assertReleased(session, connections: live.connections)
     }

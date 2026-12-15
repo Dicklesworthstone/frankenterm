@@ -934,7 +934,17 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         do {
             try await validateForeground()
             guard driver == nil, control === muxControl else { throw NativeSSHError.busy }
-            try await session.openCommand(command)
+            // A saved machine can have an authenticated but now silent socket.
+            // Bound the channel request itself, before there is a driver to
+            // time out a read. Only the optional, non-creating discovery
+            // command may enter the existing fresh direct-SSH fallback.
+            let discoveryTimeout: Duration = .seconds(2)
+            do {
+                try await session.openCommand(command, timeout: optionalDiscovery ? discoveryTimeout : .seconds(15))
+            } catch let failure as NativeSSHError where optionalDiscovery && failure.isDiscoveryChannelFailure {
+                try Task.checkCancellation()
+                throw TerminalMuxError.unavailable
+            }
             try await validateForeground()
             let driver = try await session.claimTerminalDriver(transportID: identity.transportID,
                                                                channelID: identity.channelID)
@@ -950,7 +960,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             // Even a partial response keeps the full original handshake window.
             let started = ContinuousClock.now
             let deadline = started + .seconds(15)
-            var listDeadline = optionalDiscovery ? started + .seconds(2) : deadline
+            var listDeadline = optionalDiscovery ? started + discoveryTimeout : deadline
             while !state.listed {
                 let drained = try drainMux()
                 if state.listed { break }

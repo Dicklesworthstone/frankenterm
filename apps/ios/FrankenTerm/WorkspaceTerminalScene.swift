@@ -2048,10 +2048,16 @@ final class WorkspaceTerminalScene: TerminalSessionFocus {
             if displayKeyboard { selectedSession?.terminal?.requestKeyboard(true) }
             return
         }
-        guard navigation.phase == .inactive else { return }
+        // A transient system prompt can return before suspension has finished
+        // sealing the previous keyboard. A paste gets one activation request.
+        // Join the exact cleanup before consuming that request, then check the
+        // original visit again. Never wait across an actual navigation change.
+        guard navigation.phase == .inactive || navigation.phase == .retiring else { return }
         let generation = canvasGeneration, activity = view?.sceneActivityGeneration
+        if navigation.phase == .retiring { await navigation.joinSuspension() }
         await owner.joinSealed()
         guard !Task.isCancelled, !closed, onScreen, foreground, canvasGeneration == generation,
+              navigation.phase == .inactive, selectedSession?.phase == .live,
               !overviewBlocksInput, !groupAppearanceBlocksInput,
               navigation.navigation.selection == selection,
               selectedSession?.keyboardActivationBlocked != true,
