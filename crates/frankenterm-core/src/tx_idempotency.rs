@@ -4974,6 +4974,34 @@ impl IdempotencyStore {
         Ok(hash)
     }
 
+    /// Persist a historical `StepOutcome::Skipped` ledger fixture directly to
+    /// the durable spool for tests that verify rejection of skipped records.
+    /// Production code never completes a `Pending` reservation with `Skipped`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_historical_skipped_record_for_test(
+        &mut self,
+        execution_id: &str,
+        plan: &TxPlan,
+        idem_key: IdempotencyKey,
+        outcome: StepOutcome,
+        risk: StepRisk,
+        agent_id: &str,
+        timestamp_ms: u64,
+    ) -> Result<(), IdempotencyError> {
+        let mut ledger = TxExecutionLedger::new(execution_id, &plan.plan_id, plan.plan_hash);
+        ledger.transition_phase(TxPhase::Preparing)?;
+        ledger.append(idem_key.clone(), outcome.clone(), risk, agent_id, timestamp_ms)?;
+        if self.durable_spool.is_some() {
+            let publication_lock = self.acquire_spool_publication_lock()?;
+            let usage = self.visit_verified_spool_ledgers(|_, _, _| {})?;
+            self.persist_new_ledger_snapshot(&ledger, usage, &publication_lock)?;
+        }
+        self.dedup.record(&idem_key, execution_id, outcome, timestamp_ms);
+        self.ledgers.insert(execution_id.to_string(), ledger);
+        Ok(())
+    }
+
     /// Link an already-proven durable outcome into the current recovery
     /// ledger without dispatching the external effect again.
     ///

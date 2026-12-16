@@ -22044,15 +22044,28 @@ mod tests {
         execution_id: &str,
         outcome: StepOutcome,
     ) {
-        store
-            .create_ledger(execution_id, &compiled_plan_from_contract(contract))
-            .unwrap();
-        store.transition_phase(execution_id, TxPhase::Preparing).unwrap();
-        store.transition_phase(execution_id, TxPhase::Committing).unwrap();
+        let plan = compiled_plan_from_contract(contract);
         let step_id = &contract.plan.steps[0].step_id.0;
         let key = commit_idempotency_key(contract, step_id).unwrap();
         let risk = contract_step_risk(contract, step_id);
         let agent = contract_step_agent_id(contract, step_id);
+        if matches!(outcome, StepOutcome::Skipped { .. }) {
+            store
+                .persist_historical_skipped_record_for_test(
+                    execution_id,
+                    &plan,
+                    key,
+                    outcome,
+                    risk,
+                    &agent,
+                    5_000,
+                )
+                .unwrap();
+            return;
+        }
+        store.create_ledger(execution_id, &plan).unwrap();
+        store.transition_phase(execution_id, TxPhase::Preparing).unwrap();
+        store.transition_phase(execution_id, TxPhase::Committing).unwrap();
         if outcome.is_pending() {
             let mut reservation = store
                 .acquire_durable_reservation(execution_id, &key, 5_000)
