@@ -9,12 +9,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::replay_counterfactual::{
+    CounterfactualDecisionReplay, CounterfactualReplayError, CounterfactualReplayOptions,
+    CounterfactualReplayResult, DecisionReplayStatus, OverridePackage,
+};
 use crate::replay_decision_diff::{DecisionDiff, DiffConfig, EquivalenceLevel};
 use crate::replay_guardrails_gate::{
     EvaluationContext, GateEvaluator, GateResult, RegressionBudget,
 };
 use crate::replay_report::{ReportFormat, ReportGenerator, ReportMeta};
 use crate::replay_risk_scoring::RiskScorer;
+use crate::replay_side_effect_barrier::ReplayBarrier;
 use frankenterm_core_replay_types::replay_decision_graph::{DecisionEvent, DecisionGraph};
 
 // ============================================================================
@@ -329,6 +334,192 @@ impl DiffRunner {
         }
     }
 
+    /// Run an isolated counterfactual replay applying a `.ftoverride` package
+    /// against a pinned baseline decision stream through [`ReplayBarrier`],
+    /// then score the resulting [`DecisionDiff`] against the regression budget.
+    pub fn run_counterfactual(
+        &self,
+        baseline_events: &[DecisionEvent],
+        package: &OverridePackage,
+        options: &CounterfactualReplayOptions,
+    ) -> Result<CounterfactualDiffRunResult, CounterfactualReplayError> {
+        let barrier = ReplayBarrier::new();
+        let replay =
+            CounterfactualDecisionReplay::replay(baseline_events, package, &barrier, options)?;
+        let risk = self.scorer.aggregate(&replay.diff.divergences);
+
+        let meta = ReportMeta {
+            replay_run_id: options.candidate_run_id.clone(),
+            artifact_path: replay.source_artifact.clone().unwrap_or_default(),
+            override_path: replay.package_name.clone(),
+            replay_duration_ms: 0,
+            total_events: (replay.summary.total_baseline + replay.summary.total_candidate) as u64,
+            timestamp: String::new(),
+        };
+        let generator = ReportGenerator::new(meta);
+        let json_str = generator.generate(&replay.diff, ReportFormat::Json);
+        let json_report = serde_json::from_str(&json_str).ok();
+
+        let gate_result = json_report
+            .as_ref()
+            .map(|r| {
+                let eval = GateEvaluator::new(self.budget.clone());
+                eval.evaluate(r, &EvaluationContext::default())
+            })
+            .unwrap_or(GateResult::Pass);
+
+        let exit_code = if !replay.summary.coverage_complete {
+            ReplayExitCode::Regression
+        } else {
+            match &gate_result {
+                GateResult::Pass | GateResult::Warn(_) => ReplayExitCode::Pass,
+                GateResult::Fail(_) => ReplayExitCode::Regression,
+            }
+        };
+
+        Ok(CounterfactualDiffRunResult {
+            replay,
+            gate_result,
+            exit_code,
+            recommendation: format!("{:?}", risk.recommendation),
+        })
+    }
+
+    /// Format a counterfactual replay diff result for the given output mode.
+    #[must_use]
+    pub fn format_counterfactual_result(
+        &self,
+        result: &CounterfactualDiffRunResult,
+        mode: ReplayOutputMode,
+        meta: &ReportMeta,
+    ) -> String {
+        match mode {
+            ReplayOutputMode::Robot => {
+                serde_json::to_string_pretty(&CounterfactualDiffReportEnvelope {
+                    meta: meta.clone(),
+                    exit_code: result.exit_code.code(),
+                    recommendation: result.recommendation.clone(),
+                    replay: result.replay.clone(),
+                })
+                .unwrap_or_default()
+            }
+            ReplayOutputMode::Quiet => {
+                if result.exit_code == ReplayExitCode::Pass {
+                    String::new()
+                } else {
+                    format!(
+                        "FAIL: {} (coverage_complete={})\n",
+                        result.recommendation, result.replay.summary.coverage_complete
+                    )
+                }
+            }
+            ReplayOutputMode::Human | ReplayOutputMode::Verbose => {
+                let mut out = String::new();
+                let s = &result.replay.summary;
+                out.push_str("=== Counterfactual Decision-Replay Diff ===\n\n");
+                out.push_str(&format!(
+                    "Package:           {}\n",
+                    result.replay.package_name
+                ));
+                if let Some(ref src) = result.replay.source_artifact {
+                    out.push_str(&format!("Baseline artifact: {src}\n"));
+                }
+                out.push_str(&format!(
+                    "Baseline hash:     {}\n",
+                    result.replay.baseline_stream_hash
+                ));
+                out.push_str(&format!(
+                    "Candidate hash:    {}\n",
+                    result.replay.candidate_stream_hash
+                ));
+                out.push_str(&format!(
+                    "Barrier mode:      {} (external actions executed: {}, intercepted: {})\n",
+                    result.replay.side_effect_barrier_mode,
+                    s.external_actions_executed,
+                    s.side_effects_intercepted
+                ));
+                out.push_str(&format!(
+                    "Coverage complete: {} (evaluated {}/{}, skipped={}, indeterminate={}, truncated={}, budget_exhausted={})\n",
+                    s.coverage_complete,
+                    s.evaluated,
+                    s.total_baseline,
+                    s.skipped,
+                    s.indeterminate,
+                    s.truncated_history,
+                    s.budget_exhausted
+                ));
+                out.push_str(&format!(
+                    "Outcomes:          unchanged={}, overridden_replaced={}, overridden_disabled={}, downstream_modified={}, downstream_suppressed={}\n",
+                    s.unchanged,
+                    s.overridden_replaced,
+                    s.overridden_disabled,
+                    s.downstream_modified,
+                    s.downstream_suppressed
+                ));
+                if let Some(first_idx) = result.replay.first_changed_decision {
+                    out.push_str(&format!("First changed:     baseline[{first_idx}]\n"));
+                }
+                if !result.replay.unmatched_overrides.is_empty() {
+                    out.push_str(&format!(
+                        "Unmatched overrides: {}\n",
+                        result.replay.unmatched_overrides.len()
+                    ));
+                }
+                if !result.replay.hash_mismatches.is_empty() {
+                    out.push_str(&format!(
+                        "Rule hash mismatches: {}\n",
+                        result.replay.hash_mismatches.len()
+                    ));
+                }
+                out.push_str("\n--- Per-Decision Status ---\n");
+                for rec in &result.replay.per_decision {
+                    let label = match &rec.status {
+                        DecisionReplayStatus::Unchanged => "unchanged".to_string(),
+                        DecisionReplayStatus::OverriddenReplaced {
+                            category,
+                            override_pattern,
+                        } => format!("overridden_replaced({category}:{override_pattern})"),
+                        DecisionReplayStatus::OverriddenDisabled {
+                            category,
+                            override_pattern,
+                        } => format!("overridden_disabled({category}:{override_pattern})"),
+                        DecisionReplayStatus::DownstreamModified {
+                            upstream_index,
+                            upstream_rule_id,
+                        } => format!(
+                            "downstream_modified(from #{upstream_index} {upstream_rule_id})"
+                        ),
+                        DecisionReplayStatus::DownstreamSuppressed {
+                            upstream_index,
+                            upstream_rule_id,
+                        } => format!(
+                            "downstream_suppressed(from #{upstream_index} {upstream_rule_id})"
+                        ),
+                        DecisionReplayStatus::SkippedBudgetExhausted => {
+                            "skipped_budget_exhausted".to_string()
+                        }
+                        DecisionReplayStatus::Indeterminate { reason } => {
+                            format!("indeterminate({reason})")
+                        }
+                    };
+                    out.push_str(&format!(
+                        "  [{}] {:?} {} (pane {}, ts {}) -> {}\n",
+                        rec.baseline_index,
+                        rec.decision_type,
+                        rec.rule_id,
+                        rec.pane_id,
+                        rec.timestamp_ms,
+                        label
+                    ));
+                }
+                out.push('\n');
+                let generator = ReportGenerator::new(meta.clone());
+                out.push_str(&generator.generate(&result.replay.diff, ReportFormat::Human));
+                out
+            }
+        }
+    }
+
     /// Format a run result for the given output mode.
     #[must_use]
     pub fn format_result(
@@ -370,6 +561,26 @@ pub struct DiffRunResult {
     pub exit_code: ReplayExitCode,
     /// Human-readable recommendation.
     pub recommendation: String,
+}
+
+/// Result of an isolated counterfactual replay diff run.
+pub struct CounterfactualDiffRunResult {
+    /// Complete counterfactual replay result (per-decision diff, substitutions, coverage, barrier log).
+    pub replay: CounterfactualReplayResult,
+    /// Gate evaluation result against the regression budget.
+    pub gate_result: GateResult,
+    /// Process exit code.
+    pub exit_code: ReplayExitCode,
+    /// Human-readable recommendation.
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CounterfactualDiffReportEnvelope {
+    meta: ReportMeta,
+    exit_code: i32,
+    recommendation: String,
+    replay: CounterfactualReplayResult,
 }
 
 // ============================================================================

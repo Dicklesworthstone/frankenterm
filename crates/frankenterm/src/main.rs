@@ -3548,21 +3548,45 @@ enum ReplayCommands {
         json: bool,
     },
 
-    /// Run a decision-diff comparison between baseline and candidate traces
+    /// Run a decision-diff comparison between baseline and candidate traces,
+    /// or replay a pinned baseline against a `.ftoverride` counterfactual package
     #[command(after_help = r#"EXAMPLES:
     ft replay diff --baseline baseline.ftreplay --candidate candidate.ftreplay
+    ft replay diff --baseline baseline.ftreplay --override experiment.ftoverride --robot
+    ft replay diff --baseline baseline.ftreplay --override experiment.ftoverride --max-decisions 100
     ft replay diff --baseline baseline.ftreplay --candidate candidate.ftreplay --output report.json --format json
     ft replay diff --baseline baseline.ftreplay --candidate candidate.ftreplay --robot
     ft replay diff --baseline b.ftreplay --candidate c.ftreplay --budget regression_budget.toml
 "#)]
     Diff {
-        /// Baseline trace file
+        /// Baseline trace file (JSON array or JSONL of DecisionEvent or RecorderEvent records)
         #[arg(long)]
         baseline: PathBuf,
 
-        /// Candidate trace file
+        /// Candidate trace file (required unless --override is specified)
+        #[arg(
+            long,
+            required_unless_present = "override_pkg",
+            conflicts_with = "override_pkg"
+        )]
+        candidate: Option<PathBuf>,
+
+        /// Counterfactual .ftoverride TOML package to apply at decision time against baseline
+        #[arg(
+            long = "override",
+            value_name = "OVERRIDE_FILE",
+            conflicts_with = "candidate"
+        )]
+        override_pkg: Option<PathBuf>,
+
+        /// Optional maximum number of baseline decisions to replay (budget limit)
         #[arg(long)]
-        candidate: PathBuf,
+        max_decisions: Option<usize>,
+
+        /// Continue with explicit incomplete-coverage reporting on hash mismatch,
+        /// unmatched overrides, truncated history, or budget exhaustion
+        #[arg(long)]
+        allow_incomplete: bool,
 
         /// Output file (stdout if not specified)
         #[arg(long)]
@@ -67319,16 +67343,18 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 let prerequisite_guard = bound_contract
                     .as_ref()
                     .filter(|contract| tx_contract_has_mission_prerequisites(contract))
-                    .and_then(|_| match lock_mission_tx_contract(&layout.root, &contract_path) {
-                        Ok(guard) => Some(guard),
-                        Err(error) => {
-                            tracing::debug!(
-                                error = %error.message,
-                                "steering preview could not lock mission prerequisites"
-                            );
-                            None
-                        }
-                    });
+                    .and_then(
+                        |_| match lock_mission_tx_contract(&layout.root, &contract_path) {
+                            Ok(guard) => Some(guard),
+                            Err(error) => {
+                                tracing::debug!(
+                                    error = %error.message,
+                                    "steering preview could not lock mission prerequisites"
+                                );
+                                None
+                            }
+                        },
+                    );
                 let prerequisite_proof = prerequisite_guard.as_ref().and_then(|guard| {
                     let contract = bound_contract.as_ref()?;
                     let mut store = match open_tx_mission_prerequisite_store(guard, contract) {
@@ -67876,11 +67902,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                     )
                     .with_resolved_capabilities(resolved_capabilities);
                     let prepare_context = frankenterm_core::plan::TxPrepareEvaluationContext::new(
-                        tx_prepare_workspace_id(
-                            &layout.root,
-                            contract_lock.as_ref(),
-                            &contract,
-                        ),
+                        tx_prepare_workspace_id(&layout.root, contract_lock.as_ref(), &contract),
                     )
                     .with_surface(frankenterm_core::policy::PolicySurface::Robot)
                     .with_actor(frankenterm_core::policy::ActorKind::Robot);
@@ -73620,6 +73642,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 Some(ReplayCommands::Diff {
                     baseline,
                     candidate,
+                    override_pkg,
+                    max_decisions,
+                    allow_incomplete,
                     output,
                     format,
                     budget,
@@ -73628,19 +73653,21 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 }),
             ..
         }) => {
-            use frankenterm_core_replay::replay_cli::{DiffRunner, ReplayOutputMode};
+            use frankenterm_core_replay::replay_cli::{
+                DiffRunner, ReplayExitCode, ReplayOutputMode,
+            };
+            use frankenterm_core_replay::replay_counterfactual::{
+                CounterfactualReplayOptions, OverridePackageLoader, parse_baseline_decision_stream,
+            };
             use frankenterm_core_replay::replay_decision_diff::DiffConfig;
             use frankenterm_core_replay::replay_guardrails_gate::RegressionBudget;
 
             // Determine output mode.
-            let output_mode = if robot {
+            let output_mode = if robot || format.eq_ignore_ascii_case("json") {
                 ReplayOutputMode::Robot
             } else {
                 ReplayOutputMode::Human
             };
-
-            // Determine report format.
-            let _report_format = if robot { "json" } else { &format };
 
             let replay_io_cx = frankenterm_core::cx::Cx::current()
                 .unwrap_or_else(frankenterm_core::cx::for_request);
@@ -73665,7 +73692,6 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 RegressionBudget::default()
             };
 
-            // For now, read baseline and candidate as JSONL files of DecisionEvents.
             let baseline_data = frankenterm_core::lock::read_file_to_string_bounded_with_cx(
                 &replay_io_cx,
                 baseline.clone(),
@@ -73675,41 +73701,94 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             .map_err(|e| {
                 anyhow::anyhow!("Failed to read baseline '{}': {e}", baseline.display())
             })?;
-            let candidate_data = frankenterm_core::lock::read_file_to_string_bounded_with_cx(
-                &replay_io_cx,
-                candidate.clone(),
-                64 * 1024 * 1024,
-            )
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to read candidate '{}': {e}", candidate.display())
-            })?;
-
-            let baseline_events: Vec<frankenterm_core::replay_decision_graph::DecisionEvent> =
-                serde_json::from_str(&baseline_data)
-                    .map_err(|e| anyhow::anyhow!("Failed to parse baseline events: {e}"))?;
-            let candidate_events: Vec<frankenterm_core::replay_decision_graph::DecisionEvent> =
-                serde_json::from_str(&candidate_data)
-                    .map_err(|e| anyhow::anyhow!("Failed to parse candidate events: {e}"))?;
 
             let config = DiffConfig {
                 time_tolerance_ms: tolerance_ms,
                 ..Default::default()
             };
-
             let runner = DiffRunner::with_budget(regression_budget);
-            let result = runner.run(&baseline_events, &candidate_events, &config);
 
-            let meta = frankenterm_core_replay::replay_report::ReportMeta {
-                replay_run_id: String::new(),
-                artifact_path: baseline.display().to_string(),
-                override_path: candidate.display().to_string(),
-                replay_duration_ms: 0,
-                total_events: (baseline_events.len() + candidate_events.len()) as u64,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+            let (report_str, exit_code) = if let Some(override_path) = &override_pkg {
+                let extracted = parse_baseline_decision_stream(&baseline_data, allow_incomplete)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse baseline stream: {e}"))?;
+                let override_toml = frankenterm_core::lock::read_file_to_string_bounded_with_cx(
+                    &replay_io_cx,
+                    override_path.clone(),
+                    2 * 1024 * 1024,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to read override package '{}': {e}",
+                        override_path.display()
+                    )
+                })?;
+                let pkg = OverridePackageLoader::load(&override_toml)
+                    .map_err(|e| anyhow::anyhow!("Invalid .ftoverride package: {e}"))?;
+
+                let mut replay_opts = CounterfactualReplayOptions::from_extracted(&extracted);
+                replay_opts.source_artifact = Some(baseline.display().to_string());
+                replay_opts.max_decisions = max_decisions;
+                replay_opts.diff_config = config;
+                replay_opts.fail_on_hash_mismatch = !allow_incomplete;
+                replay_opts.fail_on_unmatched_override = !allow_incomplete;
+                replay_opts.fail_on_truncated_history = !allow_incomplete;
+                replay_opts.fail_on_budget_exhausted = !allow_incomplete;
+
+                match runner.run_counterfactual(&extracted.decisions, &pkg, &replay_opts) {
+                    Ok(result) => {
+                        let meta = frankenterm_core_replay::replay_report::ReportMeta {
+                            replay_run_id: replay_opts.candidate_run_id,
+                            artifact_path: baseline.display().to_string(),
+                            override_path: override_path.display().to_string(),
+                            replay_duration_ms: 0,
+                            total_events: (result.replay.summary.total_baseline
+                                + result.replay.summary.total_candidate)
+                                as u64,
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                        };
+                        let formatted =
+                            runner.format_counterfactual_result(&result, output_mode, &meta);
+                        (formatted, result.exit_code)
+                    }
+                    Err(err) => {
+                        eprintln!("Counterfactual replay failed: {err}");
+                        std::process::exit(ReplayExitCode::InvalidInput.code());
+                    }
+                }
+            } else {
+                let candidate = candidate.ok_or_else(|| {
+                    anyhow::anyhow!("Either --candidate or --override must be provided")
+                })?;
+                let candidate_data = frankenterm_core::lock::read_file_to_string_bounded_with_cx(
+                    &replay_io_cx,
+                    candidate.clone(),
+                    64 * 1024 * 1024,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to read candidate '{}': {e}", candidate.display())
+                })?;
+
+                let baseline_events = parse_baseline_decision_stream(&baseline_data, false)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse baseline events: {e}"))?
+                    .decisions;
+                let candidate_events = parse_baseline_decision_stream(&candidate_data, false)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse candidate events: {e}"))?
+                    .decisions;
+
+                let result = runner.run(&baseline_events, &candidate_events, &config);
+                let meta = frankenterm_core_replay::replay_report::ReportMeta {
+                    replay_run_id: String::new(),
+                    artifact_path: baseline.display().to_string(),
+                    override_path: candidate.display().to_string(),
+                    replay_duration_ms: 0,
+                    total_events: (baseline_events.len() + candidate_events.len()) as u64,
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                };
+                let formatted = runner.format_result(&result, output_mode, &meta);
+                (formatted, result.exit_code)
             };
-
-            let report_str = runner.format_result(&result, output_mode, &meta);
 
             if let Some(output_path) = &output {
                 frankenterm_core::lock::write_file_atomic_with_policy(
@@ -73726,7 +73805,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 print!("{}", report_str);
             }
 
-            std::process::exit(result.exit_code.code());
+            std::process::exit(exit_code.code());
         }
 
         Some(Commands::Replay {
@@ -81947,12 +82026,14 @@ fn open_tx_mission_prerequisite_store(
     guard: &frankenterm_core::tx_execution::TxContractLockGuard,
     contract: &frankenterm_core::plan::MissionTxContract,
 ) -> Result<frankenterm_core::tx_idempotency::IdempotencyStore, TxCommandExecutionError> {
-    guard.authorizes(guard.authoritative_path()).map_err(|source| {
-        TxCommandExecutionError::contract_lock(
-            "transaction prerequisite proof requires the authoritative contract",
-            source,
-        )
-    })?;
+    guard
+        .authorizes(guard.authoritative_path())
+        .map_err(|source| {
+            TxCommandExecutionError::contract_lock(
+                "transaction prerequisite proof requires the authoritative contract",
+                source,
+            )
+        })?;
     let current = load_mission_tx_contract_from_guard(guard).map_err(|error| {
         TxCommandExecutionError::execution(format!(
             "transaction prerequisite contract could not be reloaded: {}",
@@ -82043,10 +82124,7 @@ fn execute_tx_run_with_executor<E: frankenterm_core::tx_execution::StepExecutor>
                 .map(|step| step.step_id.0.clone())
                 .collect::<HashSet<_>>();
             executor.evaluate_gates_for_steps_with_mission_prerequisites(
-                contract,
-                &selected,
-                proof,
-                now_ms,
+                contract, &selected, proof, now_ms,
             )
         } else {
             executor.evaluate_gates(contract, now_ms)
@@ -82057,9 +82135,8 @@ fn execute_tx_run_with_executor<E: frankenterm_core::tx_execution::StepExecutor>
             for gate in &mut gate_inputs {
                 if gate.preconditions_satisfied {
                     gate.preconditions_satisfied = false;
-                    gate.precondition_reason_code = Some(
-                        "tx.prepare.precondition.mission_dependency_unverified".to_string(),
-                    );
+                    gate.precondition_reason_code =
+                        Some("tx.prepare.precondition.mission_dependency_unverified".to_string());
                 }
             }
         }
@@ -83964,7 +84041,11 @@ fn robot_mission_assignment_data(
         assignment_id: assignment.assignment_id.0.clone(),
         candidate_id: assignment.candidate_id.0.clone(),
         assignee: assignment.assignee.clone(),
-        depends_on: assignment.depends_on.iter().map(|id| id.0.clone()).collect(),
+        depends_on: assignment
+            .depends_on
+            .iter()
+            .map(|id| id.0.clone())
+            .collect(),
         preconditions: assignment.preconditions.clone(),
         assigned_by: assignment.assigned_by,
         action_type,
@@ -86670,12 +86751,15 @@ fn with_mission_assignment_requirements(
             hint: None,
         })?;
         let parsed: Vec<frankenterm_core::tx_plan_compiler::Precondition> =
-            serde_json::from_str(&raw).map_err(|_| MissionCommandError {
-                exit_code: MISSION_EXIT_INVALID_INPUT,
-                error_code: "mission.authoring.preconditions_invalid",
-                message: "Preconditions must be a JSON array of complete typed transaction preconditions."
+            serde_json::from_str(&raw).map_err(|_| {
+                MissionCommandError {
+            exit_code: MISSION_EXIT_INVALID_INPUT,
+            error_code: "mission.authoring.preconditions_invalid",
+            message:
+                "Preconditions must be a JSON array of complete typed transaction preconditions."
                     .to_string(),
-                hint: None,
+            hint: None,
+        }
             })?;
         if parsed.len() > MISSION_AUTHORING_MAX_PRECONDITIONS {
             return Err(MissionCommandError {
@@ -87345,11 +87429,9 @@ async fn handle_mission_command(
                 Ok(request) => request,
                 Err(error) => emit_mission_error(output_format, error),
             };
-            request.initial_assignment = with_mission_assignment_requirements(
-                request.initial_assignment,
-                &requirements,
-            )
-            .unwrap_or_else(|error| emit_mission_error(output_format, error));
+            request.initial_assignment =
+                with_mission_assignment_requirements(request.initial_assignment, &requirements)
+                    .unwrap_or_else(|error| emit_mission_error(output_format, error));
             let (data, plain_lines) =
                 match run_mission_create(layout, &mission_file, &request, dry_run) {
                     Ok(result) => result,
