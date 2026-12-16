@@ -948,9 +948,13 @@ extension TerminalSessionControllerTests {
 
     /// Puts a live session's view in the key window (rendering and the caret
     /// need one) and returns it.
-    private func shown(_ session: TerminalSessionController) throws -> NativeTerminalView {
-        XCTAssertEqual(session.phase, .live)
-        let terminal = try XCTUnwrap(session.terminal)
+    private func shown(_ session: TerminalSessionController, file: StaticString = #filePath,
+                       line: UInt = #line) throws -> NativeTerminalView {
+        XCTAssertEqual(session.phase, .live, file: file, line: line)
+        let terminal = try XCTUnwrap(session.terminal,
+            "No terminal view (pane \(String(describing: session.muxState?.shown)), "
+                + "routing ready \(session.muxControl?.inputRouting.current.ready == true), "
+                + "navigation busy \(session.paneNavigationBusy))", file: file, line: line)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let window = try XCTUnwrap(scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first)
         terminal.frame = CGRect(x: 0, y: 0, width: min(window.bounds.width, 402), height: 300)
@@ -979,7 +983,8 @@ extension TerminalSessionControllerTests {
     /// Switches to a machine whose session connected in the background: it
     /// did not take the screen, and its view attaches on the switch.
     private func shownAfterSelecting(_ scene: WorkspaceTerminalScene, _ machine: String,
-                                     connected session: TerminalSessionController) async throws -> NativeTerminalView {
+                                     connected session: TerminalSessionController, file: StaticString = #filePath,
+                                     line: UInt = #line) async throws -> NativeTerminalView {
         XCTAssertEqual(session.phase, .live)
         XCTAssertNotEqual(scene.selectedMachineID, machine, "a background connection leaves the screen alone")
         XCTAssertNil(session.terminal, "its view waits until the machine is shown")
@@ -988,8 +993,8 @@ extension TerminalSessionControllerTests {
         for _ in 0..<200 where session.terminal == nil || scene.navigation.phase != .ready {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertEqual(scene.selectedMachineID, machine)
-        return try shown(session)
+        XCTAssertEqual(scene.selectedMachineID, machine, file: file, line: line)
+        return try shown(session, file: file, line: line)
     }
 
     /// Types through UIKit's text-input protocol once a caret has been drawn
@@ -3647,16 +3652,21 @@ extension TerminalSessionControllerTests {
             throw XCTSkip("Set TEST_RUNNER_FT_LIVE_MUX_COMMAND to reach a disposable mux on the loopback host")
         }
         let live = try await liveScene(muxCommand: command), scene = live.scene, out = live.outPath + ".next"
+        addTeardownBlock { await scene.close() }
         let run = UUID().uuidString.prefix(8)
-        func show(_ pane: Int, _ session: TerminalSessionController, replacing view: NativeTerminalView) async throws
+        func show(_ pane: Int, _ session: TerminalSessionController, replacing view: NativeTerminalView,
+                  file: StaticString = #filePath, line: UInt = #line) async throws
             -> NativeTerminalView {
             session.showPane(pane)
-            for _ in 0..<400 where session.muxState?.shown != pane || session.paneNavigationBusy || session.terminal === view {
+            // The pane list can update between retiring the old view and
+            // attaching the new one. A nil view is not a replacement.
+            for _ in 0..<400 where session.muxState?.shown != pane || session.paneNavigationBusy
+                || session.terminal == nil || session.terminal === view {
                 try await Task.sleep(for: .milliseconds(25))
             }
-            XCTAssertEqual(session.muxState?.shown, pane)
+            XCTAssertEqual(session.muxState?.shown, pane, file: file, line: line)
             view.removeFromSuperview()
-            return try shown(session)
+            return try shown(session, file: file, line: line)
         }
         let alphaSession = try await connect(scene, "alpha")
         var alpha = try shown(alphaSession)
@@ -3701,7 +3711,7 @@ extension TerminalSessionControllerTests {
 
         scene.showNextUnseenOutput()
         for _ in 0..<400 where scene.selectedMachineID != "alpha" || alphaSession.muxState?.shown != other
-            || alphaSession.paneNavigationBusy {
+            || alphaSession.paneNavigationBusy || alphaSession.terminal == nil {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertEqual(scene.selectedMachineID, "alpha", "Next New Output shows the machine")
