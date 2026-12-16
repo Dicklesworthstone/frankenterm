@@ -5284,6 +5284,28 @@ enum RobotEventsCommands {
         #[arg(long)]
         by: Option<String>,
     },
+
+    /// Query active and recently ended live event subscriptions
+    Subscriptions {
+        /// Query contract version (must match supported version 1)
+        #[arg(
+            long = "query-version",
+            default_value_t = frankenterm_core::event_stream::SUBSCRIPTION_QUERY_VERSION
+        )]
+        query_version: u32,
+
+        /// Inspect a single subscription ID within the caller's authorization scope
+        #[arg(long, visible_alias = "subscription-id")]
+        id: Option<u64>,
+
+        /// Maximum number of subscriptions to return (1..=256)
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Include bounded recently disconnected/ended subscriptions
+        #[arg(long)]
+        include_ended: bool,
+    },
 }
 
 /// Robot workflow subcommands
@@ -55966,6 +55988,74 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             dry_run,
                             command,
                         } => {
+                            // Read-only live subscription introspection queries the
+                            // authoritative watcher IPC registry directly without
+                            // opening or mutating SQLite storage.
+                            if let Some(RobotEventsCommands::Subscriptions {
+                                query_version,
+                                id,
+                                limit: sub_limit,
+                                include_ended,
+                            }) = command
+                            {
+                                let query_req = frankenterm_core::event_stream::SubscriptionQueryRequest {
+                                    version: query_version,
+                                    subscription_id: id,
+                                    limit: sub_limit,
+                                    include_ended,
+                                };
+                                let core_response = match config.workspace_layout(Some(&workspace_root)) {
+                                    Ok(layout) => {
+                                        let cx = frankenterm_core::cx::Cx::current()
+                                            .unwrap_or_else(frankenterm_core::cx::for_request);
+                                        let client = frankenterm_core::ipc::IpcClient::new(
+                                            &layout.ipc_socket_path,
+                                        );
+                                        let ipc_result = client
+                                            .list_subscriptions_with_cx(&cx, query_req.clone())
+                                            .await;
+                                        frankenterm_core::robot_types::robot_subscriptions_from_ipc_response(
+                                            &query_req,
+                                            ipc_result,
+                                            elapsed_ms(start),
+                                        )
+                                    }
+                                    Err(err) => {
+                                        let unavailable = frankenterm_core::event_stream::SubscriptionQueryResponse::unavailable(&query_req);
+                                        frankenterm_core::robot_types::RobotResponse {
+                                            ok: false,
+                                            data: None,
+                                            error_data: serde_json::to_value(unavailable).ok(),
+                                            error: Some(format!(
+                                                "Failed to get workspace layout: {err}"
+                                            )),
+                                            error_code: Some(ROBOT_ERR_CONFIG.to_string()),
+                                            hint: Some(
+                                                "Check --workspace or FT_WORKSPACE".to_string(),
+                                            ),
+                                            elapsed_ms: elapsed_ms(start),
+                                            version: frankenterm_core::VERSION.to_string(),
+                                            now: now_ms(),
+                                            schema_version: frankenterm_core::robot_types::RobotResponse::<frankenterm_core::robot_types::EventSubscriptionsData>::SCHEMA_VERSION,
+                                        }
+                                    }
+                                };
+                                let response = RobotResponse {
+                                    ok: core_response.ok,
+                                    data: core_response.data,
+                                    error_data: core_response.error_data,
+                                    error: core_response.error,
+                                    error_code: core_response.error_code,
+                                    hint: core_response.hint,
+                                    elapsed_ms: core_response.elapsed_ms,
+                                    version: core_response.version,
+                                    now: core_response.now,
+                                    schema_version: core_response.schema_version,
+                                };
+                                print_robot_response(&response, format, stats)?;
+                                return Ok(());
+                            }
+
                             // Query-only validation is deliberately completed
                             // before workspace resolution or SQLite open. Bad
                             // cursor/filter arguments must not pay migration
@@ -56130,6 +56220,11 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 let now = now_ms_i64();
 
                                 let (event_id, changed) = match cmd {
+                                    RobotEventsCommands::Subscriptions { .. } => {
+                                        unreachable!(
+                                            "events subscriptions handled before storage open"
+                                        );
+                                    }
                                     RobotEventsCommands::Annotate {
                                         event_id,
                                         note,
@@ -108918,16 +109013,19 @@ mod tests {
                 token: "expired-read".to_string(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: Some(500),
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: String::new(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "valid-read".to_string(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: Some(2_000),
+                visibility_scope: None,
             },
         ];
         // A Read-only token is rejected for write control, but accepted for readiness Ping.
@@ -142479,6 +142577,7 @@ printf x > "$MINISIGN_MARKER"
             token: "owned-ipc-test-token".to_string(),
             scopes: vec![frankenterm_core::config::IpcScope::All],
             expires_at_ms: None,
+            visibility_scope: None,
         }]);
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let task_cx = cx.clone();
@@ -157569,16 +157668,19 @@ A  docs/new-proof.md\n";
                 token: "expired".to_string(),
                 scopes: vec![IpcScope::All],
                 expires_at_ms: Some(100),
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "read-only".to_string(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "writer".to_string(),
                 scopes: vec![IpcScope::Write],
                 expires_at_ms: Some(101),
+                visibility_scope: None,
             },
         ];
         assert_eq!(

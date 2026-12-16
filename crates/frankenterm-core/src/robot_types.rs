@@ -1357,6 +1357,141 @@ pub struct EventMutationData {
     pub annotations: serde_json::Value,
 }
 
+/// Response data for `ft robot events subscriptions` and portable robot
+/// subscription introspection queries.
+pub type EventSubscriptionsData = crate::event_stream::SubscriptionQueryResponse;
+
+fn robot_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn robot_error_response<T>(
+    code: impl Into<String>,
+    message: impl Into<String>,
+    hint: Option<String>,
+    error_data: Option<serde_json::Value>,
+    elapsed_ms: u64,
+) -> RobotResponse<T> {
+    RobotResponse {
+        ok: false,
+        data: None,
+        error_data,
+        error: Some(message.into()),
+        error_code: Some(code.into()),
+        hint,
+        elapsed_ms,
+        version: crate::VERSION.to_string(),
+        now: robot_now_ms(),
+        schema_version: RobotResponse::<T>::SCHEMA_VERSION,
+    }
+}
+
+/// Portable robot API query against an authoritative [`crate::event_stream::SubscriptionRegistry`].
+///
+/// Enforces query version validation, bounded limits, strict caller-scope
+/// isolation (hidden subscriptions affect neither counts nor returned errors),
+/// and explicit differentiation between an unavailable registry (`None`) and a
+/// verified empty registry (`Some(reg)` with 0 visible subscriptions).
+#[must_use]
+pub fn query_robot_subscriptions(
+    registry: Option<&crate::event_stream::SubscriptionRegistry>,
+    request: &crate::event_stream::SubscriptionQueryRequest,
+    caller_scope: Option<&str>,
+    elapsed_ms: u64,
+) -> RobotResponse<EventSubscriptionsData> {
+    use crate::event_stream::{SUBSCRIPTION_QUERY_VERSION, SubscriptionQueryResponse};
+
+    if request.version != SUBSCRIPTION_QUERY_VERSION {
+        return robot_error_response(
+            "robot.subscriptions.unsupported_version",
+            format!(
+                "unsupported subscription query version {}; expected {}",
+                request.version, SUBSCRIPTION_QUERY_VERSION
+            ),
+            Some(format!("Pass version={SUBSCRIPTION_QUERY_VERSION}.")),
+            None,
+            elapsed_ms,
+        );
+    }
+
+    let Some(registry) = registry else {
+        let unavailable = SubscriptionQueryResponse::unavailable(request);
+        return robot_error_response(
+            "robot.subscriptions.unavailable",
+            "subscription registry unavailable",
+            Some(
+                "Ensure the watcher service is running with an active subscription registry."
+                    .to_string(),
+            ),
+            serde_json::to_value(unavailable).ok(),
+            elapsed_ms,
+        );
+    };
+
+    match registry.query_scoped(request, caller_scope) {
+        Ok(data) => RobotResponse::success(data, elapsed_ms),
+        Err(err) => robot_error_response(err.code(), err.to_string(), None, None, elapsed_ms),
+    }
+}
+
+/// Convert an [`crate::ipc::IpcClient::list_subscriptions_with_cx`] outcome
+/// into a canonical portable [`RobotResponse<EventSubscriptionsData>`] envelope.
+#[must_use]
+pub fn robot_subscriptions_from_ipc_response(
+    request: &crate::event_stream::SubscriptionQueryRequest,
+    ipc_result: Result<crate::ipc::IpcResponse, crate::events::UserVarError>,
+    elapsed_ms: u64,
+) -> RobotResponse<EventSubscriptionsData> {
+    use crate::event_stream::SubscriptionQueryResponse;
+
+    match ipc_result {
+        Ok(resp) if resp.ok => match resp
+            .data
+            .map(serde_json::from_value::<EventSubscriptionsData>)
+        {
+            Some(Ok(data)) => RobotResponse::success(data, elapsed_ms),
+            Some(Err(err)) => robot_error_response(
+                "robot.subscriptions.invalid_response",
+                format!("failed to decode subscription registry response: {err}"),
+                None,
+                None,
+                elapsed_ms,
+            ),
+            None => robot_error_response(
+                "robot.subscriptions.invalid_response",
+                "watcher returned ok=true without subscription payload",
+                None,
+                None,
+                elapsed_ms,
+            ),
+        },
+        Ok(resp) => {
+            let code = resp
+                .error_code
+                .unwrap_or_else(|| "robot.subscriptions.query_failed".to_string());
+            let message = resp
+                .error
+                .unwrap_or_else(|| "subscription query failed".to_string());
+            robot_error_response(code, message, resp.hint, resp.data, elapsed_ms)
+        }
+        Err(err) => {
+            let unavailable = SubscriptionQueryResponse::unavailable(request);
+            robot_error_response(
+                "robot.subscriptions.unavailable",
+                format!("subscription registry unavailable: {err}"),
+                Some(
+                    "Start the watcher service (`ft watch`) and verify IPC socket permissions/token."
+                        .to_string(),
+                ),
+                serde_json::to_value(unavailable).ok(),
+                elapsed_ms,
+            )
+        }
+    }
+}
+
 // ============================================================================
 // Agent Inventory
 // ============================================================================

@@ -89,6 +89,8 @@ pub struct DurableFilteredEventStream {
     bus_closed: bool,
     baseline_pending: bool,
     probe_bus_before_page: bool,
+    latest_storage_max_id: Option<i64>,
+    initial_catchup_complete: bool,
     next_poll: Instant,
 }
 
@@ -109,6 +111,8 @@ impl DurableFilteredEventStream {
             bus_closed: false,
             baseline_pending: false,
             probe_bus_before_page: false,
+            latest_storage_max_id: None,
+            initial_catchup_complete: false,
             next_poll: Instant::now(),
         }
     }
@@ -116,6 +120,56 @@ impl DurableFilteredEventStream {
     #[must_use]
     pub fn cursor(&self) -> Option<&DurableStreamCursor> {
         self.cursor.as_ref()
+    }
+
+    /// Number of stored rows currently buffered or awaiting acknowledgement.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.rows.len() + usize::from(self.pending_id.is_some())
+    }
+
+    /// Latest storage high-water event ID observed during durable page drains.
+    #[must_use]
+    pub fn latest_storage_max_id(&self) -> Option<i64> {
+        self.latest_storage_max_id
+    }
+
+    /// Current durable retention epoch, if a cursor has been established.
+    #[must_use]
+    pub fn cursor_epoch(&self) -> Option<&str> {
+        self.cursor.as_ref().map(|cursor| cursor.epoch.as_str())
+    }
+
+    /// Estimated durable lag in stored events behind the latest observed
+    /// storage high-water mark, never less than the buffered row count.
+    #[must_use]
+    pub fn estimated_lag(&self) -> u64 {
+        let buffered = u64::try_from(self.buffered_len()).unwrap_or(u64::MAX);
+        match (self.latest_storage_max_id, self.cursor.as_ref()) {
+            (Some(max_id), Some(cursor)) => {
+                let delta = u64::try_from(max_id.saturating_sub(cursor.after_id).max(0))
+                    .unwrap_or(u64::MAX);
+                delta.max(buffered)
+            }
+            _ => buffered,
+        }
+    }
+
+    /// True while the stream is still establishing its baseline or draining its
+    /// initial backlog before reaching the live tail.
+    #[must_use]
+    pub fn is_catching_up(&self) -> bool {
+        if self.baseline_pending || !self.rows.is_empty() || self.pending_id.is_some() {
+            return true;
+        }
+        let at_known_tail = matches!(
+            (self.latest_storage_max_id, self.cursor.as_ref()),
+            (Some(max_id), Some(cursor)) if cursor.after_id >= max_id
+        );
+        if at_known_tail {
+            return false;
+        }
+        !self.initial_catchup_complete || self.needs_drain
     }
 
     /// The committed prefix at an acknowledged page boundary.
@@ -142,6 +196,14 @@ impl DurableFilteredEventStream {
         };
         cursor.after_id = event_id;
         self.pending_id = None;
+        if self.rows.is_empty()
+            && !self.needs_drain
+            && self
+                .latest_storage_max_id
+                .is_some_and(|max_id| event_id >= max_id)
+        {
+            self.initial_catchup_complete = true;
+        }
         Ok(())
     }
 
@@ -154,6 +216,7 @@ impl DurableFilteredEventStream {
                 .get_event_retention_snapshot_with_cx(cx)
                 .await
                 .map_err(DurableStreamError::Storage)?;
+            self.latest_storage_max_id = Some(tail.max_event_id);
             self.cursor = Some(DurableStreamCursor {
                 after_id: tail.max_event_id,
                 epoch: tail.cursor_epoch,
@@ -214,12 +277,19 @@ impl DurableFilteredEventStream {
             "drained durable IPC event page"
         );
         self.next_poll = Instant::now() + DURABLE_EVENT_POLL_INTERVAL;
+        self.latest_storage_max_id = Some(
+            retention
+                .snapshot
+                .max_event_id
+                .max(page.retention.max_event_id),
+        );
         self.needs_drain = !page.events.is_empty();
         self.probe_bus_before_page = self.needs_drain;
         // An empty unfiltered page proves that any allocator gaps up to this
         // high-water mark contain no row requiring delivery.
         if page.events.is_empty() {
             self.cursor.as_mut().expect("initialized above").after_id = through_id;
+            self.initial_catchup_complete = true;
         }
         self.rows = page.events.into();
         Ok(())
@@ -284,6 +354,7 @@ impl DurableFilteredEventStream {
             if self.needs_drain || Instant::now() >= self.next_poll {
                 self.drain_page_cx(cx).await?;
                 if std::mem::take(&mut self.baseline_pending) {
+                    self.initial_catchup_complete = true;
                     return Ok(Some(DurableStreamItem::Checkpoint(
                         self.cursor.as_ref().expect("initialized baseline").clone(),
                     )));
@@ -1313,43 +1384,351 @@ pub struct StreamTelemetry {
 }
 
 // =============================================================================
-// Subscription Registry — Tracks active subscriptions
+// Subscription Registry — Authoritative lifecycle tracking for live streams
 // =============================================================================
 
 /// Unique subscription identifier.
 pub type SubscriptionId = u64;
 
-/// Metadata about an active subscription.
+/// Version of the subscription introspection query contract.
+pub const SUBSCRIPTION_QUERY_VERSION: u32 = 1;
+
+/// Default maximum number of subscriptions returned by one query.
+pub const DEFAULT_SUBSCRIPTION_QUERY_LIMIT: usize = 64;
+
+/// Hard upper bound on subscriptions returned by one query.
+pub const MAX_SUBSCRIPTION_QUERY_LIMIT: usize = 256;
+
+/// Default maximum concurrent active subscriptions per registry instance.
+pub const DEFAULT_MAX_ACTIVE_SUBSCRIPTIONS: usize = 1024;
+
+/// Default bounded history of recently disconnected or ended subscriptions.
+pub const DEFAULT_MAX_RECENT_ENDED_SUBSCRIPTIONS: usize = 128;
+
+static NEXT_REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn next_registry_identity() -> (String, u64) {
+    let generation = NEXT_REGISTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let now_secs = u64::try_from(now_nanos / 1_000_000_000).unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let instance_id = format!("subreg-{now_nanos:024x}-{pid:08x}-{generation:08x}");
+
+    // Encode (28-bit relative seconds | 8-bit pid | 8-bit generation | 18-bit seq)
+    // inside 62 bits so restarts (both in-process and cross-process) never reuse
+    // stale identifiers while keeping generous headroom below u64::MAX.
+    let sec_bits = now_secs.saturating_sub(1_700_000_000) & 0x0FFF_FFFF;
+    let pid_bits = pid & 0xFF;
+    let gen_bits = generation & 0xFF;
+    let start_id = (sec_bits << 34) | (pid_bits << 26) | (gen_bits << 18) | 1;
+    (instance_id, start_id)
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Authoritative lifecycle state of a tracked event subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionState {
+    /// Establishing a baseline or draining historical catch-up pages.
+    CatchingUp,
+    /// Actively caught up and delivering live/persisted events.
+    #[default]
+    Active,
+    /// Subscriber fell behind (gap observed or unrecovered backlog).
+    Behind,
+    /// Subscriber connection dropped or was interrupted before clean close.
+    Disconnected,
+    /// Subscription reached a clean or explicit terminal end.
+    Ended,
+}
+
+/// Typed reason why a subscription left the active set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionTerminationReason {
+    /// Client closed the socket or stopped reading.
+    ClientDisconnected,
+    /// Request or task capability context was cancelled.
+    Cancelled,
+    /// Owning watcher/IPC server shut down or restarted.
+    ServerShutdown,
+    /// Underlying event bus closed cleanly.
+    BusClosed,
+    /// Requested durable cursor expired or retention epoch changed.
+    CursorExpired,
+    /// Durable event storage became unavailable.
+    StorageUnavailable,
+    /// Socket write to subscriber failed or timed out.
+    WriteFailed,
+    /// Subscription owner dropped without an explicit terminal reason.
+    Dropped,
+}
+
+impl SubscriptionTerminationReason {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ClientDisconnected => 1,
+            Self::Cancelled => 2,
+            Self::ServerShutdown => 3,
+            Self::BusClosed => 4,
+            Self::CursorExpired => 5,
+            Self::StorageUnavailable => 6,
+            Self::WriteFailed => 7,
+            Self::Dropped => 8,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::ClientDisconnected,
+            2 => Self::Cancelled,
+            3 => Self::ServerShutdown,
+            4 => Self::BusClosed,
+            5 => Self::CursorExpired,
+            6 => Self::StorageUnavailable,
+            7 => Self::WriteFailed,
+            _ => Self::Dropped,
+        }
+    }
+
+    #[must_use]
+    pub const fn terminal_state(self) -> SubscriptionState {
+        match self {
+            Self::ClientDisconnected | Self::ServerShutdown | Self::WriteFailed | Self::Dropped => {
+                SubscriptionState::Disconnected
+            }
+            Self::Cancelled | Self::BusClosed | Self::CursorExpired | Self::StorageUnavailable => {
+                SubscriptionState::Ended
+            }
+        }
+    }
+}
+
+/// Typed registration failure when the registry cannot admit a subscription.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubscriptionRegisterError {
+    /// Active subscription table reached its configured capacity bound.
+    #[error("subscription registry capacity exceeded (max {limit})")]
+    CapacityExceeded { limit: usize },
+    /// Monotonic subscription identifier space reached exhaustion.
+    #[error(
+        "event-stream subscription id space exhausted; refusing to replace an active subscription"
+    )]
+    IdSpaceExhausted,
+}
+
+/// Availability state of the authoritative subscription registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionRegistryStatus {
+    /// Authoritative registry was queried directly (even when empty).
+    Available,
+    /// Registry or owning watcher service is unavailable.
+    Unavailable,
+}
+
+/// Versioned, bounded query for inspecting subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionQueryRequest {
+    /// Query schema version (must equal [`SUBSCRIPTION_QUERY_VERSION`]).
+    pub version: u32,
+    /// Optional single subscription ID to look up within the caller's scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<SubscriptionId>,
+    /// Maximum number of subscription records to return (bounded to `1..=MAX_SUBSCRIPTION_QUERY_LIMIT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Include bounded recently disconnected/ended subscriptions in addition to active ones.
+    #[serde(default)]
+    pub include_ended: bool,
+}
+
+impl Default for SubscriptionQueryRequest {
+    fn default() -> Self {
+        Self {
+            version: SUBSCRIPTION_QUERY_VERSION,
+            subscription_id: None,
+            limit: None,
+            include_ended: false,
+        }
+    }
+}
+
+/// Typed validation/lookup failures for [`SubscriptionRegistry::query_scoped`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubscriptionQueryError {
+    /// Caller supplied an unsupported query schema version.
+    #[error("unsupported subscription query version {version}; expected {expected}")]
+    UnsupportedVersion { version: u32, expected: u32 },
+    /// Caller supplied a limit outside `1..=max_limit`.
+    #[error("invalid subscription query limit {limit}; must be between 1 and {max_limit}")]
+    InvalidLimit { limit: usize, max_limit: usize },
+    /// Requested subscription ID is absent from the caller's visible scope.
+    #[error("subscription not found")]
+    NotFound,
+}
+
+impl SubscriptionQueryError {
+    /// Stable machine error code for IPC and robot responses.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedVersion { .. } => "robot.subscriptions.unsupported_version",
+            Self::InvalidLimit { .. } => "robot.subscriptions.invalid_limit",
+            Self::NotFound => "robot.subscriptions.not_found",
+        }
+    }
+}
+
+/// Versioned, bounded, authorization-filtered subscription query result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionQueryResponse {
+    /// Query schema version satisfied by this response.
+    pub version: u32,
+    /// Distinguishes an authoritative registry read (including verified empty)
+    /// from an unavailable registry.
+    pub registry_status: SubscriptionRegistryStatus,
+    /// Unique incarnation identifier of the owning registry instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_instance_id: Option<String>,
+    /// Number of active subscriptions visible in the caller's authorization scope.
+    pub active_count: usize,
+    /// Number of retained recently-ended subscriptions visible in the caller's scope.
+    pub ended_count: usize,
+    /// Total visible subscriptions matching the request before applying `limit`.
+    pub total_matching: usize,
+    /// Number of subscription entries returned in `subscriptions`.
+    pub returned_count: usize,
+    /// Effective result bound applied to this response.
+    pub limit: usize,
+    /// Hard maximum allowed `limit`.
+    pub max_limit: usize,
+    /// True when more visible matching subscriptions exist than `returned_count`.
+    pub truncated: bool,
+    /// Whether recently-ended subscriptions were included in the result set.
+    pub include_ended: bool,
+    /// Visible subscription records.
+    pub subscriptions: Vec<SubscriptionInfo>,
+}
+
+impl SubscriptionQueryResponse {
+    /// Construct a typed response representing an unavailable registry.
+    #[must_use]
+    pub fn unavailable(request: &SubscriptionQueryRequest) -> Self {
+        let effective_limit = request
+            .limit
+            .unwrap_or(DEFAULT_SUBSCRIPTION_QUERY_LIMIT)
+            .clamp(1, MAX_SUBSCRIPTION_QUERY_LIMIT);
+        Self {
+            version: SUBSCRIPTION_QUERY_VERSION,
+            registry_status: SubscriptionRegistryStatus::Unavailable,
+            registry_instance_id: None,
+            active_count: 0,
+            ended_count: 0,
+            total_matching: 0,
+            returned_count: 0,
+            limit: effective_limit,
+            max_limit: MAX_SUBSCRIPTION_QUERY_LIMIT,
+            truncated: false,
+            include_ended: request.include_ended,
+            subscriptions: Vec::new(),
+        }
+    }
+}
+
+/// Metadata about an active or recently-ended subscription.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionInfo {
-    /// Unique subscription ID.
+    /// Unique subscription ID (never reused across active or restarted streams).
     pub id: SubscriptionId,
+    /// Globally unique key combining registry incarnation and subscription ID.
+    #[serde(default)]
+    pub subscription_key: String,
+    /// Unique incarnation identifier of the owning registry instance.
+    #[serde(default)]
+    pub registry_instance_id: String,
+    /// Authoritative lifecycle state.
+    #[serde(default)]
+    pub state: SubscriptionState,
     /// Filter applied to this subscription.
     pub filter: EventStreamFilter,
     /// Current cursor position.
     pub cursor: StreamCursor,
+    /// Durable retention epoch bound to `cursor`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_epoch: Option<String>,
     /// When the subscription was created (epoch ms).
     pub created_at_ms: u64,
+    /// Last lifecycle or telemetry update (epoch ms).
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    /// Last delivered event timestamp (epoch ms), if any event was delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at_ms: Option<u64>,
     /// Total events delivered.
     pub events_delivered: u64,
     /// Total events filtered out.
     pub events_filtered_out: u64,
+    /// Estimated durable lag behind the latest observed storage tail.
+    #[serde(default)]
+    pub lag_events: u64,
+    /// Number of events currently buffered or awaiting acknowledgement.
+    #[serde(default)]
+    pub buffered_events: usize,
+    /// Number of explicit lag gaps observed on this subscription (never cleared).
+    #[serde(default)]
+    pub gap_count: u64,
+    /// Cumulative missed events reported across observed gaps (never cleared).
+    #[serde(default)]
+    pub missed_events_total: u64,
+    /// Missed event count from the most recent gap, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_missed: Option<u64>,
+    /// Timestamp (epoch ms) of the most recent gap, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_at_ms: Option<u64>,
+    /// Timestamp (epoch ms) when the subscription ended or disconnected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    /// Typed terminal reason once disconnected or ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<SubscriptionTerminationReason>,
+    /// Authorization visibility scope owning this subscription, if scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
 }
 
 type SubscriptionMap = std::collections::HashMap<SubscriptionId, SubscriptionInfo>;
 
-/// Registry of active streaming subscriptions.
+fn scope_visible(entry_scope: Option<&str>, caller_scope: Option<&str>) -> bool {
+    match caller_scope {
+        None => true,
+        Some(required) => entry_scope == Some(required),
+    }
+}
+
+/// Registry of active streaming subscriptions and bounded recent terminations.
 ///
-/// Tracks all active subscriptions for introspection and management.
-///
-/// NOTE: this registry currently has no production consumer — the robot
-/// subscription-state surface that would expose it is not yet wired (the
-/// `SubscriptionRegistry`/`SubscriptionInfo`/`SubscriptionId` family is
-/// referenced only by its own unit tests). Kept as the intended introspection
-/// API for that future surface.
+/// Populated directly by the live IPC durable event stream owner and queried by
+/// the versioned, scope-filtered IPC and robot subscription introspection
+/// surfaces.
 pub struct SubscriptionRegistry {
+    instance_id: String,
+    max_active: usize,
+    max_recent_ended: usize,
     next_id: AtomicU64,
     subscriptions: std::sync::Mutex<SubscriptionMap>,
+    recent_ended: std::sync::Mutex<VecDeque<SubscriptionInfo>>,
 }
 
 impl Default for SubscriptionRegistry {
@@ -1359,13 +1738,39 @@ impl Default for SubscriptionRegistry {
 }
 
 impl SubscriptionRegistry {
-    /// Create a new registry.
+    /// Create a new registry with default capacity and recent-ended bounds.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_MAX_ACTIVE_SUBSCRIPTIONS,
+            DEFAULT_MAX_RECENT_ENDED_SUBSCRIPTIONS,
+        )
+    }
+
+    /// Create a new registry with explicit active capacity and ended-history bounds.
+    #[must_use]
+    pub fn with_limits(max_active: usize, max_recent_ended: usize) -> Self {
+        let (instance_id, start_id) = next_registry_identity();
         Self {
-            next_id: AtomicU64::new(1),
+            instance_id,
+            max_active,
+            max_recent_ended,
+            next_id: AtomicU64::new(start_id),
             subscriptions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            recent_ended: std::sync::Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Unique incarnation identifier of this registry instance.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Configured maximum number of concurrent active subscriptions.
+    #[must_use]
+    pub fn max_active(&self) -> usize {
+        self.max_active
     }
 
     fn subscriptions(&self) -> std::sync::MutexGuard<'_, SubscriptionMap> {
@@ -1379,33 +1784,144 @@ impl SubscriptionRegistry {
         }
     }
 
-    /// Register a new subscription and return its ID.
+    fn recent_ended(&self) -> std::sync::MutexGuard<'_, VecDeque<SubscriptionInfo>> {
+        match self.recent_ended.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.recent_ended.clear_poison();
+                guard
+            }
+        }
+    }
+
+    /// Register a new unscoped subscription and return its ID.
+    ///
+    /// Panics if the registry's capacity or identifier space is exhausted;
+    /// production callers should prefer [`Self::try_register_scoped`] or
+    /// [`Self::register_guard`].
     pub fn register(
         &self,
         filter: EventStreamFilter,
         cursor: StreamCursor,
         now_ms: u64,
     ) -> SubscriptionId {
-        let id = crate::try_next_unique_atomic_u64(&self.next_id).unwrap_or_else(|| {
-            panic!(
-                "event-stream subscription id space exhausted; refusing to replace an active subscription"
-            )
-        });
-        let info = SubscriptionInfo {
-            id,
+        match self.try_register_scoped(
             filter,
             cursor,
-            created_at_ms: now_ms,
-            events_delivered: 0,
-            events_filtered_out: 0,
-        };
-        self.subscriptions().insert(id, info);
-        id
+            None,
+            SubscriptionState::Active,
+            None,
+            now_ms,
+        ) {
+            Ok(info) => info.id,
+            Err(err) => panic!("{err}"),
+        }
     }
 
-    /// Remove a subscription.
+    /// Fallibly register a subscription with explicit initial state, durable
+    /// cursor epoch, and authorization scope.
+    pub fn try_register_scoped(
+        &self,
+        filter: EventStreamFilter,
+        cursor: StreamCursor,
+        cursor_epoch: Option<String>,
+        initial_state: SubscriptionState,
+        owner_scope: Option<String>,
+        now_ms: u64,
+    ) -> Result<SubscriptionInfo, SubscriptionRegisterError> {
+        let mut active = self.subscriptions();
+        if active.len() >= self.max_active {
+            return Err(SubscriptionRegisterError::CapacityExceeded {
+                limit: self.max_active,
+            });
+        }
+        let id = crate::try_next_unique_atomic_u64(&self.next_id)
+            .ok_or(SubscriptionRegisterError::IdSpaceExhausted)?;
+        let subscription_key = format!("{}:{id}", self.instance_id);
+        let info = SubscriptionInfo {
+            id,
+            subscription_key,
+            registry_instance_id: self.instance_id.clone(),
+            state: initial_state,
+            filter,
+            cursor,
+            cursor_epoch,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            last_event_at_ms: None,
+            events_delivered: 0,
+            events_filtered_out: 0,
+            lag_events: 0,
+            buffered_events: 0,
+            gap_count: 0,
+            missed_events_total: 0,
+            last_gap_missed: None,
+            last_gap_at_ms: None,
+            ended_at_ms: None,
+            termination_reason: None,
+            owner_scope,
+        };
+        active.insert(id, info.clone());
+        Ok(info)
+    }
+
+    /// Register a subscription owned by an RAII guard that guarantees removal
+    /// from the active set on every exit path (normal end, cancellation,
+    /// disconnect, server shutdown, or unwind).
+    pub fn register_guard(
+        self: &Arc<Self>,
+        filter: EventStreamFilter,
+        cursor: StreamCursor,
+        cursor_epoch: Option<String>,
+        initial_state: SubscriptionState,
+        owner_scope: Option<String>,
+        now_ms: u64,
+        drop_reason: Arc<std::sync::atomic::AtomicU8>,
+    ) -> Result<SubscriptionRegistrationGuard, SubscriptionRegisterError> {
+        let info = self.try_register_scoped(
+            filter,
+            cursor,
+            cursor_epoch,
+            initial_state,
+            owner_scope,
+            now_ms,
+        )?;
+        Ok(SubscriptionRegistrationGuard {
+            registry: Arc::clone(self),
+            id: info.id,
+            subscription_key: info.subscription_key,
+            drop_reason,
+            finished: false,
+        })
+    }
+
+    /// Remove a subscription without recording ended history.
     pub fn unregister(&self, id: SubscriptionId) -> Option<SubscriptionInfo> {
         self.subscriptions().remove(&id)
+    }
+
+    /// Remove an active subscription and record its typed termination in the
+    /// bounded recently-ended history.
+    pub fn complete(
+        &self,
+        id: SubscriptionId,
+        reason: SubscriptionTerminationReason,
+        now_ms: u64,
+    ) -> Option<SubscriptionInfo> {
+        let mut info = self.subscriptions().remove(&id)?;
+        info.state = reason.terminal_state();
+        info.termination_reason = Some(reason);
+        info.ended_at_ms = Some(now_ms);
+        info.updated_at_ms = now_ms;
+        if self.max_recent_ended > 0 {
+            let mut ended = self.recent_ended();
+            while ended.len() >= self.max_recent_ended {
+                ended.pop_front();
+            }
+            ended.push_back(info.clone());
+        }
+        Some(info)
     }
 
     /// Update telemetry for a subscription.
@@ -1414,16 +1930,179 @@ impl SubscriptionRegistry {
             info.events_delivered = telemetry.delivered;
             info.events_filtered_out = telemetry.filtered_out;
             info.cursor.after_id = telemetry.cursor_position;
+            info.updated_at_ms = current_epoch_ms();
         }
+    }
+
+    /// Update authoritative lifecycle state, cursor, and lag metrics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_progress(
+        &self,
+        id: SubscriptionId,
+        state: SubscriptionState,
+        cursor_after_id: i64,
+        cursor_epoch: Option<String>,
+        delivered: u64,
+        filtered_out: u64,
+        lag_events: u64,
+        buffered_events: usize,
+        event_delivered_now: bool,
+        now_ms: u64,
+    ) {
+        if let Some(info) = self.subscriptions().get_mut(&id) {
+            info.state = state;
+            info.cursor.after_id = cursor_after_id;
+            if cursor_epoch.is_some() {
+                info.cursor_epoch = cursor_epoch;
+            }
+            info.events_delivered = delivered;
+            info.events_filtered_out = filtered_out;
+            info.lag_events = lag_events;
+            info.buffered_events = buffered_events;
+            info.updated_at_ms = now_ms;
+            if event_delivered_now {
+                info.last_event_at_ms = Some(now_ms);
+            }
+        }
+    }
+
+    /// Record an observed subscriber gap without ever clearing prior gap counts.
+    pub fn record_gap(
+        &self,
+        id: SubscriptionId,
+        missed_count: u64,
+        lag_events: u64,
+        buffered_events: usize,
+        now_ms: u64,
+    ) {
+        if let Some(info) = self.subscriptions().get_mut(&id) {
+            info.state = SubscriptionState::Behind;
+            info.gap_count = info.gap_count.saturating_add(1);
+            info.missed_events_total = info.missed_events_total.saturating_add(missed_count);
+            info.last_gap_missed = Some(missed_count);
+            info.last_gap_at_ms = Some(now_ms);
+            info.lag_events = lag_events.max(missed_count);
+            info.buffered_events = buffered_events;
+            info.updated_at_ms = now_ms;
+        }
+    }
+
+    /// Execute a versioned, bounded, authorization-filtered subscription query.
+    ///
+    /// Subscriptions outside `caller_scope` are excluded before any count,
+    /// truncation flag, or single-ID lookup error is computed.
+    pub fn query_scoped(
+        &self,
+        request: &SubscriptionQueryRequest,
+        caller_scope: Option<&str>,
+    ) -> Result<SubscriptionQueryResponse, SubscriptionQueryError> {
+        if request.version != SUBSCRIPTION_QUERY_VERSION {
+            return Err(SubscriptionQueryError::UnsupportedVersion {
+                version: request.version,
+                expected: SUBSCRIPTION_QUERY_VERSION,
+            });
+        }
+        let limit = request.limit.unwrap_or(DEFAULT_SUBSCRIPTION_QUERY_LIMIT);
+        if limit == 0 || limit > MAX_SUBSCRIPTION_QUERY_LIMIT {
+            return Err(SubscriptionQueryError::InvalidLimit {
+                limit,
+                max_limit: MAX_SUBSCRIPTION_QUERY_LIMIT,
+            });
+        }
+
+        let mut visible_active: Vec<SubscriptionInfo> = self
+            .subscriptions()
+            .values()
+            .filter(|info| scope_visible(info.owner_scope.as_deref(), caller_scope))
+            .cloned()
+            .collect();
+        visible_active.sort_by_key(|info| info.id);
+
+        let mut visible_ended: Vec<SubscriptionInfo> = self
+            .recent_ended()
+            .iter()
+            .filter(|info| scope_visible(info.owner_scope.as_deref(), caller_scope))
+            .cloned()
+            .collect();
+        visible_ended.sort_by(|a, b| {
+            b.ended_at_ms
+                .cmp(&a.ended_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let active_count = visible_active.len();
+        let ended_count = visible_ended.len();
+
+        if let Some(target_id) = request.subscription_id {
+            let found = visible_active
+                .into_iter()
+                .find(|info| info.id == target_id)
+                .or_else(|| {
+                    if request.include_ended {
+                        visible_ended.into_iter().find(|info| info.id == target_id)
+                    } else {
+                        None
+                    }
+                });
+            let Some(entry) = found else {
+                return Err(SubscriptionQueryError::NotFound);
+            };
+            return Ok(SubscriptionQueryResponse {
+                version: SUBSCRIPTION_QUERY_VERSION,
+                registry_status: SubscriptionRegistryStatus::Available,
+                registry_instance_id: Some(self.instance_id.clone()),
+                active_count,
+                ended_count,
+                total_matching: 1,
+                returned_count: 1,
+                limit,
+                max_limit: MAX_SUBSCRIPTION_QUERY_LIMIT,
+                truncated: false,
+                include_ended: request.include_ended,
+                subscriptions: vec![entry],
+            });
+        }
+
+        let mut combined = visible_active;
+        if request.include_ended {
+            combined.extend(visible_ended);
+        }
+        let total_matching = combined.len();
+        let truncated = total_matching > limit;
+        combined.truncate(limit);
+        let returned_count = combined.len();
+
+        Ok(SubscriptionQueryResponse {
+            version: SUBSCRIPTION_QUERY_VERSION,
+            registry_status: SubscriptionRegistryStatus::Available,
+            registry_instance_id: Some(self.instance_id.clone()),
+            active_count,
+            ended_count,
+            total_matching,
+            returned_count,
+            limit,
+            max_limit: MAX_SUBSCRIPTION_QUERY_LIMIT,
+            truncated,
+            include_ended: request.include_ended,
+            subscriptions: combined,
+        })
     }
 
     /// List all active subscriptions.
     #[must_use]
     pub fn list(&self) -> Vec<SubscriptionInfo> {
-        self.subscriptions().values().cloned().collect()
+        let mut items: Vec<SubscriptionInfo> = self.subscriptions().values().cloned().collect();
+        items.sort_by_key(|info| info.id);
+        items
     }
 
-    /// Get a specific subscription.
+    /// List retained recently-ended subscriptions.
+    #[must_use]
+    pub fn list_recent_ended(&self) -> Vec<SubscriptionInfo> {
+        self.recent_ended().iter().cloned().collect()
+    }
+
+    /// Get a specific active subscription.
     #[must_use]
     pub fn get(&self, id: SubscriptionId) -> Option<SubscriptionInfo> {
         self.subscriptions().get(&id).cloned()
@@ -1433,6 +2112,89 @@ impl SubscriptionRegistry {
     #[must_use]
     pub fn count(&self) -> usize {
         self.subscriptions().len()
+    }
+}
+
+/// RAII owner for an active registration in [`SubscriptionRegistry`].
+///
+/// Guarantees that the subscription is removed from the active map and recorded
+/// with its terminal reason even if the owning stream future is cancelled,
+/// interrupted by shutdown/disconnect, or dropped during unwind.
+pub struct SubscriptionRegistrationGuard {
+    registry: Arc<SubscriptionRegistry>,
+    id: SubscriptionId,
+    subscription_key: String,
+    drop_reason: Arc<std::sync::atomic::AtomicU8>,
+    finished: bool,
+}
+
+impl SubscriptionRegistrationGuard {
+    /// Subscription identifier owned by this guard.
+    #[must_use]
+    pub fn id(&self) -> SubscriptionId {
+        self.id
+    }
+
+    /// Globally unique subscription key (`<instance_id>:<id>`).
+    #[must_use]
+    pub fn subscription_key(&self) -> &str {
+        &self.subscription_key
+    }
+
+    /// Update authoritative lifecycle state, cursor, and lag metrics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_progress(
+        &self,
+        state: SubscriptionState,
+        cursor_after_id: i64,
+        cursor_epoch: Option<String>,
+        delivered: u64,
+        filtered_out: u64,
+        lag_events: u64,
+        buffered_events: usize,
+        event_delivered_now: bool,
+        now_ms: u64,
+    ) {
+        self.registry.update_progress(
+            self.id,
+            state,
+            cursor_after_id,
+            cursor_epoch,
+            delivered,
+            filtered_out,
+            lag_events,
+            buffered_events,
+            event_delivered_now,
+            now_ms,
+        );
+    }
+
+    /// Record an observed gap and transition this subscription to `Behind`.
+    pub fn record_gap(
+        &self,
+        missed_count: u64,
+        lag_events: u64,
+        buffered_events: usize,
+        now_ms: u64,
+    ) {
+        self.registry
+            .record_gap(self.id, missed_count, lag_events, buffered_events, now_ms);
+    }
+
+    /// Mark the subscription cleanly or explicitly terminated and disarm `Drop`.
+    pub fn finish(mut self, reason: SubscriptionTerminationReason, now_ms: u64) {
+        self.finished = true;
+        let _ = self.registry.complete(self.id, reason, now_ms);
+    }
+}
+
+impl Drop for SubscriptionRegistrationGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let reason =
+                SubscriptionTerminationReason::from_u8(self.drop_reason.load(Ordering::Acquire));
+            let _ = self.registry.complete(self.id, reason, current_epoch_ms());
+        }
     }
 }
 

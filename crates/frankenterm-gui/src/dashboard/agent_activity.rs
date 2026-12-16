@@ -396,16 +396,19 @@ mod tests {
                 token: "expired-test-credential".into(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: Some(100),
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "configured-test-credential".into(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: Some(200),
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "environment-test-credential".into(),
                 scopes: vec![IpcScope::All],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
         ];
         for presented in [None, Some("unknown"), Some("expired-test-credential")] {

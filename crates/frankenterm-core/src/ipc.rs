@@ -802,6 +802,22 @@ pub enum IpcRequest {
         /// Idle heartbeat interval in ms (0 disables heartbeats).
         heartbeat_interval_ms: u64,
     },
+    /// Query active and recently ended event subscriptions from the
+    /// authoritative registry (versioned, bounded, and visibility-scope
+    /// filtered before counts or lookup errors are computed).
+    ListSubscriptions {
+        /// Required query contract version (`SUBSCRIPTION_QUERY_VERSION`).
+        version: u32,
+        /// Optional single subscription ID to look up within caller scope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<crate::event_stream::SubscriptionId>,
+        /// Optional bounded result limit (`1..=MAX_SUBSCRIPTION_QUERY_LIMIT`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        /// Include bounded recently disconnected/ended subscriptions.
+        #[serde(default)]
+        include_ended: bool,
+    },
 }
 
 impl IpcRequest {
@@ -812,8 +828,9 @@ impl IpcRequest {
             Self::Ping
             | Self::Status
             | Self::PaneState { .. }
-            | Self::NativePaneActivity { .. } => IpcScope::Read,
-            Self::SubscribeEvents { .. } => IpcScope::Read,
+            | Self::NativePaneActivity { .. }
+            | Self::SubscribeEvents { .. }
+            | Self::ListSubscriptions { .. } => IpcScope::Read,
             Self::SetPanePriority { .. }
             | Self::ClearPanePriority { .. }
             | Self::WatcherControl { .. }
@@ -928,6 +945,12 @@ fn rpc_required_scope(args: &[String]) -> IpcScope {
 /// for value validation. Any positional token or unknown option requires
 /// write authority rather than hiding a mutation behind an intervening flag.
 fn rpc_events_query_is_read_only(args: &[String]) -> bool {
+    if args
+        .first()
+        .is_some_and(|arg| arg.trim().eq_ignore_ascii_case("subscriptions"))
+    {
+        return rpc_events_subscriptions_query_is_read_only(&args[1..]);
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--verbose"
@@ -951,6 +974,34 @@ fn rpc_events_query_is_read_only(args: &[String]) -> bool {
                 // Missing values are not a read-only command shape. Do not
                 // reinterpret a consumed value as a subcommand: filters may
                 // legitimately equal "annotate", "triage", or "label".
+                if inline_value.is_none() && args.next().is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn rpc_events_subscriptions_query_is_read_only(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--verbose"
+            || arg
+                .strip_prefix('-')
+                .is_some_and(|flags| !flags.is_empty() && flags.bytes().all(|flag| flag == b'v'))
+        {
+            continue;
+        }
+        let (option, inline_value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(option, value)| {
+                (option, Some(value))
+            });
+        match option {
+            "--include-ended" if inline_value.is_none() => {}
+            "--id" | "--subscription-id" | "--limit" | "--version" | "--query-version" => {
                 if inline_value.is_none() && args.next().is_none() {
                     return false;
                 }
@@ -1202,8 +1253,16 @@ impl IpcAuth {
     }
 
     fn authorize(&self, token: Option<&str>, required: IpcScope) -> Result<(), IpcAuthError> {
+        self.authorize_with_scope(token, required).map(|_| ())
+    }
+
+    fn authorize_with_scope(
+        &self,
+        token: Option<&str>,
+        required: IpcScope,
+    ) -> Result<Option<String>, IpcAuthError> {
         if self.tokens.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let presented = token.ok_or(IpcAuthError::MissingToken)?; // ubs:ignore - request-supplied IPC credential, not a hardcoded secret.
@@ -1243,7 +1302,7 @@ impl IpcAuth {
         };
 
         if scopes.iter().any(|scope| scope.allows(required)) {
-            Ok(())
+            Ok(record.visibility_scope.clone())
         } else {
             Err(IpcAuthError::InsufficientScope { required })
         }
@@ -1346,6 +1405,9 @@ pub struct IpcHandlerContext {
     pub event_bus: Arc<EventBus>,
     /// Durable event source for ordered, resumable subscriptions.
     pub event_storage: Option<Arc<crate::storage::StorageHandle>>,
+    /// Authoritative registry tracking live event subscriptions.
+    /// `None` explicitly represents an unavailable registry.
+    pub subscription_registry: Option<Arc<crate::event_stream::SubscriptionRegistry>>,
     /// Pane registry for pane state queries (optional for backward compatibility)
     pub registry: Option<Arc<RwLock<PaneRegistry>>>,
     /// Optional IPC auth configuration
@@ -1370,6 +1432,7 @@ impl IpcHandlerContext {
     pub fn new(event_bus: Arc<EventBus>) -> Self {
         Self {
             event_bus,
+            subscription_registry: Some(Arc::new(crate::event_stream::SubscriptionRegistry::new())),
             registry: None,
             auth: None,
             rpc_handler: None,
@@ -1387,6 +1450,7 @@ impl IpcHandlerContext {
     pub fn with_registry(event_bus: Arc<EventBus>, registry: Arc<RwLock<PaneRegistry>>) -> Self {
         Self {
             event_bus,
+            subscription_registry: Some(Arc::new(crate::event_stream::SubscriptionRegistry::new())),
             registry: Some(registry),
             auth: None,
             rpc_handler: None,
@@ -1408,6 +1472,7 @@ impl IpcHandlerContext {
     ) -> Self {
         Self {
             event_bus,
+            subscription_registry: Some(Arc::new(crate::event_stream::SubscriptionRegistry::new())),
             registry,
             auth,
             rpc_handler: None,
@@ -1463,6 +1528,7 @@ impl IpcHandlerContext {
     ) -> Self {
         Self {
             event_bus,
+            subscription_registry: Some(Arc::new(crate::event_stream::SubscriptionRegistry::new())),
             registry,
             auth,
             rpc_handler,
@@ -1473,6 +1539,23 @@ impl IpcHandlerContext {
             event_storage: None,
             connection_shutdown: crate::runtime_async::ShutdownSignal::new(),
         }
+    }
+
+    /// Attach an explicit authoritative subscription registry.
+    #[must_use]
+    pub fn with_subscription_registry(
+        mut self,
+        registry: Arc<crate::event_stream::SubscriptionRegistry>,
+    ) -> Self {
+        self.subscription_registry = Some(registry);
+        self
+    }
+
+    /// Explicitly mark the subscription registry unavailable for this handler context.
+    #[must_use]
+    pub fn without_subscription_registry(mut self) -> Self {
+        self.subscription_registry = None;
+        self
     }
 
     /// Enable versioned durable event subscriptions against the watcher store.
@@ -2570,23 +2653,28 @@ async fn handle_client_with_context_with_cx(
         }
     };
 
-    if let Some(auth) = ctx.auth.as_ref() {
+    let caller_scope = if let Some(auth) = ctx.auth.as_ref() {
         let presented = envelope.token.as_deref(); // ubs:ignore - validates request credential, not a literal secret.
-        if let Err(err) = auth.authorize(presented, envelope.request.required_scope()) {
-            let response = IpcResponse::error(err.message()).with_timing(start);
-            let response_json = serialize_ipc_json_bounded(&response, limits.max_message_size)
-                .unwrap_or_else(|_| br#"{"error":"response serialization failed"}"#.to_vec());
-            write_ipc_line_with_deadline(
-                &cx,
-                &mut writer,
-                limits.io_timeout(),
-                limits.max_message_size,
-                response_json.as_slice(),
-            )
-            .await?;
-            return Ok(());
+        match auth.authorize_with_scope(presented, envelope.request.required_scope()) {
+            Ok(scope) => scope,
+            Err(err) => {
+                let response = IpcResponse::error(err.message()).with_timing(start);
+                let response_json = serialize_ipc_json_bounded(&response, limits.max_message_size)
+                    .unwrap_or_else(|_| br#"{"error":"response serialization failed"}"#.to_vec());
+                write_ipc_line_with_deadline(
+                    &cx,
+                    &mut writer,
+                    limits.io_timeout(),
+                    limits.max_message_size,
+                    response_json.as_slice(),
+                )
+                .await?;
+                return Ok(());
+            }
         }
-    }
+    } else {
+        None
+    };
 
     // ft-7h5da.4.1: SubscribeEvents is a streaming request. Intercept it
     // before the single-response dispatch and keep the connection open,
@@ -2614,10 +2702,35 @@ async fn handle_client_with_context_with_cx(
             )
             .await;
         }
+        let cancel_reason = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::event_stream::SubscriptionTerminationReason::Cancelled.as_u8(),
+        ));
+        let shutdown_reason = Arc::clone(&cancel_reason);
+        let disconnect_reason = Arc::clone(&cancel_reason);
         // A subscription owns no child process. Close it promptly on server
-        // shutdown even while it is waiting for an event or a blocked write.
+        // shutdown or client abrupt disconnect (EOF on the read half), even
+        // while it is idle or blocked on a write, so the RAII guard reliably
+        // removes the active entry with the exact termination reason.
+        let stop_watch = futures::future::select(
+            Box::pin(async {
+                wait_for_ipc_shutdown(&cx, &ctx).await;
+                shutdown_reason.store(
+                    crate::event_stream::SubscriptionTerminationReason::ServerShutdown.as_u8(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }),
+            Box::pin(async {
+                let _ = socket_transport::next_line_with_cx(&cx, &mut lines).await;
+                let reason = if cx.checkpoint().is_err() {
+                    crate::event_stream::SubscriptionTerminationReason::Cancelled
+                } else {
+                    crate::event_stream::SubscriptionTerminationReason::ClientDisconnected
+                };
+                disconnect_reason.store(reason.as_u8(), std::sync::atomic::Ordering::Release);
+            }),
+        );
         return match futures::future::select(
-            Box::pin(wait_for_ipc_shutdown(&cx, &ctx)),
+            Box::pin(stop_watch),
             Box::pin(stream_subscribe_events(
                 &cx,
                 &mut writer,
@@ -2629,6 +2742,8 @@ async fn handle_client_with_context_with_cx(
                 *heartbeat_interval_ms,
                 limits.io_timeout(),
                 limits.max_message_size,
+                caller_scope,
+                cancel_reason,
             )),
         )
         .await
@@ -3072,6 +3187,7 @@ fn subscribe_stored_event_record(
 /// with heartbeats disabled, so reconnect need not rescan excluded history.
 /// Heartbeats and writes keep their finite deadlines.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn stream_subscribe_events<W>(
     cx: &crate::cx::Cx,
     writer: &mut W,
@@ -3083,11 +3199,16 @@ async fn stream_subscribe_events<W>(
     heartbeat_interval_ms: u64,
     io_timeout: Duration,
     max_message_size: usize,
+    caller_scope: Option<String>,
+    cancel_reason: Arc<std::sync::atomic::AtomicU8>,
 ) -> std::io::Result<()>
 where
     W: socket_transport::AsyncWrite + Unpin,
 {
-    use crate::event_stream::{DurableFilteredEventStream, DurableStreamError, DurableStreamItem};
+    use crate::event_stream::{
+        DurableFilteredEventStream, DurableStreamError, DurableStreamItem, EventStreamFilter,
+        SeverityLevel, StreamCursor, SubscriptionState, SubscriptionTerminationReason,
+    };
 
     let storage = ctx.event_storage.as_ref().ok_or_else(|| {
         std::io::Error::new(
@@ -3096,12 +3217,102 @@ where
         )
     })?;
     let mut flushed_cursor = cursor.clone();
+
+    let mut filter_builder = EventStreamFilter::builder();
+    if let Some(pane_id) = pane {
+        filter_builder = filter_builder.pane_id(pane_id);
+    }
+    if let Some(ref sev) = severity
+        && let Some(parsed) = SeverityLevel::from_str_loose(sev)
+    {
+        filter_builder = filter_builder.min_severity(parsed);
+    }
+    if let Some(ref glob) = rule_glob {
+        filter_builder = filter_builder.rule_id(glob.clone());
+    }
+    let stream_filter = filter_builder.build();
+    let initial_cursor = StreamCursor::after_id(cursor.as_ref().map_or(0, |c| c.after_id));
+    let initial_epoch = cursor.as_ref().map(|c| c.epoch.clone());
+
+    // Register authoritatively before delivering any record. On registration
+    // failure (capacity bound or ID exhaustion), fail closed with a typed
+    // terminal error frame and leave no ghost entry in the registry.
+    let guard = if let Some(registry) = ctx.subscription_registry.as_ref() {
+        match registry.register_guard(
+            stream_filter,
+            initial_cursor,
+            initial_epoch,
+            SubscriptionState::CatchingUp,
+            caller_scope,
+            now_ms(),
+            cancel_reason,
+        ) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                let record = serde_json::json!({
+                    "type": "error",
+                    "code": "ipc.subscribe_events.registration_failed",
+                    "error": err.to_string(),
+                    "terminal": true,
+                    "cursor": flushed_cursor.as_ref().map(|c| c.after_id),
+                    "cursor_epoch": flushed_cursor.as_ref().map(|c| c.epoch.as_str()),
+                });
+                let buf = serialize_ipc_json_bounded(&record, max_message_size)?;
+                let _ = write_ipc_line_with_deadline(
+                    cx,
+                    writer,
+                    io_timeout,
+                    max_message_size,
+                    buf.as_slice(),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let mut stream = DurableFilteredEventStream::new(&ctx.event_bus, Arc::clone(storage), cursor);
     let heartbeat = Duration::from_millis(heartbeat_interval_ms.max(1));
     let mut last_emit = Instant::now();
+    let mut delivered: u64 = 0;
+    let mut filtered_out: u64 = 0;
+    let mut had_unrecovered_gap = false;
+
+    let compute_state =
+        |stream: &DurableFilteredEventStream, behind_gap: bool| -> SubscriptionState {
+            if behind_gap {
+                SubscriptionState::Behind
+            } else if stream.is_catching_up() {
+                SubscriptionState::CatchingUp
+            } else {
+                SubscriptionState::Active
+            }
+        };
+
+    let finish_guard = |guard: Option<crate::event_stream::SubscriptionRegistrationGuard>,
+                        reason: SubscriptionTerminationReason| {
+        if let Some(guard) = guard {
+            guard.finish(reason, now_ms());
+        }
+    };
+
+    let classify_write_err = |err: &std::io::Error| -> SubscriptionTerminationReason {
+        match err.kind() {
+            std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof => {
+                SubscriptionTerminationReason::ClientDisconnected
+            }
+            _ => SubscriptionTerminationReason::WriteFailed,
+        }
+    };
 
     loop {
         if cx.checkpoint().is_err() {
+            finish_guard(guard, SubscriptionTerminationReason::Cancelled);
             return Ok(());
         }
 
@@ -3112,7 +3323,7 @@ where
         if let Some(cursor) = stream.acknowledged_page_cursor()
             && flushed_cursor.as_ref() != Some(cursor)
         {
-            if write_subscribe_cursor_checkpoint(
+            if let Err(err) = write_subscribe_cursor_checkpoint(
                 cx,
                 writer,
                 io_timeout,
@@ -3122,9 +3333,22 @@ where
                 "examined_through_page",
             )
             .await
-            .is_err()
             {
+                finish_guard(guard, classify_write_err(&err));
                 return Ok(());
+            }
+            if let Some(ref g) = guard {
+                g.update_progress(
+                    compute_state(&stream, had_unrecovered_gap),
+                    cursor.after_id,
+                    Some(cursor.epoch.clone()),
+                    delivered,
+                    filtered_out,
+                    stream.estimated_lag(),
+                    stream.buffered_len(),
+                    false,
+                    now_ms(),
+                );
             }
             last_emit = Instant::now();
         }
@@ -3134,10 +3358,11 @@ where
         if heartbeat_interval_ms > 0 && last_emit.elapsed() >= heartbeat {
             let heartbeat_record = watch_heartbeat_record(now_ms_i64());
             let encoded = serialize_ipc_json_bounded(&heartbeat_record, max_message_size)?;
-            if write_ipc_line_with_deadline(cx, writer, io_timeout, max_message_size, &encoded)
-                .await
-                .is_err()
+            if let Err(err) =
+                write_ipc_line_with_deadline(cx, writer, io_timeout, max_message_size, &encoded)
+                    .await
             {
+                finish_guard(guard, classify_write_err(&err));
                 return Ok(());
             }
             last_emit = Instant::now();
@@ -3149,7 +3374,8 @@ where
             Duration::from_millis(250)
         };
         let mut acknowledge = None;
-        let mut terminal = false;
+        let mut delivered_live_event = false;
+        let mut terminal_reason: Option<SubscriptionTerminationReason> = None;
         let record = match stream.next_item_cx(cx, idle_budget).await {
             Ok(Some(DurableStreamItem::Stored(event))) => {
                 acknowledge = Some(event.id);
@@ -3167,6 +3393,21 @@ where
                         stream
                             .acknowledge(event.id)
                             .map_err(std::io::Error::other)?;
+                        filtered_out = filtered_out.saturating_add(1);
+                        if let Some(ref g) = guard {
+                            let cur = stream.cursor();
+                            g.update_progress(
+                                compute_state(&stream, had_unrecovered_gap),
+                                cur.map_or(0, |c| c.after_id),
+                                cur.map(|c| c.epoch.clone()),
+                                delivered,
+                                filtered_out,
+                                stream.estimated_lag(),
+                                stream.buffered_len(),
+                                false,
+                                now_ms(),
+                            );
+                        }
                         continue;
                     }
                 }
@@ -3178,12 +3419,29 @@ where
                 rule_glob.as_deref(),
                 storage.redactor(),
             ) {
-                Some(record) => record,
-                None => continue,
+                Some(record) => {
+                    delivered_live_event = true;
+                    record
+                }
+                None => {
+                    filtered_out = filtered_out.saturating_add(1);
+                    continue;
+                }
             },
-            Ok(Some(DurableStreamItem::Gap { missed_count })) => watch_lag_gap_record(missed_count),
+            Ok(Some(DurableStreamItem::Gap { missed_count })) => {
+                had_unrecovered_gap = true;
+                if let Some(ref g) = guard {
+                    g.record_gap(
+                        missed_count,
+                        stream.estimated_lag(),
+                        stream.buffered_len(),
+                        now_ms(),
+                    );
+                }
+                watch_lag_gap_record(missed_count)
+            }
             Ok(Some(DurableStreamItem::Checkpoint(cursor))) => {
-                if write_subscribe_cursor_checkpoint(
+                if let Err(err) = write_subscribe_cursor_checkpoint(
                     cx,
                     writer,
                     io_timeout,
@@ -3193,27 +3451,67 @@ where
                     "fresh_tail_baseline",
                 )
                 .await
-                .is_err()
                 {
+                    finish_guard(guard, classify_write_err(&err));
                     return Ok(());
+                }
+                if let Some(ref g) = guard {
+                    g.update_progress(
+                        compute_state(&stream, had_unrecovered_gap),
+                        cursor.after_id,
+                        Some(cursor.epoch.clone()),
+                        delivered,
+                        filtered_out,
+                        stream.estimated_lag(),
+                        stream.buffered_len(),
+                        false,
+                        now_ms(),
+                    );
                 }
                 last_emit = Instant::now();
                 continue;
             }
             Ok(Some(DurableStreamItem::Idle)) => {
+                if let Some(ref g) = guard {
+                    let cur = stream.cursor();
+                    g.update_progress(
+                        compute_state(&stream, had_unrecovered_gap),
+                        cur.map_or(0, |c| c.after_id),
+                        cur.map(|c| c.epoch.clone()),
+                        delivered,
+                        filtered_out,
+                        stream.estimated_lag(),
+                        stream.buffered_len(),
+                        false,
+                        now_ms(),
+                    );
+                }
                 if heartbeat_interval_ms == 0 || last_emit.elapsed() < heartbeat {
                     continue;
                 }
                 watch_heartbeat_record(now_ms_i64())
             }
-            Ok(None) | Err(DurableStreamError::Cancelled) => return Ok(()),
+            Ok(None) => {
+                finish_guard(guard, SubscriptionTerminationReason::BusClosed);
+                return Ok(());
+            }
+            Err(DurableStreamError::Cancelled) => {
+                finish_guard(guard, SubscriptionTerminationReason::Cancelled);
+                return Ok(());
+            }
             Err(error) => {
-                terminal = true;
-                let code = if matches!(error, DurableStreamError::CursorExpired(_)) {
-                    "ipc.event_stream.cursor_expired"
+                let (code, reason) = if matches!(error, DurableStreamError::CursorExpired(_)) {
+                    (
+                        "ipc.event_stream.cursor_expired",
+                        SubscriptionTerminationReason::CursorExpired,
+                    )
                 } else {
-                    "ipc.event_stream.storage_unavailable"
+                    (
+                        "ipc.event_stream.storage_unavailable",
+                        SubscriptionTerminationReason::StorageUnavailable,
+                    )
                 };
+                terminal_reason = Some(reason);
                 tracing::warn!(
                     code,
                     "durable IPC event stream stopped before cursor advancement"
@@ -3229,10 +3527,11 @@ where
         };
 
         let buf = serialize_ipc_json_bounded(&record, max_message_size)?;
-        if write_ipc_line_with_deadline(cx, writer, io_timeout, max_message_size, buf.as_slice())
-            .await
-            .is_err()
+        if let Err(err) =
+            write_ipc_line_with_deadline(cx, writer, io_timeout, max_message_size, buf.as_slice())
+                .await
         {
+            finish_guard(guard, classify_write_err(&err));
             return Ok(());
         }
         if let Some(event_id) = acknowledge {
@@ -3240,9 +3539,43 @@ where
                 .acknowledge(event_id)
                 .map_err(std::io::Error::other)?;
             flushed_cursor = stream.cursor().cloned();
+            delivered = delivered.saturating_add(1);
+            if had_unrecovered_gap && !stream.is_catching_up() && stream.estimated_lag() == 0 {
+                had_unrecovered_gap = false;
+            }
+            if let Some(ref g) = guard {
+                g.update_progress(
+                    compute_state(&stream, had_unrecovered_gap),
+                    flushed_cursor.as_ref().map_or(event_id, |c| c.after_id),
+                    flushed_cursor.as_ref().map(|c| c.epoch.clone()),
+                    delivered,
+                    filtered_out,
+                    stream.estimated_lag(),
+                    stream.buffered_len(),
+                    true,
+                    now_ms(),
+                );
+            }
+        } else if delivered_live_event {
+            delivered = delivered.saturating_add(1);
+            if let Some(ref g) = guard {
+                let cur = stream.cursor();
+                g.update_progress(
+                    compute_state(&stream, had_unrecovered_gap),
+                    cur.map_or(0, |c| c.after_id),
+                    cur.map(|c| c.epoch.clone()),
+                    delivered,
+                    filtered_out,
+                    stream.estimated_lag(),
+                    stream.buffered_len(),
+                    true,
+                    now_ms(),
+                );
+            }
         }
         last_emit = Instant::now();
-        if terminal {
+        if let Some(reason) = terminal_reason {
+            finish_guard(guard, reason);
             return Ok(());
         }
     }
@@ -3516,6 +3849,61 @@ async fn handle_request_with_context(
             "SubscribeEvents must be handled by the streaming connection path",
             None,
         ),
+        IpcRequest::ListSubscriptions {
+            version,
+            subscription_id,
+            limit,
+            include_ended,
+        } => {
+            use crate::event_stream::{
+                SUBSCRIPTION_QUERY_VERSION, SubscriptionQueryRequest, SubscriptionQueryResponse,
+            };
+            let req = SubscriptionQueryRequest {
+                version,
+                subscription_id,
+                limit,
+                include_ended,
+            };
+            if req.version != SUBSCRIPTION_QUERY_VERSION {
+                return IpcResponse::error_with_code(
+                    "robot.subscriptions.unsupported_version",
+                    format!(
+                        "unsupported subscription query version {}; expected {}",
+                        req.version, SUBSCRIPTION_QUERY_VERSION
+                    ),
+                    Some(format!("Pass version={SUBSCRIPTION_QUERY_VERSION}.")),
+                );
+            }
+            let Some(registry) = ctx.subscription_registry.as_ref() else {
+                let mut resp = IpcResponse::error_with_code(
+                    "robot.subscriptions.unavailable",
+                    "subscription registry unavailable",
+                    Some(
+                        "Ensure the watcher event subscription registry is enabled and running."
+                            .to_string(),
+                    ),
+                );
+                resp.data = serde_json::to_value(SubscriptionQueryResponse::unavailable(&req)).ok();
+                return resp;
+            };
+            let caller_scope = if let Some(auth) = ctx.auth.as_ref() {
+                match auth.authorize_with_scope(envelope.token.as_deref(), IpcScope::Read) {
+                    Ok(scope) => scope,
+                    Err(err) => return IpcResponse::error(err.message()),
+                }
+            } else {
+                None
+            };
+            match registry.query_scoped(&req, caller_scope.as_deref()) {
+                Ok(result) => match serde_json::to_value(result) {
+                    Ok(data) => IpcResponse::ok_with_data(data),
+                    Err(err) => IpcResponse::error(format!(
+                        "failed to serialize subscription query response: {err}"
+                    )),
+                },
+                Err(err) => IpcResponse::error_with_code(err.code(), err.to_string(), None),
+            }
+        }
     }
 }
 
@@ -4169,6 +4557,34 @@ impl IpcClient {
             .await
     }
 
+    /// Query active and recently ended event subscriptions from the owning
+    /// watcher's authoritative registry.
+    pub async fn list_subscriptions(
+        &self,
+        request: crate::event_stream::SubscriptionQueryRequest,
+    ) -> Result<IpcResponse, UserVarError> {
+        let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+        self.list_subscriptions_with_cx(&cx, request).await
+    }
+
+    /// Cx-first [`Self::list_subscriptions`].
+    pub async fn list_subscriptions_with_cx(
+        &self,
+        cx: &crate::cx::Cx,
+        request: crate::event_stream::SubscriptionQueryRequest,
+    ) -> Result<IpcResponse, UserVarError> {
+        self.send_request_with_cx(
+            cx,
+            IpcRequest::ListSubscriptions {
+                version: request.version,
+                subscription_id: request.subscription_id,
+                limit: request.limit,
+                include_ended: request.include_ended,
+            },
+        )
+        .await
+    }
+
     /// Call a robot RPC command over IPC.
     ///
     /// # Errors
@@ -4725,6 +5141,22 @@ impl IpcClient {
         _cx: &crate::cx::Cx,
         _args: Vec<String>,
         _request_id: Option<String>,
+    ) -> Result<IpcResponse, UserVarError> {
+        Err(Self::unsupported())
+    }
+
+    pub async fn list_subscriptions(
+        &self,
+        request: crate::event_stream::SubscriptionQueryRequest,
+    ) -> Result<IpcResponse, UserVarError> {
+        let cx = crate::cx::Cx::current().unwrap_or_else(crate::cx::for_request);
+        self.list_subscriptions_with_cx(&cx, request).await
+    }
+
+    pub async fn list_subscriptions_with_cx(
+        &self,
+        _cx: &crate::cx::Cx,
+        _request: crate::event_stream::SubscriptionQueryRequest,
     ) -> Result<IpcResponse, UserVarError> {
         Err(Self::unsupported())
     }
@@ -5740,6 +6172,7 @@ mod tests {
             token: token.to_string(),
             scopes,
             expires_at_ms,
+            visibility_scope: None,
         }])
     }
 
@@ -7740,6 +8173,7 @@ mod tests {
             token: "secret".to_string(),
             scopes: vec![],
             expires_at_ms: None,
+            visibility_scope: None,
         }]);
         assert!(auth.authorize(Some("secret"), IpcScope::Write).is_ok());
         assert!(auth.authorize(Some("secret"), IpcScope::Read).is_ok());
@@ -7797,16 +8231,19 @@ mod tests {
                 token: "decoy-1".to_string(),
                 scopes: vec![IpcScope::All],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "decoy-2".to_string(),
                 scopes: vec![IpcScope::All],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "real".to_string(),
                 scopes: vec![IpcScope::All],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
         ]);
         assert!(auth.authorize(Some("real"), IpcScope::Read).is_ok());
@@ -8637,11 +9074,13 @@ mod tests {
                 token: "reader".to_string(),
                 scopes: vec![IpcScope::Read],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
             IpcAuthToken {
                 token: "writer".to_string(),
                 scopes: vec![IpcScope::Write],
                 expires_at_ms: None,
+                visibility_scope: None,
             },
         ]);
         assert!(auth.authorize(Some("reader"), IpcScope::Read).is_ok());
@@ -8802,6 +9241,7 @@ mod tests {
                     token: "lab-token".into(),
                     scopes: vec![IpcScope::Write],
                     expires_at_ms: None,
+                    visibility_scope: None,
                 }]);
                 assert!(auth.authorize(Some("lab-token"), IpcScope::Read).is_ok());
                 assert!(auth.authorize(Some("lab-token"), IpcScope::Write).is_ok());

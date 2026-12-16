@@ -1372,6 +1372,7 @@ proptest! {
             token: token.clone(),
             scopes: scopes.clone(),
             expires_at_ms: if has_expiry { Some(expiry_ms) } else { None },
+            visibility_scope: None,
         };
         let json = serde_json::to_string(&tok).unwrap();
         let back: IpcAuthToken = serde_json::from_str(&json).unwrap();
@@ -1406,6 +1407,7 @@ proptest! {
             token: format!("tok_{i}"),
             scopes: vec![IpcScope::All],
             expires_at_ms: None,
+            visibility_scope: None,
         }).collect();
         let cfg = IpcConfig {
             enabled,

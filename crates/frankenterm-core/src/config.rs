@@ -4214,6 +4214,12 @@ pub struct IpcAuthToken {
 
     /// Optional expiry timestamp (epoch ms).
     pub expires_at_ms: Option<u64>,
+
+    /// Optional visibility scope partitioning subscription introspection.
+    /// Tokens sharing the same scope can inspect one another's subscriptions;
+    /// tokens in distinct scopes cannot see each other's subscriptions or counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_scope: Option<String>,
 }
 
 impl std::fmt::Debug for IpcAuthToken {
@@ -4223,6 +4229,7 @@ impl std::fmt::Debug for IpcAuthToken {
             .field("token", &"[REDACTED]")
             .field("scopes", &self.scopes)
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("visibility_scope", &self.visibility_scope)
             .finish()
     }
 }
@@ -4233,6 +4240,7 @@ impl Default for IpcAuthToken {
             token: String::new(),
             scopes: vec![IpcScope::All],
             expires_at_ms: None,
+            visibility_scope: None,
         }
     }
 }
@@ -11934,6 +11942,7 @@ retention_tiers = []
             token: value.to_string(),
             scopes: vec![IpcScope::All],
             expires_at_ms: None,
+            visibility_scope: None,
         }
     }
 
@@ -11968,6 +11977,7 @@ retention_tiers = []
             token: secret.to_string(),
             scopes: vec![IpcScope::Read],
             expires_at_ms: Some(1234),
+            visibility_scope: None,
         };
         let rendered = format!("{token:?}");
         assert!(rendered.contains("[REDACTED]"));
