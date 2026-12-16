@@ -1538,6 +1538,35 @@ impl MissionLoop {
         )
     }
 
+    /// Detect assignment conflicts and emit bound Agent Mail contention signals
+    /// through [`crate::mission_agent_mail::MissionMailCoordinator`], persisting
+    /// failed deliveries after the allowed retry into the durable workspace outbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_conflicts_and_coordinate<T: crate::mission_agent_mail::MissionMailTransport>(
+        &mut self,
+        assignment_set: &AssignmentSet,
+        known_reservations: &[KnownReservation],
+        active_claims: &[ActiveBeadClaim],
+        current_ms: i64,
+        issues: &[BeadIssueDetail],
+        context: &crate::mission_agent_mail::MissionCoordinationContext,
+        coordinator: &crate::mission_agent_mail::MissionMailCoordinator<T>,
+    ) -> (
+        ConflictDetectionReport,
+        crate::mission_agent_mail::CoordinatedDispatchReport,
+    ) {
+        let conflict_report = self.detect_conflicts(
+            assignment_set,
+            known_reservations,
+            active_claims,
+            current_ms,
+            issues,
+        );
+        let dispatch_report =
+            coordinator.emit_mission_contention_at(current_ms, context, &conflict_report);
+        (conflict_report, dispatch_report)
+    }
+
     /// Detect assignment conflicts across file reservations, resource
     /// reservations, and bead claims.
     pub fn detect_conflicts_with_resources(

@@ -20,7 +20,9 @@ use crate::agent_correlator::{
     AgentCorrelator, DEFAULT_SWARM_SCENT_TTL_MS, SwarmScentReport, SwarmScentReservation,
     SwarmScentSourceStatus, SwarmScentTxIntent, SwarmScentWorkClaim,
 };
-use crate::agent_mail_outbox::{DEFAULT_OUTBOX_MANIFEST_PATH, load_agent_mail_outbox_surface};
+use crate::agent_mail_outbox::{
+    DEFAULT_OUTBOX_MANIFEST_PATH, LIVE_OUTBOX_MANIFEST_REL, load_agent_mail_outbox_surface,
+};
 use crate::attention_router::{
     ATTENTION_ROUTER_MCP_CURRENT_URI, ATTENTION_ROUTER_MCP_ITEM_URI_TEMPLATE,
     AttentionRouterSourceAdapterInput, AttentionRouterSurface,
@@ -1040,12 +1042,35 @@ impl ResourceHandler for WaAgentMailOutboxResource {
                     MCP_ERR_INTERNAL,
                     format!("Load Agent Mail outbox surface: {error}"),
                     Some(format!(
-                        "Expected retained outbox manifest at {DEFAULT_OUTBOX_MANIFEST_PATH}."
+                        "Expected live outbox manifest at {LIVE_OUTBOX_MANIFEST_REL} or retained fixture manifest at {DEFAULT_OUTBOX_MANIFEST_PATH}."
                     )),
                     elapsed_ms(start),
                 ),
             ),
         }
+    }
+}
+
+/// Read the serialized `wa://agent-mail/outbox` MCP resource envelope JSON for
+/// an explicit workspace root (sharing the exact implementation used by
+/// [`WaAgentMailOutboxResource`]).
+#[must_use]
+pub fn read_agent_mail_outbox_mcp_resource_json(
+    workspace_root: &std::path::Path,
+) -> serde_json::Value {
+    let start = Instant::now();
+    match load_agent_mail_outbox_surface(workspace_root, None, &[]) {
+        Ok(surface) => serde_json::to_value(McpEnvelope::success(surface, elapsed_ms(start)))
+            .unwrap_or(serde_json::Value::Null),
+        Err(error) => serde_json::to_value(McpEnvelope::<serde_json::Value>::error(
+            MCP_ERR_INTERNAL,
+            format!("Load Agent Mail outbox surface: {error}"),
+            Some(format!(
+                "Expected live outbox manifest at {LIVE_OUTBOX_MANIFEST_REL} or retained fixture manifest at {DEFAULT_OUTBOX_MANIFEST_PATH}."
+            )),
+            elapsed_ms(start),
+        ))
+        .unwrap_or(serde_json::Value::Null),
     }
 }
 

@@ -1,21 +1,21 @@
-//! Agent Mail outage-spool entry contract (read surface wired; writer not yet).
+//! Agent Mail outage-spool entry contract, durable store, and read surface.
 //!
 //! The types here describe intended coordination writes captured while Agent
 //! Mail is unavailable after the single allowed retry. They deliberately do not
 //! claim delivery; replay state is recorded separately and remains auditable.
 //!
-//! # Integration status (ft-hb7nt)
+//! # Integration status
 //!
-//! WRITER / REPLAY HALF NOT YET WIRED. `build_queued_outbox_entry`,
-//! `dry_run_replay_outbox_entry`, and `mark_outbox_entry_replayed` /
-//! `_replay_failed` build and validate `AgentMailOutboxEntry` values in memory
-//! but never PERSIST them (there is no fs/DB write anywhere in this module) and
-//! have no production callers — nothing on the Agent-Mail send/reserve failure
-//! path spools an entry. Only the READER, `load_agent_mail_outbox_surface`, is
-//! wired (into `mcp_resources` + the `ft robot agent-mail-outbox` CLI); it
-//! `fs::read`s and summarizes pre-existing JSON. So the spool is never written
-//! when Agent Mail fails today — the "durable" framing is aspirational until the
-//! writer is invoked from the failure path and persists the queue.
+//! Both the durable bounded writer/recovery store ([`AgentMailOutboxStore`])
+//! and the read surface ([`load_agent_mail_outbox_surface`]) are wired:
+//! - Failed mission coordination deliveries persist redacted, schema-validated
+//!   outbox entries atomically into `.ft/agent-mail-outbox/entries/` alongside
+//!   `.ft/agent-mail-outbox/manifest.json` and sidecar reconciliation state in
+//!   `.ft/agent-mail-outbox/state/`.
+//! - `load_agent_mail_outbox_surface` (used by `ft robot agent-mail-outbox` and
+//!   the MCP `wa://agent-mail/outbox` resource) automatically reads the live
+//!   workspace spool manifest when present and falls back to the checked-in
+//!   fixture manifest otherwise.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,13 @@ pub const SOURCE_BEAD: &str = "ft-dezx8.1";
 pub const SURFACE_CONTRACT_ID: &str = "ft.agent_mail_outbox_surface.v1";
 pub const SURFACE_SOURCE_BEAD: &str = "ft-dezx8.4";
 pub const DEFAULT_OUTBOX_MANIFEST_PATH: &str = "fixtures/agent-mail-outage-spool/manifest.json";
+pub const LIVE_OUTBOX_DIR_REL: &str = ".ft/agent-mail-outbox";
+pub const LIVE_OUTBOX_MANIFEST_REL: &str = ".ft/agent-mail-outbox/manifest.json";
+pub const LIVE_OUTBOX_ENTRIES_DIR_REL: &str = ".ft/agent-mail-outbox/entries";
+pub const LIVE_OUTBOX_STATE_DIR_REL: &str = ".ft/agent-mail-outbox/state";
+pub const LIVE_OUTBOX_MANIFEST_CONTRACT_ID: &str = "ft.agent_mail_outbox_spool.manifest.v1";
+pub const DEFAULT_OUTBOX_MAX_ENTRIES: usize = 256;
+pub const DEFAULT_OUTBOX_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SUBJECT_BYTES: usize = 200;
 pub const MAX_BODY_PREVIEW_BYTES: usize = 512;
 pub const MAX_BODY_RETAINED_BYTES: u64 = 16 * 1024;
@@ -1005,6 +1012,660 @@ pub fn mark_outbox_entry_replay_failed(
     }
 }
 
+pub fn mark_outbox_entry_superseded(
+    mut entry: AgentMailOutboxEntry,
+    reason: impl Into<String>,
+) -> Result<AgentMailOutboxEntry, AgentMailOutboxReplayError> {
+    entry.validate()?;
+    let reason = redact_outbox_text(&reason.into(), MAX_BODY_PREVIEW_BYTES);
+    match entry.state {
+        OutboxState::Queued | OutboxState::ReplayDryRunOk | OutboxState::ReplayFailed => {
+            entry.state = OutboxState::Superseded;
+            entry.state_reason = Some(reason);
+            entry.operator_decision = None;
+            entry.validate()?;
+            Ok(entry)
+        }
+        OutboxState::Superseded => Ok(entry),
+        OutboxState::Replayed | OutboxState::DiscardedByOperator => {
+            Err(AgentMailOutboxReplayError::IneligibleState {
+                state: entry.state,
+                transition: "mark superseded",
+            })
+        }
+    }
+}
+
+/// Classification of whether an outbox entry might already have reached the
+/// remote Agent Mail server before the failure occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxOutcomeCertainty {
+    /// Failed cleanly before submission; safe to replay once dry-run & authority pass.
+    NotSubmitted,
+    /// Interrupted, timed out, or returned an unreadable response after submission;
+    /// MUST reconcile via authoritative lookup before any replay attempt.
+    AmbiguousAfterSubmit,
+    /// Confirmed delivered via authoritative lookup or replay receipt.
+    ConfirmedDelivered,
+}
+
+/// Sidecar reconciliation metadata persisted alongside an [`AgentMailOutboxEntry`].
+///
+/// Stored under `.ft/agent-mail-outbox/state/<replay_id>.json` so the canonical
+/// entry JSON under `.ft/agent-mail-outbox/entries/<replay_id>.json` stays 100%
+/// compliant with `ft-agent-mail-outbox-entry.json` (`additionalProperties: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntryReconciliationState {
+    pub replay_id: String,
+    pub operation_id: String,
+    pub project_key: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub outcome_certainty: OutboxOutcomeCertainty,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_expires_at: Option<String>,
+    #[serde(default)]
+    pub reservation_superseded: bool,
+    pub replay_subject_redacted: String,
+    pub replay_body_redacted: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_json_redacted: Option<String>,
+}
+
+/// Configuration for the durable bounded [`AgentMailOutboxStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentMailOutboxStoreConfig {
+    pub max_entries: usize,
+    pub max_total_bytes: u64,
+}
+
+impl Default for AgentMailOutboxStoreConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_OUTBOX_MAX_ENTRIES,
+            max_total_bytes: DEFAULT_OUTBOX_MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Record of a corrupt or schema-invalid entry encountered during outbox recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorruptOutboxEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Result of recovering persisted outbox state from disk after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxRecoveryReport {
+    pub entries: Vec<AgentMailOutboxEntry>,
+    pub states: BTreeMap<String, OutboxEntryReconciliationState>,
+    pub corrupt_entries: Vec<CorruptOutboxEntry>,
+    pub total_bytes: u64,
+    pub queue_limit_entries: usize,
+    pub queue_limit_bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum AgentMailOutboxStoreError {
+    #[error(
+        "Agent Mail outbox queue limit reached ({current_entries}/{max_entries} entries, {current_bytes}/{max_total_bytes} bytes); refusing new entry without discarding existing records"
+    )]
+    QueueFull {
+        current_entries: usize,
+        max_entries: usize,
+        current_bytes: u64,
+        max_total_bytes: u64,
+    },
+    #[error("outbox entry {replay_id} not found in store")]
+    NotFound { replay_id: String },
+    #[error("I/O error for {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("JSON serialization error for {path}: {source}")]
+    Json {
+        path: String,
+        source: serde_json::Error,
+    },
+    #[error(transparent)]
+    Validation(#[from] AgentMailOutboxValidationError),
+    #[error(transparent)]
+    Replay(#[from] AgentMailOutboxReplayError),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LiveOutboxManifest {
+    schema_version: u8,
+    contract_id: String,
+    valid: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrupt_entries: Vec<CorruptOutboxEntry>,
+    max_entries: usize,
+    max_total_bytes: u64,
+}
+
+/// Durable, bounded, atomic filesystem store for Agent Mail fallback outbox entries.
+#[derive(Clone, Debug)]
+pub struct AgentMailOutboxStore {
+    workspace_root: PathBuf,
+    config: AgentMailOutboxStoreConfig,
+}
+
+impl AgentMailOutboxStore {
+    /// Open or target the workspace's live Agent Mail outbox store under
+    /// `.ft/agent-mail-outbox`.
+    #[must_use]
+    pub fn new(workspace_root: impl Into<PathBuf>, config: AgentMailOutboxStoreConfig) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            config,
+        }
+    }
+
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    #[must_use]
+    pub fn config(&self) -> AgentMailOutboxStoreConfig {
+        self.config
+    }
+
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.workspace_root.join(LIVE_OUTBOX_MANIFEST_REL)
+    }
+
+    #[must_use]
+    pub fn entries_dir(&self) -> PathBuf {
+        self.workspace_root.join(LIVE_OUTBOX_ENTRIES_DIR_REL)
+    }
+
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.workspace_root.join(LIVE_OUTBOX_STATE_DIR_REL)
+    }
+
+    fn entry_rel_path(replay_id: &str) -> String {
+        format!("{LIVE_OUTBOX_ENTRIES_DIR_REL}/{replay_id}.json")
+    }
+
+    fn entry_path(&self, replay_id: &str) -> PathBuf {
+        self.workspace_root.join(Self::entry_rel_path(replay_id))
+    }
+
+    fn state_path(&self, replay_id: &str) -> PathBuf {
+        self.state_dir().join(format!("{replay_id}.json"))
+    }
+
+    /// Persist a validated outbox entry and its reconciliation state atomically,
+    /// enforcing bounded queue entry and byte caps without ever auto-discarding
+    /// existing records.
+    pub fn enqueue(
+        &self,
+        entry: AgentMailOutboxEntry,
+        state: OutboxEntryReconciliationState,
+    ) -> Result<PathBuf, AgentMailOutboxStoreError> {
+        entry.validate()?;
+        if state.replay_id != entry.replay_id {
+            return Err(AgentMailOutboxStoreError::Validation(
+                AgentMailOutboxValidationError::InvalidReplayId {
+                    value: state.replay_id,
+                },
+            ));
+        }
+
+        let entry_bytes = serde_json::to_vec_pretty(&entry).map_err(|source| {
+            AgentMailOutboxStoreError::Json {
+                path: Self::entry_rel_path(&entry.replay_id),
+                source,
+            }
+        })?;
+        let state_bytes = serde_json::to_vec_pretty(&state).map_err(|source| {
+            AgentMailOutboxStoreError::Json {
+                path: format!("{LIVE_OUTBOX_STATE_DIR_REL}/{}.json", entry.replay_id),
+                source,
+            }
+        })?;
+
+        let existing = self.recover()?;
+        let already_present = existing
+            .entries
+            .iter()
+            .any(|item| item.replay_id == entry.replay_id);
+        let new_record_bytes = (entry_bytes.len() + state_bytes.len()) as u64;
+        let existing_count = existing.entries.len();
+        let projected_count = if already_present {
+            existing_count
+        } else {
+            existing_count + 1
+        };
+        let projected_bytes = existing.total_bytes.saturating_add(new_record_bytes);
+
+        if (!already_present && projected_count > self.config.max_entries)
+            || projected_bytes > self.config.max_total_bytes
+        {
+            return Err(AgentMailOutboxStoreError::QueueFull {
+                current_entries: existing_count,
+                max_entries: self.config.max_entries,
+                current_bytes: existing.total_bytes,
+                max_total_bytes: self.config.max_total_bytes,
+            });
+        }
+
+        self.ensure_dirs()?;
+        let entry_path = self.entry_path(&entry.replay_id);
+        let state_path = self.state_path(&entry.replay_id);
+        atomic_write_bytes(&entry_path, &entry_bytes)?;
+        atomic_write_bytes(&state_path, &state_bytes)?;
+
+        let mut valid_paths: BTreeSet<String> = existing
+            .entries
+            .iter()
+            .map(|item| Self::entry_rel_path(&item.replay_id))
+            .collect();
+        valid_paths.insert(Self::entry_rel_path(&entry.replay_id));
+        self.write_manifest(valid_paths.into_iter().collect(), existing.corrupt_entries)?;
+
+        Ok(entry_path)
+    }
+
+    /// Atomically update an existing persisted entry and (optionally) its
+    /// reconciliation state.
+    pub fn update_entry(
+        &self,
+        entry: AgentMailOutboxEntry,
+        state: Option<OutboxEntryReconciliationState>,
+    ) -> Result<(), AgentMailOutboxStoreError> {
+        entry.validate()?;
+        let entry_path = self.entry_path(&entry.replay_id);
+        if !entry_path.is_file() {
+            return Err(AgentMailOutboxStoreError::NotFound {
+                replay_id: entry.replay_id,
+            });
+        }
+        let entry_bytes = serde_json::to_vec_pretty(&entry).map_err(|source| {
+            AgentMailOutboxStoreError::Json {
+                path: Self::entry_rel_path(&entry.replay_id),
+                source,
+            }
+        })?;
+        atomic_write_bytes(&entry_path, &entry_bytes)?;
+        if let Some(state) = state {
+            let state_bytes = serde_json::to_vec_pretty(&state).map_err(|source| {
+                AgentMailOutboxStoreError::Json {
+                    path: format!("{LIVE_OUTBOX_STATE_DIR_REL}/{}.json", entry.replay_id),
+                    source,
+                }
+            })?;
+            atomic_write_bytes(&self.state_path(&entry.replay_id), &state_bytes)?;
+        }
+        let recovered = self.recover()?;
+        let valid_paths = recovered
+            .entries
+            .iter()
+            .map(|item| Self::entry_rel_path(&item.replay_id))
+            .collect();
+        self.write_manifest(valid_paths, recovered.corrupt_entries)?;
+        Ok(())
+    }
+
+    /// Mark an existing persisted entry as `Superseded` (e.g. expired or
+    /// superseded reservation requiring a fresh decision).
+    pub fn mark_superseded(
+        &self,
+        replay_id: &str,
+        reason: &str,
+    ) -> Result<AgentMailOutboxEntry, AgentMailOutboxStoreError> {
+        let recovered = self.recover()?;
+        let Some(entry) = recovered
+            .entries
+            .into_iter()
+            .find(|item| item.replay_id == replay_id)
+        else {
+            return Err(AgentMailOutboxStoreError::NotFound {
+                replay_id: replay_id.to_owned(),
+            });
+        };
+        let updated = mark_outbox_entry_superseded(entry, reason)?;
+        let mut next_state = recovered.states.get(replay_id).cloned();
+        if let Some(state) = &mut next_state {
+            state.reservation_superseded = true;
+        }
+        self.update_entry(updated.clone(), next_state)?;
+        Ok(updated)
+    }
+
+    /// Recover all valid outbox entries and sidecar reconciliation states from
+    /// disk, isolating any corrupt files without crashing or silently discarding.
+    pub fn recover(&self) -> Result<OutboxRecoveryReport, AgentMailOutboxStoreError> {
+        let mut entries_by_id: BTreeMap<String, AgentMailOutboxEntry> = BTreeMap::new();
+        let mut states: BTreeMap<String, OutboxEntryReconciliationState> = BTreeMap::new();
+        let mut corrupt_entries = Vec::new();
+        let mut total_bytes = 0u64;
+
+        let entries_dir = self.entries_dir();
+        if entries_dir.is_dir() {
+            let mut file_paths = Vec::new();
+            let dir_iter = std::fs::read_dir(&entries_dir).map_err(|source| {
+                AgentMailOutboxStoreError::Io {
+                    path: outbox_input_ref(&self.workspace_root, &entries_dir),
+                    source,
+                }
+            })?;
+            for item in dir_iter {
+                let item = item.map_err(|source| AgentMailOutboxStoreError::Io {
+                    path: outbox_input_ref(&self.workspace_root, &entries_dir),
+                    source,
+                })?;
+                let path = item.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("json") && path.is_file() {
+                    file_paths.push(path);
+                }
+            }
+            file_paths.sort();
+
+            for path in file_paths {
+                let rel = outbox_input_ref(&self.workspace_root, &path);
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        corrupt_entries.push(CorruptOutboxEntry {
+                            path: rel,
+                            reason: format!("read error: {err}"),
+                        });
+                        continue;
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                let entry: AgentMailOutboxEntry = match serde_json::from_slice(&bytes) {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        corrupt_entries.push(CorruptOutboxEntry {
+                            path: rel,
+                            reason: format!("malformed JSON: {err}"),
+                        });
+                        continue;
+                    }
+                };
+                if let Err(err) = entry.validate() {
+                    corrupt_entries.push(CorruptOutboxEntry {
+                        path: rel,
+                        reason: format!("schema validation failed: {err}"),
+                    });
+                    continue;
+                }
+                let state_path = self.state_path(&entry.replay_id);
+                if state_path.is_file() {
+                    match std::fs::read(&state_path) {
+                        Ok(state_bytes) => {
+                            total_bytes = total_bytes.saturating_add(state_bytes.len() as u64);
+                            match serde_json::from_slice::<OutboxEntryReconciliationState>(
+                                &state_bytes,
+                            ) {
+                                Ok(state) if state.replay_id == entry.replay_id => {
+                                    states.insert(entry.replay_id.clone(), state);
+                                }
+                                Ok(_) => {
+                                    corrupt_entries.push(CorruptOutboxEntry {
+                                        path: outbox_input_ref(&self.workspace_root, &state_path),
+                                        reason: "reconciliation state replay_id mismatch"
+                                            .to_owned(),
+                                    });
+                                }
+                                Err(err) => {
+                                    corrupt_entries.push(CorruptOutboxEntry {
+                                        path: outbox_input_ref(&self.workspace_root, &state_path),
+                                        reason: format!("malformed reconciliation state: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            corrupt_entries.push(CorruptOutboxEntry {
+                                path: outbox_input_ref(&self.workspace_root, &state_path),
+                                reason: format!("read reconciliation state failed: {err}"),
+                            });
+                        }
+                    }
+                }
+                entries_by_id.insert(entry.replay_id.clone(), entry);
+            }
+        }
+
+        let mut entries: Vec<AgentMailOutboxEntry> = entries_by_id.into_values().collect();
+        entries.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.replay_id.cmp(&right.replay_id))
+        });
+
+        Ok(OutboxRecoveryReport {
+            entries,
+            states,
+            corrupt_entries,
+            total_bytes,
+            queue_limit_entries: self.config.max_entries,
+            queue_limit_bytes: self.config.max_total_bytes,
+        })
+    }
+
+    /// Initialize an empty live spool manifest if none exists so both the robot
+    /// CLI and MCP resource readers can inspect an explicitly empty live outbox.
+    pub fn ensure_initialized(&self) -> Result<(), AgentMailOutboxStoreError> {
+        self.ensure_dirs()?;
+        if !self.manifest_path().is_file() {
+            self.write_manifest(Vec::new(), Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Load the canonical surface view for this store through the exact reader
+    /// used by `ft robot agent-mail-outbox` and MCP `wa://agent-mail/outbox`.
+    pub fn load_surface(&self) -> Result<AgentMailOutboxSurface, AgentMailOutboxSurfaceError> {
+        load_agent_mail_outbox_surface(
+            &self.workspace_root,
+            Some(Path::new(LIVE_OUTBOX_MANIFEST_REL)),
+            &[],
+        )
+    }
+
+    fn ensure_dirs(&self) -> Result<(), AgentMailOutboxStoreError> {
+        for dir in [self.entries_dir(), self.state_dir()] {
+            std::fs::create_dir_all(&dir).map_err(|source| AgentMailOutboxStoreError::Io {
+                path: outbox_input_ref(&self.workspace_root, &dir),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn write_manifest(
+        &self,
+        mut valid: Vec<String>,
+        corrupt_entries: Vec<CorruptOutboxEntry>,
+    ) -> Result<(), AgentMailOutboxStoreError> {
+        valid.sort();
+        valid.dedup();
+        let manifest = LiveOutboxManifest {
+            schema_version: SCHEMA_VERSION,
+            contract_id: LIVE_OUTBOX_MANIFEST_CONTRACT_ID.to_owned(),
+            valid,
+            corrupt_entries,
+            max_entries: self.config.max_entries,
+            max_total_bytes: self.config.max_total_bytes,
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|source| {
+            AgentMailOutboxStoreError::Json {
+                path: LIVE_OUTBOX_MANIFEST_REL.to_owned(),
+                source,
+            }
+        })?;
+        atomic_write_bytes(&self.manifest_path(), &bytes)
+    }
+}
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgentMailOutboxStoreError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|source| AgentMailOutboxStoreError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("outbox");
+    let pid = std::process::id();
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|source| AgentMailOutboxStoreError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        })?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| AgentMailOutboxStoreError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        })?;
+    drop(file);
+    std::fs::rename(&tmp_path, target).map_err(|source| AgentMailOutboxStoreError::Io {
+        path: target.display().to_string(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Sanitize and bound arbitrary coordination text (subjects, previews, error
+/// summaries, reservation reasons) so persisted outbox records never retain
+/// secret-like tokens, ANSI control sequences, or raw pane markers.
+#[must_use]
+pub fn redact_outbox_text(input: &str, max_bytes: usize) -> String {
+    let stripped_ansi = strip_ansi_sequences(input);
+    let cleaned_ctrl: String = stripped_ansi
+        .chars()
+        .map(|ch| match ch {
+            '\0' | '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+
+    let mut sanitized_tokens = Vec::new();
+    let mut redact_next_after_bearer = false;
+    for token in cleaned_ctrl.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if redact_next_after_bearer {
+            sanitized_tokens.push("[redacted]".to_owned());
+            redact_next_after_bearer = false;
+            continue;
+        }
+        if lower == "bearer" {
+            sanitized_tokens.push("Bearer".to_owned());
+            redact_next_after_bearer = true;
+            continue;
+        }
+        if contains_secret_like(token) {
+            sanitized_tokens.push("[redacted-secret]".to_owned());
+            continue;
+        }
+        sanitized_tokens.push(token.to_owned());
+    }
+
+    let mut joined = sanitized_tokens.join(" ");
+    for marker in [
+        "pane_text",
+        "raw pane",
+        "terminal scrollback",
+        "ft robot get-text",
+    ] {
+        joined = replace_case_insensitive(&joined, marker, "[redacted-pane-ref]");
+    }
+    if contains_secret_like(&joined) {
+        "[redacted-secret]".clone_into(&mut joined);
+    }
+    if contains_raw_pane_text_marker(&joined) {
+        "[redacted-pane-ref]".clone_into(&mut joined);
+    }
+
+    let bounded = truncate_utf8_bytes(joined.trim(), max_bytes.max(16));
+    if bounded.trim().is_empty() {
+        "[redacted]".to_owned()
+    } else {
+        bounded
+    }
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_owned();
+    }
+    let lower_haystack = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = lower_haystack[cursor..].find(&lower_needle) {
+        let start = cursor + pos;
+        let end = start + lower_needle.len();
+        if haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+            out.push_str(&haystack[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            break;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].trim_end().to_owned()
+}
+
 pub fn load_agent_mail_outbox_surface(
     workspace_root: &Path,
     manifest_path: Option<&Path>,
@@ -1025,9 +1686,17 @@ pub fn load_agent_mail_outbox_surface(
         validate_outbox_input_path("entry", path)?;
     }
 
-    let manifest_path = manifest_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_OUTBOX_MANIFEST_PATH));
+    let manifest_path = match manifest_path {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let live_manifest = PathBuf::from(LIVE_OUTBOX_MANIFEST_REL);
+            if resolve_outbox_input_path(workspace_root, &live_manifest).is_file() {
+                live_manifest
+            } else {
+                PathBuf::from(DEFAULT_OUTBOX_MANIFEST_PATH)
+            }
+        }
+    };
     let manifest_path = resolve_outbox_input_path(workspace_root, &manifest_path);
     let manifest_ref = outbox_input_ref(workspace_root, &manifest_path);
     let manifest_bytes =
@@ -2542,5 +3211,93 @@ mod tests {
             entry.validate(),
             Err(AgentMailOutboxValidationError::InvalidReservationTtl { .. })
         ));
+    }
+
+    #[test]
+    fn redact_outbox_text_strips_secrets_ansi_and_raw_pane_markers() {
+        let raw = "Mission \u{1b}[31mstart\u{1b}[0m sk-live-secret999 password=hunter2 ghp_abc123 Bearer tok987 raw pane ft robot get-text";
+        let redacted = redact_outbox_text(raw, MAX_BODY_PREVIEW_BYTES);
+        assert!(!contains_secret_like(&redacted));
+        assert!(!contains_raw_pane_text_marker(&redacted));
+        assert!(!redacted.contains("sk-live-secret999"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("ghp_abc123"));
+        assert!(!redacted.contains("tok987"));
+        validate_preview(&redacted).expect("redacted preview must validate");
+    }
+
+    #[test]
+    fn outbox_store_persists_enforces_bounds_isolates_corrupt_and_loads_live_surface() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = AgentMailOutboxStore::new(
+            tmp.path(),
+            AgentMailOutboxStoreConfig {
+                max_entries: 1,
+                max_total_bytes: DEFAULT_OUTBOX_MAX_TOTAL_BYTES,
+            },
+        );
+        let entry1 = valid_entry();
+        let state1 = OutboxEntryReconciliationState {
+            replay_id: entry1.replay_id.clone(),
+            operation_id: "op-1".to_owned(),
+            project_key: entry1.agent.project_key.clone(),
+            actor: entry1.agent.name.clone(),
+            mission_id: Some("mission-1".to_owned()),
+            task_id: Some("ft-1".to_owned()),
+            thread_id: entry1.thread_id.clone(),
+            outcome_certainty: OutboxOutcomeCertainty::NotSubmitted,
+            reservation_expires_at: None,
+            reservation_superseded: false,
+            replay_subject_redacted: entry1.subject.clone(),
+            replay_body_redacted: "redacted body".to_owned(),
+            envelope_json_redacted: None,
+        };
+        store.enqueue(entry1.clone(), state1).expect("enqueue 1");
+
+        // Second distinct entry fails closed with QueueFull (no auto-discard).
+        let mut entry2 = valid_entry();
+        entry2.replay_id = "amq1-abcdef0123456789abcdef01".to_owned();
+        let state2 = OutboxEntryReconciliationState {
+            replay_id: entry2.replay_id.clone(),
+            operation_id: "op-2".to_owned(),
+            project_key: entry2.agent.project_key.clone(),
+            actor: entry2.agent.name.clone(),
+            mission_id: Some("mission-1".to_owned()),
+            task_id: Some("ft-2".to_owned()),
+            thread_id: entry2.thread_id.clone(),
+            outcome_certainty: OutboxOutcomeCertainty::NotSubmitted,
+            reservation_expires_at: None,
+            reservation_superseded: false,
+            replay_subject_redacted: entry2.subject.clone(),
+            replay_body_redacted: "redacted body 2".to_owned(),
+            envelope_json_redacted: None,
+        };
+        assert!(matches!(
+            store.enqueue(entry2, state2),
+            Err(AgentMailOutboxStoreError::QueueFull {
+                current_entries: 1,
+                max_entries: 1,
+                ..
+            })
+        ));
+
+        // Inject a corrupt entry file and confirm recovery isolates it while keeping entry1.
+        std::fs::write(
+            store
+                .entries_dir()
+                .join("amq1-deadbeefdeadbeefdeadbeef.json"),
+            b"{not valid json",
+        )
+        .expect("write corrupt entry");
+        let recovered = store.recover().expect("recover");
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(recovered.entries[0].replay_id, entry1.replay_id);
+        assert_eq!(recovered.corrupt_entries.len(), 1);
+
+        // Live surface reader automatically discovers `.ft/agent-mail-outbox/manifest.json`.
+        let surface = load_agent_mail_outbox_surface(tmp.path(), None, &[])
+            .expect("live surface auto-discovery");
+        assert_eq!(surface.summary.total, 1);
+        assert_eq!(surface.entries[0].replay_id, entry1.replay_id);
     }
 }

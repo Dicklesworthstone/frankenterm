@@ -8,29 +8,40 @@
 //! - Consume inbox events and enforce ack-required coordination flows
 //! - Carry deterministic mission/fleet/task metadata in every envelope
 //!
-//! # Integration status (ft-ok02z) — NOT WIRED
+//! # Integration status
 //!
-//! As of this writing [`MissionAgentMailKernel`] has **no production caller**:
-//! every constructor and `emit_*` / `consume_inbox` call site is in tests. Its
-//! natural integration points — [`crate::mission_loop::MissionLoop`] conflict
-//! detection and [`crate::fleet_launcher`] launch lifecycle — are themselves
-//! unwired scaffolding with no live driver (the CLI process is read-only and
-//! does not own a live `MissionLoop`; see `shadow_mode_evaluator`). So there is
-//! currently no live mission/fleet coordination lifecycle to hook this kernel
-//! into. The capability list above describes what this surface *would* do once
-//! that lifecycle is driven in production — it does not describe behavior the
-//! running product exercises today. Do not read the present-tense API docs as
-//! an active multi-agent-coordination guarantee. Wiring is gated on the mission
-//! coordination lifecycle itself becoming live; tracked by ft-7c21y (the
-//! `agent-mail`-gated [`MissionMailTransport`] impl for `AgentMailBridge` is
-//! also opt-in now that `agent-mail` was demoted out of the default feature
-//! set under ft-ok02z).
+//! [`MissionMailCoordinator`] wires the supported mission coordination
+//! lifecycle (start notice, conflict/contention signals from
+//! [`crate::mission_loop::MissionLoop::detect_conflicts_and_coordinate`],
+//! file reservations, required acknowledgements, and handoffs) into
+//! [`MissionMailTransport`] (backed by [`crate::agent_mail_bridge::AgentMailBridge`]
+//! when compiled with `--features agent-mail`) and persists failed deliveries
+//! after the single allowed retry into the durable bounded redacted outbox
+//! ([`crate::agent_mail_outbox::AgentMailOutboxStore`]).
+//!
+//! When built without `--features agent-mail` (the default feature set),
+//! [`MissionMailCoordinator::disabled`] and [`agent_mail_feature_enabled`]
+//! report `CoordinationDeliveryState::Disabled` explicitly instead of silently
+//! claiming delivery or availability.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::agent_mail_outbox::{
+    AgentMailOutboxEntry, AgentMailOutboxFailure, AgentMailOutboxReplayDryRun,
+    AgentMailOutboxStore, AgentMailOutboxStoreConfig, AgentMailOutboxStoreError,
+    AgentMailOutboxSurface, AgentMailOutboxSurfaceError, AgentMailOutboxWriteRequest,
+    AgentMailRetryPolicy, CorruptOutboxEntry, FailureClass, MAX_BODY_PREVIEW_BYTES,
+    MAX_BODY_RETAINED_BYTES, MAX_SUBJECT_BYTES, OutboxAgentIdentity,
+    OutboxEntryReconciliationState, OutboxImportance, OutboxOutcomeCertainty, OutboxRecipients,
+    OutboxState, ReservationIntent, SourceOperation, build_queued_outbox_entry_with_policy,
+    classify_agent_mail_failure, dry_run_replay_outbox_entry, mark_outbox_entry_replay_failed,
+    mark_outbox_entry_replayed, mark_outbox_entry_superseded, redact_outbox_text, sha256_hex,
+};
 use crate::fleet_launcher::{FleetLaunchStatus, LaunchOutcome, LaunchPlan, StartupStrategy};
 use crate::mission_loop::ConflictDetectionReport;
 
@@ -204,12 +215,201 @@ pub struct CoordinationInboxMessage {
     pub ack_required: Option<bool>,
 }
 
+/// Rich identity-bound message send request passed to [`MissionMailTransport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionMailSendRequest {
+    pub project_key: String,
+    pub actor: String,
+    pub to: String,
+    pub thread_id: String,
+    pub subject: String,
+    pub body: String,
+    pub ack_required: bool,
+    pub operation_id: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+}
+
+/// Classified transport error distinguishing pre-submit failures, ambiguous
+/// post-submit outcomes, and revoked sender/contact permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionMailSendError {
+    Unavailable(String),
+    PermissionRevoked(String),
+    RejectedBeforeSubmit(String),
+    AmbiguousAfterSubmit(String),
+}
+
+impl MissionMailSendError {
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Unavailable(msg)
+            | Self::PermissionRevoked(msg)
+            | Self::RejectedBeforeSubmit(msg)
+            | Self::AmbiguousAfterSubmit(msg) => msg,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_ambiguous(&self) -> bool {
+        matches!(self, Self::AmbiguousAfterSubmit(_))
+    }
+
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        matches!(self, Self::PermissionRevoked(_))
+    }
+}
+
+/// Authoritative operation lookup result for reconciling ambiguous deliveries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionOperationLookup {
+    Found {
+        message_id: String,
+        acknowledged: bool,
+    },
+    NotFound,
+    Unsupported {
+        reason: String,
+    },
+}
+
+/// Verified sender authority status prior to replay or submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionSenderAuthority {
+    Active,
+    Revoked { reason: String },
+    Unknown { reason: String },
+}
+
+/// Mission file-reservation request bound to project, actor, TTL, and operation ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionReservationRequest {
+    pub project_key: String,
+    pub actor: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+    pub thread_id: String,
+    pub paths: Vec<String>,
+    pub exclusive: bool,
+    pub ttl_seconds: u64,
+    pub reason: String,
+    pub operation_id: String,
+}
+
+/// Classified result of a file reservation request over [`MissionMailTransport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionReservationTransportOutcome {
+    Granted {
+        granted: Vec<String>,
+        expires_at: Option<String>,
+    },
+    Conflict {
+        conflicting_paths: Vec<String>,
+    },
+    PermissionRevoked(String),
+    Unavailable(String),
+    AmbiguousAfterSubmit(String),
+}
+
 /// Minimal transport contract for coordination mail.
 pub trait MissionMailTransport {
     /// Send a message.
     fn send_message(&self, to: &str, subject: &str, body: &str) -> Result<String, String>;
     /// Fetch inbox contents for an agent.
     fn fetch_inbox(&self, agent_name: &str) -> Vec<CoordinationInboxMessage>;
+
+    /// Whether the underlying transport binary/service is reachable.
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    /// Send an identity-bound coordination message with classified failure modes.
+    fn send_coordination_message(
+        &self,
+        request: &MissionMailSendRequest,
+    ) -> Result<String, MissionMailSendError> {
+        self.send_message(&request.to, &request.subject, &request.body)
+            .map_err(|err| classify_legacy_send_error(&err))
+    }
+
+    /// Fetch inbox contents scoped to a project when supported.
+    fn fetch_inbox_for_project(
+        &self,
+        agent_name: &str,
+        _project_key: &str,
+    ) -> Vec<CoordinationInboxMessage> {
+        self.fetch_inbox(agent_name)
+    }
+
+    /// Authoritatively look up whether `operation_id` was accepted by the server.
+    /// Defaults to `Unsupported` so ambiguous outcomes remain unresolved unless
+    /// the transport provides an authoritative lookup.
+    fn lookup_operation(
+        &self,
+        _project_key: &str,
+        _operation_id: &str,
+        _thread_id: Option<&str>,
+        _recipient: &str,
+    ) -> MissionOperationLookup {
+        MissionOperationLookup::Unsupported {
+            reason: "transport does not provide authoritative operation lookup".to_owned(),
+        }
+    }
+
+    /// Verify that `actor` still has active authority in `project_key`.
+    fn verify_sender_authority(&self, _project_key: &str, _actor: &str) -> MissionSenderAuthority {
+        MissionSenderAuthority::Active
+    }
+
+    /// Request a file reservation over the transport.
+    fn reserve_files(
+        &self,
+        _request: &MissionReservationRequest,
+    ) -> MissionReservationTransportOutcome {
+        MissionReservationTransportOutcome::Unavailable(
+            "transport does not implement file reservations".to_owned(),
+        )
+    }
+
+    /// Explicitly acknowledge a delivered message on the transport.
+    fn ack_message(
+        &self,
+        _project_key: &str,
+        _actor: &str,
+        _message_id: &str,
+        _thread_id: Option<&str>,
+        _operation_id: Option<&str>,
+    ) -> Result<(), MissionMailSendError> {
+        Ok(())
+    }
+}
+
+fn classify_legacy_send_error(err: &str) -> MissionMailSendError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("revoked") || lower.contains("permission") || lower.contains("blocked") {
+        MissionMailSendError::PermissionRevoked(err.to_owned())
+    } else if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("ambiguous")
+        || lower.contains("interrupted")
+        || lower.contains("parse")
+    {
+        MissionMailSendError::AmbiguousAfterSubmit(err.to_owned())
+    } else if lower.contains("unavailable")
+        || lower.contains("not found")
+        || lower.contains("refused")
+        || lower.contains("unreachable")
+    {
+        MissionMailSendError::Unavailable(err.to_owned())
+    } else {
+        MissionMailSendError::RejectedBeforeSubmit(err.to_owned())
+    }
 }
 
 /// Successful delivery metadata.
@@ -1047,6 +1247,1747 @@ fn startup_strategy_label(strategy: StartupStrategy) -> &'static str {
     }
 }
 
+/// Returns true when the crate was compiled with `--features agent-mail`.
+#[must_use]
+pub const fn agent_mail_feature_enabled() -> bool {
+    cfg!(feature = "agent-mail")
+}
+
+/// Separate, unambiguous delivery/coordination outcome states reported by
+/// [`MissionMailCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinationDeliveryState {
+    /// `agent-mail` feature or mission coordination is disabled.
+    Disabled,
+    /// Transport unavailable and outbox persistence unavailable or full.
+    Unavailable,
+    /// Delivery failed after the allowed retry and was durably persisted in the outbox.
+    Queued,
+    /// Outcome after submission is ambiguous and remains unresolved pending authoritative lookup.
+    AmbiguousUnresolved,
+    /// Message delivered to transport; awaiting required recipient acknowledgement.
+    DeliveredPendingAck,
+    /// Delivered and explicitly acknowledged (or ack not required and confirmed delivered).
+    Acknowledged,
+    /// Refused due to revoked sender authority, expired reservation, or superseded intent.
+    NeedsFreshDecision,
+}
+
+/// Identity of the local mission actor emitting or acknowledging coordination messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionActorIdentity {
+    pub actor: String,
+    pub project_key: String,
+    pub program: String,
+    pub model: String,
+}
+
+impl MissionActorIdentity {
+    #[must_use]
+    pub fn to_outbox_agent(&self) -> OutboxAgentIdentity {
+        OutboxAgentIdentity {
+            name: self.actor.clone(),
+            program: self.program.clone(),
+            model: self.model.clone(),
+            project_key: self.project_key.clone(),
+        }
+    }
+}
+
+/// Per-recipient observed outcome from a coordinated mission lifecycle write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatedOperationOutcome {
+    pub operation_id: String,
+    pub project_key: String,
+    pub actor: String,
+    pub recipient: String,
+    pub thread_id: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+    pub event_kind: CoordinationEventKind,
+    pub ack_required: bool,
+    pub state: CoordinationDeliveryState,
+    pub message_id: Option<String>,
+    pub replay_id: Option<String>,
+    pub outbox_entry_path: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Aggregate observation report for a mission lifecycle coordination call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatedDispatchReport {
+    pub feature_enabled: bool,
+    pub transport_available: bool,
+    pub outcomes: Vec<CoordinatedOperationOutcome>,
+}
+
+impl CoordinatedDispatchReport {
+    #[must_use]
+    pub fn count_in_state(&self, state: CoordinationDeliveryState) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.state == state)
+            .count()
+    }
+}
+
+/// Observed outcome of a mission file reservation attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatedReservationOutcome {
+    pub operation_id: String,
+    pub project_key: String,
+    pub actor: String,
+    pub thread_id: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+    pub paths: Vec<String>,
+    pub state: CoordinationDeliveryState,
+    pub granted_paths: Vec<String>,
+    pub conflicting_paths: Vec<String>,
+    pub expires_at: Option<String>,
+    pub replay_id: Option<String>,
+    pub outbox_entry_path: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Observed outcome of polling inbox messages and sending required acknowledgements.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatedAckReport {
+    pub feature_enabled: bool,
+    pub pending_found: usize,
+    pub acknowledged: Vec<CoordinatedOperationOutcome>,
+    pub unresolved: Vec<CoordinatedOperationOutcome>,
+    pub parse_failures: Vec<CoordinationParseFailure>,
+}
+
+/// Per-entry reconciliation/replay result after restart recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxReplayOutcome {
+    pub replay_id: String,
+    pub operation_id: Option<String>,
+    pub source_operation: SourceOperation,
+    pub previous_state: OutboxState,
+    pub new_state: OutboxState,
+    pub delivery_state: CoordinationDeliveryState,
+    pub delivered_message_id: Option<String>,
+    pub detail: String,
+}
+
+/// Summary report returned by [`MissionMailCoordinator::recover_and_reconcile_outbox_at`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxReconciliationReport {
+    pub feature_enabled: bool,
+    pub recovered_valid: usize,
+    pub corrupt_entries: Vec<CorruptOutboxEntry>,
+    pub outcomes: Vec<OutboxReplayOutcome>,
+}
+
+/// Deterministic operation identity binding project, actor, mission, task,
+/// thread, event kind, recipient, and correlation ID.
+#[must_use]
+pub fn derive_mission_operation_id(
+    project_key: &str,
+    actor: &str,
+    context: &MissionCoordinationContext,
+    event_kind: CoordinationEventKind,
+    recipient: &str,
+) -> String {
+    let thread_id = context.canonical_thread_id();
+    let task_id = context
+        .bead_id
+        .as_deref()
+        .or(context.assignment_id.as_deref())
+        .unwrap_or("");
+    let seed = format!(
+        "ft.mission_mail.op.v1\n{project_key}\n{actor}\n{}\n{task_id}\n{thread_id}\n{}\n{recipient}\n{}",
+        context.mission_id,
+        event_kind.subject_tag(),
+        context.correlation_id,
+    );
+    let digest = sha256_hex(seed.as_bytes());
+    format!("mop1-{}", &digest[..24])
+}
+
+/// Deterministic reservation operation identity binding project, actor, mission,
+/// task, thread, paths, and correlation ID.
+#[must_use]
+pub fn derive_reservation_operation_id(
+    project_key: &str,
+    actor: &str,
+    context: &MissionCoordinationContext,
+    paths: &[String],
+) -> String {
+    let mut sorted_paths = paths.to_vec();
+    sorted_paths.sort();
+    let thread_id = context.canonical_thread_id();
+    let task_id = context
+        .bead_id
+        .as_deref()
+        .or(context.assignment_id.as_deref())
+        .unwrap_or("");
+    let seed = format!(
+        "ft.mission_mail.reserve.v1\n{project_key}\n{actor}\n{}\n{task_id}\n{thread_id}\n{}\n{}",
+        context.mission_id,
+        sorted_paths.join(","),
+        context.correlation_id,
+    );
+    let digest = sha256_hex(seed.as_bytes());
+    format!("mres1-{}", &digest[..24])
+}
+
+/// Placeholder transport used when Agent Mail coordination is disabled
+/// (including standard builds without `--features agent-mail`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisabledMissionMailTransport;
+
+impl MissionMailTransport for DisabledMissionMailTransport {
+    fn send_message(&self, _to: &str, _subject: &str, _body: &str) -> Result<String, String> {
+        Err("agent-mail coordination is disabled".to_owned())
+    }
+
+    fn fetch_inbox(&self, _agent_name: &str) -> Vec<CoordinationInboxMessage> {
+        Vec::new()
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+}
+
+/// Production mission coordination coordinator bridging mission lifecycle events
+/// into [`MissionMailTransport`] with bound identities, single-retry semantics,
+/// durable redacted outbox persistence, restart recovery, and safe reconciliation.
+pub struct MissionMailCoordinator<T: MissionMailTransport> {
+    transport: Option<T>,
+    outbox: AgentMailOutboxStore,
+    actor: MissionActorIdentity,
+    config: MissionAgentMailConfig,
+    retry_policy: AgentMailRetryPolicy,
+    feature_enabled: bool,
+}
+
+impl MissionMailCoordinator<DisabledMissionMailTransport> {
+    /// Construct an explicitly disabled coordinator (always reports
+    /// [`CoordinationDeliveryState::Disabled`], while still permitting read-only
+    /// outbox inspection).
+    #[must_use]
+    pub fn disabled(
+        workspace_root: impl Into<PathBuf>,
+        actor: MissionActorIdentity,
+        outbox_config: AgentMailOutboxStoreConfig,
+    ) -> Self {
+        Self {
+            transport: None,
+            outbox: AgentMailOutboxStore::new(workspace_root, outbox_config),
+            actor,
+            config: MissionAgentMailConfig::default(),
+            retry_policy: AgentMailRetryPolicy::one_retry(),
+            feature_enabled: false,
+        }
+    }
+}
+
+#[cfg(feature = "agent-mail")]
+impl MissionMailCoordinator<crate::agent_mail_bridge::AgentMailBridge> {
+    /// Construct a live mission coordinator wired to [`crate::agent_mail_bridge::AgentMailBridge`]
+    /// and the workspace's durable bounded outbox under `.ft/agent-mail-outbox`.
+    #[must_use]
+    pub fn live_with_bridge(
+        workspace_root: impl Into<PathBuf>,
+        actor: MissionActorIdentity,
+        bridge: crate::agent_mail_bridge::AgentMailBridge,
+        outbox_config: AgentMailOutboxStoreConfig,
+    ) -> Self {
+        Self::new(workspace_root, actor, bridge, outbox_config)
+    }
+}
+
+impl<T: MissionMailTransport> MissionMailCoordinator<T> {
+    /// Construct a live coordinator backed by `transport` and a durable workspace
+    /// outbox store.
+    #[must_use]
+    pub fn new(
+        workspace_root: impl Into<PathBuf>,
+        actor: MissionActorIdentity,
+        transport: T,
+        outbox_config: AgentMailOutboxStoreConfig,
+    ) -> Self {
+        Self {
+            transport: Some(transport),
+            outbox: AgentMailOutboxStore::new(workspace_root, outbox_config),
+            actor,
+            config: MissionAgentMailConfig::default(),
+            retry_policy: AgentMailRetryPolicy::one_retry(),
+            feature_enabled: true,
+        }
+    }
+
+    /// Override mission mail configuration (e.g., acknowledgement timeout).
+    #[must_use]
+    pub fn with_config(mut self, config: MissionAgentMailConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    #[must_use]
+    pub const fn feature_enabled(&self) -> bool {
+        self.feature_enabled && self.transport.is_some()
+    }
+
+    #[must_use]
+    pub fn outbox_store(&self) -> &AgentMailOutboxStore {
+        &self.outbox
+    }
+
+    #[must_use]
+    pub fn actor(&self) -> &MissionActorIdentity {
+        &self.actor
+    }
+
+    /// Load the canonical outbox surface view for this workspace.
+    pub fn load_outbox_surface(
+        &self,
+    ) -> Result<AgentMailOutboxSurface, AgentMailOutboxSurfaceError> {
+        self.outbox.load_surface()
+    }
+
+    /// Emit a mission start notice (ack-required) with bound thread, project,
+    /// actor, task, and operation identity.
+    pub fn emit_mission_start_at(
+        &self,
+        now_ms: i64,
+        recipients: Vec<String>,
+        context: MissionCoordinationContext,
+        summary: &str,
+        body: &str,
+    ) -> CoordinatedDispatchReport {
+        self.emit_coordinated_event_at(
+            now_ms,
+            CoordinationEventRequest {
+                kind: CoordinationEventKind::StartNotice,
+                summary: summary.to_owned(),
+                body: body.to_owned(),
+                recipients,
+                ack_required: true,
+                context,
+                reason_code: "mission.start_notice".to_owned(),
+                error_code: None,
+                metadata: HashMap::new(),
+            },
+            SourceOperation::CoordinationNotice,
+            OutboxImportance::High,
+        )
+    }
+
+    /// Emit contention signals derived from a [`ConflictDetectionReport`]
+    /// produced by [`crate::mission_loop::MissionLoop`].
+    pub fn emit_mission_contention_at(
+        &self,
+        now_ms: i64,
+        context: &MissionCoordinationContext,
+        conflict_report: &ConflictDetectionReport,
+    ) -> CoordinatedDispatchReport {
+        let mut aggregate = CoordinatedDispatchReport {
+            feature_enabled: self.feature_enabled(),
+            transport_available: self
+                .transport
+                .as_ref()
+                .is_some_and(MissionMailTransport::is_available),
+            outcomes: Vec::new(),
+        };
+        let mut conflict_reason_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
+        for conflict in &conflict_report.conflicts {
+            conflict_reason_by_id.insert(
+                &conflict.conflict_id,
+                (&conflict.reason_code, &conflict.error_code),
+            );
+        }
+        for message in &conflict_report.messages {
+            let mut event_context = context.clone();
+            if !message.thread_id.trim().is_empty() {
+                event_context.thread_id = Some(message.thread_id.clone());
+            }
+            let (reason_code, error_code) = conflict_reason_by_id
+                .get(message.conflict_id.as_str())
+                .map_or(
+                    ("mission.contention_detected", "robot.mission_contention"),
+                    |value| *value,
+                );
+            let mut metadata = HashMap::new();
+            metadata.insert("conflict_id".to_owned(), message.conflict_id.clone());
+            let partial = self.emit_coordinated_event_at(
+                now_ms,
+                CoordinationEventRequest {
+                    kind: CoordinationEventKind::ContentionSignal,
+                    summary: message.subject.clone(),
+                    body: message.body.clone(),
+                    recipients: vec![message.recipient.clone()],
+                    ack_required: true,
+                    context: event_context,
+                    reason_code: reason_code.to_owned(),
+                    error_code: Some(error_code.to_owned()),
+                    metadata,
+                },
+                SourceOperation::CoordinationNotice,
+                OutboxImportance::Urgent,
+            );
+            aggregate.outcomes.extend(partial.outcomes);
+        }
+        aggregate
+    }
+
+    /// Emit an ownership handoff notice (ack-required) with durable outbox
+    /// fallback on failure after the allowed retry.
+    pub fn emit_mission_handoff_at(
+        &self,
+        now_ms: i64,
+        recipients: Vec<String>,
+        context: MissionCoordinationContext,
+        summary: &str,
+        body: &str,
+    ) -> CoordinatedDispatchReport {
+        self.emit_coordinated_event_at(
+            now_ms,
+            CoordinationEventRequest {
+                kind: CoordinationEventKind::Handoff,
+                summary: summary.to_owned(),
+                body: body.to_owned(),
+                recipients,
+                ack_required: true,
+                context,
+                reason_code: "mission.handoff".to_owned(),
+                error_code: None,
+                metadata: HashMap::new(),
+            },
+            SourceOperation::StaleOwnerHandoffNotice,
+            OutboxImportance::High,
+        )
+    }
+
+    /// Request exclusive/shared file reservations for a mission task, persisting
+    /// a bounded redacted `FileReservation` intent with explicit expiry timestamp
+    /// to the outbox when the transport fails after the allowed retry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_mission_files_at(
+        &self,
+        now_ms: i64,
+        context: &MissionCoordinationContext,
+        paths: Vec<String>,
+        exclusive: bool,
+        ttl_seconds: u64,
+        reason: &str,
+        fallback_recipients: Vec<String>,
+    ) -> CoordinatedReservationOutcome {
+        let thread_id = context.canonical_thread_id();
+        let task_id = context
+            .bead_id
+            .clone()
+            .or_else(|| context.assignment_id.clone());
+        let operation_id = derive_reservation_operation_id(
+            &self.actor.project_key,
+            &self.actor.actor,
+            context,
+            &paths,
+        );
+        let now_utc = ms_to_utc(now_ms);
+        let created_at = now_utc.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let ttl_i64 = i64::try_from(ttl_seconds).unwrap_or(i64::MAX);
+        let expires_at =
+            (now_utc + ChronoDuration::seconds(ttl_i64)).to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        let Some(transport) = &self.transport else {
+            return CoordinatedReservationOutcome {
+                operation_id,
+                project_key: self.actor.project_key.clone(),
+                actor: self.actor.actor.clone(),
+                thread_id,
+                mission_id: context.mission_id.clone(),
+                task_id,
+                paths,
+                state: CoordinationDeliveryState::Disabled,
+                granted_paths: Vec::new(),
+                conflicting_paths: Vec::new(),
+                expires_at: None,
+                replay_id: None,
+                outbox_entry_path: None,
+                detail: Some("agent-mail coordination is disabled".to_owned()),
+            };
+        };
+
+        let request = MissionReservationRequest {
+            project_key: self.actor.project_key.clone(),
+            actor: self.actor.actor.clone(),
+            mission_id: context.mission_id.clone(),
+            task_id: task_id.clone(),
+            thread_id: thread_id.clone(),
+            paths: paths.clone(),
+            exclusive,
+            ttl_seconds,
+            reason: reason.to_owned(),
+            operation_id: operation_id.clone(),
+        };
+
+        let mut last_detail = String::new();
+        let mut certainty = OutboxOutcomeCertainty::NotSubmitted;
+        let mut retry_count = 0u32;
+        let max_attempts = 1 + self.retry_policy.retry_limit();
+
+        for attempt in 0..max_attempts {
+            match transport.reserve_files(&request) {
+                MissionReservationTransportOutcome::Granted {
+                    granted,
+                    expires_at: server_expires,
+                } => {
+                    return CoordinatedReservationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        thread_id,
+                        mission_id: context.mission_id.clone(),
+                        task_id,
+                        paths,
+                        state: CoordinationDeliveryState::Acknowledged,
+                        granted_paths: granted,
+                        conflicting_paths: Vec::new(),
+                        expires_at: server_expires.or(Some(expires_at)),
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: None,
+                    };
+                }
+                MissionReservationTransportOutcome::Conflict { conflicting_paths } => {
+                    return CoordinatedReservationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        thread_id,
+                        mission_id: context.mission_id.clone(),
+                        task_id,
+                        paths,
+                        state: CoordinationDeliveryState::NeedsFreshDecision,
+                        granted_paths: Vec::new(),
+                        conflicting_paths,
+                        expires_at: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some("reservation conflict; fresh decision required".to_owned()),
+                    };
+                }
+                MissionReservationTransportOutcome::PermissionRevoked(msg) => {
+                    return CoordinatedReservationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        thread_id,
+                        mission_id: context.mission_id.clone(),
+                        task_id,
+                        paths,
+                        state: CoordinationDeliveryState::NeedsFreshDecision,
+                        granted_paths: Vec::new(),
+                        conflicting_paths: Vec::new(),
+                        expires_at: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some(msg),
+                    };
+                }
+                MissionReservationTransportOutcome::AmbiguousAfterSubmit(msg) => {
+                    last_detail = msg;
+                    certainty = OutboxOutcomeCertainty::AmbiguousAfterSubmit;
+                    retry_count = self.retry_policy.retry_limit();
+                    break;
+                }
+                MissionReservationTransportOutcome::Unavailable(msg) => {
+                    last_detail = msg;
+                    certainty = OutboxOutcomeCertainty::NotSubmitted;
+                    retry_count = attempt;
+                }
+            }
+        }
+
+        let recipients_to = if fallback_recipients.is_empty() {
+            vec![self.actor.actor.clone()]
+        } else {
+            canonicalize_recipients(&fallback_recipients)
+        };
+        let redacted_reason = redact_outbox_text(reason, MAX_BODY_PREVIEW_BYTES);
+        let redacted_subject = redact_outbox_text(
+            &format!(
+                "[mission:{}][reserve] {}",
+                context.mission_id, redacted_reason
+            ),
+            MAX_SUBJECT_BYTES,
+        );
+        let redacted_summary = redact_outbox_text(
+            if last_detail.trim().is_empty() {
+                "Agent Mail reservation unavailable after the allowed retry."
+            } else {
+                &last_detail
+            },
+            MAX_BODY_PREVIEW_BYTES,
+        );
+        let body_markdown = format!(
+            "Reservation intent for paths={} ttl={}s op={}",
+            paths.join(","),
+            ttl_seconds,
+            operation_id
+        );
+        let write_req = AgentMailOutboxWriteRequest {
+            agent: self.actor.to_outbox_agent(),
+            thread_id: Some(thread_id.clone()),
+            recipients: OutboxRecipients {
+                to: recipients_to,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+            },
+            subject: redacted_subject.clone(),
+            body_markdown: body_markdown.clone(),
+            body_preview_redacted: Some(redact_outbox_text(&body_markdown, MAX_BODY_PREVIEW_BYTES)),
+            importance: OutboxImportance::High,
+            ack_required: false,
+            attachments: Vec::new(),
+            source_operation: SourceOperation::FileReservation,
+            reservation_intent: Some(ReservationIntent {
+                paths: paths.clone(),
+                exclusive,
+                ttl_seconds,
+                reason_sha256: sha256_hex(reason.as_bytes()),
+                reason_preview_redacted: Some(redacted_reason),
+            }),
+            beads_fallback: None,
+            created_at: created_at.clone(),
+        };
+        let failure = AgentMailOutboxFailure {
+            class: classify_agent_mail_failure(&redacted_summary),
+            summary: redacted_summary.clone(),
+            retry_count: retry_count.max(self.retry_policy.retry_limit()),
+            last_attempt_at: created_at,
+        };
+
+        match build_queued_outbox_entry_with_policy(write_req, failure, self.retry_policy) {
+            Ok(entry) => {
+                let replay_id = entry.replay_id.clone();
+                let rec_state = OutboxEntryReconciliationState {
+                    replay_id: replay_id.clone(),
+                    operation_id: operation_id.clone(),
+                    project_key: self.actor.project_key.clone(),
+                    actor: self.actor.actor.clone(),
+                    mission_id: Some(context.mission_id.clone()),
+                    task_id: task_id.clone(),
+                    thread_id: Some(thread_id.clone()),
+                    outcome_certainty: certainty,
+                    reservation_expires_at: Some(expires_at.clone()),
+                    reservation_superseded: false,
+                    replay_subject_redacted: redacted_subject,
+                    replay_body_redacted: redact_outbox_text(
+                        &body_markdown,
+                        usize::try_from(MAX_BODY_RETAINED_BYTES).unwrap_or(16 * 1024),
+                    ),
+                    envelope_json_redacted: None,
+                };
+                match self.outbox.enqueue(entry, rec_state) {
+                    Ok(path) => CoordinatedReservationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        thread_id,
+                        mission_id: context.mission_id.clone(),
+                        task_id,
+                        paths,
+                        state: if certainty == OutboxOutcomeCertainty::AmbiguousAfterSubmit {
+                            CoordinationDeliveryState::AmbiguousUnresolved
+                        } else {
+                            CoordinationDeliveryState::Queued
+                        },
+                        granted_paths: Vec::new(),
+                        conflicting_paths: Vec::new(),
+                        expires_at: Some(expires_at),
+                        replay_id: Some(replay_id),
+                        outbox_entry_path: Some(path.display().to_string()),
+                        detail: Some(redacted_summary),
+                    },
+                    Err(err) => CoordinatedReservationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        thread_id,
+                        mission_id: context.mission_id.clone(),
+                        task_id,
+                        paths,
+                        state: CoordinationDeliveryState::Unavailable,
+                        granted_paths: Vec::new(),
+                        conflicting_paths: Vec::new(),
+                        expires_at: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some(err.to_string()),
+                    },
+                }
+            }
+            Err(err) => CoordinatedReservationOutcome {
+                operation_id,
+                project_key: self.actor.project_key.clone(),
+                actor: self.actor.actor.clone(),
+                thread_id,
+                mission_id: context.mission_id.clone(),
+                task_id,
+                paths,
+                state: CoordinationDeliveryState::Unavailable,
+                granted_paths: Vec::new(),
+                conflicting_paths: Vec::new(),
+                expires_at: None,
+                replay_id: None,
+                outbox_entry_path: None,
+                detail: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Core coordinated send with bound identities, single-retry on pre-submit
+    /// failures, authoritative lookup reconciliation on ambiguous post-submit
+    /// failures, and bounded redacted durable outbox persistence.
+    pub fn emit_coordinated_event_at(
+        &self,
+        now_ms: i64,
+        mut request: CoordinationEventRequest,
+        source_operation: SourceOperation,
+        importance: OutboxImportance,
+    ) -> CoordinatedDispatchReport {
+        let recipients = canonicalize_recipients(&request.recipients);
+        let thread_id = request.context.canonical_thread_id();
+        request.context.thread_id = Some(thread_id.clone());
+        let task_id = request
+            .context
+            .bead_id
+            .clone()
+            .or_else(|| request.context.assignment_id.clone());
+
+        let Some(transport) = &self.transport else {
+            let outcomes = recipients
+                .into_iter()
+                .map(|recipient| {
+                    let operation_id = derive_mission_operation_id(
+                        &self.actor.project_key,
+                        &self.actor.actor,
+                        &request.context,
+                        request.kind,
+                        &recipient,
+                    );
+                    CoordinatedOperationOutcome {
+                        operation_id,
+                        project_key: self.actor.project_key.clone(),
+                        actor: self.actor.actor.clone(),
+                        recipient,
+                        thread_id: thread_id.clone(),
+                        mission_id: request.context.mission_id.clone(),
+                        task_id: task_id.clone(),
+                        event_kind: request.kind,
+                        ack_required: request.ack_required,
+                        state: CoordinationDeliveryState::Disabled,
+                        message_id: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some("agent-mail coordination is disabled".to_owned()),
+                    }
+                })
+                .collect();
+            return CoordinatedDispatchReport {
+                feature_enabled: false,
+                transport_available: false,
+                outcomes,
+            };
+        };
+
+        let transport_available = transport.is_available();
+        let subject = render_subject(
+            &request.context.mission_id,
+            request.kind,
+            request.summary.trim(),
+        );
+        let created_at = ms_to_utc(now_ms).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut outcomes = Vec::with_capacity(recipients.len());
+
+        for recipient in recipients {
+            let operation_id = derive_mission_operation_id(
+                &self.actor.project_key,
+                &self.actor.actor,
+                &request.context,
+                request.kind,
+                &recipient,
+            );
+            let mut metadata = request.metadata.clone();
+            metadata.insert("project_key".to_owned(), self.actor.project_key.clone());
+            metadata.insert("actor".to_owned(), self.actor.actor.clone());
+            metadata.insert("operation_id".to_owned(), operation_id.clone());
+            metadata.insert("thread_id".to_owned(), thread_id.clone());
+            if let Some(task) = &task_id {
+                metadata.insert("task_id".to_owned(), task.clone());
+            }
+
+            let envelope = CoordinationEnvelope {
+                version: COORDINATION_ENVELOPE_VERSION,
+                event_kind: request.kind,
+                ack_required: request.ack_required,
+                emitted_at_ms: now_ms,
+                reason_code: request.reason_code.clone(),
+                error_code: request.error_code.clone(),
+                context: request.context.clone(),
+                metadata,
+            };
+            let serialized_envelope = serde_json::to_string(&envelope).unwrap_or_default();
+            let full_body = render_body(request.body.trim(), &serialized_envelope);
+
+            let send_req = MissionMailSendRequest {
+                project_key: self.actor.project_key.clone(),
+                actor: self.actor.actor.clone(),
+                to: recipient.clone(),
+                thread_id: thread_id.clone(),
+                subject: subject.clone(),
+                body: full_body.clone(),
+                ack_required: request.ack_required,
+                operation_id: operation_id.clone(),
+                mission_id: request.context.mission_id.clone(),
+                task_id: task_id.clone(),
+            };
+
+            let outcome = self.dispatch_single_with_outbox(
+                transport,
+                &send_req,
+                &envelope,
+                &serialized_envelope,
+                request.body.trim(),
+                source_operation,
+                importance,
+                &created_at,
+            );
+            outcomes.push(outcome);
+        }
+
+        CoordinatedDispatchReport {
+            feature_enabled: true,
+            transport_available,
+            outcomes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_single_with_outbox(
+        &self,
+        transport: &T,
+        send_req: &MissionMailSendRequest,
+        envelope: &CoordinationEnvelope,
+        serialized_envelope: &str,
+        human_body: &str,
+        source_operation: SourceOperation,
+        importance: OutboxImportance,
+        created_at: &str,
+    ) -> CoordinatedOperationOutcome {
+        let mut last_error: Option<MissionMailSendError> = None;
+        let mut retry_count = 0u32;
+        let max_attempts = 1 + self.retry_policy.retry_limit();
+
+        let mut attempt = 0u32;
+        while attempt < max_attempts {
+            match transport.send_coordination_message(send_req) {
+                Ok(message_id) => {
+                    let state = if send_req.ack_required {
+                        CoordinationDeliveryState::DeliveredPendingAck
+                    } else {
+                        CoordinationDeliveryState::Acknowledged
+                    };
+                    return CoordinatedOperationOutcome {
+                        operation_id: send_req.operation_id.clone(),
+                        project_key: send_req.project_key.clone(),
+                        actor: send_req.actor.clone(),
+                        recipient: send_req.to.clone(),
+                        thread_id: send_req.thread_id.clone(),
+                        mission_id: send_req.mission_id.clone(),
+                        task_id: send_req.task_id.clone(),
+                        event_kind: envelope.event_kind,
+                        ack_required: send_req.ack_required,
+                        state,
+                        message_id: Some(message_id),
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: None,
+                    };
+                }
+                Err(err) if err.is_revoked() => {
+                    return CoordinatedOperationOutcome {
+                        operation_id: send_req.operation_id.clone(),
+                        project_key: send_req.project_key.clone(),
+                        actor: send_req.actor.clone(),
+                        recipient: send_req.to.clone(),
+                        thread_id: send_req.thread_id.clone(),
+                        mission_id: send_req.mission_id.clone(),
+                        task_id: send_req.task_id.clone(),
+                        event_kind: envelope.event_kind,
+                        ack_required: send_req.ack_required,
+                        state: CoordinationDeliveryState::NeedsFreshDecision,
+                        message_id: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some(redact_outbox_text(err.detail(), MAX_BODY_PREVIEW_BYTES)),
+                    };
+                }
+                Err(err) if err.is_ambiguous() => {
+                    // Never blindly retry an ambiguous post-submit failure:
+                    // reconcile via authoritative lookup first!
+                    match transport.lookup_operation(
+                        &send_req.project_key,
+                        &send_req.operation_id,
+                        Some(&send_req.thread_id),
+                        &send_req.to,
+                    ) {
+                        MissionOperationLookup::Found {
+                            message_id,
+                            acknowledged,
+                        } => {
+                            let state = if acknowledged || !send_req.ack_required {
+                                CoordinationDeliveryState::Acknowledged
+                            } else {
+                                CoordinationDeliveryState::DeliveredPendingAck
+                            };
+                            return CoordinatedOperationOutcome {
+                                operation_id: send_req.operation_id.clone(),
+                                project_key: send_req.project_key.clone(),
+                                actor: send_req.actor.clone(),
+                                recipient: send_req.to.clone(),
+                                thread_id: send_req.thread_id.clone(),
+                                mission_id: send_req.mission_id.clone(),
+                                task_id: send_req.task_id.clone(),
+                                event_kind: envelope.event_kind,
+                                ack_required: send_req.ack_required,
+                                state,
+                                message_id: Some(message_id),
+                                replay_id: None,
+                                outbox_entry_path: None,
+                                detail: Some(
+                                    "reconciled via authoritative operation lookup after ambiguous transport interruption".to_owned(),
+                                ),
+                            };
+                        }
+                        MissionOperationLookup::NotFound => {
+                            // Server confirmed absence; allowed to execute remaining retry.
+                            last_error =
+                                Some(MissionMailSendError::Unavailable(err.detail().to_owned()));
+                            retry_count = attempt;
+                            attempt += 1;
+                        }
+                        MissionOperationLookup::Unsupported { reason } => {
+                            // No authoritative lookup: persist as AmbiguousAfterSubmit
+                            // and DO NOT duplicate delivery!
+                            last_error = Some(MissionMailSendError::AmbiguousAfterSubmit(format!(
+                                "{}; lookup unavailable: {reason}",
+                                err.detail()
+                            )));
+                            retry_count = self.retry_policy.retry_limit();
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                    retry_count = attempt;
+                    attempt += 1;
+                }
+            }
+        }
+
+        let err = last_error.unwrap_or_else(|| {
+            MissionMailSendError::Unavailable("agent_mail transport failed".to_owned())
+        });
+        let certainty = if err.is_ambiguous() {
+            OutboxOutcomeCertainty::AmbiguousAfterSubmit
+        } else {
+            OutboxOutcomeCertainty::NotSubmitted
+        };
+        let redacted_subject = redact_outbox_text(&send_req.subject, MAX_SUBJECT_BYTES);
+        let redacted_preview = redact_outbox_text(human_body, MAX_BODY_PREVIEW_BYTES);
+        let redacted_summary = redact_outbox_text(err.detail(), MAX_BODY_PREVIEW_BYTES);
+        let max_retained_usize = usize::try_from(MAX_BODY_RETAINED_BYTES).unwrap_or(16 * 1024);
+        let redacted_envelope_json = redact_outbox_text(
+            serialized_envelope,
+            max_retained_usize.saturating_sub(MAX_BODY_PREVIEW_BYTES + 64),
+        );
+        let replay_body_redacted = render_body(&redacted_preview, &redacted_envelope_json);
+        let failure_class = match &err {
+            MissionMailSendError::Unavailable(_) => {
+                let classified = classify_agent_mail_failure(&redacted_summary);
+                if classified == FailureClass::Unknown {
+                    FailureClass::AgentMailUnavailable
+                } else {
+                    classified
+                }
+            }
+            MissionMailSendError::PermissionRevoked(_) => FailureClass::ContactPermissionBlocked,
+            MissionMailSendError::AmbiguousAfterSubmit(_) => {
+                let classified = classify_agent_mail_failure(&redacted_summary);
+                if classified == FailureClass::Unknown {
+                    FailureClass::Timeout
+                } else {
+                    classified
+                }
+            }
+            MissionMailSendError::RejectedBeforeSubmit(_) => {
+                let classified = classify_agent_mail_failure(&redacted_summary);
+                if classified == FailureClass::Unknown {
+                    FailureClass::ApiError
+                } else {
+                    classified
+                }
+            }
+        };
+
+        let bounded_body_for_digest = if send_req.body.len() > max_retained_usize {
+            &send_req.body[..send_req.body.floor_char_boundary(max_retained_usize)]
+        } else {
+            send_req.body.as_str()
+        };
+
+        let write_req = AgentMailOutboxWriteRequest {
+            agent: self.actor.to_outbox_agent(),
+            thread_id: Some(send_req.thread_id.clone()),
+            recipients: OutboxRecipients {
+                to: vec![send_req.to.clone()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+            },
+            subject: redacted_subject.clone(),
+            body_markdown: bounded_body_for_digest.to_owned(),
+            body_preview_redacted: Some(redacted_preview),
+            importance,
+            ack_required: send_req.ack_required,
+            attachments: Vec::new(),
+            source_operation,
+            reservation_intent: None,
+            beads_fallback: None,
+            created_at: created_at.to_owned(),
+        };
+        let failure = AgentMailOutboxFailure {
+            class: failure_class,
+            summary: redacted_summary.clone(),
+            retry_count: retry_count.max(self.retry_policy.retry_limit()),
+            last_attempt_at: created_at.to_owned(),
+        };
+
+        match build_queued_outbox_entry_with_policy(write_req, failure, self.retry_policy) {
+            Ok(entry) => {
+                let replay_id = entry.replay_id.clone();
+                let rec_state = OutboxEntryReconciliationState {
+                    replay_id: replay_id.clone(),
+                    operation_id: send_req.operation_id.clone(),
+                    project_key: send_req.project_key.clone(),
+                    actor: send_req.actor.clone(),
+                    mission_id: Some(send_req.mission_id.clone()),
+                    task_id: send_req.task_id.clone(),
+                    thread_id: Some(send_req.thread_id.clone()),
+                    outcome_certainty: certainty,
+                    reservation_expires_at: None,
+                    reservation_superseded: false,
+                    replay_subject_redacted: redacted_subject,
+                    replay_body_redacted,
+                    envelope_json_redacted: Some(redacted_envelope_json),
+                };
+                match self.outbox.enqueue(entry, rec_state) {
+                    Ok(path) => CoordinatedOperationOutcome {
+                        operation_id: send_req.operation_id.clone(),
+                        project_key: send_req.project_key.clone(),
+                        actor: send_req.actor.clone(),
+                        recipient: send_req.to.clone(),
+                        thread_id: send_req.thread_id.clone(),
+                        mission_id: send_req.mission_id.clone(),
+                        task_id: send_req.task_id.clone(),
+                        event_kind: envelope.event_kind,
+                        ack_required: send_req.ack_required,
+                        state: if certainty == OutboxOutcomeCertainty::AmbiguousAfterSubmit {
+                            CoordinationDeliveryState::AmbiguousUnresolved
+                        } else {
+                            CoordinationDeliveryState::Queued
+                        },
+                        message_id: None,
+                        replay_id: Some(replay_id),
+                        outbox_entry_path: Some(path.display().to_string()),
+                        detail: Some(redacted_summary),
+                    },
+                    Err(store_err) => CoordinatedOperationOutcome {
+                        operation_id: send_req.operation_id.clone(),
+                        project_key: send_req.project_key.clone(),
+                        actor: send_req.actor.clone(),
+                        recipient: send_req.to.clone(),
+                        thread_id: send_req.thread_id.clone(),
+                        mission_id: send_req.mission_id.clone(),
+                        task_id: send_req.task_id.clone(),
+                        event_kind: envelope.event_kind,
+                        ack_required: send_req.ack_required,
+                        state: CoordinationDeliveryState::Unavailable,
+                        message_id: None,
+                        replay_id: None,
+                        outbox_entry_path: None,
+                        detail: Some(store_err.to_string()),
+                    },
+                }
+            }
+            Err(writer_err) => CoordinatedOperationOutcome {
+                operation_id: send_req.operation_id.clone(),
+                project_key: send_req.project_key.clone(),
+                actor: send_req.actor.clone(),
+                recipient: send_req.to.clone(),
+                thread_id: send_req.thread_id.clone(),
+                mission_id: send_req.mission_id.clone(),
+                task_id: send_req.task_id.clone(),
+                event_kind: envelope.event_kind,
+                ack_required: send_req.ack_required,
+                state: CoordinationDeliveryState::Unavailable,
+                message_id: None,
+                replay_id: None,
+                outbox_entry_path: None,
+                detail: Some(writer_err.to_string()),
+            },
+        }
+    }
+
+    /// Poll `self.actor`'s inbox for unread ack-required mission messages in this
+    /// project, call `transport.ack_message`, and emit bound `Acknowledgement`
+    /// envelopes preserving thread, project, actor, task, and operation IDs.
+    pub fn poll_and_acknowledge_at(&self, now_ms: i64, note: &str) -> CoordinatedAckReport {
+        let Some(transport) = &self.transport else {
+            return CoordinatedAckReport {
+                feature_enabled: false,
+                ..CoordinatedAckReport::default()
+            };
+        };
+
+        let inbox = transport.fetch_inbox_for_project(&self.actor.actor, &self.actor.project_key);
+        let mut parse_failures = Vec::new();
+        let mut pending = Vec::new();
+        for message in &inbox {
+            match parse_envelope_from_body(&message.body) {
+                Ok(envelope) => {
+                    if !message.read
+                        && envelope.ack_required
+                        && envelope.event_kind != CoordinationEventKind::Acknowledgement
+                    {
+                        pending.push((message, envelope));
+                    }
+                }
+                Err(error) => {
+                    if message.body.contains(COORDINATION_ENVELOPE_MARKER) {
+                        parse_failures.push(CoordinationParseFailure {
+                            message_id: message.id.clone(),
+                            subject: message.subject.clone(),
+                            error,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut report = CoordinatedAckReport {
+            feature_enabled: true,
+            pending_found: pending.len(),
+            acknowledged: Vec::new(),
+            unresolved: Vec::new(),
+            parse_failures,
+        };
+
+        for (message, envelope) in pending {
+            let msg_id = message.id.clone().unwrap_or_else(|| "unknown".to_owned());
+            let thread_id = envelope.context.canonical_thread_id();
+            let orig_op_id = envelope.metadata.get("operation_id").cloned();
+            let reply_to = message
+                .from
+                .clone()
+                .or_else(|| envelope.metadata.get("actor").cloned());
+
+            if let Err(ack_err) = transport.ack_message(
+                &self.actor.project_key,
+                &self.actor.actor,
+                &msg_id,
+                Some(&thread_id),
+                orig_op_id.as_deref(),
+            ) {
+                report.unresolved.push(CoordinatedOperationOutcome {
+                    operation_id: orig_op_id.unwrap_or_else(|| msg_id.clone()),
+                    project_key: self.actor.project_key.clone(),
+                    actor: self.actor.actor.clone(),
+                    recipient: reply_to.unwrap_or_else(|| "<missing>".to_owned()),
+                    thread_id,
+                    mission_id: envelope.context.mission_id.clone(),
+                    task_id: envelope
+                        .context
+                        .bead_id
+                        .clone()
+                        .or_else(|| envelope.context.assignment_id.clone()),
+                    event_kind: CoordinationEventKind::Acknowledgement,
+                    ack_required: false,
+                    state: if ack_err.is_revoked() {
+                        CoordinationDeliveryState::NeedsFreshDecision
+                    } else {
+                        CoordinationDeliveryState::Unavailable
+                    },
+                    message_id: Some(msg_id),
+                    replay_id: None,
+                    outbox_entry_path: None,
+                    detail: Some(ack_err.detail().to_owned()),
+                });
+                continue;
+            }
+
+            let Some(reply_target) = reply_to.filter(|s| !s.trim().is_empty()) else {
+                report.unresolved.push(CoordinatedOperationOutcome {
+                    operation_id: orig_op_id.unwrap_or_else(|| msg_id.clone()),
+                    project_key: self.actor.project_key.clone(),
+                    actor: self.actor.actor.clone(),
+                    recipient: "<missing>".to_owned(),
+                    thread_id,
+                    mission_id: envelope.context.mission_id.clone(),
+                    task_id: envelope
+                        .context
+                        .bead_id
+                        .clone()
+                        .or_else(|| envelope.context.assignment_id.clone()),
+                    event_kind: CoordinationEventKind::Acknowledgement,
+                    ack_required: false,
+                    state: CoordinationDeliveryState::Unavailable,
+                    message_id: Some(msg_id),
+                    replay_id: None,
+                    outbox_entry_path: None,
+                    detail: Some("missing sender on ack-required message".to_owned()),
+                });
+                continue;
+            };
+
+            let mut metadata = HashMap::new();
+            metadata.insert("ack_for_message_id".to_owned(), msg_id.clone());
+            metadata.insert("acknowledged_by".to_owned(), self.actor.actor.clone());
+            if let Some(op_id) = orig_op_id {
+                metadata.insert("ack_for_operation_id".to_owned(), op_id);
+            }
+            let mut ctx = envelope.context.clone();
+            ctx.thread_id = Some(thread_id);
+            let body = if note.trim().is_empty() {
+                format!(
+                    "{} acknowledged coordination message {msg_id}.",
+                    self.actor.actor
+                )
+            } else {
+                note.to_owned()
+            };
+            let dispatched = self.emit_coordinated_event_at(
+                now_ms,
+                CoordinationEventRequest {
+                    kind: CoordinationEventKind::Acknowledgement,
+                    summary: format!("ack {msg_id}"),
+                    body,
+                    recipients: vec![reply_target],
+                    ack_required: false,
+                    context: ctx,
+                    reason_code: "mission.acknowledged".to_owned(),
+                    error_code: None,
+                    metadata,
+                },
+                SourceOperation::ReplyMessage,
+                OutboxImportance::Normal,
+            );
+            for outcome in dispatched.outcomes {
+                if outcome.state == CoordinationDeliveryState::Acknowledged {
+                    report.acknowledged.push(outcome);
+                } else {
+                    report.unresolved.push(outcome);
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Recover persisted outbox entries on restart, isolate corrupt files,
+    /// enforce sender authority and reservation expiry/supersession gates,
+    /// reconcile ambiguous post-submit outcomes before any replay, and replay
+    /// only entries proven safe to deliver without duplication.
+    pub fn recover_and_reconcile_outbox_at(
+        &self,
+        now_ms: i64,
+        available_recipients: &[String],
+        ack_available: bool,
+    ) -> Result<OutboxReconciliationReport, AgentMailOutboxStoreError> {
+        let recovered = self.outbox.recover()?;
+        let now_utc = ms_to_utc(now_ms);
+        let checked_at = now_utc.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let Some(transport) = &self.transport else {
+            let outcomes = recovered
+                .entries
+                .iter()
+                .map(|entry| OutboxReplayOutcome {
+                    replay_id: entry.replay_id.clone(),
+                    operation_id: recovered
+                        .states
+                        .get(&entry.replay_id)
+                        .map(|s| s.operation_id.clone()),
+                    source_operation: entry.source_operation,
+                    previous_state: entry.state,
+                    new_state: entry.state,
+                    delivery_state: CoordinationDeliveryState::Disabled,
+                    delivered_message_id: entry
+                        .replay_receipt
+                        .as_ref()
+                        .and_then(|r| r.delivered_message_id.clone()),
+                    detail: "agent-mail coordination is disabled; outbox inspected read-only"
+                        .to_owned(),
+                })
+                .collect();
+            return Ok(OutboxReconciliationReport {
+                feature_enabled: false,
+                recovered_valid: recovered.entries.len(),
+                corrupt_entries: recovered.corrupt_entries,
+                outcomes,
+            });
+        };
+
+        let recovered_valid = recovered.entries.len();
+        let mut outcomes = Vec::new();
+        for entry in recovered.entries {
+            if !matches!(
+                entry.state,
+                OutboxState::Queued | OutboxState::ReplayDryRunOk
+            ) {
+                continue;
+            }
+            let prev_state = entry.state;
+            let state = recovered.states.get(&entry.replay_id).cloned();
+            let op_id = state.as_ref().map(|s| s.operation_id.clone());
+
+            // Gate 1: Verify sender authority before ANY replay or claim.
+            if let MissionSenderAuthority::Revoked { reason } =
+                transport.verify_sender_authority(&entry.agent.project_key, &entry.agent.name)
+            {
+                let summary = redact_outbox_text(
+                    &format!("replay refused: sender authority revoked ({reason})"),
+                    MAX_BODY_PREVIEW_BYTES,
+                );
+                let updated = mark_outbox_entry_replay_failed(entry, checked_at.clone(), &summary)?;
+                self.outbox.update_entry(updated.clone(), state)?;
+                outcomes.push(OutboxReplayOutcome {
+                    replay_id: updated.replay_id,
+                    operation_id: op_id,
+                    source_operation: updated.source_operation,
+                    previous_state: prev_state,
+                    new_state: updated.state,
+                    delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                    delivered_message_id: None,
+                    detail: summary,
+                });
+                continue;
+            }
+
+            // Gate 2: Expired or superseded reservations MUST NOT be silently replayed.
+            if matches!(
+                entry.source_operation,
+                SourceOperation::FileReservation | SourceOperation::ReleaseReservation
+            ) {
+                let expired = is_reservation_expired(&entry, state.as_ref(), now_utc);
+                let superseded = state.as_ref().is_some_and(|s| s.reservation_superseded);
+                if expired || superseded {
+                    let reason = if superseded {
+                        "reservation intent superseded; fresh decision required"
+                    } else {
+                        "reservation intent expired before replay; fresh decision required"
+                    };
+                    let updated = mark_outbox_entry_superseded(entry, reason)?;
+                    let mut next_state = state;
+                    if let Some(s) = &mut next_state {
+                        s.reservation_superseded = true;
+                    }
+                    self.outbox.update_entry(updated.clone(), next_state)?;
+                    outcomes.push(OutboxReplayOutcome {
+                        replay_id: updated.replay_id,
+                        operation_id: op_id,
+                        source_operation: updated.source_operation,
+                        previous_state: prev_state,
+                        new_state: updated.state,
+                        delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                        delivered_message_id: None,
+                        detail: reason.to_owned(),
+                    });
+                    continue;
+                }
+            }
+
+            // Gate 3: Reconcile ambiguous post-submit outcomes BEFORE replaying.
+            let mut reconciled_message_id: Option<String> = None;
+            if state.as_ref().is_some_and(|s| {
+                s.outcome_certainty == OutboxOutcomeCertainty::AmbiguousAfterSubmit
+            }) {
+                let recipient = entry
+                    .recipients
+                    .to
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let lookup_op = op_id.as_deref().unwrap_or(&entry.replay_id);
+                match transport.lookup_operation(
+                    &entry.agent.project_key,
+                    lookup_op,
+                    entry.thread_id.as_deref(),
+                    recipient,
+                ) {
+                    MissionOperationLookup::Found { message_id, .. } => {
+                        reconciled_message_id = Some(message_id);
+                    }
+                    MissionOperationLookup::NotFound => {
+                        // Confirmed absent on server; safe to fall through to dry-run + replay.
+                    }
+                    MissionOperationLookup::Unsupported { reason } => {
+                        // Keep unresolved when no authoritative lookup exists: NEVER duplicate!
+                        outcomes.push(OutboxReplayOutcome {
+                            replay_id: entry.replay_id,
+                            operation_id: op_id,
+                            source_operation: entry.source_operation,
+                            previous_state: prev_state,
+                            new_state: entry.state,
+                            delivery_state: CoordinationDeliveryState::AmbiguousUnresolved,
+                            delivered_message_id: None,
+                            detail: format!(
+                                "ambiguous post-submit entry kept unresolved without authoritative lookup: {reason}"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            // Gate 4: Dry-run validation (also transitions directly to Replayed if
+            // authoritative lookup already confirmed `reconciled_message_id`).
+            let dry_run = AgentMailOutboxReplayDryRun {
+                checked_at: checked_at.clone(),
+                available_recipients: available_recipients.to_vec(),
+                ack_available,
+                available_attachment_paths: entry
+                    .attachments
+                    .iter()
+                    .map(|a| a.path.clone())
+                    .collect(),
+                delivered_message_id: reconciled_message_id.clone(),
+            };
+            let checked_entry = dry_run_replay_outbox_entry(entry, &dry_run)?;
+            if checked_entry.state == OutboxState::Replayed {
+                let mut next_state = state;
+                if let Some(s) = &mut next_state {
+                    s.outcome_certainty = OutboxOutcomeCertainty::ConfirmedDelivered;
+                }
+                let delivered_id = checked_entry
+                    .replay_receipt
+                    .as_ref()
+                    .and_then(|r| r.delivered_message_id.clone());
+                self.outbox
+                    .update_entry(checked_entry.clone(), next_state)?;
+                outcomes.push(OutboxReplayOutcome {
+                    replay_id: checked_entry.replay_id,
+                    operation_id: op_id,
+                    source_operation: checked_entry.source_operation,
+                    previous_state: prev_state,
+                    new_state: checked_entry.state,
+                    delivery_state: CoordinationDeliveryState::Acknowledged,
+                    delivered_message_id: delivered_id,
+                    detail: "reconciled existing server delivery without duplicate replay"
+                        .to_owned(),
+                });
+                continue;
+            }
+            if checked_entry.state != OutboxState::ReplayDryRunOk {
+                let fail_detail = checked_entry
+                    .replay_receipt
+                    .as_ref()
+                    .and_then(|r| r.failure_summary.clone())
+                    .unwrap_or_else(|| "replay dry-run failed".to_owned());
+                self.outbox.update_entry(checked_entry.clone(), state)?;
+                outcomes.push(OutboxReplayOutcome {
+                    replay_id: checked_entry.replay_id,
+                    operation_id: op_id,
+                    source_operation: checked_entry.source_operation,
+                    previous_state: prev_state,
+                    new_state: checked_entry.state,
+                    delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                    delivered_message_id: None,
+                    detail: fail_detail,
+                });
+                continue;
+            }
+
+            // Persist dry-run-ok state before attempting replay transport call.
+            self.outbox
+                .update_entry(checked_entry.clone(), state.clone())?;
+
+            // Gate 5: Execute replay over transport.
+            if checked_entry.source_operation == SourceOperation::FileReservation {
+                let Some(intent) = checked_entry.reservation_intent.clone() else {
+                    let failed = mark_outbox_entry_replay_failed(
+                        checked_entry,
+                        checked_at.clone(),
+                        "missing reservation_intent for replay",
+                    )?;
+                    self.outbox.update_entry(failed.clone(), state)?;
+                    outcomes.push(OutboxReplayOutcome {
+                        replay_id: failed.replay_id,
+                        operation_id: op_id,
+                        source_operation: failed.source_operation,
+                        previous_state: prev_state,
+                        new_state: failed.state,
+                        delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                        delivered_message_id: None,
+                        detail: "missing reservation_intent for replay".to_owned(),
+                    });
+                    continue;
+                };
+                let res_req = MissionReservationRequest {
+                    project_key: checked_entry.agent.project_key.clone(),
+                    actor: checked_entry.agent.name.clone(),
+                    mission_id: state
+                        .as_ref()
+                        .and_then(|s| s.mission_id.clone())
+                        .unwrap_or_else(|| "mission".to_owned()),
+                    task_id: state.as_ref().and_then(|s| s.task_id.clone()),
+                    thread_id: checked_entry
+                        .thread_id
+                        .clone()
+                        .unwrap_or_else(|| "mission".to_owned()),
+                    paths: intent.paths,
+                    exclusive: intent.exclusive,
+                    ttl_seconds: intent.ttl_seconds,
+                    reason: intent
+                        .reason_preview_redacted
+                        .unwrap_or_else(|| "reservation replay".to_owned()),
+                    operation_id: op_id
+                        .clone()
+                        .unwrap_or_else(|| checked_entry.replay_id.clone()),
+                };
+                match transport.reserve_files(&res_req) {
+                    MissionReservationTransportOutcome::Granted { .. } => {
+                        let delivered_id = format!("res-{}", res_req.operation_id);
+                        let replayed = mark_outbox_entry_replayed(
+                            checked_entry,
+                            checked_at.clone(),
+                            delivered_id.clone(),
+                        )?;
+                        let mut next_state = state;
+                        if let Some(s) = &mut next_state {
+                            s.outcome_certainty = OutboxOutcomeCertainty::ConfirmedDelivered;
+                        }
+                        self.outbox.update_entry(replayed.clone(), next_state)?;
+                        outcomes.push(OutboxReplayOutcome {
+                            replay_id: replayed.replay_id,
+                            operation_id: op_id,
+                            source_operation: replayed.source_operation,
+                            previous_state: prev_state,
+                            new_state: replayed.state,
+                            delivery_state: CoordinationDeliveryState::Acknowledged,
+                            delivered_message_id: Some(delivered_id),
+                            detail: "reservation replayed and granted".to_owned(),
+                        });
+                    }
+                    MissionReservationTransportOutcome::Conflict { conflicting_paths } => {
+                        let summary = redact_outbox_text(
+                            &format!(
+                                "reservation replay conflict on {}",
+                                conflicting_paths.join(",")
+                            ),
+                            MAX_BODY_PREVIEW_BYTES,
+                        );
+                        let failed = mark_outbox_entry_replay_failed(
+                            checked_entry,
+                            checked_at.clone(),
+                            &summary,
+                        )?;
+                        self.outbox.update_entry(failed.clone(), state)?;
+                        outcomes.push(OutboxReplayOutcome {
+                            replay_id: failed.replay_id,
+                            operation_id: op_id,
+                            source_operation: failed.source_operation,
+                            previous_state: prev_state,
+                            new_state: failed.state,
+                            delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                            delivered_message_id: None,
+                            detail: summary,
+                        });
+                    }
+                    MissionReservationTransportOutcome::PermissionRevoked(msg)
+                    | MissionReservationTransportOutcome::Unavailable(msg)
+                    | MissionReservationTransportOutcome::AmbiguousAfterSubmit(msg) => {
+                        let summary = redact_outbox_text(&msg, MAX_BODY_PREVIEW_BYTES);
+                        let failed = mark_outbox_entry_replay_failed(
+                            checked_entry,
+                            checked_at.clone(),
+                            &summary,
+                        )?;
+                        self.outbox.update_entry(failed.clone(), state)?;
+                        outcomes.push(OutboxReplayOutcome {
+                            replay_id: failed.replay_id,
+                            operation_id: op_id,
+                            source_operation: failed.source_operation,
+                            previous_state: prev_state,
+                            new_state: failed.state,
+                            delivery_state: CoordinationDeliveryState::NeedsFreshDecision,
+                            delivered_message_id: None,
+                            detail: summary,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let recipient = checked_entry
+                .recipients
+                .to
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let replay_subject = state
+                .as_ref()
+                .map(|s| s.replay_subject_redacted.clone())
+                .unwrap_or_else(|| checked_entry.subject.clone());
+            let replay_body = state
+                .as_ref()
+                .map(|s| s.replay_body_redacted.clone())
+                .unwrap_or_else(|| {
+                    checked_entry
+                        .body_policy
+                        .body_preview_redacted
+                        .clone()
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Outbox replay digest {}",
+                                checked_entry.body_policy.body_sha256
+                            )
+                        })
+                });
+            let replay_send_req = MissionMailSendRequest {
+                project_key: checked_entry.agent.project_key.clone(),
+                actor: checked_entry.agent.name.clone(),
+                to: recipient,
+                thread_id: checked_entry
+                    .thread_id
+                    .clone()
+                    .unwrap_or_else(|| "mission".to_owned()),
+                subject: replay_subject,
+                body: replay_body,
+                ack_required: checked_entry.ack_required,
+                operation_id: op_id
+                    .clone()
+                    .unwrap_or_else(|| checked_entry.replay_id.clone()),
+                mission_id: state
+                    .as_ref()
+                    .and_then(|s| s.mission_id.clone())
+                    .unwrap_or_else(|| "mission".to_owned()),
+                task_id: state.as_ref().and_then(|s| s.task_id.clone()),
+            };
+
+            match transport.send_coordination_message(&replay_send_req) {
+                Ok(message_id) => {
+                    let replayed = mark_outbox_entry_replayed(
+                        checked_entry,
+                        checked_at.clone(),
+                        message_id.clone(),
+                    )?;
+                    let mut next_state = state;
+                    if let Some(s) = &mut next_state {
+                        s.outcome_certainty = OutboxOutcomeCertainty::ConfirmedDelivered;
+                    }
+                    self.outbox.update_entry(replayed.clone(), next_state)?;
+                    outcomes.push(OutboxReplayOutcome {
+                        replay_id: replayed.replay_id,
+                        operation_id: op_id,
+                        source_operation: replayed.source_operation,
+                        previous_state: prev_state,
+                        new_state: replayed.state,
+                        delivery_state: if replayed.ack_required {
+                            CoordinationDeliveryState::DeliveredPendingAck
+                        } else {
+                            CoordinationDeliveryState::Acknowledged
+                        },
+                        delivered_message_id: Some(message_id),
+                        detail: "replayed outbox entry cleanly".to_owned(),
+                    });
+                }
+                Err(err) if err.is_ambiguous() => {
+                    let mut next_state = state;
+                    if let Some(s) = &mut next_state {
+                        s.outcome_certainty = OutboxOutcomeCertainty::AmbiguousAfterSubmit;
+                    }
+                    self.outbox
+                        .update_entry(checked_entry.clone(), next_state)?;
+                    outcomes.push(OutboxReplayOutcome {
+                        replay_id: checked_entry.replay_id,
+                        operation_id: op_id,
+                        source_operation: checked_entry.source_operation,
+                        previous_state: prev_state,
+                        new_state: checked_entry.state,
+                        delivery_state: CoordinationDeliveryState::AmbiguousUnresolved,
+                        delivered_message_id: None,
+                        detail: redact_outbox_text(err.detail(), MAX_BODY_PREVIEW_BYTES),
+                    });
+                }
+                Err(err) => {
+                    let summary = redact_outbox_text(err.detail(), MAX_BODY_PREVIEW_BYTES);
+                    let failed = mark_outbox_entry_replay_failed(
+                        checked_entry,
+                        checked_at.clone(),
+                        &summary,
+                    )?;
+                    self.outbox.update_entry(failed.clone(), state)?;
+                    outcomes.push(OutboxReplayOutcome {
+                        replay_id: failed.replay_id,
+                        operation_id: op_id,
+                        source_operation: failed.source_operation,
+                        previous_state: prev_state,
+                        new_state: failed.state,
+                        delivery_state: if err.is_revoked() {
+                            CoordinationDeliveryState::NeedsFreshDecision
+                        } else {
+                            CoordinationDeliveryState::Unavailable
+                        },
+                        delivered_message_id: None,
+                        detail: summary,
+                    });
+                }
+            }
+        }
+
+        Ok(OutboxReconciliationReport {
+            feature_enabled: true,
+            recovered_valid,
+            corrupt_entries: recovered.corrupt_entries,
+            outcomes,
+        })
+    }
+}
+
+fn ms_to_utc(now_ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now)
+}
+
+fn is_reservation_expired(
+    entry: &AgentMailOutboxEntry,
+    state: Option<&OutboxEntryReconciliationState>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if let Some(expires_str) = state.and_then(|s| s.reservation_expires_at.as_deref())
+        && let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_str)
+    {
+        return now_utc >= expires_at.with_timezone(&Utc);
+    }
+    if let (Some(intent), Ok(created)) = (
+        entry.reservation_intent.as_ref(),
+        DateTime::parse_from_rfc3339(&entry.created_at),
+    ) {
+        let ttl_i64 = i64::try_from(intent.ttl_seconds).unwrap_or(i64::MAX);
+        let expires_at = created.with_timezone(&Utc) + ChronoDuration::seconds(ttl_i64);
+        return now_utc >= expires_at;
+    }
+    false
+}
+
 #[cfg(feature = "agent-mail")]
 impl MissionMailTransport for crate::agent_mail_bridge::AgentMailBridge {
     fn send_message(&self, to: &str, subject: &str, body: &str) -> Result<String, String> {
@@ -1060,6 +3001,156 @@ impl MissionMailTransport for crate::agent_mail_bridge::AgentMailBridge {
             .into_iter()
             .map(Into::into)
             .collect()
+    }
+
+    fn is_available(&self) -> bool {
+        self.is_available()
+    }
+
+    fn send_coordination_message(
+        &self,
+        request: &MissionMailSendRequest,
+    ) -> Result<String, MissionMailSendError> {
+        let bridge_req = crate::agent_mail_bridge::BridgeSendRequest {
+            project_key: Some(request.project_key.clone()),
+            from: Some(request.actor.clone()),
+            to: request.to.clone(),
+            thread_id: Some(request.thread_id.clone()),
+            subject: request.subject.clone(),
+            body: request.body.clone(),
+            ack_required: request.ack_required,
+            operation_id: Some(request.operation_id.clone()),
+            mission_id: Some(request.mission_id.clone()),
+            task_id: request.task_id.clone(),
+        };
+        self.send_message_detailed(&bridge_req)
+            .map(|id| id.as_str().to_owned())
+            .map_err(|err| match err {
+                crate::agent_mail_bridge::AgentMailBridgeSendError::Unavailable(m) => {
+                    MissionMailSendError::Unavailable(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::PermissionDenied(m) => {
+                    MissionMailSendError::PermissionRevoked(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::RejectedBeforeSubmit(m) => {
+                    MissionMailSendError::RejectedBeforeSubmit(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::AmbiguousOutcome(m) => {
+                    MissionMailSendError::AmbiguousAfterSubmit(m)
+                }
+            })
+    }
+
+    fn fetch_inbox_for_project(
+        &self,
+        agent_name: &str,
+        project_key: &str,
+    ) -> Vec<CoordinationInboxMessage> {
+        self.fetch_inbox_for_project(agent_name, Some(project_key))
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    fn lookup_operation(
+        &self,
+        project_key: &str,
+        operation_id: &str,
+        thread_id: Option<&str>,
+        recipient: &str,
+    ) -> MissionOperationLookup {
+        match self.lookup_operation(project_key, operation_id, thread_id, recipient) {
+            crate::agent_mail_bridge::BridgeOperationLookup::Found {
+                message_id,
+                acknowledged,
+            } => MissionOperationLookup::Found {
+                message_id,
+                acknowledged,
+            },
+            crate::agent_mail_bridge::BridgeOperationLookup::NotFound => {
+                MissionOperationLookup::NotFound
+            }
+            crate::agent_mail_bridge::BridgeOperationLookup::Unsupported { reason } => {
+                MissionOperationLookup::Unsupported { reason }
+            }
+        }
+    }
+
+    fn verify_sender_authority(&self, project_key: &str, actor: &str) -> MissionSenderAuthority {
+        match self.verify_sender_authority(project_key, actor) {
+            crate::agent_mail_bridge::BridgeSenderAuthority::Active => {
+                MissionSenderAuthority::Active
+            }
+            crate::agent_mail_bridge::BridgeSenderAuthority::Revoked { reason } => {
+                MissionSenderAuthority::Revoked { reason }
+            }
+            crate::agent_mail_bridge::BridgeSenderAuthority::Unknown { reason } => {
+                MissionSenderAuthority::Unknown { reason }
+            }
+        }
+    }
+
+    fn reserve_files(
+        &self,
+        request: &MissionReservationRequest,
+    ) -> MissionReservationTransportOutcome {
+        let bridge_req = crate::agent_mail_bridge::BridgeReservationRequest {
+            project_key: request.project_key.clone(),
+            actor: request.actor.clone(),
+            paths: request.paths.clone(),
+            exclusive: request.exclusive,
+            ttl_seconds: request.ttl_seconds,
+            reason: request.reason.clone(),
+            operation_id: request.operation_id.clone(),
+        };
+        match self.reserve_files_detailed(&bridge_req) {
+            crate::agent_mail_bridge::BridgeReservationOutcome::Granted {
+                granted,
+                expires_at,
+            } => MissionReservationTransportOutcome::Granted {
+                granted,
+                expires_at,
+            },
+            crate::agent_mail_bridge::BridgeReservationOutcome::Conflict { conflicts } => {
+                MissionReservationTransportOutcome::Conflict {
+                    conflicting_paths: conflicts.into_iter().map(|c| c.path).collect(),
+                }
+            }
+            crate::agent_mail_bridge::BridgeReservationOutcome::PermissionDenied(m) => {
+                MissionReservationTransportOutcome::PermissionRevoked(m)
+            }
+            crate::agent_mail_bridge::BridgeReservationOutcome::Unavailable(m) => {
+                MissionReservationTransportOutcome::Unavailable(m)
+            }
+            crate::agent_mail_bridge::BridgeReservationOutcome::AmbiguousOutcome(m) => {
+                MissionReservationTransportOutcome::AmbiguousAfterSubmit(m)
+            }
+        }
+    }
+
+    fn ack_message(
+        &self,
+        project_key: &str,
+        actor: &str,
+        message_id: &str,
+        thread_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> Result<(), MissionMailSendError> {
+        self.ack_message(project_key, actor, message_id, thread_id, operation_id)
+            .map_err(|err| match err {
+                crate::agent_mail_bridge::AgentMailBridgeSendError::Unavailable(m) => {
+                    MissionMailSendError::Unavailable(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::PermissionDenied(m) => {
+                    MissionMailSendError::PermissionRevoked(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::RejectedBeforeSubmit(m) => {
+                    MissionMailSendError::RejectedBeforeSubmit(m)
+                }
+                crate::agent_mail_bridge::AgentMailBridgeSendError::AmbiguousOutcome(m) => {
+                    MissionMailSendError::AmbiguousAfterSubmit(m)
+                }
+            })
     }
 }
 

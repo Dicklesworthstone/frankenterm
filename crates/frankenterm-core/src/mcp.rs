@@ -116,6 +116,7 @@ pub use mcp_proxy::{
     mcp_proxy_call_dispatch_failure_count, mcp_proxy_destructive_filtered_count,
     mcp_proxy_mount_failure_count, mcp_proxy_unaudited_degraded_skip_count,
 };
+pub use mcp_resources::read_agent_mail_outbox_mcp_resource_json;
 use mcp_resources::{
     WaAccountsByServiceTemplateResource, WaAccountsResource, WaAgentMailOutboxResource,
     WaAttentionCurrentResource, WaAttentionItemTemplateResource, WaAttestationRetractionsResource,

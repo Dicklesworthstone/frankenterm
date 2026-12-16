@@ -10,24 +10,27 @@
 //! default feature set under ft-ok02z): standard builds do not compile this
 //! module. Enable with `--features agent-mail`.
 //!
-//! # Integration status (ft-ok02z) — NOT WIRED
+//! # Integration status
 //!
-//! [`AgentMailBridge`] is fully implemented (it genuinely shells out to the
-//! `agent_mail` binary with timeout/redaction/typed-JSON parsing) but has **no
-//! production caller** — every constructor is in tests. The only agent-mail code
-//! reachable from the `ft` CLI is the read-only outbox surface viewer
-//! (`load_agent_mail_outbox_surface`), which is unconditional and does not use
-//! this feature. Treat the API docs as describing an available-but-unwired
-//! transport, not active coordination. Wiring into a live mission/fleet
-//! lifecycle (and any re-promotion to default) is tracked by ft-7c21y.
+//! [`AgentMailBridge`] is wired as the opt-in (`--features agent-mail`)
+//! subprocess transport for [`crate::mission_agent_mail::MissionMailCoordinator`]
+//! and [`crate::mission_agent_mail::MissionAgentMailKernel`]. It binds
+//! project, actor, thread, task, and operation identities over the `agent_mail`
+//! CLI, classifies pre-submit vs ambiguous-after-submit transport failures,
+//! supports authoritative operation lookup and sender authority verification,
+//! and feeds delivery failures into the durable redacted outbox
+//! ([`crate::agent_mail_outbox::AgentMailOutboxStore`]). Standard builds
+//! without `--features agent-mail` report feature-disabled state explicitly.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::subprocess_bridge::SubprocessBridge;
+use crate::subprocess_bridge::{BridgeError, SubprocessBridge};
 
 // =============================================================================
 // Types
@@ -153,9 +156,138 @@ pub struct SendResponse {
     /// Whether the send succeeded.
     #[serde(default)]
     pub success: bool,
+    /// Optional structured error code from the transport.
+    #[serde(default)]
+    pub error_code: Option<String>,
+    /// Optional error detail from the transport.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// True if the transport failed after submission so acceptance is uncertain.
+    #[serde(default)]
+    pub ambiguous: bool,
     /// Forward-compatibility.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Rich identity-bound message send request passed to `agent_mail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeSendRequest {
+    pub project_key: Option<String>,
+    pub from: Option<String>,
+    pub to: String,
+    pub thread_id: Option<String>,
+    pub subject: String,
+    pub body: String,
+    pub ack_required: bool,
+    pub operation_id: Option<String>,
+    pub mission_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+/// Classified bridge send error separating pre-submit failures from
+/// ambiguous post-submit outcomes and revoked authority.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentMailBridgeSendError {
+    #[error("agent_mail transport unavailable: {0}")]
+    Unavailable(String),
+    #[error("agent_mail permission denied or sender revoked: {0}")]
+    PermissionDenied(String),
+    #[error("agent_mail rejected request before submit: {0}")]
+    RejectedBeforeSubmit(String),
+    #[error("agent_mail transport outcome ambiguous after submit: {0}")]
+    AmbiguousOutcome(String),
+}
+
+/// Response wrapper for authoritative operation lookup (`agent_mail lookup`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationLookupResponse {
+    #[serde(default)]
+    pub supported: Option<bool>,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Authoritative lookup result for reconciling an ambiguous send/reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeOperationLookup {
+    Found {
+        message_id: String,
+        acknowledged: bool,
+    },
+    NotFound,
+    Unsupported {
+        reason: String,
+    },
+}
+
+/// Response wrapper for sender authority checks (`agent_mail whoami`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SenderAuthorityResponse {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Verified sender authority status prior to replay or submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeSenderAuthority {
+    Active,
+    Revoked { reason: String },
+    Unknown { reason: String },
+}
+
+/// Response wrapper for message acknowledgement (`agent_mail ack`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckResponse {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Detailed project/TTL-bound file reservation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeReservationRequest {
+    pub project_key: String,
+    pub actor: String,
+    pub paths: Vec<String>,
+    pub exclusive: bool,
+    pub ttl_seconds: u64,
+    pub reason: String,
+    pub operation_id: String,
+}
+
+/// Classified outcome of a detailed file reservation request.
+#[derive(Debug, Clone)]
+pub enum BridgeReservationOutcome {
+    Granted {
+        granted: Vec<String>,
+        expires_at: Option<String>,
+    },
+    Conflict {
+        conflicts: Vec<FileConflict>,
+    },
+    PermissionDenied(String),
+    Unavailable(String),
+    AmbiguousOutcome(String),
 }
 
 /// Response wrapper for release_files.
@@ -198,6 +330,9 @@ pub struct AgentMailBridge {
     reserve_bridge: SubprocessBridge<ReservationResult>,
     release_bridge: SubprocessBridge<ReleaseResponse>,
     register_bridge: SubprocessBridge<AgentRegistration>,
+    lookup_bridge: SubprocessBridge<OperationLookupResponse>,
+    authority_bridge: SubprocessBridge<SenderAuthorityResponse>,
+    ack_bridge: SubprocessBridge<AckResponse>,
 }
 
 /// The CLI binary name to look for.
@@ -209,12 +344,57 @@ impl AgentMailBridge {
     /// Searches for the `agent_mail` binary in PATH and `/dp`.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_binary_name(BINARY_NAME)
+    }
+
+    /// Create a new agent mail bridge targeting an explicit binary name or path.
+    #[must_use]
+    pub fn with_binary_name(binary_name: impl AsRef<str>) -> Self {
+        let name = binary_name.as_ref();
         Self {
-            msg_bridge: SubprocessBridge::new(BINARY_NAME),
-            inbox_bridge: SubprocessBridge::new(BINARY_NAME),
-            reserve_bridge: SubprocessBridge::new(BINARY_NAME),
-            release_bridge: SubprocessBridge::new(BINARY_NAME),
-            register_bridge: SubprocessBridge::new(BINARY_NAME),
+            msg_bridge: SubprocessBridge::new(name),
+            inbox_bridge: SubprocessBridge::new(name),
+            reserve_bridge: SubprocessBridge::new(name),
+            release_bridge: SubprocessBridge::new(name),
+            register_bridge: SubprocessBridge::new(name),
+            lookup_bridge: SubprocessBridge::new(name),
+            authority_bridge: SubprocessBridge::new(name),
+            ack_bridge: SubprocessBridge::new(name),
+        }
+    }
+
+    /// Override project search roots used after PATH lookup.
+    #[must_use]
+    pub fn with_search_paths<I, P>(self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let roots: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        Self {
+            msg_bridge: self.msg_bridge.with_search_paths(roots.clone()),
+            inbox_bridge: self.inbox_bridge.with_search_paths(roots.clone()),
+            reserve_bridge: self.reserve_bridge.with_search_paths(roots.clone()),
+            release_bridge: self.release_bridge.with_search_paths(roots.clone()),
+            register_bridge: self.register_bridge.with_search_paths(roots.clone()),
+            lookup_bridge: self.lookup_bridge.with_search_paths(roots.clone()),
+            authority_bridge: self.authority_bridge.with_search_paths(roots.clone()),
+            ack_bridge: self.ack_bridge.with_search_paths(roots),
+        }
+    }
+
+    /// Override subprocess timeout for all bridge commands.
+    #[must_use]
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self {
+            msg_bridge: self.msg_bridge.with_timeout(timeout),
+            inbox_bridge: self.inbox_bridge.with_timeout(timeout),
+            reserve_bridge: self.reserve_bridge.with_timeout(timeout),
+            release_bridge: self.release_bridge.with_timeout(timeout),
+            register_bridge: self.register_bridge.with_timeout(timeout),
+            lookup_bridge: self.lookup_bridge.with_timeout(timeout),
+            authority_bridge: self.authority_bridge.with_timeout(timeout),
+            ack_bridge: self.ack_bridge.with_timeout(timeout),
         }
     }
 
@@ -435,6 +615,351 @@ impl AgentMailBridge {
             .iter()
             .filter(|m| !m.read)
             .count()
+    }
+
+    /// Send an identity-bound message with classified pre-submit vs ambiguous
+    /// post-submit error reporting.
+    pub fn send_message_detailed(
+        &self,
+        req: &BridgeSendRequest,
+    ) -> Result<MessageId, AgentMailBridgeSendError> {
+        let mut owned_args: Vec<String> = vec![
+            "send".to_owned(),
+            "--format=json".to_owned(),
+            "--to".to_owned(),
+            req.to.clone(),
+            "--subject".to_owned(),
+            req.subject.clone(),
+            "--body".to_owned(),
+            req.body.clone(),
+        ];
+        if let Some(project) = &req.project_key {
+            owned_args.push("--project".to_owned());
+            owned_args.push(project.clone());
+        }
+        if let Some(from) = &req.from {
+            owned_args.push("--from".to_owned());
+            owned_args.push(from.clone());
+        }
+        if let Some(thread_id) = &req.thread_id {
+            owned_args.push("--thread".to_owned());
+            owned_args.push(thread_id.clone());
+        }
+        if let Some(operation_id) = &req.operation_id {
+            owned_args.push("--operation-id".to_owned());
+            owned_args.push(operation_id.clone());
+        }
+        if let Some(mission_id) = &req.mission_id {
+            owned_args.push("--mission-id".to_owned());
+            owned_args.push(mission_id.clone());
+        }
+        if let Some(task_id) = &req.task_id {
+            owned_args.push("--task-id".to_owned());
+            owned_args.push(task_id.clone());
+        }
+        if req.ack_required {
+            owned_args.push("--ack-required".to_owned());
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self.msg_bridge.invoke(&arg_refs) {
+            Ok(resp) if resp.success => {
+                let id = resp.message_id.unwrap_or_else(|| "unknown".to_owned());
+                Ok(MessageId::new(id))
+            }
+            Ok(resp) => {
+                let code = resp.error_code.as_deref().unwrap_or("");
+                let detail = resp
+                    .error
+                    .clone()
+                    .or_else(|| resp.error_code.clone())
+                    .unwrap_or_else(|| "success=false".to_owned());
+                if resp.ambiguous || code == "ambiguous_after_submit" {
+                    Err(AgentMailBridgeSendError::AmbiguousOutcome(detail))
+                } else if matches!(
+                    code,
+                    "sender_revoked" | "permission_denied" | "contact_blocked"
+                ) {
+                    Err(AgentMailBridgeSendError::PermissionDenied(detail))
+                } else if matches!(code, "unavailable" | "api_unreachable") {
+                    Err(AgentMailBridgeSendError::Unavailable(detail))
+                } else {
+                    Err(AgentMailBridgeSendError::RejectedBeforeSubmit(detail))
+                }
+            }
+            Err(err) => Err(classify_bridge_send_error(&err)),
+        }
+    }
+
+    /// Fetch inbox messages scoped to an explicit project when supplied.
+    pub fn fetch_inbox_for_project(
+        &self,
+        agent_name: &str,
+        project_key: Option<&str>,
+    ) -> Vec<MailMessage> {
+        let mut owned_args = vec![
+            "inbox".to_owned(),
+            "--format=json".to_owned(),
+            "--agent".to_owned(),
+            agent_name.to_owned(),
+        ];
+        if let Some(project) = project_key {
+            owned_args.push("--project".to_owned());
+            owned_args.push(project.to_owned());
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self.inbox_bridge.invoke(&arg_refs) {
+            Ok(messages) => messages,
+            Err(err) => {
+                warn!(
+                    bridge = "agent_mail",
+                    agent = agent_name,
+                    error = %err,
+                    "fetch_inbox_for_project failed"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Perform an authoritative operation-ID lookup to reconcile an ambiguous
+    /// delivery before replay. Returns `Unsupported` whenever the transport
+    /// cannot confirm absence authoritatively.
+    pub fn lookup_operation(
+        &self,
+        project_key: &str,
+        operation_id: &str,
+        thread_id: Option<&str>,
+        recipient: &str,
+    ) -> BridgeOperationLookup {
+        let mut owned_args = vec![
+            "lookup".to_owned(),
+            "--format=json".to_owned(),
+            "--project".to_owned(),
+            project_key.to_owned(),
+            "--operation-id".to_owned(),
+            operation_id.to_owned(),
+            "--to".to_owned(),
+            recipient.to_owned(),
+        ];
+        if let Some(thread) = thread_id {
+            owned_args.push("--thread".to_owned());
+            owned_args.push(thread.to_owned());
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self.lookup_bridge.invoke(&arg_refs) {
+            Ok(resp) => {
+                if resp.supported == Some(false) {
+                    return BridgeOperationLookup::Unsupported {
+                        reason: resp
+                            .reason
+                            .unwrap_or_else(|| "lookup unsupported by server".to_owned()),
+                    };
+                }
+                if resp.found {
+                    if let Some(message_id) = resp.message_id.filter(|id| !id.trim().is_empty()) {
+                        BridgeOperationLookup::Found {
+                            message_id,
+                            acknowledged: resp.acknowledged,
+                        }
+                    } else {
+                        BridgeOperationLookup::Unsupported {
+                            reason: "lookup returned found=true without message_id".to_owned(),
+                        }
+                    }
+                } else {
+                    BridgeOperationLookup::NotFound
+                }
+            }
+            Err(err) => BridgeOperationLookup::Unsupported {
+                reason: format!("lookup unavailable: {err}"),
+            },
+        }
+    }
+
+    /// Check whether `actor` still holds active authority in `project_key`.
+    pub fn verify_sender_authority(&self, project_key: &str, actor: &str) -> BridgeSenderAuthority {
+        match self.authority_bridge.invoke(&[
+            "whoami",
+            "--format=json",
+            "--project",
+            project_key,
+            "--agent",
+            actor,
+        ]) {
+            Ok(resp) => {
+                if resp.revoked {
+                    BridgeSenderAuthority::Revoked {
+                        reason: resp
+                            .reason
+                            .unwrap_or_else(|| "sender authority revoked".to_owned()),
+                    }
+                } else if resp.active {
+                    BridgeSenderAuthority::Active
+                } else {
+                    BridgeSenderAuthority::Unknown {
+                        reason: resp
+                            .reason
+                            .unwrap_or_else(|| "sender authority not active".to_owned()),
+                    }
+                }
+            }
+            Err(BridgeError::ExitCode(77)) => BridgeSenderAuthority::Revoked {
+                reason: "sender authority revoked (exit code 77)".to_owned(),
+            },
+            Err(err) => BridgeSenderAuthority::Unknown {
+                reason: format!("authority check failed: {err}"),
+            },
+        }
+    }
+
+    /// Request a project/TTL-bound file reservation with classified failure semantics.
+    pub fn reserve_files_detailed(
+        &self,
+        req: &BridgeReservationRequest,
+    ) -> BridgeReservationOutcome {
+        let paths_arg = req.paths.join(",");
+        let ttl_arg = req.ttl_seconds.to_string();
+        let mut owned_args = vec![
+            "reserve".to_owned(),
+            "--format=json".to_owned(),
+            "--project".to_owned(),
+            req.project_key.clone(),
+            "--agent".to_owned(),
+            req.actor.clone(),
+            "--paths".to_owned(),
+            paths_arg,
+            "--ttl-seconds".to_owned(),
+            ttl_arg,
+            "--operation-id".to_owned(),
+            req.operation_id.clone(),
+            "--reason".to_owned(),
+            req.reason.clone(),
+        ];
+        if req.exclusive {
+            owned_args.push("--exclusive".to_owned());
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self.reserve_bridge.invoke(&arg_refs) {
+            Ok(res) => match res.status {
+                ReservationStatus::Granted => {
+                    let expires_at = res
+                        .extra
+                        .get("expires_at")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    BridgeReservationOutcome::Granted {
+                        granted: res.granted,
+                        expires_at,
+                    }
+                }
+                ReservationStatus::Conflict => BridgeReservationOutcome::Conflict {
+                    conflicts: res.conflicts,
+                },
+                ReservationStatus::Unavailable => {
+                    let code = res
+                        .extra
+                        .get("error_code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let detail = res
+                        .extra
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("reservation service unavailable")
+                        .to_owned();
+                    if matches!(code, "sender_revoked" | "permission_denied") {
+                        BridgeReservationOutcome::PermissionDenied(detail)
+                    } else if res
+                        .extra
+                        .get("ambiguous")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        BridgeReservationOutcome::AmbiguousOutcome(detail)
+                    } else {
+                        BridgeReservationOutcome::Unavailable(detail)
+                    }
+                }
+            },
+            Err(err) => match classify_bridge_send_error(&err) {
+                AgentMailBridgeSendError::PermissionDenied(msg) => {
+                    BridgeReservationOutcome::PermissionDenied(msg)
+                }
+                AgentMailBridgeSendError::AmbiguousOutcome(msg) => {
+                    BridgeReservationOutcome::AmbiguousOutcome(msg)
+                }
+                AgentMailBridgeSendError::Unavailable(msg)
+                | AgentMailBridgeSendError::RejectedBeforeSubmit(msg) => {
+                    BridgeReservationOutcome::Unavailable(msg)
+                }
+            },
+        }
+    }
+
+    /// Explicitly acknowledge a delivered message on the transport.
+    pub fn ack_message(
+        &self,
+        project_key: &str,
+        actor: &str,
+        message_id: &str,
+        thread_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> Result<(), AgentMailBridgeSendError> {
+        let mut owned_args = vec![
+            "ack".to_owned(),
+            "--format=json".to_owned(),
+            "--project".to_owned(),
+            project_key.to_owned(),
+            "--agent".to_owned(),
+            actor.to_owned(),
+            "--message-id".to_owned(),
+            message_id.to_owned(),
+        ];
+        if let Some(thread) = thread_id {
+            owned_args.push("--thread".to_owned());
+            owned_args.push(thread.to_owned());
+        }
+        if let Some(op) = operation_id {
+            owned_args.push("--operation-id".to_owned());
+            owned_args.push(op.to_owned());
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self.ack_bridge.invoke(&arg_refs) {
+            Ok(resp) if resp.success => Ok(()),
+            Ok(resp) => Err(AgentMailBridgeSendError::RejectedBeforeSubmit(
+                resp.error.unwrap_or_else(|| "ack success=false".to_owned()),
+            )),
+            Err(err) => Err(classify_bridge_send_error(&err)),
+        }
+    }
+}
+
+fn classify_bridge_send_error(err: &BridgeError) -> AgentMailBridgeSendError {
+    match err {
+        BridgeError::BinaryNotFound => {
+            AgentMailBridgeSendError::Unavailable("agent_mail binary not found".to_owned())
+        }
+        BridgeError::ExitCode(77) => AgentMailBridgeSendError::PermissionDenied(
+            "sender revoked or contact permission blocked (exit code 77)".to_owned(),
+        ),
+        BridgeError::ExitCode(69 | 75 | 111 | 126 | 127) => AgentMailBridgeSendError::Unavailable(
+            format!("agent_mail transport unavailable ({err})"),
+        ),
+        BridgeError::ExitCode(124 | -1)
+        | BridgeError::Timeout(_)
+        | BridgeError::Cancelled
+        | BridgeError::ParseError
+        | BridgeError::CaptureIncomplete { .. }
+        | BridgeError::CleanupIncomplete { .. }
+        | BridgeError::OutputTooLarge { .. } => AgentMailBridgeSendError::AmbiguousOutcome(
+            format!("transport interrupted after dispatch ({err})"),
+        ),
+        BridgeError::ExitCode(code) => {
+            AgentMailBridgeSendError::RejectedBeforeSubmit(format!("exit code {code}"))
+        }
+        BridgeError::Io(kind) => {
+            AgentMailBridgeSendError::Unavailable(format!("transport I/O error: {kind:?}"))
+        }
     }
 }
 
@@ -806,16 +1331,7 @@ mod tests {
         write_executable(&bin, script_body);
         let bin_path = bin.to_string_lossy().into_owned();
 
-        (
-            dir,
-            AgentMailBridge {
-                msg_bridge: SubprocessBridge::new(&bin_path),
-                inbox_bridge: SubprocessBridge::new(&bin_path),
-                reserve_bridge: SubprocessBridge::new(&bin_path),
-                release_bridge: SubprocessBridge::new(&bin_path),
-                register_bridge: SubprocessBridge::new(&bin_path),
-            },
-        )
+        (dir, AgentMailBridge::with_binary_name(&bin_path))
     }
 
     // -------------------------------------------------------------------------
@@ -823,13 +1339,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn unavailable_bridge() -> AgentMailBridge {
-        AgentMailBridge {
-            msg_bridge: SubprocessBridge::new("definitely-missing-agent-mail-xyz"),
-            inbox_bridge: SubprocessBridge::new("definitely-missing-agent-mail-xyz"),
-            reserve_bridge: SubprocessBridge::new("definitely-missing-agent-mail-xyz"),
-            release_bridge: SubprocessBridge::new("definitely-missing-agent-mail-xyz"),
-            register_bridge: SubprocessBridge::new("definitely-missing-agent-mail-xyz"),
-        }
+        AgentMailBridge::with_binary_name("definitely-missing-agent-mail-xyz")
     }
 
     #[test]
