@@ -1647,8 +1647,9 @@ SEE ALSO:
     ft reproduce export --kind manual        Export a manual incident bundle
     ft reproduce export --out /tmp/bundle    Export to specific directory
     ft reproduce replay /path/to/bundle      Replay a bundle for deterministic analysis
-    ft reproduce replay /path/to/bundle --mode policy   Re-run policy evaluation
-    ft reproduce replay /path/to/bundle --mode rules    Re-run rule/pattern matching
+    ft reproduce replay /path/to/bundle --mode policy    Re-run policy evaluation
+    ft reproduce replay /path/to/bundle --mode rules     Re-run rule/pattern matching
+    ft reproduce replay /path/to/bundle --mode workflow  Validate recorded workflow traces offline
 
 SEE ALSO:
     ft doctor     Run diagnostics
@@ -3385,7 +3386,7 @@ enum ReproduceCommands {
         /// Path to the incident bundle directory
         bundle: PathBuf,
 
-        /// Replay mode: policy (re-run policy eval) or rules (re-run pattern matching)
+        /// Replay mode: policy (consistency + redaction), rules (event/pattern checks), or workflow / workflow_trace (offline workflow trace validation)
         #[arg(long, default_value = "policy")]
         mode: String,
 
@@ -52570,6 +52571,22 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
         return Ok(());
     }
 
+    // Offline incident-bundle replay is strictly read-only and must execute
+    // without live panes, network access, workspace databases, config loading,
+    // or any writable service.
+    if let Some(Commands::Reproduce {
+        command:
+            ReproduceCommands::Replay {
+                bundle,
+                mode,
+                format,
+            },
+    }) = command.as_ref()
+    {
+        run_reproduce_replay_command(bundle, mode, format);
+        return Ok(());
+    }
+
     if let Some(Commands::Snapshot {
         command: snapshot_command,
     }) = command.as_ref()
@@ -72431,82 +72448,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                 mode,
                 format,
             } => {
-                use frankenterm_core::crash::{
-                    render_incident_bundle_verification_summary, replay_incident_bundle,
-                    verify_incident_bundle,
-                };
-
-                let replay_mode = match mode.to_lowercase().as_str() {
-                    "policy" => frankenterm_core::crash::ReplayMode::Policy,
-                    "rules" => frankenterm_core::crash::ReplayMode::Rules,
-                    other => {
-                        eprintln!("Error: Unknown replay mode '{other}'. Use 'policy' or 'rules'.");
-                        std::process::exit(1);
-                    }
-                };
-
-                match replay_incident_bundle(&bundle, replay_mode) {
-                    Ok(result) => {
-                        let verification = verify_incident_bundle(&bundle);
-                        if format.to_lowercase() == "json" {
-                            let payload = match verification {
-                                Ok(verification) => serde_json::json!({
-                                    "replay": result,
-                                    "verification": verification,
-                                }),
-                                Err(error) => serde_json::json!({
-                                    "replay": result,
-                                    "verification_error": error.to_string(),
-                                }),
-                            };
-                            let json = serde_json::to_string_pretty(&payload)
-                                .unwrap_or_else(|_| "{}".to_string());
-                            println!("{json}");
-                        } else {
-                            println!("ft reproduce replay - Bundle analysis\n");
-                            println!("  Bundle:  {}", bundle.display());
-                            println!("  Mode:    {}", result.mode);
-                            println!("  Status:  {}", result.status);
-                            println!("  Checks:  {}", result.checks.len());
-                            let passed = result.checks.iter().filter(|c| c.passed).count();
-                            let failed = result.checks.len() - passed;
-                            println!("  Passed:  {passed}");
-                            println!("  Failed:  {failed}");
-                            if !result.checks.is_empty() {
-                                println!("\nResults:");
-                                for check in &result.checks {
-                                    let icon = if check.passed { "PASS" } else { "FAIL" };
-                                    println!("  [{icon}] {}", check.name);
-                                    if let Some(ref detail) = check.detail {
-                                        println!("         {detail}");
-                                    }
-                                }
-                            }
-                            if !result.warnings.is_empty() {
-                                println!("\nWarnings:");
-                                for w in &result.warnings {
-                                    println!("  - {w}");
-                                }
-                            }
-                            match verification {
-                                Ok(verification) => {
-                                    println!();
-                                    print!(
-                                        "{}",
-                                        render_incident_bundle_verification_summary(&verification)
-                                    );
-                                }
-                                Err(error) => {
-                                    println!("\nVerifier summary unavailable: {error}");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error: Failed to replay bundle: {e}");
-                        std::process::exit(1);
-                    }
-                }
+                run_reproduce_replay_command(&bundle, &mode, &format);
             }
         },
 
@@ -95112,6 +95054,110 @@ fn require_expected_mux_dump_domain_pane_counts(
         );
     }
     Ok(())
+}
+
+fn run_reproduce_replay_command(bundle: &Path, mode: &str, format: &str) {
+    use frankenterm_core::crash::{
+        ReplayMode, render_incident_bundle_verification_summary, replay_incident_bundle,
+        verify_incident_bundle,
+    };
+
+    let Some(replay_mode) = ReplayMode::parse_cli(mode) else {
+        let supported = ReplayMode::accepted_cli_values().join("', '");
+        eprintln!("Error: Unknown replay mode '{mode}'. Use '{supported}'.");
+        std::process::exit(1);
+    };
+
+    match replay_incident_bundle(bundle, replay_mode) {
+        Ok(result) => {
+            let verification = verify_incident_bundle(bundle);
+            if format.eq_ignore_ascii_case("json") {
+                let payload = match verification {
+                    Ok(verification) => serde_json::json!({
+                        "replay": result,
+                        "verification": verification,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "replay": result,
+                        "verification_error": error.to_string(),
+                    }),
+                };
+                let json =
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+                println!("{json}");
+            } else {
+                println!("ft reproduce replay - Bundle analysis\n");
+                println!("  Bundle:  {}", bundle.display());
+                println!("  Mode:    {}", result.mode);
+                println!("  Status:  {}", result.status);
+                println!("  Checks:  {}", result.checks.len());
+                let passed = result.checks.iter().filter(|c| c.passed).count();
+                let failed = result.checks.len() - passed;
+                println!("  Passed:  {passed}");
+                println!("  Failed:  {failed}");
+                if let Some(ref wf) = result.workflow_trace {
+                    println!("\nWorkflow Trace Summary:");
+                    println!("  Effects executed: {}", wf.effects_executed);
+                    if let Some(sv) = wf.schema_version {
+                        println!("  Schema version:   {sv}");
+                    }
+                    println!("  Workflows:        {}", wf.workflow_count);
+                    println!("  Steps:            {}", wf.total_steps);
+                    println!("  Retries:          {}", wf.total_retries);
+                    println!("  Interrupted:      {}", wf.total_interrupted);
+                    for trace in &wf.workflows {
+                        println!(
+                            "  - {} ({}) outcome={} steps={} retries={} interrupted={}",
+                            trace.workflow_id,
+                            trace.workflow_name,
+                            trace.final_outcome,
+                            trace.step_count,
+                            trace.retry_count,
+                            trace.interrupted
+                        );
+                    }
+                    if !wf.diagnostics.is_empty() {
+                        println!("\nDiagnostics:");
+                        for diag in &wf.diagnostics {
+                            println!("  [{}] ({}) {}", diag.code, diag.severity, diag.message);
+                        }
+                    }
+                }
+                if !result.checks.is_empty() {
+                    println!("\nResults:");
+                    for check in &result.checks {
+                        let icon = if check.passed { "PASS" } else { "FAIL" };
+                        println!("  [{icon}] {}", check.name);
+                        if let Some(ref detail) = check.detail {
+                            println!("         {detail}");
+                        }
+                    }
+                }
+                if !result.warnings.is_empty() {
+                    println!("\nWarnings:");
+                    for w in &result.warnings {
+                        println!("  - {w}");
+                    }
+                }
+                match verification {
+                    Ok(verification) => {
+                        println!();
+                        print!(
+                            "{}",
+                            render_incident_bundle_verification_summary(&verification)
+                        );
+                    }
+                    Err(error) => {
+                        println!("\nVerifier summary unavailable: {error}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Error: Failed to replay bundle: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn require_complete_mux_dump_when_requested(
@@ -123976,6 +124022,8 @@ recorder_backend = "rusqlite"
         let pre_config_dispatch = &source[dispatch_start..config_load];
         assert!(pre_config_dispatch.contains("SessionCommands::VerifyDump"));
         assert!(pre_config_dispatch.contains("run_verify_mux_dump_command("));
+        assert!(pre_config_dispatch.contains("ReproduceCommands::Replay"));
+        assert!(pre_config_dispatch.contains("run_reproduce_replay_command("));
 
         let helper_start = source
             .find("fn run_verify_mux_dump_command(")
@@ -123990,6 +124038,68 @@ recorder_backend = "rusqlite"
             assert!(
                 !helper.contains(forbidden),
                 "offline verify-dump helper unexpectedly depends on {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn reproduce_replay_cli_parses_all_supported_modes_and_advertises_them_in_help() {
+        use clap::CommandFactory;
+        use frankenterm_core::crash::ReplayMode;
+        use frankenterm_core::incident_bundle::BundleReplayMode;
+
+        for bundle_mode in BundleReplayMode::supported_by_build() {
+            let expected = ReplayMode::from_bundle_mode(*bundle_mode);
+            for alias in bundle_mode.cli_aliases() {
+                let cli = Cli::try_parse_from([
+                    "ft",
+                    "reproduce",
+                    "replay",
+                    "/tmp/bundle",
+                    "--mode",
+                    alias,
+                    "--format",
+                    "json",
+                ])
+                .unwrap_or_else(|e| panic!("failed to parse --mode {alias}: {e}"));
+                let Some(Commands::Reproduce {
+                    command:
+                        ReproduceCommands::Replay {
+                            bundle,
+                            mode,
+                            format,
+                        },
+                }) = cli.command.map(|c| *c)
+                else {
+                    panic!("expected reproduce replay command");
+                };
+                assert_eq!(bundle, PathBuf::from("/tmp/bundle"));
+                assert_eq!(ReplayMode::parse_cli(&mode), Some(expected));
+                assert_eq!(format, "json");
+            }
+        }
+
+        let mut cmd = Cli::command();
+        let reproduce_cmd = cmd
+            .find_subcommand_mut("reproduce")
+            .expect("reproduce subcommand");
+        let reproduce_help = reproduce_cmd.render_long_help().to_string();
+        let replay_help = reproduce_cmd
+            .find_subcommand_mut("replay")
+            .expect("replay subcommand")
+            .render_long_help()
+            .to_string();
+
+        for bundle_mode in BundleReplayMode::supported_by_build() {
+            let flag = format!("--mode {}", bundle_mode.cli_flag_value());
+            assert!(
+                reproduce_help.contains(&flag),
+                "`ft reproduce --help` missing {flag}"
+            );
+            assert!(
+                replay_help.contains(bundle_mode.cli_flag_value()),
+                "`ft reproduce replay --help` missing {}",
+                bundle_mode.cli_flag_value()
             );
         }
     }

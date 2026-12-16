@@ -17,7 +17,11 @@ fn arb_incident_kind() -> impl Strategy<Value = IncidentKind> {
 }
 
 fn arb_replay_mode() -> impl Strategy<Value = ReplayMode> {
-    prop_oneof![Just(ReplayMode::Policy), Just(ReplayMode::Rules),]
+    prop_oneof![
+        Just(ReplayMode::Policy),
+        Just(ReplayMode::Rules),
+        Just(ReplayMode::WorkflowTrace),
+    ]
 }
 
 fn arb_pane_priority_override() -> impl Strategy<Value = PanePriorityOverrideSnapshot> {
@@ -345,13 +349,17 @@ proptest! {
         prop_assert_eq!(back, mode);
     }
 
-    /// Property 5: ReplayMode Display produces lowercase
+    /// Property 5: ReplayMode Display produces lowercase snake_case matching BundleReplayMode
     #[test]
     fn prop_replay_mode_display_lowercase(mode in arb_replay_mode()) {
         let s = mode.to_string();
         prop_assert!(!s.is_empty());
-        prop_assert!(s.chars().all(|c| c.is_lowercase()),
-                    "Display should be lowercase: {}", s);
+        prop_assert!(
+            s.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "Display should be lowercase snake_case: {}",
+            s
+        );
+        prop_assert_eq!(s, mode.to_bundle_mode().to_string());
     }
 }
 
@@ -816,7 +824,13 @@ proptest! {
         checks in prop::collection::vec(arb_replay_check(), 0..5),
         warnings in prop::collection::vec("[a-z ]{5,20}", 0..3),
     ) {
-        let result = ReplayResult { mode, status: status.clone(), checks, warnings };
+        let result = ReplayResult {
+            mode,
+            status: status.clone(),
+            checks,
+            warnings,
+            workflow_trace: None,
+        };
         let json = serde_json::to_string(&result).unwrap();
         let back: ReplayResult = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(back.mode, result.mode);

@@ -5674,7 +5674,13 @@ fn generate_incident_bundle_readme(
     out.push_str("## Validation\n\n");
     out.push_str("Run `ft reproduce replay <bundle-dir> --mode policy` before sharing.\n");
     out.push_str(
-        "Use `ft reproduce replay <bundle-dir> --mode policy --format json` when another agent needs the structured replay and verifier result.\n\n",
+        "Use `ft reproduce replay <bundle-dir> --mode policy --format json` when another agent needs the structured replay and verifier result.\n",
+    );
+    out.push_str(
+        "Use `ft reproduce replay <bundle-dir> --mode rules --format json` to validate recorded event structure.\n",
+    );
+    out.push_str(
+        "Use `ft reproduce replay <bundle-dir> --mode workflow --format json` to validate recorded workflow traces offline.\n\n",
     );
     out.push_str("## Operator Handoff\n\n");
     out.push_str("- Capture before cleanup, restarts, Beads reassignment, or pane interaction.\n");
@@ -6142,6 +6148,52 @@ fn collect_incident_bundle_inner(
                     &mut warnings,
                 ));
             }
+
+            // Workflow traces (sanitized execution & step metadata only; no raw pane output)
+            if opts.max_events > 0 {
+                let workflow_source_started = Instant::now();
+                let workflow_surface = format!(
+                    "rusqlite read-only workflow_executions/workflow_step_logs {}",
+                    db_path.display()
+                );
+                if let Some((workflow_json, pre_redactions)) =
+                    collect_workflow_traces_summary(db_path, opts.max_events, &redactor)
+                {
+                    write_redacted_file(
+                        "workflow_traces.json",
+                        &workflow_json,
+                        &bundle_dir,
+                        &redactor,
+                        &mut files,
+                        &mut total_size,
+                        &mut redaction_entries,
+                    )?;
+                    record_file_redactions(
+                        &mut redaction_entries,
+                        "workflow_traces.json",
+                        pre_redactions,
+                    );
+                    sources.push(IncidentSourceEntry {
+                        name: "workflow_traces".to_string(),
+                        file: Some("workflow_traces.json".to_string()),
+                        status: IncidentSourceStatus::Collected,
+                        evidence_state: IncidentEvidenceState::Measured,
+                        source_surface: workflow_surface,
+                        mutates_state: false,
+                        generated_at: Some(exported_at.clone()),
+                        freshness_ms: Some(0),
+                        max_age_ms: Some(300_000),
+                        redaction: redaction_state_for_file(
+                            &redaction_entries,
+                            "workflow_traces.json",
+                        ),
+                        privacy_tier: "default".to_string(),
+                        size_bytes: bundle_file_size(&bundle_dir, "workflow_traces.json"),
+                        elapsed_ms: elapsed_ms(workflow_source_started),
+                        warning_ids: Vec::new(),
+                    });
+                }
+            }
         } else {
             let warning_id = "db_metadata.unavailable";
             warnings.push(incident_warning(
@@ -6554,6 +6606,248 @@ fn collect_recent_events_summary(db_path: &Path, max_events: usize) -> Option<St
         .ok()
 }
 
+fn strip_ansi_for_workflow_trace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.peek().copied() == Some('\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn sanitize_workflow_text(raw: &str, redactor: &Redactor, extra_redactions: &mut usize) -> String {
+    let cleaned = strip_ansi_for_workflow_trace(raw);
+    if cleaned.chars().count() <= WORKFLOW_TRACE_MAX_TEXT_CHARS {
+        cleaned
+    } else {
+        let detections = redactor.detect(&cleaned).len();
+        *extra_redactions += detections;
+        let redacted = redactor.redact(&cleaned);
+        redacted
+            .chars()
+            .take(WORKFLOW_TRACE_MAX_TEXT_CHARS)
+            .collect()
+    }
+}
+
+/// Collect sanitized workflow execution traces and step logs from SQLite.
+///
+/// Returns `None` when the database does not have workflow tables or contains
+/// zero workflow executions so minimal databases without workflow history are
+/// unaffected. Never selects raw `context`, `result`, or `result_data` columns.
+fn collect_workflow_traces_summary(
+    db_path: &Path,
+    max_workflows: usize,
+    redactor: &Redactor,
+) -> Option<(String, usize)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name IN ('workflow_executions', 'workflow_step_logs')",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    if table_count < 2 {
+        return None;
+    }
+
+    let limit = max_workflows.clamp(1, 50) as i64;
+    let mut exec_stmt = conn
+        .prepare(
+            "SELECT id, workflow_name, pane_id, trigger_event_id, current_step, status, \
+             error, started_at, updated_at, completed_at \
+             FROM workflow_executions \
+             ORDER BY started_at DESC, id DESC LIMIT ?1",
+        )
+        .ok()?;
+
+    let mut pre_redactions = 0usize;
+    let mut workflows: Vec<IncidentWorkflowExecutionTrace> = exec_stmt
+        .query_map([limit], |row| {
+            let workflow_id: String = row.get(0)?;
+            let workflow_name: String = row.get(1)?;
+            let pane_id: i64 = row.get(2)?;
+            let trigger_event_id: Option<i64> = row.get(3)?;
+            let current_step: i64 = row.get(4)?;
+            let status: String = row.get(5)?;
+            let error: Option<String> = row.get(6)?;
+            let started_at: i64 = row.get(7)?;
+            let updated_at: i64 = row.get(8)?;
+            let completed_at: Option<i64> = row.get(9)?;
+            Ok((
+                workflow_id,
+                workflow_name,
+                pane_id,
+                trigger_event_id,
+                current_step,
+                status,
+                error,
+                started_at,
+                updated_at,
+                completed_at,
+            ))
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .map(
+            |(
+                workflow_id,
+                workflow_name,
+                pane_id,
+                trigger_event_id,
+                current_step,
+                status,
+                error,
+                started_at,
+                updated_at,
+                completed_at,
+            )| {
+                let error_summary = error
+                    .map(|raw| sanitize_workflow_text(&raw, redactor, &mut pre_redactions))
+                    .filter(|s| !s.is_empty());
+                IncidentWorkflowExecutionTrace {
+                    workflow_id,
+                    workflow_name: sanitize_workflow_text(
+                        &workflow_name,
+                        redactor,
+                        &mut pre_redactions,
+                    ),
+                    pane_id,
+                    trigger_event_id,
+                    current_step,
+                    status: status.trim().to_string(),
+                    error_summary,
+                    started_at,
+                    updated_at,
+                    completed_at,
+                    steps: Vec::new(),
+                }
+            },
+        )
+        .collect();
+
+    if workflows.is_empty() {
+        return None;
+    }
+
+    // Deterministic chronological order across workflows.
+    workflows.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.workflow_id.cmp(&b.workflow_id))
+    });
+
+    let mut step_stmt = conn
+        .prepare(
+            "SELECT id, step_index, step_name, step_id, step_kind, result_type, error_code, \
+             started_at, completed_at, duration_ms \
+             FROM workflow_step_logs \
+             WHERE workflow_id = ?1 \
+             ORDER BY started_at ASC, id ASC",
+        )
+        .ok()?;
+
+    for workflow in &mut workflows {
+        let mut attempts_by_index: HashMap<i64, u32> = HashMap::new();
+        let rows = step_stmt
+            .query_map([&workflow.workflow_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                ))
+            })
+            .ok()?;
+
+        for row in rows.flatten() {
+            let (
+                log_id,
+                step_index,
+                step_name,
+                step_id,
+                step_kind,
+                result_type,
+                error_code,
+                started_at,
+                completed_at,
+                duration_ms,
+            ) = row;
+            let entry = attempts_by_index.entry(step_index).or_insert(0);
+            *entry = entry.saturating_add(1);
+            let attempt = *entry;
+            workflow.steps.push(IncidentWorkflowStepTrace {
+                log_id,
+                step_index,
+                step_name: sanitize_workflow_text(&step_name, redactor, &mut pre_redactions),
+                step_id: step_id
+                    .map(|raw| sanitize_workflow_text(&raw, redactor, &mut pre_redactions))
+                    .filter(|s| !s.is_empty()),
+                step_kind: step_kind
+                    .map(|raw| sanitize_workflow_text(&raw, redactor, &mut pre_redactions))
+                    .filter(|s| !s.is_empty()),
+                attempt,
+                result_type: result_type.trim().to_string(),
+                error_code: error_code
+                    .map(|raw| sanitize_workflow_text(&raw, redactor, &mut pre_redactions))
+                    .filter(|s| !s.is_empty()),
+                summary: None,
+                started_at,
+                completed_at,
+                duration_ms,
+            });
+        }
+    }
+
+    let bundle = IncidentWorkflowTraceBundle {
+        schema_version: WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION,
+        workflows,
+    };
+    let json = serde_json::to_string_pretty(&bundle)
+        .inspect_err(|e| tracing::warn!(error = %e, "incident workflow trace serialization failed"))
+        .ok()?;
+    Some((json, pre_redactions))
+}
+
 #[derive(Debug)]
 enum ProcessSamplerError {
     Unavailable(String),
@@ -6729,6 +7023,12 @@ fn sanitize_process_command(command: &str) -> String {
 // Replay
 // ---------------------------------------------------------------------------
 
+/// Current supported schema version for `workflow_traces.json`.
+pub const WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum character count for bounded text fields in sanitized workflow traces.
+pub const WORKFLOW_TRACE_MAX_TEXT_CHARS: usize = 200;
+
 /// Mode for deterministic bundle replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6737,15 +7037,261 @@ pub enum ReplayMode {
     Policy,
     /// Re-run rule/pattern engine on recorded segments.
     Rules,
+    /// Validate recorded workflow execution traces offline without re-executing effects.
+    #[serde(alias = "workflow")]
+    WorkflowTrace,
+}
+
+impl ReplayMode {
+    /// All replay modes supported by this build.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Policy, Self::Rules, Self::WorkflowTrace]
+    }
+
+    /// Canonical CLI `--mode` token for this replay mode.
+    #[must_use]
+    pub const fn cli_flag_value(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Rules => "rules",
+            Self::WorkflowTrace => "workflow",
+        }
+    }
+
+    /// All CLI `--mode` tokens accepted by [`Self::parse_cli`].
+    #[must_use]
+    pub const fn accepted_cli_values() -> &'static [&'static str] {
+        &["policy", "rules", "workflow", "workflow_trace"]
+    }
+
+    /// Parse a CLI `--mode` argument case-insensitively.
+    #[must_use]
+    pub fn parse_cli(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "policy" => Some(Self::Policy),
+            "rules" => Some(Self::Rules),
+            "workflow" | "workflow_trace" | "workflow-trace" => Some(Self::WorkflowTrace),
+            _ => None,
+        }
+    }
+
+    /// Convert to the matching [`crate::incident_bundle::BundleReplayMode`].
+    #[must_use]
+    pub const fn to_bundle_mode(self) -> crate::incident_bundle::BundleReplayMode {
+        match self {
+            Self::Policy => crate::incident_bundle::BundleReplayMode::Policy,
+            Self::Rules => crate::incident_bundle::BundleReplayMode::Rules,
+            Self::WorkflowTrace => crate::incident_bundle::BundleReplayMode::WorkflowTrace,
+        }
+    }
+
+    /// Convert from [`crate::incident_bundle::BundleReplayMode`].
+    #[must_use]
+    pub const fn from_bundle_mode(mode: crate::incident_bundle::BundleReplayMode) -> Self {
+        match mode {
+            crate::incident_bundle::BundleReplayMode::Policy => Self::Policy,
+            crate::incident_bundle::BundleReplayMode::Rules => Self::Rules,
+            crate::incident_bundle::BundleReplayMode::WorkflowTrace => Self::WorkflowTrace,
+        }
+    }
+}
+
+impl From<ReplayMode> for crate::incident_bundle::BundleReplayMode {
+    fn from(mode: ReplayMode) -> Self {
+        mode.to_bundle_mode()
+    }
+}
+
+impl From<crate::incident_bundle::BundleReplayMode> for ReplayMode {
+    fn from(mode: crate::incident_bundle::BundleReplayMode) -> Self {
+        Self::from_bundle_mode(mode)
+    }
 }
 
 impl std::fmt::Display for ReplayMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReplayMode::Policy => write!(f, "policy"),
-            ReplayMode::Rules => write!(f, "rules"),
+            Self::Policy => write!(f, "policy"),
+            Self::Rules => write!(f, "rules"),
+            Self::WorkflowTrace => write!(f, "workflow_trace"),
         }
     }
+}
+
+/// Sanitized workflow execution traces stored in `workflow_traces.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentWorkflowTraceBundle {
+    /// Schema version of `workflow_traces.json` (currently `1`).
+    pub schema_version: u32,
+    /// Recorded workflow executions in deterministic chronological order.
+    pub workflows: Vec<IncidentWorkflowExecutionTrace>,
+}
+
+/// Sanitized workflow execution record exported into an incident bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentWorkflowExecutionTrace {
+    /// Stable workflow execution ID (`workflow_executions.id`).
+    pub workflow_id: String,
+    /// Workflow definition name (`workflow_executions.workflow_name`).
+    pub workflow_name: String,
+    /// Target pane ID (`workflow_executions.pane_id`).
+    pub pane_id: i64,
+    /// Triggering event ID, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_event_id: Option<i64>,
+    /// Recorded step cursor (`workflow_executions.current_step`).
+    pub current_step: i64,
+    /// Recorded execution status (`running`, `waiting`, `completed`, `aborted`, `interrupted`, `failed`).
+    pub status: String,
+    /// Bounded, redacted error summary if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+    /// Execution start timestamp (epoch ms).
+    pub started_at: i64,
+    /// Execution last-updated timestamp (epoch ms).
+    pub updated_at: i64,
+    /// Execution completion timestamp (epoch ms), if terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    /// Recorded ordered step logs for this workflow execution.
+    pub steps: Vec<IncidentWorkflowStepTrace>,
+}
+
+/// Sanitized workflow step record exported into an incident bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentWorkflowStepTrace {
+    /// Unique step log row ID (`workflow_step_logs.id`).
+    pub log_id: i64,
+    /// Zero-based step index (`workflow_step_logs.step_index`).
+    pub step_index: i64,
+    /// Step name (`workflow_step_logs.step_name`).
+    pub step_name: String,
+    /// Stable logical step identity (`workflow_step_logs.step_id`), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Optional step kind (`workflow_step_logs.step_kind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind: Option<String>,
+    /// 1-based attempt number for this `step_index`.
+    pub attempt: u32,
+    /// Step result kind (`continue`, `done`, `retry`, `abort`, `wait_for`, `send_text`, `jump_to`, `interrupted`, `failed`).
+    pub result_type: String,
+    /// Optional stable error code (`workflow_step_logs.error_code`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Optional bounded, redacted step summary (never raw pane output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Step start timestamp (epoch ms).
+    pub started_at: i64,
+    /// Step completion timestamp (epoch ms).
+    pub completed_at: i64,
+    /// Step duration in ms (`completed_at - started_at`).
+    pub duration_ms: i64,
+}
+
+/// Stable structured diagnostic emitted by offline workflow-trace replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTraceDiagnostic {
+    /// Stable machine-readable diagnostic code.
+    pub code: String,
+    /// Severity: `"error"` (hard failure -> `fail`) or `"incomplete"` (missing evidence -> `incomplete`).
+    pub severity: String,
+    /// Check name associated with this diagnostic.
+    pub check: String,
+    /// Workflow execution ID associated with this diagnostic, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    /// Step index associated with this diagnostic, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<i64>,
+    /// Redacted human-readable diagnostic message.
+    pub message: String,
+}
+
+/// Replayed step identity, ordering, and timing summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayedWorkflowStepSummary {
+    /// Unique step log row ID.
+    pub log_id: i64,
+    /// Zero-based step index.
+    pub step_index: i64,
+    /// Step name.
+    pub step_name: String,
+    /// Stable step identity, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// 1-based attempt number for this step index.
+    pub attempt: u32,
+    /// Recorded step result type.
+    pub result_type: String,
+    /// Recorded step error code, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Step start timestamp (epoch ms).
+    pub started_at: i64,
+    /// Step completion timestamp (epoch ms).
+    pub completed_at: i64,
+    /// Step duration in ms.
+    pub duration_ms: i64,
+}
+
+/// Replayed execution summary for a single workflow trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayedWorkflowSummary {
+    /// Stable workflow execution ID.
+    pub workflow_id: String,
+    /// Workflow definition name.
+    pub workflow_name: String,
+    /// Recorded target pane ID.
+    pub pane_id: i64,
+    /// Recorded status in `workflow_executions`.
+    pub recorded_status: String,
+    /// Deterministic final outcome derived offline from status and step logs.
+    pub final_outcome: String,
+    /// Recorded step cursor.
+    pub current_step: i64,
+    /// Number of step logs recorded.
+    pub step_count: usize,
+    /// Number of retry steps recorded.
+    pub retry_count: usize,
+    /// Whether this workflow trace ended in an interrupted state.
+    pub interrupted: bool,
+    /// Step index at which execution was interrupted, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_step_index: Option<i64>,
+    /// Execution start timestamp (epoch ms).
+    pub started_at: i64,
+    /// Execution last-updated timestamp (epoch ms).
+    pub updated_at: i64,
+    /// Execution completion timestamp (epoch ms), if terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    /// Ordered step summaries observed in the bundle.
+    pub steps: Vec<ReplayedWorkflowStepSummary>,
+}
+
+/// Structured offline workflow-trace replay summary embedded in [`ReplayResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTraceReplaySummary {
+    /// Whether any workflow side effects were executed during replay (always `false`).
+    pub effects_executed: bool,
+    /// Parsed `workflow_traces.json` schema version, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    /// Total number of workflows inspected.
+    pub workflow_count: usize,
+    /// Total number of step log records inspected.
+    pub total_steps: usize,
+    /// Total number of retry attempts observed across workflows.
+    pub total_retries: usize,
+    /// Number of workflows observed in an interrupted state.
+    pub total_interrupted: usize,
+    /// Reconstructed workflow execution summaries.
+    pub workflows: Vec<ReplayedWorkflowSummary>,
+    /// Stable structured diagnostics explaining failures or incomplete evidence.
+    pub diagnostics: Vec<WorkflowTraceDiagnostic>,
 }
 
 /// A single check result within a replay.
@@ -6770,6 +7316,9 @@ pub struct ReplayResult {
     pub checks: Vec<ReplayCheck>,
     /// Warnings (non-fatal issues).
     pub warnings: Vec<String>,
+    /// Structured workflow-trace replay summary (populated for `ReplayMode::WorkflowTrace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_trace: Option<WorkflowTraceReplaySummary>,
 }
 
 const SWARM_INCIDENT_BUNDLE_CONTRACT_ID: &str = "ft.swarm_incident_bundle.v1";
@@ -7577,6 +8126,12 @@ fn incident_verification_next_commands(
         "ft reproduce replay {} --mode policy --format json",
         bundle_path.display()
     )];
+    if bundle_path.join("workflow_traces.json").is_file() {
+        commands.push(format!(
+            "ft reproduce replay {} --mode workflow --format json",
+            bundle_path.display()
+        ));
+    }
     if checks
         .iter()
         .any(|check| !check.passed && matches!(check.name.as_str(), "no_raw_secrets_recursive"))
@@ -7610,6 +8165,9 @@ fn incident_verification_next_commands(
 ///   and that redaction was applied correctly.
 /// - `Rules`: validates that event data in the bundle matches expected patterns
 ///   and that no secrets leaked through redaction.
+/// - `WorkflowTrace`: validates recorded workflow step identities, order,
+///   timing, redaction, schema compatibility, and required evidence offline
+///   without re-executing workflow effects.
 pub fn replay_incident_bundle(
     bundle_path: &Path,
     mode: ReplayMode,
@@ -7623,44 +8181,78 @@ pub fn replay_incident_bundle(
 
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
+    let mut workflow_diagnostics = Vec::new();
 
     // Check 1: manifest exists and is valid JSON
     let manifest_path = bundle_path.join("incident_manifest.json");
+    let mut parsed_manifest: Option<IncidentBundleResult> = None;
+    let mut raw_manifest_value: Option<serde_json::Value> = None;
     let manifest_ok = if manifest_path.exists() {
         match fs::read_to_string(&manifest_path) {
-            Ok(content) => match serde_json::from_str::<IncidentBundleResult>(&content) {
-                Ok(_) => {
-                    checks.push(ReplayCheck {
-                        name: "manifest_valid".to_string(),
-                        passed: true,
-                        detail: Some("incident_manifest.json is valid".to_string()),
-                    });
-                    true
+            Ok(content) => {
+                raw_manifest_value = serde_json::from_str::<serde_json::Value>(&content).ok();
+                match serde_json::from_str::<IncidentBundleResult>(&content) {
+                    Ok(manifest) => {
+                        parsed_manifest = Some(manifest);
+                        checks.push(ReplayCheck {
+                            name: "manifest_valid".to_string(),
+                            passed: true,
+                            detail: Some("incident_manifest.json is valid".to_string()),
+                        });
+                        true
+                    }
+                    Err(e) => {
+                        let detail = format!("Invalid manifest JSON: {e}");
+                        checks.push(ReplayCheck {
+                            name: "manifest_valid".to_string(),
+                            passed: false,
+                            detail: Some(detail.clone()),
+                        });
+                        workflow_diagnostics.push(workflow_diag(
+                            "WF-TRACE-MANIFEST-INVALID",
+                            "error",
+                            "manifest_valid",
+                            None,
+                            None,
+                            detail,
+                        ));
+                        false
+                    }
                 }
-                Err(e) => {
-                    checks.push(ReplayCheck {
-                        name: "manifest_valid".to_string(),
-                        passed: false,
-                        detail: Some(format!("Invalid manifest JSON: {e}")),
-                    });
-                    false
-                }
-            },
+            }
             Err(e) => {
+                let detail = format!("Cannot read manifest: {e}");
                 checks.push(ReplayCheck {
                     name: "manifest_valid".to_string(),
                     passed: false,
-                    detail: Some(format!("Cannot read manifest: {e}")),
+                    detail: Some(detail.clone()),
                 });
+                workflow_diagnostics.push(workflow_diag(
+                    "WF-TRACE-MANIFEST-INVALID",
+                    "error",
+                    "manifest_valid",
+                    None,
+                    None,
+                    detail,
+                ));
                 false
             }
         }
     } else {
+        let detail = "incident_manifest.json not found".to_string();
         checks.push(ReplayCheck {
             name: "manifest_valid".to_string(),
             passed: false,
-            detail: Some("incident_manifest.json not found".to_string()),
+            detail: Some(detail.clone()),
         });
+        workflow_diagnostics.push(workflow_diag(
+            "WF-TRACE-MANIFEST-INVALID",
+            "error",
+            "manifest_valid",
+            None,
+            None,
+            detail,
+        ));
         false
     };
 
@@ -7681,11 +8273,20 @@ pub fn replay_incident_bundle(
                     });
                 }
                 Err(e) => {
+                    let detail = format!("Invalid redaction report: {e}");
                     checks.push(ReplayCheck {
                         name: "redaction_report_valid".to_string(),
                         passed: false,
-                        detail: Some(format!("Invalid redaction report: {e}")),
+                        detail: Some(detail.clone()),
                     });
+                    workflow_diagnostics.push(workflow_diag(
+                        "WF-TRACE-REDACTION-REPORT-INVALID",
+                        "error",
+                        "redaction_report_valid",
+                        None,
+                        None,
+                        detail,
+                    ));
                 }
             }
         }
@@ -7696,6 +8297,7 @@ pub fn replay_incident_bundle(
     // Check 3: verify no secrets remain in any bundle file
     let redactor = Redactor::new();
     let mut leak_found = false;
+    let mut leaked_files: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(bundle_path) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -7708,6 +8310,7 @@ pub fn replay_incident_bundle(
                     if !detections.is_empty() {
                         leak_found = true;
                         let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                        leaked_files.push(fname.to_string());
                         checks.push(ReplayCheck {
                             name: format!("no_secrets_{fname}"),
                             passed: false,
@@ -7721,6 +8324,35 @@ pub fn replay_incident_bundle(
             }
         }
     }
+    if mode == ReplayMode::WorkflowTrace {
+        if let Ok(recursive_leaks) = scan_bundle_for_raw_secrets(bundle_path) {
+            for rel in recursive_leaks {
+                if !leaked_files.iter().any(|f| f == &rel) {
+                    leak_found = true;
+                    leaked_files.push(rel.clone());
+                    checks.push(ReplayCheck {
+                        name: format!("no_secrets_{rel}"),
+                        passed: false,
+                        detail: Some(format!("potential secret(s) detected in {rel}")),
+                    });
+                }
+            }
+        }
+        if leak_found {
+            leaked_files.sort();
+            leaked_files.dedup();
+            for rel in &leaked_files {
+                workflow_diagnostics.push(workflow_diag(
+                    "WF-TRACE-SECRET-LEAKED",
+                    "error",
+                    "no_secrets_leaked",
+                    None,
+                    None,
+                    format!("Unredacted secret candidate detected in {rel}"),
+                ));
+            }
+        }
+    }
     if !leak_found {
         checks.push(ReplayCheck {
             name: "no_secrets_leaked".to_string(),
@@ -7730,6 +8362,7 @@ pub fn replay_incident_bundle(
     }
 
     // Mode-specific checks
+    let mut workflow_trace: Option<WorkflowTraceReplaySummary> = None;
     match mode {
         ReplayMode::Policy => {
             // Check 4: if crash_report exists, validate structure
@@ -7848,36 +8481,84 @@ pub fn replay_incident_bundle(
                 warnings.push("No recent_events.json in bundle".to_string());
             }
         }
+
+        ReplayMode::WorkflowTrace => {
+            let summary = run_workflow_trace_replay_checks(
+                bundle_path,
+                parsed_manifest.as_ref(),
+                raw_manifest_value.as_ref(),
+                &mut checks,
+                &mut warnings,
+                &mut workflow_diagnostics,
+            );
+            workflow_trace = Some(summary);
+        }
     }
 
     // File completeness check (if manifest is valid)
     if manifest_ok {
-        if let Ok(content) = fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = serde_json::from_str::<IncidentBundleResult>(&content) {
-                let missing: Vec<&str> = manifest
-                    .files
-                    .iter()
-                    .filter(|f| !bundle_path.join(f).exists())
-                    .map(|f| f.as_str())
-                    .collect();
-                checks.push(ReplayCheck {
-                    name: "files_complete".to_string(),
-                    passed: missing.is_empty(),
-                    detail: Some(if missing.is_empty() {
-                        format!("All {} listed files present", manifest.files.len())
-                    } else {
-                        format!("Missing files: {}", missing.join(", "))
-                    }),
-                });
+        if let Some(manifest) = parsed_manifest.as_ref() {
+            let missing: Vec<&str> = manifest
+                .files
+                .iter()
+                .filter(|f| !bundle_path.join(f).exists())
+                .map(|f| f.as_str())
+                .collect();
+            let complete = missing.is_empty();
+            let detail = if complete {
+                format!("All {} listed files present", manifest.files.len())
+            } else {
+                format!("Missing files: {}", missing.join(", "))
+            };
+            checks.push(ReplayCheck {
+                name: "files_complete".to_string(),
+                passed: complete,
+                detail: Some(detail.clone()),
+            });
+            if !complete && mode == ReplayMode::WorkflowTrace {
+                if let Some(summary) = workflow_trace.as_mut() {
+                    summary.diagnostics.push(workflow_diag(
+                        "WF-TRACE-MISSING-FILES",
+                        "error",
+                        "files_complete",
+                        None,
+                        None,
+                        detail,
+                    ));
+                }
             }
         }
     }
 
-    let all_passed = checks.iter().all(|c| c.passed);
-    let status = if all_passed {
-        "pass".to_string()
-    } else {
-        "fail".to_string()
+    let status = match mode {
+        ReplayMode::Policy | ReplayMode::Rules => {
+            if checks.iter().all(|c| c.passed) {
+                "pass".to_string()
+            } else {
+                "fail".to_string()
+            }
+        }
+        ReplayMode::WorkflowTrace => {
+            let has_hard_check_failure = checks
+                .iter()
+                .any(|c| !c.passed && c.name != "workflow_evidence_present");
+            let has_error_diag = workflow_trace
+                .as_ref()
+                .is_some_and(|s| s.diagnostics.iter().any(|d| d.severity == "error"));
+            let is_incomplete = checks
+                .iter()
+                .any(|c| !c.passed && c.name == "workflow_evidence_present")
+                || workflow_trace
+                    .as_ref()
+                    .is_some_and(|s| s.diagnostics.iter().any(|d| d.severity == "incomplete"));
+            if has_hard_check_failure || has_error_diag {
+                "fail".to_string()
+            } else if is_incomplete {
+                "incomplete".to_string()
+            } else {
+                "pass".to_string()
+            }
+        }
     };
 
     Ok(ReplayResult {
@@ -7885,7 +8566,1073 @@ pub fn replay_incident_bundle(
         status,
         checks,
         warnings,
+        workflow_trace,
     })
+}
+
+fn workflow_diag(
+    code: &str,
+    severity: &str,
+    check: &str,
+    workflow_id: Option<&str>,
+    step_index: Option<i64>,
+    message: impl Into<String>,
+) -> WorkflowTraceDiagnostic {
+    WorkflowTraceDiagnostic {
+        code: code.to_string(),
+        severity: severity.to_string(),
+        check: check.to_string(),
+        workflow_id: workflow_id.map(str::to_string),
+        step_index,
+        message: message.into(),
+    }
+}
+
+fn is_valid_workflow_status(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "waiting" | "completed" | "aborted" | "interrupted" | "failed"
+    )
+}
+
+fn is_valid_step_result_type(result_type: &str) -> bool {
+    matches!(
+        result_type,
+        "continue"
+            | "done"
+            | "abort"
+            | "retry"
+            | "wait_for"
+            | "send_text"
+            | "jump_to"
+            | "interrupted"
+            | "failed"
+    )
+}
+
+fn is_terminal_step_result(result_type: &str) -> bool {
+    matches!(result_type, "done" | "abort" | "interrupted" | "failed")
+}
+
+fn check_workflow_bundle_version(
+    manifest: Option<&IncidentBundleResult>,
+    raw_manifest: Option<&serde_json::Value>,
+    checks: &mut Vec<ReplayCheck>,
+    warnings: &mut Vec<String>,
+    diagnostics: &mut Vec<WorkflowTraceDiagnostic>,
+) {
+    let mut version_errors = Vec::new();
+    let mut detail_parts = Vec::new();
+
+    if let Some(swarm) = manifest.and_then(|m| m.swarm.as_ref()) {
+        if swarm.contract_id != SWARM_INCIDENT_BUNDLE_CONTRACT_ID {
+            version_errors.push(format!(
+                "unsupported swarm contract_id '{}' (expected '{SWARM_INCIDENT_BUNDLE_CONTRACT_ID}')",
+                swarm.contract_id
+            ));
+        }
+        if swarm.schema_version != 1 {
+            version_errors.push(format!(
+                "unsupported swarm schema_version {} (expected 1)",
+                swarm.schema_version
+            ));
+        }
+        if !incident_format_version_compatible(&swarm.format_version, warnings) {
+            version_errors.push(format!(
+                "incompatible swarm format_version '{}' (reader major={})",
+                swarm.format_version,
+                crate::incident_bundle::CURRENT_FORMAT_VERSION.major
+            ));
+        }
+        detail_parts.push(format!(
+            "contract={}, schema_version={}, format_version={}",
+            swarm.contract_id, swarm.schema_version, swarm.format_version
+        ));
+    }
+
+    if let Some(top_format) = raw_manifest
+        .and_then(|v| v.get("format_version"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if !incident_format_version_compatible(top_format, warnings) {
+            version_errors.push(format!(
+                "incompatible manifest format_version '{top_format}'"
+            ));
+        }
+        detail_parts.push(format!("manifest_format_version={top_format}"));
+    }
+
+    if version_errors.is_empty() {
+        let detail = if detail_parts.is_empty() {
+            "Legacy manifest version compatible".to_string()
+        } else {
+            detail_parts.join(", ")
+        };
+        push_replay_check(checks, "version_compatible", true, detail);
+    } else {
+        let detail = version_errors.join("; ");
+        push_replay_check(checks, "version_compatible", false, detail.clone());
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-INCOMPATIBLE-BUNDLE-VERSION",
+            "error",
+            "version_compatible",
+            None,
+            None,
+            detail,
+        ));
+    }
+}
+
+fn count_workflow_events_in_recent_events(bundle_path: &Path) -> usize {
+    let events_path = bundle_path.join("recent_events.json");
+    let Ok(content) = fs::read_to_string(events_path) else {
+        return 0;
+    };
+    let Ok(events) = serde_json::from_str::<Vec<serde_json::Value>>(&content) else {
+        return 0;
+    };
+    events
+        .iter()
+        .filter(|event| {
+            event
+                .get("event_type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|et| et.starts_with("workflow"))
+        })
+        .count()
+}
+
+fn find_forbidden_raw_output_keys(value: &serde_json::Value, path: &str, found: &mut Vec<String>) {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "result_data",
+        "context",
+        "raw_output",
+        "pane_output",
+        "terminal_output",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if FORBIDDEN_KEYS.contains(&key.as_str()) {
+                    found.push(child_path.clone());
+                }
+                find_forbidden_raw_output_keys(child, &child_path, found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, child) in items.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                find_forbidden_raw_output_keys(child, &child_path, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn derive_workflow_final_outcome(
+    workflow: &IncidentWorkflowExecutionTrace,
+) -> (String, bool, Option<i64>) {
+    let last_step = workflow.steps.last();
+    let has_interrupted_step = workflow
+        .steps
+        .iter()
+        .any(|s| s.result_type == "interrupted");
+    let interrupted = workflow.status == "interrupted"
+        || has_interrupted_step
+        || matches!(workflow.status.as_str(), "running" | "waiting");
+    let interrupted_step_index = if interrupted {
+        workflow
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.result_type == "interrupted")
+            .map(|s| s.step_index)
+            .or(Some(workflow.current_step))
+    } else {
+        None
+    };
+
+    let final_outcome = if workflow.status == "completed" {
+        "completed".to_string()
+    } else if interrupted {
+        "interrupted".to_string()
+    } else if workflow.status == "aborted" || last_step.is_some_and(|s| s.result_type == "abort") {
+        "aborted".to_string()
+    } else if workflow.status == "failed" || last_step.is_some_and(|s| s.result_type == "failed") {
+        "failed".to_string()
+    } else {
+        workflow.status.clone()
+    };
+
+    (final_outcome, interrupted, interrupted_step_index)
+}
+
+fn check_bounded_workflow_field(
+    value: &str,
+    field: &str,
+    workflow_id: &str,
+    step_index: Option<i64>,
+    diagnostics: &mut Vec<WorkflowTraceDiagnostic>,
+    bounded_ok: &mut bool,
+) {
+    if value.chars().count() > WORKFLOW_TRACE_MAX_TEXT_CHARS {
+        *bounded_ok = false;
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-UNBOUNDED-OUTPUT",
+            "error",
+            "workflow_no_raw_output",
+            Some(workflow_id),
+            step_index,
+            format!(
+                "Field '{field}' exceeds maximum length of {WORKFLOW_TRACE_MAX_TEXT_CHARS} characters"
+            ),
+        ));
+    }
+    if value.contains('\u{1b}') {
+        *bounded_ok = false;
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-UNBOUNDED-OUTPUT",
+            "error",
+            "workflow_no_raw_output",
+            Some(workflow_id),
+            step_index,
+            format!("Field '{field}' contains raw ANSI escape bytes"),
+        ));
+    }
+}
+
+fn run_workflow_trace_replay_checks(
+    bundle_path: &Path,
+    manifest: Option<&IncidentBundleResult>,
+    raw_manifest: Option<&serde_json::Value>,
+    checks: &mut Vec<ReplayCheck>,
+    warnings: &mut Vec<String>,
+    diagnostics: &mut Vec<WorkflowTraceDiagnostic>,
+) -> WorkflowTraceReplaySummary {
+    check_workflow_bundle_version(manifest, raw_manifest, checks, warnings, diagnostics);
+
+    let traces_path = bundle_path.join("workflow_traces.json");
+    if !traces_path.exists() {
+        let fallback_wf_events = count_workflow_events_in_recent_events(bundle_path);
+        push_replay_check(
+            checks,
+            "workflow_schema_compatible",
+            true,
+            "workflow_traces.json absent; no incompatible workflow schema detected",
+        );
+        let detail = if fallback_wf_events > 0 {
+            warnings.push(format!(
+                "workflow_traces.json missing; recent_events.json has {fallback_wf_events} workflow event(s) without full step logs"
+            ));
+            format!(
+                "workflow_traces.json not found ({fallback_wf_events} summary event(s) in recent_events.json lack full step trace records)"
+            )
+        } else {
+            warnings.push("No workflow_traces.json found in bundle".to_string());
+            "No workflow trace records found in bundle".to_string()
+        };
+        push_replay_check(checks, "workflow_evidence_present", false, detail.clone());
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-MISSING-EVIDENCE",
+            "incomplete",
+            "workflow_evidence_present",
+            None,
+            None,
+            detail,
+        ));
+        return WorkflowTraceReplaySummary {
+            effects_executed: false,
+            schema_version: None,
+            workflow_count: 0,
+            total_steps: 0,
+            total_retries: 0,
+            total_interrupted: 0,
+            workflows: Vec::new(),
+            diagnostics: std::mem::take(diagnostics),
+        };
+    }
+
+    let raw_content = match fs::read_to_string(&traces_path) {
+        Ok(content) => content,
+        Err(error) => {
+            let detail = format!("Cannot read workflow_traces.json: {error}");
+            push_replay_check(checks, "workflow_schema_compatible", false, detail.clone());
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-INVALID-SCHEMA",
+                "error",
+                "workflow_schema_compatible",
+                None,
+                None,
+                detail,
+            ));
+            return WorkflowTraceReplaySummary {
+                effects_executed: false,
+                schema_version: None,
+                workflow_count: 0,
+                total_steps: 0,
+                total_retries: 0,
+                total_interrupted: 0,
+                workflows: Vec::new(),
+                diagnostics: std::mem::take(diagnostics),
+            };
+        }
+    };
+
+    let raw_value: serde_json::Value = match serde_json::from_str(&raw_content) {
+        Ok(value) => value,
+        Err(error) => {
+            let detail = format!("Invalid workflow_traces.json JSON: {error}");
+            push_replay_check(checks, "workflow_schema_compatible", false, detail.clone());
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-INVALID-SCHEMA",
+                "error",
+                "workflow_schema_compatible",
+                None,
+                None,
+                detail,
+            ));
+            return WorkflowTraceReplaySummary {
+                effects_executed: false,
+                schema_version: None,
+                workflow_count: 0,
+                total_steps: 0,
+                total_retries: 0,
+                total_interrupted: 0,
+                workflows: Vec::new(),
+                diagnostics: std::mem::take(diagnostics),
+            };
+        }
+    };
+
+    let parsed_schema_version = raw_value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+
+    if parsed_schema_version != Some(WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION) {
+        let detail = match parsed_schema_version {
+            Some(found) => format!(
+                "Unsupported workflow_traces.json schema_version {found} (supported: {WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION})"
+            ),
+            None => format!(
+                "workflow_traces.json missing integer schema_version (supported: {WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION})"
+            ),
+        };
+        push_replay_check(checks, "workflow_schema_compatible", false, detail.clone());
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-INCOMPATIBLE-SCHEMA",
+            "error",
+            "workflow_schema_compatible",
+            None,
+            None,
+            detail,
+        ));
+        return WorkflowTraceReplaySummary {
+            effects_executed: false,
+            schema_version: parsed_schema_version,
+            workflow_count: 0,
+            total_steps: 0,
+            total_retries: 0,
+            total_interrupted: 0,
+            workflows: Vec::new(),
+            diagnostics: std::mem::take(diagnostics),
+        };
+    }
+
+    let bundle = match serde_json::from_value::<IncidentWorkflowTraceBundle>(raw_value.clone()) {
+        Ok(bundle) => {
+            push_replay_check(
+                checks,
+                "workflow_schema_compatible",
+                true,
+                format!(
+                    "workflow_traces.json schema_version={}",
+                    bundle.schema_version
+                ),
+            );
+            bundle
+        }
+        Err(error) => {
+            let detail = format!("workflow_traces.json schema mismatch: {error}");
+            push_replay_check(checks, "workflow_schema_compatible", false, detail.clone());
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-INVALID-SCHEMA",
+                "error",
+                "workflow_schema_compatible",
+                None,
+                None,
+                detail,
+            ));
+            return WorkflowTraceReplaySummary {
+                effects_executed: false,
+                schema_version: parsed_schema_version,
+                workflow_count: 0,
+                total_steps: 0,
+                total_retries: 0,
+                total_interrupted: 0,
+                workflows: Vec::new(),
+                diagnostics: std::mem::take(diagnostics),
+            };
+        }
+    };
+
+    let mut forbidden_keys = Vec::new();
+    find_forbidden_raw_output_keys(&raw_value, "", &mut forbidden_keys);
+    let mut output_bounded_ok = forbidden_keys.is_empty();
+    for key_path in &forbidden_keys {
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-RAW-OUTPUT-PRESENT",
+            "error",
+            "workflow_no_raw_output",
+            None,
+            None,
+            format!("Forbidden raw output field '{key_path}' present in workflow_traces.json"),
+        ));
+    }
+
+    if bundle.workflows.is_empty() {
+        let detail = "workflow_traces.json contains zero workflow execution records".to_string();
+        push_replay_check(checks, "workflow_evidence_present", false, detail.clone());
+        push_replay_check(
+            checks,
+            "workflow_no_raw_output",
+            output_bounded_ok,
+            if output_bounded_ok {
+                "No forbidden raw output fields present".to_string()
+            } else {
+                format!(
+                    "{} forbidden raw output field(s) found",
+                    forbidden_keys.len()
+                )
+            },
+        );
+        diagnostics.push(workflow_diag(
+            "WF-TRACE-MISSING-EVIDENCE",
+            "incomplete",
+            "workflow_evidence_present",
+            None,
+            None,
+            detail,
+        ));
+        return WorkflowTraceReplaySummary {
+            effects_executed: false,
+            schema_version: Some(bundle.schema_version),
+            workflow_count: 0,
+            total_steps: 0,
+            total_retries: 0,
+            total_interrupted: 0,
+            workflows: Vec::new(),
+            diagnostics: std::mem::take(diagnostics),
+        };
+    }
+
+    let mut evidence_present_ok = true;
+    let mut steps_valid_ok = true;
+    let mut order_valid_ok = true;
+    let mut timing_valid_ok = true;
+
+    let mut seen_workflow_ids: HashSet<String> = HashSet::new();
+    let mut replayed_workflows = Vec::with_capacity(bundle.workflows.len());
+    let mut total_steps = 0usize;
+    let mut total_retries = 0usize;
+    let mut total_interrupted = 0usize;
+
+    for workflow in &bundle.workflows {
+        let wf_id = workflow.workflow_id.as_str();
+        if workflow.workflow_id.trim().is_empty() || workflow.workflow_name.trim().is_empty() {
+            steps_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-STEP-IDENTITY-MISMATCH",
+                "error",
+                "workflow_steps_valid",
+                Some(wf_id),
+                None,
+                "Workflow execution has empty workflow_id or workflow_name",
+            ));
+        }
+        if !seen_workflow_ids.insert(workflow.workflow_id.clone()) {
+            steps_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-DUPLICATE-WORKFLOW",
+                "error",
+                "workflow_steps_valid",
+                Some(wf_id),
+                None,
+                format!("Duplicate workflow_id '{wf_id}' in workflow_traces.json"),
+            ));
+        }
+        if !is_valid_workflow_status(&workflow.status) {
+            steps_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-INVALID-WORKFLOW-STATUS",
+                "error",
+                "workflow_steps_valid",
+                Some(wf_id),
+                None,
+                format!("Unrecognized workflow status '{}'", workflow.status),
+            ));
+        }
+
+        check_bounded_workflow_field(
+            &workflow.workflow_name,
+            "workflow_name",
+            wf_id,
+            None,
+            diagnostics,
+            &mut output_bounded_ok,
+        );
+        if let Some(err_summary) = workflow.error_summary.as_deref() {
+            check_bounded_workflow_field(
+                err_summary,
+                "error_summary",
+                wf_id,
+                None,
+                diagnostics,
+                &mut output_bounded_ok,
+            );
+        }
+
+        // Workflow-level timing checks
+        if workflow.started_at <= 0 {
+            timing_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-REVERSED-TIMESTAMP",
+                "error",
+                "workflow_timing_valid",
+                Some(wf_id),
+                None,
+                format!(
+                    "Workflow started_at ({}) must be positive",
+                    workflow.started_at
+                ),
+            ));
+        }
+        if workflow.updated_at < workflow.started_at {
+            timing_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-REVERSED-TIMESTAMP",
+                "error",
+                "workflow_timing_valid",
+                Some(wf_id),
+                None,
+                format!(
+                    "Workflow updated_at ({}) precedes started_at ({})",
+                    workflow.updated_at, workflow.started_at
+                ),
+            ));
+        }
+        if let Some(completed_at) = workflow.completed_at {
+            if completed_at < workflow.started_at {
+                timing_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-REVERSED-TIMESTAMP",
+                    "error",
+                    "workflow_timing_valid",
+                    Some(wf_id),
+                    None,
+                    format!(
+                        "Workflow completed_at ({completed_at}) precedes started_at ({})",
+                        workflow.started_at
+                    ),
+                ));
+            }
+        } else if workflow.status == "completed" {
+            steps_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-OUTCOME-MISMATCH",
+                "error",
+                "workflow_steps_valid",
+                Some(wf_id),
+                None,
+                "Workflow status is 'completed' but completed_at is missing",
+            ));
+        }
+
+        if workflow.steps.is_empty() {
+            evidence_present_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-EMPTY-STEPS",
+                "incomplete",
+                "workflow_evidence_present",
+                Some(wf_id),
+                None,
+                format!("Workflow '{wf_id}' has zero recorded step logs"),
+            ));
+        }
+
+        let mut seen_log_ids: HashSet<i64> = HashSet::new();
+        let mut seen_step_attempts: HashSet<(i64, u32)> = HashSet::new();
+        let mut step_identity_by_index: HashMap<i64, (String, Option<String>)> = HashMap::new();
+        let mut step_index_by_step_id: HashMap<String, i64> = HashMap::new();
+        let mut prev_step: Option<&IncidentWorkflowStepTrace> = None;
+        let mut retry_count = 0usize;
+        let mut replayed_steps = Vec::with_capacity(workflow.steps.len());
+
+        for (pos, step) in workflow.steps.iter().enumerate() {
+            if step.result_type == "retry" {
+                retry_count += 1;
+            }
+
+            // Step identity and field checks
+            if step.log_id <= 0
+                || step.step_index < 0
+                || step.attempt == 0
+                || step.step_name.trim().is_empty()
+                || step
+                    .step_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+            {
+                steps_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-STEP-IDENTITY-MISMATCH",
+                    "error",
+                    "workflow_steps_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!(
+                        "Invalid step identity fields at position {pos} (log_id={}, step_index={}, attempt={})",
+                        step.log_id, step.step_index, step.attempt
+                    ),
+                ));
+            }
+            if !is_valid_step_result_type(&step.result_type) {
+                steps_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-INVALID-RESULT-TYPE",
+                    "error",
+                    "workflow_steps_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!("Unrecognized step result_type '{}'", step.result_type),
+                ));
+            }
+
+            if let Some((expected_name, expected_id)) = step_identity_by_index.get(&step.step_index)
+            {
+                if expected_name != &step.step_name || expected_id != &step.step_id {
+                    steps_valid_ok = false;
+                    diagnostics.push(workflow_diag(
+                        "WF-TRACE-STEP-IDENTITY-MISMATCH",
+                        "error",
+                        "workflow_steps_valid",
+                        Some(wf_id),
+                        Some(step.step_index),
+                        format!(
+                            "Step {} identity changed across attempts (expected name='{}'/id={:?}, got name='{}'/id={:?})",
+                            step.step_index, expected_name, expected_id, step.step_name, step.step_id
+                        ),
+                    ));
+                }
+            } else {
+                step_identity_by_index.insert(
+                    step.step_index,
+                    (step.step_name.clone(), step.step_id.clone()),
+                );
+            }
+
+            if let Some(ref step_id) = step.step_id {
+                if let Some(&prior_idx) = step_index_by_step_id.get(step_id) {
+                    if prior_idx != step.step_index {
+                        steps_valid_ok = false;
+                        diagnostics.push(workflow_diag(
+                            "WF-TRACE-STEP-IDENTITY-MISMATCH",
+                            "error",
+                            "workflow_steps_valid",
+                            Some(wf_id),
+                            Some(step.step_index),
+                            format!(
+                                "step_id '{step_id}' reused across distinct step_index values ({prior_idx} and {})",
+                                step.step_index
+                            ),
+                        ));
+                    }
+                } else {
+                    step_index_by_step_id.insert(step_id.clone(), step.step_index);
+                }
+            }
+
+            // Duplicate step detection
+            if !seen_log_ids.insert(step.log_id) {
+                order_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-DUPLICATE-STEP",
+                    "error",
+                    "workflow_order_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!(
+                        "Duplicate step log_id {} in workflow '{wf_id}'",
+                        step.log_id
+                    ),
+                ));
+            }
+            if !seen_step_attempts.insert((step.step_index, step.attempt)) {
+                order_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-DUPLICATE-STEP",
+                    "error",
+                    "workflow_order_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!(
+                        "Duplicate (step_index={}, attempt={}) in workflow '{wf_id}'",
+                        step.step_index, step.attempt
+                    ),
+                ));
+            }
+
+            // Step ordering & retry transition rules
+            match prev_step {
+                None => {
+                    if step.step_index != 0 {
+                        order_valid_ok = false;
+                        diagnostics.push(workflow_diag(
+                            "WF-TRACE-INVALID-ORDER",
+                            "error",
+                            "workflow_order_valid",
+                            Some(wf_id),
+                            Some(step.step_index),
+                            format!(
+                                "First recorded step must have step_index 0, found {}",
+                                step.step_index
+                            ),
+                        ));
+                    }
+                    if step.attempt != 1 {
+                        order_valid_ok = false;
+                        diagnostics.push(workflow_diag(
+                            "WF-TRACE-INVALID-ORDER",
+                            "error",
+                            "workflow_order_valid",
+                            Some(wf_id),
+                            Some(step.step_index),
+                            format!(
+                                "First recorded step must have attempt 1, found {}",
+                                step.attempt
+                            ),
+                        ));
+                    }
+                }
+                Some(prev) => {
+                    if is_terminal_step_result(&prev.result_type) {
+                        order_valid_ok = false;
+                        diagnostics.push(workflow_diag(
+                            "WF-TRACE-POST-TERMINAL-STEP",
+                            "error",
+                            "workflow_order_valid",
+                            Some(wf_id),
+                            Some(step.step_index),
+                            format!(
+                                "Step {} (log_id={}) recorded after terminal step {} ('{}')",
+                                step.step_index, step.log_id, prev.step_index, prev.result_type
+                            ),
+                        ));
+                    } else if prev.result_type == "retry" {
+                        if step.step_index != prev.step_index {
+                            order_valid_ok = false;
+                            diagnostics.push(workflow_diag(
+                                "WF-TRACE-INVALID-ORDER",
+                                "error",
+                                "workflow_order_valid",
+                                Some(wf_id),
+                                Some(step.step_index),
+                                format!(
+                                    "Retry at step {} must be followed by step {}, found step {}",
+                                    prev.step_index, prev.step_index, step.step_index
+                                ),
+                            ));
+                        } else if step.attempt != prev.attempt.saturating_add(1) {
+                            order_valid_ok = false;
+                            diagnostics.push(workflow_diag(
+                                "WF-TRACE-INVALID-ORDER",
+                                "error",
+                                "workflow_order_valid",
+                                Some(wf_id),
+                                Some(step.step_index),
+                                format!(
+                                    "Retry attempt for step {} expected {}, found {}",
+                                    step.step_index,
+                                    prev.attempt.saturating_add(1),
+                                    step.attempt
+                                ),
+                            ));
+                        }
+                    } else if prev.result_type != "jump_to" {
+                        if step.step_index == prev.step_index {
+                            order_valid_ok = false;
+                            diagnostics.push(workflow_diag(
+                                "WF-TRACE-DUPLICATE-STEP",
+                                "error",
+                                "workflow_order_valid",
+                                Some(wf_id),
+                                Some(step.step_index),
+                                format!(
+                                    "Repeated step_index {} without preceding 'retry' result (previous was '{}')",
+                                    step.step_index, prev.result_type
+                                ),
+                            ));
+                        } else if step.step_index != prev.step_index.saturating_add(1) {
+                            order_valid_ok = false;
+                            diagnostics.push(workflow_diag(
+                                "WF-TRACE-INVALID-ORDER",
+                                "error",
+                                "workflow_order_valid",
+                                Some(wf_id),
+                                Some(step.step_index),
+                                format!(
+                                    "Out-of-order step transition from step {} to step {}",
+                                    prev.step_index, step.step_index
+                                ),
+                            ));
+                        }
+                    }
+
+                    // Step-to-step timing monotonicity
+                    if step.started_at < prev.completed_at {
+                        timing_valid_ok = false;
+                        diagnostics.push(workflow_diag(
+                            "WF-TRACE-REVERSED-TIMESTAMP",
+                            "error",
+                            "workflow_timing_valid",
+                            Some(wf_id),
+                            Some(step.step_index),
+                            format!(
+                                "Step {} started_at ({}) precedes previous step {} completed_at ({})",
+                                step.step_index, step.started_at, prev.step_index, prev.completed_at
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Per-step timing checks
+            if step.started_at <= 0 || step.completed_at < step.started_at {
+                timing_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-REVERSED-TIMESTAMP",
+                    "error",
+                    "workflow_timing_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!(
+                        "Step {} has reversed/non-positive timestamps (started_at={}, completed_at={})",
+                        step.step_index, step.started_at, step.completed_at
+                    ),
+                ));
+            } else {
+                let expected_duration = step.completed_at.saturating_sub(step.started_at);
+                if step.duration_ms != expected_duration {
+                    timing_valid_ok = false;
+                    diagnostics.push(workflow_diag(
+                        "WF-TRACE-INVALID-DURATION",
+                        "error",
+                        "workflow_timing_valid",
+                        Some(wf_id),
+                        Some(step.step_index),
+                        format!(
+                            "Step {} duration_ms ({}) does not match completed_at - started_at ({expected_duration})",
+                            step.step_index, step.duration_ms
+                        ),
+                    ));
+                }
+            }
+            if step.started_at < workflow.started_at {
+                timing_valid_ok = false;
+                diagnostics.push(workflow_diag(
+                    "WF-TRACE-REVERSED-TIMESTAMP",
+                    "error",
+                    "workflow_timing_valid",
+                    Some(wf_id),
+                    Some(step.step_index),
+                    format!(
+                        "Step {} started_at ({}) precedes workflow started_at ({})",
+                        step.step_index, step.started_at, workflow.started_at
+                    ),
+                ));
+            }
+            if let Some(completed_at) = workflow.completed_at {
+                if step.completed_at > completed_at {
+                    timing_valid_ok = false;
+                    diagnostics.push(workflow_diag(
+                        "WF-TRACE-REVERSED-TIMESTAMP",
+                        "error",
+                        "workflow_timing_valid",
+                        Some(wf_id),
+                        Some(step.step_index),
+                        format!(
+                            "Step {} completed_at ({}) exceeds workflow completed_at ({completed_at})",
+                            step.step_index, step.completed_at
+                        ),
+                    ));
+                }
+            }
+
+            // Bounded non-raw text checks
+            check_bounded_workflow_field(
+                &step.step_name,
+                "step_name",
+                wf_id,
+                Some(step.step_index),
+                diagnostics,
+                &mut output_bounded_ok,
+            );
+            if let Some(summary) = step.summary.as_deref() {
+                check_bounded_workflow_field(
+                    summary,
+                    "summary",
+                    wf_id,
+                    Some(step.step_index),
+                    diagnostics,
+                    &mut output_bounded_ok,
+                );
+            }
+            if let Some(error_code) = step.error_code.as_deref() {
+                check_bounded_workflow_field(
+                    error_code,
+                    "error_code",
+                    wf_id,
+                    Some(step.step_index),
+                    diagnostics,
+                    &mut output_bounded_ok,
+                );
+            }
+
+            replayed_steps.push(ReplayedWorkflowStepSummary {
+                log_id: step.log_id,
+                step_index: step.step_index,
+                step_name: step.step_name.clone(),
+                step_id: step.step_id.clone(),
+                attempt: step.attempt,
+                result_type: step.result_type.clone(),
+                error_code: step.error_code.clone(),
+                started_at: step.started_at,
+                completed_at: step.completed_at,
+                duration_ms: step.duration_ms,
+            });
+            prev_step = Some(step);
+        }
+
+        // Cross-check final status vs terminal step
+        if workflow.status == "completed"
+            && workflow.steps.last().is_some_and(|last| {
+                matches!(
+                    last.result_type.as_str(),
+                    "abort" | "interrupted" | "failed"
+                )
+            })
+        {
+            steps_valid_ok = false;
+            diagnostics.push(workflow_diag(
+                "WF-TRACE-OUTCOME-MISMATCH",
+                "error",
+                "workflow_steps_valid",
+                Some(wf_id),
+                workflow.steps.last().map(|s| s.step_index),
+                "Workflow recorded as 'completed' ends with non-success terminal step",
+            ));
+        }
+
+        let (final_outcome, interrupted, interrupted_step_index) =
+            derive_workflow_final_outcome(workflow);
+        total_steps += replayed_steps.len();
+        total_retries += retry_count;
+        if interrupted {
+            total_interrupted += 1;
+        }
+
+        replayed_workflows.push(ReplayedWorkflowSummary {
+            workflow_id: workflow.workflow_id.clone(),
+            workflow_name: workflow.workflow_name.clone(),
+            pane_id: workflow.pane_id,
+            recorded_status: workflow.status.clone(),
+            final_outcome,
+            current_step: workflow.current_step,
+            step_count: replayed_steps.len(),
+            retry_count,
+            interrupted,
+            interrupted_step_index,
+            started_at: workflow.started_at,
+            updated_at: workflow.updated_at,
+            completed_at: workflow.completed_at,
+            steps: replayed_steps,
+        });
+    }
+
+    push_replay_check(
+        checks,
+        "workflow_evidence_present",
+        evidence_present_ok,
+        if evidence_present_ok {
+            format!(
+                "{} workflow trace(s) with {total_steps} step log(s) present",
+                replayed_workflows.len()
+            )
+        } else {
+            "One or more workflow traces lack required step logs".to_string()
+        },
+    );
+    push_replay_check(
+        checks,
+        "workflow_steps_valid",
+        steps_valid_ok,
+        if steps_valid_ok {
+            format!(
+                "All {total_steps} step identities and workflow statuses valid across {} workflow(s)",
+                replayed_workflows.len()
+            )
+        } else {
+            "One or more workflow step identities or statuses are invalid".to_string()
+        },
+    );
+    push_replay_check(
+        checks,
+        "workflow_order_valid",
+        order_valid_ok,
+        if order_valid_ok {
+            format!(
+                "Step ordering and {total_retries} retry transition(s) valid with no duplicate steps"
+            )
+        } else {
+            "Workflow step ordering violation or duplicate step detected".to_string()
+        },
+    );
+    push_replay_check(
+        checks,
+        "workflow_timing_valid",
+        timing_valid_ok,
+        if timing_valid_ok {
+            "All workflow and step timestamps and durations are monotonic".to_string()
+        } else {
+            "Reversed timestamp or inconsistent step duration detected".to_string()
+        },
+    );
+    push_replay_check(
+        checks,
+        "workflow_no_raw_output",
+        output_bounded_ok,
+        if output_bounded_ok {
+            "All workflow trace text fields are bounded with no raw output".to_string()
+        } else {
+            "Unbounded text, raw ANSI escapes, or forbidden raw output fields detected".to_string()
+        },
+    );
+
+    WorkflowTraceReplaySummary {
+        effects_executed: false,
+        schema_version: Some(bundle.schema_version),
+        workflow_count: replayed_workflows.len(),
+        total_steps,
+        total_retries,
+        total_interrupted,
+        workflows: replayed_workflows,
+        diagnostics: std::mem::take(diagnostics),
+    }
 }
 
 /// Truncate UTF-8 text to at most `max_bytes`, appending `marker` when truncated.
@@ -12495,13 +14242,44 @@ mod tests {
                 detail: None,
             }],
             warnings: vec!["minor issue".to_string()],
+            workflow_trace: None,
         };
         let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("workflow_trace"));
         let parsed: ReplayResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.mode, ReplayMode::Policy);
         assert_eq!(parsed.status, "pass");
         assert_eq!(parsed.checks.len(), 1);
         assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.workflow_trace.is_none());
+    }
+
+    #[test]
+    fn replay_mode_workflow_trace_parsing_and_serde() {
+        assert_eq!(ReplayMode::parse_cli("policy"), Some(ReplayMode::Policy));
+        assert_eq!(ReplayMode::parse_cli("RULES"), Some(ReplayMode::Rules));
+        assert_eq!(
+            ReplayMode::parse_cli("workflow"),
+            Some(ReplayMode::WorkflowTrace)
+        );
+        assert_eq!(
+            ReplayMode::parse_cli("workflow_trace"),
+            Some(ReplayMode::WorkflowTrace)
+        );
+        assert_eq!(
+            ReplayMode::parse_cli("workflow-trace"),
+            Some(ReplayMode::WorkflowTrace)
+        );
+        assert_eq!(ReplayMode::parse_cli("bogus"), None);
+        assert_eq!(ReplayMode::WorkflowTrace.to_string(), "workflow_trace");
+        assert_eq!(
+            serde_json::to_string(&ReplayMode::WorkflowTrace).unwrap(),
+            "\"workflow_trace\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ReplayMode>("\"workflow\"").unwrap(),
+            ReplayMode::WorkflowTrace
+        );
     }
 
     #[test]
@@ -13293,6 +15071,346 @@ mod tests {
                 .checks
                 .iter()
                 .any(|c| c.name == "files_complete" && c.passed)
+        );
+    }
+
+    #[test]
+    fn replay_workflow_trace_contract_valid_retry_and_interrupted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let traces = IncidentWorkflowTraceBundle {
+            schema_version: WORKFLOW_TRACE_BUNDLE_SCHEMA_VERSION,
+            workflows: vec![IncidentWorkflowExecutionTrace {
+                workflow_id: "wf-unit-1".to_string(),
+                workflow_name: "handle_compaction".to_string(),
+                pane_id: 9,
+                trigger_event_id: Some(42),
+                current_step: 2,
+                status: "interrupted".to_string(),
+                error_summary: Some("interrupted cleanly".to_string()),
+                started_at: 1_700_000_000_000,
+                updated_at: 1_700_000_004_000,
+                completed_at: None,
+                steps: vec![
+                    IncidentWorkflowStepTrace {
+                        log_id: 1,
+                        step_index: 0,
+                        step_name: "inspect".to_string(),
+                        step_id: Some("step-inspect".to_string()),
+                        step_kind: Some("query".to_string()),
+                        attempt: 1,
+                        result_type: "continue".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_700_000_000_100,
+                        completed_at: 1_700_000_000_500,
+                        duration_ms: 400,
+                    },
+                    IncidentWorkflowStepTrace {
+                        log_id: 2,
+                        step_index: 1,
+                        step_name: "refresh".to_string(),
+                        step_id: Some("step-refresh".to_string()),
+                        step_kind: Some("send_text".to_string()),
+                        attempt: 1,
+                        result_type: "retry".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_700_000_001_000,
+                        completed_at: 1_700_000_001_400,
+                        duration_ms: 400,
+                    },
+                    IncidentWorkflowStepTrace {
+                        log_id: 3,
+                        step_index: 1,
+                        step_name: "refresh".to_string(),
+                        step_id: Some("step-refresh".to_string()),
+                        step_kind: Some("send_text".to_string()),
+                        attempt: 2,
+                        result_type: "continue".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_700_000_002_000,
+                        completed_at: 1_700_000_002_500,
+                        duration_ms: 500,
+                    },
+                    IncidentWorkflowStepTrace {
+                        log_id: 4,
+                        step_index: 2,
+                        step_name: "wait_prompt".to_string(),
+                        step_id: Some("step-wait".to_string()),
+                        step_kind: Some("wait_for".to_string()),
+                        attempt: 1,
+                        result_type: "interrupted".to_string(),
+                        error_code: Some("WF_INTERRUPTED".to_string()),
+                        summary: None,
+                        started_at: 1_700_000_003_000,
+                        completed_at: 1_700_000_004_000,
+                        duration_ms: 1_000,
+                    },
+                ],
+            }],
+        };
+        fs::write(
+            tmp.path().join("workflow_traces.json"),
+            serde_json::to_string_pretty(&traces).unwrap(),
+        )
+        .unwrap();
+        let report = RedactionReport {
+            total_redactions: 0,
+            per_file: Vec::new(),
+        };
+        fs::write(
+            tmp.path().join("redaction_report.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        let manifest = IncidentBundleResult {
+            path: tmp.path().to_path_buf(),
+            kind: IncidentKind::Manual,
+            files: vec![
+                "workflow_traces.json".to_string(),
+                "redaction_report.json".to_string(),
+            ],
+            total_size_bytes: 512,
+            wa_version: crate::VERSION.to_string(),
+            exported_at: "2026-05-10T11:12:40Z".to_string(),
+            swarm: None,
+        };
+        fs::write(
+            tmp.path().join("incident_manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let result = replay_incident_bundle(tmp.path(), ReplayMode::WorkflowTrace).unwrap();
+        assert_eq!(result.mode, ReplayMode::WorkflowTrace);
+        assert_eq!(result.status, "pass", "checks: {:?}", result.checks);
+
+        // Every check declared by BundleReplayMode::WorkflowTrace::contract() must be emitted.
+        let contract = crate::incident_bundle::BundleReplayMode::WorkflowTrace.contract();
+        let emitted: HashSet<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+        for required_check in contract.checks {
+            assert!(
+                emitted.contains(required_check),
+                "missing contract check {required_check}; emitted={emitted:?}"
+            );
+        }
+
+        let summary = result
+            .workflow_trace
+            .as_ref()
+            .expect("workflow_trace summary");
+        assert!(!summary.effects_executed);
+        assert_eq!(summary.schema_version, Some(1));
+        assert_eq!(summary.workflow_count, 1);
+        assert_eq!(summary.total_steps, 4);
+        assert_eq!(summary.total_retries, 1);
+        assert_eq!(summary.total_interrupted, 1);
+        assert!(summary.diagnostics.is_empty());
+        assert_eq!(summary.workflows[0].final_outcome, "interrupted");
+        assert_eq!(summary.workflows[0].interrupted_step_index, Some(2));
+    }
+
+    #[test]
+    fn replay_workflow_trace_missing_evidence_is_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report = RedactionReport {
+            total_redactions: 0,
+            per_file: Vec::new(),
+        };
+        fs::write(
+            tmp.path().join("redaction_report.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        let manifest = IncidentBundleResult {
+            path: tmp.path().to_path_buf(),
+            kind: IncidentKind::Manual,
+            files: vec!["redaction_report.json".to_string()],
+            total_size_bytes: 64,
+            wa_version: crate::VERSION.to_string(),
+            exported_at: "2026-05-10T11:12:40Z".to_string(),
+            swarm: None,
+        };
+        fs::write(
+            tmp.path().join("incident_manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let result = replay_incident_bundle(tmp.path(), ReplayMode::WorkflowTrace).unwrap();
+        assert_eq!(result.status, "incomplete");
+        let summary = result.workflow_trace.as_ref().unwrap();
+        assert!(!summary.effects_executed);
+        assert!(
+            summary
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "WF-TRACE-MISSING-EVIDENCE" && d.severity == "incomplete")
+        );
+    }
+
+    #[test]
+    fn replay_workflow_trace_rejects_reversed_duplicate_and_incompatible_schema() {
+        let write_bundle = |traces_json: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::write(tmp.path().join("workflow_traces.json"), traces_json).unwrap();
+            let report = RedactionReport {
+                total_redactions: 0,
+                per_file: Vec::new(),
+            };
+            fs::write(
+                tmp.path().join("redaction_report.json"),
+                serde_json::to_string_pretty(&report).unwrap(),
+            )
+            .unwrap();
+            let manifest = IncidentBundleResult {
+                path: tmp.path().to_path_buf(),
+                kind: IncidentKind::Manual,
+                files: vec![
+                    "workflow_traces.json".to_string(),
+                    "redaction_report.json".to_string(),
+                ],
+                total_size_bytes: 256,
+                wa_version: crate::VERSION.to_string(),
+                exported_at: "2026-05-10T11:12:40Z".to_string(),
+                swarm: None,
+            };
+            fs::write(
+                tmp.path().join("incident_manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            tmp
+        };
+
+        // 1. Incompatible schema version
+        let bad_schema = write_bundle(r#"{"schema_version": 99, "workflows": []}"#);
+        let res = replay_incident_bundle(bad_schema.path(), ReplayMode::WorkflowTrace).unwrap();
+        assert_eq!(res.status, "fail");
+        assert!(
+            res.workflow_trace
+                .as_ref()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "WF-TRACE-INCOMPATIBLE-SCHEMA" && d.severity == "error")
+        );
+
+        // 2. Reversed timestamps
+        let reversed = IncidentWorkflowTraceBundle {
+            schema_version: 1,
+            workflows: vec![IncidentWorkflowExecutionTrace {
+                workflow_id: "wf-rev".to_string(),
+                workflow_name: "demo".to_string(),
+                pane_id: 1,
+                trigger_event_id: None,
+                current_step: 1,
+                status: "completed".to_string(),
+                error_summary: None,
+                started_at: 1_000,
+                updated_at: 2_000,
+                completed_at: Some(2_000),
+                steps: vec![
+                    IncidentWorkflowStepTrace {
+                        log_id: 1,
+                        step_index: 0,
+                        step_name: "s0".to_string(),
+                        step_id: Some("id0".to_string()),
+                        step_kind: None,
+                        attempt: 1,
+                        result_type: "continue".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_500,
+                        completed_at: 1_800,
+                        duration_ms: 300,
+                    },
+                    IncidentWorkflowStepTrace {
+                        log_id: 2,
+                        step_index: 1,
+                        step_name: "s1".to_string(),
+                        step_id: Some("id1".to_string()),
+                        step_kind: None,
+                        attempt: 1,
+                        result_type: "done".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_200,
+                        completed_at: 1_400,
+                        duration_ms: 200,
+                    },
+                ],
+            }],
+        };
+        let rev_dir = write_bundle(&serde_json::to_string_pretty(&reversed).unwrap());
+        let res = replay_incident_bundle(rev_dir.path(), ReplayMode::WorkflowTrace).unwrap();
+        assert_eq!(res.status, "fail");
+        assert!(
+            res.workflow_trace
+                .as_ref()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "WF-TRACE-REVERSED-TIMESTAMP")
+        );
+
+        // 3. Duplicate step (repeating step_index without retry)
+        let duplicated = IncidentWorkflowTraceBundle {
+            schema_version: 1,
+            workflows: vec![IncidentWorkflowExecutionTrace {
+                workflow_id: "wf-dup".to_string(),
+                workflow_name: "demo".to_string(),
+                pane_id: 1,
+                trigger_event_id: None,
+                current_step: 0,
+                status: "completed".to_string(),
+                error_summary: None,
+                started_at: 1_000,
+                updated_at: 2_000,
+                completed_at: Some(2_000),
+                steps: vec![
+                    IncidentWorkflowStepTrace {
+                        log_id: 1,
+                        step_index: 0,
+                        step_name: "s0".to_string(),
+                        step_id: Some("id0".to_string()),
+                        step_kind: None,
+                        attempt: 1,
+                        result_type: "continue".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_100,
+                        completed_at: 1_300,
+                        duration_ms: 200,
+                    },
+                    IncidentWorkflowStepTrace {
+                        log_id: 2,
+                        step_index: 0,
+                        step_name: "s0".to_string(),
+                        step_id: Some("id0".to_string()),
+                        step_kind: None,
+                        attempt: 2,
+                        result_type: "done".to_string(),
+                        error_code: None,
+                        summary: None,
+                        started_at: 1_400,
+                        completed_at: 1_600,
+                        duration_ms: 200,
+                    },
+                ],
+            }],
+        };
+        let dup_dir = write_bundle(&serde_json::to_string_pretty(&duplicated).unwrap());
+        let res = replay_incident_bundle(dup_dir.path(), ReplayMode::WorkflowTrace).unwrap();
+        assert_eq!(res.status, "fail");
+        assert!(
+            res.workflow_trace
+                .as_ref()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "WF-TRACE-DUPLICATE-STEP")
         );
     }
 

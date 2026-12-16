@@ -367,6 +367,8 @@ pub enum BundleFile {
     DbMetadata,
     /// `recent_events.json` — bounded event summaries.
     RecentEvents,
+    /// `workflow_traces.json` — sanitized workflow execution traces and step logs.
+    WorkflowTraces,
 }
 
 impl BundleFile {
@@ -383,6 +385,7 @@ impl BundleFile {
             Self::ConfigSummary => "config_summary.toml",
             Self::DbMetadata => "db_metadata.json",
             Self::RecentEvents => "recent_events.json",
+            Self::WorkflowTraces => "workflow_traces.json",
         }
     }
 
@@ -398,9 +401,11 @@ impl BundleFile {
         match self {
             Self::Manifest | Self::Readme | Self::RedactionReport => true,
             Self::CrashReport | Self::CrashManifest => kind == IncidentKind::Crash,
-            Self::HealthSnapshot | Self::ConfigSummary | Self::DbMetadata | Self::RecentEvents => {
-                true
-            }
+            Self::HealthSnapshot
+            | Self::ConfigSummary
+            | Self::DbMetadata
+            | Self::RecentEvents
+            | Self::WorkflowTraces => true,
         }
     }
 
@@ -416,6 +421,7 @@ impl BundleFile {
             Self::ConfigSummary,
             Self::DbMetadata,
             Self::RecentEvents,
+            Self::WorkflowTraces,
         ]
     }
 
@@ -981,26 +987,27 @@ pub enum BundleReplayMode {
     /// 7. `version_compatible`
     Rules,
 
-    /// Validate workflow step logs and execution traces.
+    /// Validate workflow step logs and execution traces offline without
+    /// re-executing workflow side effects.
     ///
-    /// SPEC-ONLY (ft-x8e67): this mode is NOT wired into the production
-    /// `ft reproduce replay` CLI, which accepts only `policy`/`rules`
-    /// (`crash.rs::ReplayMode` has no `WorkflowTrace` variant). The contract
-    /// below documents the intended behavior for the future migration; do not
-    /// advertise `--mode workflow` to users until the CLI implements it.
+    /// Wired into `ft reproduce replay --mode workflow` (alias
+    /// `--mode workflow_trace`) via `crash::ReplayMode::WorkflowTrace`.
     ///
     /// **Required files:** `incident_manifest.json`
-    /// **Optional files:** `recent_events.json` (with workflow-type events)
+    /// **Optional files:** `workflow_traces.json`, `recent_events.json`, `redaction_report.json`
     ///
     /// **Checks:**
-    /// 1. `manifest_valid`
-    /// 2. `redaction_report_valid`
-    /// 3. `no_secrets_leaked`
-    /// 4. `workflow_steps_valid` — step logs have required fields
-    /// 5. `workflow_timing_valid` — step timestamps are monotonic
-    /// 6. `workflow_no_raw_output` — step output is bounded
-    /// 7. `files_complete`
-    /// 8. `version_compatible`
+    /// 1. `manifest_valid` — manifest parses correctly
+    /// 2. `version_compatible` — bundle format and swarm schema versions are supported
+    /// 3. `redaction_report_valid` — redaction report is well-formed
+    /// 4. `no_secrets_leaked` — no secret patterns detected in any bundle file
+    /// 5. `workflow_schema_compatible` — `workflow_traces.json` schema version is supported
+    /// 6. `workflow_evidence_present` — required workflow trace records are present
+    /// 7. `workflow_steps_valid` — step identities, statuses, and fields are valid
+    /// 8. `workflow_order_valid` — step ordering and retries are valid without duplicates
+    /// 9. `workflow_timing_valid` — step and workflow timestamps/durations are monotonic
+    /// 10. `workflow_no_raw_output` — step/workflow text is bounded with no raw output
+    /// 11. `files_complete` — all manifest-listed files exist on disk
     WorkflowTrace,
 }
 
@@ -1075,25 +1082,59 @@ impl BundleReplayMode {
             Self::WorkflowTrace => ReplayContract {
                 mode: *self,
                 required_files: vec![BundleFile::Manifest],
-                optional_files: vec![BundleFile::RecentEvents, BundleFile::RedactionReport],
+                optional_files: vec![
+                    BundleFile::WorkflowTraces,
+                    BundleFile::RecentEvents,
+                    BundleFile::RedactionReport,
+                ],
                 checks: vec![
                     "manifest_valid",
                     "version_compatible",
                     "redaction_report_valid",
                     "no_secrets_leaked",
+                    "workflow_schema_compatible",
+                    "workflow_evidence_present",
                     "workflow_steps_valid",
+                    "workflow_order_valid",
                     "workflow_timing_valid",
                     "workflow_no_raw_output",
                     "files_complete",
                 ],
-                description: "Validates workflow step logs, timing, and output boundaries",
+                description: "Validates recorded workflow step identities, order, timing, redaction, schema compatibility, and required evidence without re-executing effects",
             },
         }
     }
 
-    /// All defined replay modes.
-    pub fn all() -> &'static [BundleReplayMode] {
+    /// Canonical CLI `--mode` flag value for this replay mode.
+    #[must_use]
+    pub const fn cli_flag_value(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Rules => "rules",
+            Self::WorkflowTrace => "workflow",
+        }
+    }
+
+    /// All CLI `--mode` flag values accepted for this replay mode.
+    #[must_use]
+    pub const fn cli_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Policy => &["policy"],
+            Self::Rules => &["rules"],
+            Self::WorkflowTrace => &["workflow", "workflow_trace"],
+        }
+    }
+
+    /// All replay modes runnable by the current build (`crash::ReplayMode`).
+    #[must_use]
+    pub const fn supported_by_build() -> &'static [BundleReplayMode] {
         &[Self::Policy, Self::Rules, Self::WorkflowTrace]
+    }
+
+    /// All defined replay modes (reconciled with [`Self::supported_by_build`]).
+    #[must_use]
+    pub const fn all() -> &'static [BundleReplayMode] {
+        Self::supported_by_build()
     }
 }
 
@@ -1152,15 +1193,17 @@ pub fn generate_bundle_readme(manifest: &IncidentManifest) -> String {
     out.push_str("## Replay\n\n");
     out.push_str("Validate this bundle using:\n\n");
     out.push_str("```bash\n");
-    out.push_str(
-        "ft reproduce replay <bundle-dir> --mode policy  # check consistency + redaction\n",
-    );
-    out.push_str("ft reproduce replay <bundle-dir> --mode rules   # check event structure\n");
-    // NOTE (ft-x8e67): do NOT advertise `--mode workflow` here. The
-    // `BundleReplayMode::WorkflowTrace` mode is spec-only — the production
-    // `ft reproduce replay` CLI accepts only `policy`/`rules` and errors on any
-    // other mode, so a generated README instructing `--mode workflow` would tell
-    // users to run an invalid command.
+    for mode in BundleReplayMode::supported_by_build() {
+        let comment = match mode {
+            BundleReplayMode::Policy => "check consistency + redaction",
+            BundleReplayMode::Rules => "check event structure",
+            BundleReplayMode::WorkflowTrace => "check workflow trace steps, timing, and schema",
+        };
+        out.push_str(&format!(
+            "ft reproduce replay <bundle-dir> --mode {:<8} # {comment}\n",
+            mode.cli_flag_value()
+        ));
+    }
     out.push_str("```\n\n");
 
     out.push_str("## Safety\n\n");
@@ -1811,15 +1854,35 @@ mod tests {
         let manifest = sample_manifest();
         let readme = generate_bundle_readme(&manifest);
         assert!(readme.contains("ft reproduce"));
-        assert!(readme.contains("--mode policy"));
-        assert!(readme.contains("--mode rules"));
-        // ft-x8e67: the README must only advertise CLI-supported modes. `--mode
-        // workflow` (BundleReplayMode::WorkflowTrace) is spec-only and the CLI
-        // rejects it, so it must NOT appear in generated replay instructions.
-        assert!(
-            !readme.contains("--mode workflow"),
-            "README must not instruct the CLI-unsupported `--mode workflow`"
-        );
+        for mode in BundleReplayMode::supported_by_build() {
+            let flag = format!("--mode {}", mode.cli_flag_value());
+            assert!(
+                readme.contains(&flag),
+                "README must advertise build-supported replay mode {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_replay_mode_inventory_matches_crash_replay_modes() {
+        let bundle_modes = BundleReplayMode::all();
+        assert_eq!(bundle_modes, BundleReplayMode::supported_by_build());
+        let crash_modes = crate::crash::ReplayMode::all();
+        assert_eq!(bundle_modes.len(), crash_modes.len());
+        for (bundle_mode, crash_mode) in bundle_modes.iter().zip(crash_modes.iter()) {
+            assert_eq!(crash_mode.to_bundle_mode(), *bundle_mode);
+            assert_eq!(
+                crate::crash::ReplayMode::from_bundle_mode(*bundle_mode),
+                *crash_mode
+            );
+            for alias in bundle_mode.cli_aliases() {
+                assert_eq!(
+                    crate::crash::ReplayMode::parse_cli(alias),
+                    Some(*crash_mode),
+                    "CLI alias `{alias}` must parse to {crash_mode:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1918,8 +1981,8 @@ mod tests {
     }
 
     #[test]
-    fn bundle_file_all_returns_nine() {
-        assert_eq!(BundleFile::all().len(), 9);
+    fn bundle_file_all_returns_ten() {
+        assert_eq!(BundleFile::all().len(), 10);
     }
 
     #[test]

@@ -43,6 +43,7 @@ fn arb_bundle_file() -> impl Strategy<Value = BundleFile> {
         Just(BundleFile::ConfigSummary),
         Just(BundleFile::DbMetadata),
         Just(BundleFile::RecentEvents),
+        Just(BundleFile::WorkflowTraces),
     ]
 }
 
