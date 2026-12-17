@@ -562,6 +562,36 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    private func checkArrowPad(_ app: XCUIApplication, terminal: XCUIElement) {
+        // Drag straight from the closed pad. A hold must repeat to the start,
+        // and lifting must leave the shortcut row in place.
+        let pad = app.buttons["terminal.key.Arrow pad"]
+        XCTAssertTrue(pad.isHittable)
+        app.typeText("cho DRAG-$((6*7))")
+        let thumb = pad.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        thumb.press(forDuration: 0.05, thenDragTo: thumb.withOffset(CGVector(dx: -60, dy: 0)),
+                    withVelocity: .fast, thenHoldForDuration: 3)
+        XCTAssertTrue(app.buttons["terminal.key.Control modifier"].isHittable)
+        app.typeText("e\n")
+        waitFor("DRAG-42", in: terminal, "dragging the pad left must repeat without a tap or an extra key on release")
+
+        // Left arrow edits the line: 402 becomes 40+2 only if the cursor moved.
+        app.typeText("echo ARROW-$((402))")
+        pad.tap()
+        for _ in 0..<3 { app.buttons["terminal.key.Left arrow"].tap() }
+        app.typeText("+\n")
+        waitFor("ARROW-42", in: terminal, "the accessory Left arrow must move the line editor's cursor")
+
+        // A held Left arrow repeats: only a repeat walks the cursor back over
+        // the whole line, so the missing "ec" lands at its start.
+        app.typeText("ho HOLD-$((40+2))")
+        app.buttons["terminal.key.Left arrow"].press(forDuration: 3)
+        app.typeText("ec\n")
+        waitFor("HOLD-42", in: terminal, "a held accessory Left arrow must repeat to the line's start")
+        pad.tap()
+    }
+
+    @MainActor
     func test2TerminalKeysFullScreenRotationAndBackground() throws {
         let inputs = try inputs()
         let app = launch()
@@ -579,18 +609,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         app.typeText("echo CTRL-$((40+2))\n")
         waitFor("CTRL-42", in: terminal, timeout: 10, "Ctrl+C from the accessory row must interrupt the shell")
 
-        // Left arrow edits the line: 402 becomes 40+2 only if the cursor moved.
-        app.typeText("echo ARROW-$((402))")
-        for _ in 0..<3 { app.buttons["terminal.key.Left arrow"].tap() }
-        app.typeText("+\n")
-        waitFor("ARROW-42", in: terminal, "the accessory Left arrow must move the line editor's cursor")
-
-        // A held Left arrow repeats: only a repeat walks the cursor back over
-        // the whole line, so the missing "ec" lands at its start.
-        app.typeText("ho HOLD-$((40+2))")
-        app.buttons["terminal.key.Left arrow"].press(forDuration: 3)
-        app.typeText("ec\n")
-        waitFor("HOLD-42", in: terminal, "a held accessory Left arrow must repeat to the line's start")
+        checkArrowPad(app, terminal: terminal)
 
         // Tab completes the only /usr entry starting with "shar"; without it cd fails.
         app.typeText("cd /usr/shar")

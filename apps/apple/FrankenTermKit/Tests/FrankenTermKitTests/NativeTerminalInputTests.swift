@@ -238,6 +238,7 @@ final class NativeTerminalInputTests: XCTestCase {
         XCTAssertFalse(view.isEditable)
         view.insertText("lsx"); view.deleteBackward(); view.insertText("\n")
         // The key row's keys are keys too.
+        try XCTUnwrap(accessoryButton(view, "Arrow pad")).sendActions(for: .touchUpInside)
         let left = try XCTUnwrap(accessoryButton(view, "Left arrow"))
         XCTAssertTrue(left.isEnabled, "the key row stays usable while the screen is redrawn")
         left.sendActions(for: .touchUpInside)
@@ -825,11 +826,115 @@ final class NativeTerminalInputTests: XCTestCase {
         view.retire(); await view.session.waitUntilSuspended()
     }
 
+    func testPadAndDismissStayPinnedWhenShortcutsScrollOrRotate() async throws {
+        let (_, _, _, view) = try await setup()
+        let bar = try XCTUnwrap(view.inputAccessoryView)
+        let pad = try XCTUnwrap(accessoryButton(view, "Arrow pad"))
+        let dismiss = try XCTUnwrap(accessoryButton(view, "Hide keyboard"))
+        let scroll = try XCTUnwrap(bar.subviews.compactMap { $0 as? UIScrollView }.first)
+        XCTAssertNotNil(pad.configuration?.image)
+        for width: CGFloat in [320, 393, 844] {
+            bar.frame.size.width = width
+            bar.layoutIfNeeded()
+            let location = pad.convert(pad.bounds, to: bar)
+            XCTAssertGreaterThanOrEqual(location.width, 40)
+            XCTAssertEqual(location.height, 44)
+            XCTAssertLessThanOrEqual(location.maxX, dismiss.convert(dismiss.bounds, to: bar).minX)
+            XCTAssertEqual(dismiss.convert(dismiss.bounds, to: bar).maxX, width - 5, accuracy: 1)
+            scroll.contentOffset.x = max(0, scroll.contentSize.width - scroll.bounds.width)
+            XCTAssertEqual(location, pad.convert(pad.bounds, to: bar))
+            pad.sendActions(for: .touchUpInside)
+            bar.layoutIfNeeded()
+            XCTAssertTrue(scroll.isHidden)
+            for label in ["Left arrow", "Up arrow", "Down arrow", "Right arrow"] {
+                let arrow = try XCTUnwrap(accessoryButton(view, label))
+                let rect = arrow.convert(arrow.bounds, to: bar)
+                XCTAssertGreaterThanOrEqual(rect.width, 32)
+                XCTAssertLessThanOrEqual(rect.maxX, location.minX)
+            }
+            pad.sendActions(for: .touchUpInside)
+            XCTAssertFalse(scroll.isHidden)
+        }
+        view.retire()
+        await view.session.waitUntilSuspended()
+    }
+
+    func testPadSwitchesInPlaceAndUsesTheLiveCommandHandler() async throws {
+        let (coordinator, transport, source, view) = try await setup()
+        let pad = try XCTUnwrap(accessoryButton(view, "Arrow pad"))
+        let compose = try XCTUnwrap(accessoryButton(view, "Compose command"))
+        XCTAssertFalse(compose.isEnabled)
+        var drafts = 0
+        view.onComposeCommand = { drafts += 1 }
+        XCTAssertTrue(compose.isEnabled)
+        compose.sendActions(for: .touchUpInside)
+        XCTAssertEqual(drafts, 1)
+        XCTAssertNotNil(accessoryButton(view, "Terminal commands")?.menu)
+        let left = try XCTUnwrap(accessoryButton(view, "Left arrow"))
+        XCTAssertTrue(left.superview?.isHidden == true)
+        pad.sendActions(for: .touchUpInside)
+        XCTAssertTrue(left.superview?.isHidden == false)
+        for direction in ["Up", "Down", "Left", "Right"] {
+            try XCTUnwrap(accessoryButton(view, "\(direction) arrow")).sendActions(for: .touchUpInside)
+        }
+        pad.sendActions(for: .touchUpInside)
+        XCTAssertTrue(left.superview?.isHidden == true)
+        let output = try await sent(view, coordinator, source, transport)
+        XCTAssertEqual(output, "<key:82><key:81><key:80><key:79>")
+        view.retire()
+        compose.sendActions(for: .touchUpInside)
+        XCTAssertEqual(drafts, 1)
+        await view.session.waitUntilSuspended()
+    }
+
+    func testPadDragTurnsWithoutFloodingAndCannotResumeAfterPasteReview() async throws {
+        let (coordinator, transport, source, view) = try await setup(recordsModifiers: true)
+        let shift = try XCTUnwrap(accessoryButton(view, "Shift modifier"))
+        shift.sendActions(for: .touchUpInside)
+        view.keyRepeat = (delay: 60, interval: 60)
+        view.movePad(by: CGPoint(x: -20, y: 1), starting: true)
+        view.movePad(by: CGPoint(x: -31, y: 4), starting: false)
+        view.movePad(by: CGPoint(x: -2, y: -30), starting: false)
+        view.movePad(by: .zero, starting: false)
+        view.movePad(by: CGPoint(x: 3, y: 25), starting: false)
+        XCTAssertEqual(shift.accessibilityValue, "Off")
+        view.setReviewingPaste(true)
+        view.setReviewingPaste(false)
+        view.movePad(by: CGPoint(x: 20, y: 1), starting: false)
+        view.movePad(by: CGPoint(x: 20, y: 1), starting: true)
+        view.movePad(by: .zero, starting: false)
+        let output = try await sent(view, coordinator, source, transport)
+        XCTAssertEqual(output, "<key:80:1><key:82:1><key:81:1><key:79:0>")
+        view.retire()
+        await view.session.waitUntilSuspended()
+    }
+
+    func testLiftingAHardwareArrowDoesNotStopTheSameDirectionOnThePad() async throws {
+        let (coordinator, transport, source, view) = try await setup()
+        view.keyRepeat = (delay: 0.1, interval: 0.05)
+        let left = HardwarePress(.keyboardLeftArrow)
+        view.pressesBegan([left], with: nil)
+        view.movePad(by: CGPoint(x: -24, y: 1), starting: true)
+        view.pressesEnded([left], with: nil)
+        try await Task.sleep(for: .milliseconds(400))
+        view.endPadDrag()
+        let held = try await sent(view, coordinator, source, transport)
+        XCTAssertTrue(held.hasPrefix("<down:80><key:80><up:80>"), held)
+        XCTAssertGreaterThan(count(held, "<key:80>"), 1)
+        view.movePad(by: CGPoint(x: 0, y: 28), starting: false)
+        try await Task.sleep(for: .milliseconds(180))
+        let released = try await sent(view, coordinator, source, transport)
+        XCTAssertEqual(released, held)
+        view.retire()
+        await view.session.waitUntilSuspended()
+    }
+
     /// A key-row arrow held down repeats, like the software keyboard's Delete;
     /// a tap still sends one key.
     func testAHeldKeyRowArrowRepeatsAndATapSendsOne() async throws {
         let (coordinator, transport, source, view) = try await setup()
         view.keyRepeat = (delay: 0.05, interval: 0.03)
+        try XCTUnwrap(accessoryButton(view, "Arrow pad")).sendActions(for: .touchUpInside)
         let left = try XCTUnwrap(accessoryButton(view, "Left arrow"))
         left.sendActions(for: .touchDown); left.sendActions(for: .touchUpInside)
         try await Task.sleep(for: .milliseconds(150))

@@ -132,12 +132,13 @@ public enum TerminalHardwareRouting {
               scalar.value < 128, !modifiers.contains(.command) else { throw TerminalKeyboardError.encoding }
         let value = scalar.value
         var effective = modifiers
+        var characters = text
         let usage: UInt16
         switch value {
-        case 97...122: usage = UInt16(value - 97 + 4)
+        case 97...122:
+            usage = UInt16(value - 97 + 4)
+            if modifiers.contains(.shift) { characters = text.uppercased() }
         case 65...90: usage = UInt16(value - 65 + 4); effective.insert(.shift)
-        case 49...57: usage = UInt16(value - 49 + 0x1E)
-        case 48: usage = 0x27
         case 10, 13: usage = 0x28
         case 9: usage = 0x2B
         case 32: usage = 0x2C
@@ -156,31 +157,65 @@ public enum TerminalHardwareRouting {
             }
             usage = pair.2
             if pair.1 == text { effective.insert(.shift) }
+            if effective.contains(.shift) { characters = pair.1 }
         }
-        return try TerminalHardwareKey(usage: usage, modifiers: effective, characters: text)
+        return try TerminalHardwareKey(usage: usage, modifiers: effective, characters: characters)
+    }
+}
+
+/// Translation is relative to where the thumb landed. A small bias towards
+/// the current axis keeps a diagonal hold from alternating between two keys.
+enum TerminalArrow: UInt16, CaseIterable {
+    case left = 0x50, upward = 0x52, downward = 0x51, right = 0x4F
+
+    var name: String {
+        switch self {
+        case .left: "left"
+        case .upward: "up"
+        case .downward: "down"
+        case .right: "right"
+        }
+    }
+
+    static func direction(for delta: CGPoint, holding: Self?) -> Self? {
+        let horizontal = abs(delta.x), vertical = abs(delta.y)
+        guard max(horizontal, vertical) >= (holding == nil ? 10 : 6) else { return nil }
+        if let holding, abs(horizontal - vertical) < 5 {
+            switch holding {
+            case .left where delta.x < 0, .right where delta.x > 0,
+                 .upward where delta.y < 0, .downward where delta.y > 0: return holding
+            default: break
+            }
+        }
+        if horizontal >= vertical { return delta.x < 0 ? .left : .right }
+        return delta.y < 0 ? .upward : .downward
     }
 }
 
 /// A rejected event does not consume the one-shot latch. Focus retirement clears
-/// both latches, so a helper modifier can never migrate to a different machine.
+/// the latches, so a helper modifier can never migrate to a different machine.
 public struct TerminalAccessoryModifiers: Equatable, Sendable {
     public enum State: String, Sendable { case off, oneShot, locked }
     public private(set) var control: State = .off
     public private(set) var alt: State = .off
+    public private(set) var shift: State = .off
     public init() {}
     public var modifiers: TerminalKeyModifiers {
         var value: TerminalKeyModifiers = []
         if control != .off { value.insert(.control) }
         if alt != .off { value.insert(.alt) }
+        if shift != .off { value.insert(.shift) }
         return value
     }
     public mutating func cycleControl() { control = Self.next(control) }
     public mutating func cycleAlt() { alt = Self.next(alt) }
+    public mutating func cycleShift() { shift = Self.next(shift) }
     public mutating func consume() {
         if control == .oneShot { control = .off }
         if alt == .oneShot { alt = .off }
+        if shift == .oneShot { shift = .off }
     }
-    public mutating func clear() { control = .off; alt = .off }
+    public mutating func clear() { self = .init() }
     private static func next(_ value: State) -> State {
         switch value { case .off: .oneShot; case .oneShot: .locked; case .locked: .off }
     }

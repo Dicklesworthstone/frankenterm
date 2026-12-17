@@ -3,6 +3,36 @@ import XCTest
 @testable import FrankenTermKit
 
 final class TerminalHardwareRoutingTests: XCTestCase {
+    func testPadNeutralZoneAndDirectionChanges() {
+        XCTAssertNil(TerminalArrow.direction(for: .init(x: 8, y: 4), holding: nil))
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: -18, y: 2), holding: nil)?.rawValue, 0x50)
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: -17, y: -19), holding: .left), .left)
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: -12, y: -23), holding: .left)?.rawValue, 0x52)
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: 0, y: 21), holding: .upward)?.rawValue, 0x51)
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: 18, y: 3), holding: .downward)?.rawValue, 0x4F)
+        XCTAssertEqual(TerminalArrow.direction(for: .init(x: 7, y: 0), holding: .right), .right)
+        XCTAssertNil(TerminalArrow.direction(for: .init(x: 2, y: -4), holding: .right))
+    }
+
+    func testShiftLatchAndLogicalCharactersMatchPhysicalChords() throws {
+        var latch = TerminalAccessoryModifiers()
+        latch.cycleShift()
+        XCTAssertEqual(latch.modifiers, [.shift])
+        for (plain, shifted) in zip("az10-=[]\\;'`,./", "AZ!)_+{}|:\"~<>?") {
+            let key = try TerminalHardwareRouting.accessoryKey(text: String(plain), modifiers: latch.modifiers)
+            XCTAssertEqual(key.characters, String(shifted))
+            XCTAssertEqual(key, try TerminalHardwareRouting.accessoryKey(text: String(shifted), modifiers: []))
+        }
+        latch.consume()
+        XCTAssertTrue(latch.modifiers.isEmpty)
+        latch.cycleShift(); latch.cycleShift(); latch.cycleAlt()
+        XCTAssertEqual(latch.modifiers, [.shift, .alt])
+        latch.consume()
+        XCTAssertEqual(latch.modifiers, [.shift])
+        latch.clear()
+        XCTAssertTrue(latch.modifiers.isEmpty)
+    }
+
     func testEmptyPasteItemsCannotSupplyReturnOrConsumeTheByteBudget() throws {
         for items in [[], [""], ["", ""]] {
             XCTAssertThrowsError(try TerminalPasteReview.joinedText(items)) {

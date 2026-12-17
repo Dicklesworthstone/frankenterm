@@ -2217,6 +2217,11 @@ extension TerminalSessionController {
                 guard let view else { return }
                 self?.requestKeyboardFromTap(in: view)
             }
+            view.onComposeCommand = { [weak self, weak view] in
+                guard let self, let view, self.terminal === view,
+                      self.displayedMuxDestination == expectedMux else { return }
+                self.composeCommand()
+            }
             view.onDeferredAllowPaste = { [weak self, weak view] text in
                 guard let view else { return }
                 self?.enqueueInFlightAllowPaste(text: text, from: view)

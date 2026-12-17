@@ -5,6 +5,27 @@ import UIKit.UIGestureRecognizerSubclass
 import SwiftUI
 
 @MainActor
+private enum TerminalFeedback {
+    private static let preference = "frankenterm.keyboard.haptics"
+    private static let impact = UIImpactFeedbackGenerator(style: .soft)
+    private static let selection = UISelectionFeedbackGenerator()
+
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: preference) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: preference) }
+    }
+    static func key() {
+        if enabled { impact.impactOccurred(intensity: 0.45) }
+    }
+    static func changed() {
+        if enabled { selection.selectionChanged() }
+    }
+    static func copied() {
+        if enabled { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    }
+}
+
+@MainActor
 private final class TerminalTextPosition: UITextPosition {
     let owner: UUID
     let offset: Int
@@ -140,7 +161,10 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     /// UIKit reports a hardware key once however long it is held, so the last
     /// terminal key pressed repeats here while it stays down, as on a desktop.
     /// A key-row arrow held down repeats the same way.
-    private var repeatingKey: (usage: UInt16, timer: Timer)?
+    private enum RepeatOwner: Equatable {
+        case hardware(UInt16), row(UInt16), pad
+    }
+    private var repeatingKey: (owner: RepeatOwner, timer: Timer)?
     /// The key-row arrows held now, and whether each has repeated: one that
     /// did sends no extra key as its finger lifts.
     private var heldRowKeys: [UInt16: Bool] = [:]
@@ -153,6 +177,23 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     private var ordinaryInputBlocked: Bool { reviewingPaste || pendingPaste != nil || deferredPaste != nil }
     private var controlButton: UIButton?
     private var altButton: UIButton?
+    private var shiftButton: UIButton?
+    private var composeButton: UIButton?
+    private var padButton: UIButton?
+    private var shortcuts: UIScrollView?
+    private var arrows: UIStackView?
+    private var groups: [UIView] = []
+    private var padDirection: TerminalArrow?
+    private var padDrag: (modifiers: TerminalKeyModifiers, sentKey: Bool)?
+    private struct AccessoryAppearance: Equatable {
+        let enabled, canCompose, showingArrows: Bool
+        let modifiers: TerminalAccessoryModifiers
+        let theme: TerminalChromeTheme?
+    }
+    private var lastAccessoryAppearance: AccessoryAppearance?
+    public var onComposeCommand: (@MainActor () -> Void)? {
+        didSet { updateAccessory() }
+    }
     private var terminalButtons: [UIButton] = []
     private var dismissButton: UIButton?
     private weak var accessoryBar: UIView?
@@ -373,11 +414,17 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     public func unmarkText() { typed { try session.unmarkText() } }
     public func insertText(_ text: String) {
         typed {
-            if !session.document.isMarked,
-               !accessoryModifiers.modifiers.isEmpty || ["\n", "\r", "\t"].contains(text) {
-                let key = try TerminalHardwareRouting.accessoryKey(text: text, modifiers: accessoryModifiers.modifiers)
+            let modifiers = accessoryModifiers.modifiers
+            if modifiers == [.shift], text.utf8.count != 1 {
+                // A native candidate or emoji has no single US key to shift.
+                try session.insertText(text)
+                if !text.isEmpty { accessoryModifiers.consume() }
+            } else if !session.document.isMarked,
+                      !modifiers.isEmpty || ["\n", "\r", "\t"].contains(text) {
+                let key = try TerminalHardwareRouting.accessoryKey(text: text, modifiers: modifiers)
                 try session.key(key, phase: .press); accessoryModifiers.consume()
             } else { try session.insertText(text) }
+            if text.count == 1 { TerminalFeedback.key() }
         }
     }
     public func deleteBackward() {
@@ -387,6 +434,7 @@ public final class NativeTerminalInputView: UIView, UITextInput {
                 try session.key(TerminalHardwareKey(usage: 0x2A, modifiers: accessoryModifiers.modifiers), phase: .press)
                 accessoryModifiers.consume()
             }
+            TerminalFeedback.key()
         }
     }
     public func textRange(from: UITextPosition, to: UITextPosition) -> UITextRange? {
@@ -579,13 +627,13 @@ public final class NativeTerminalInputView: UIView, UITextInput {
                 // A key UIKit reports again while held is one UIKit repeats.
                 if !held {
                     accessoryModifiers.consume()
-                    startRepeating(usage) { $0.repeatHeldKey(usage) }
+                    startRepeating(.hardware(usage)) { $0.repeatHeldKey(usage) }
                 }
             }
         }
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
-    private func startRepeating(_ usage: UInt16, _ tick: @escaping @MainActor (NativeTerminalInputView) -> Void) {
+    private func startRepeating(_ owner: RepeatOwner, _ tick: @escaping @MainActor (NativeTerminalInputView) -> Void) {
         stopRepeating()
         let timer = Timer(fire: Date(timeIntervalSinceNow: keyRepeat.delay), interval: keyRepeat.interval,
                           repeats: true) { [weak self] timer in
@@ -594,48 +642,102 @@ public final class NativeTerminalInputView: UIView, UITextInput {
         }
         // Common modes: a held key keeps repeating while a scroll is tracked.
         RunLoop.main.add(timer, forMode: .common)
-        repeatingKey = (usage, timer)
+        repeatingKey = (owner, timer)
     }
-    private func stopRepeating(_ usage: UInt16? = nil) {
-        guard let repeating = repeatingKey, usage == nil || usage == repeating.usage else { return }
+    private func stopRepeating(_ owner: RepeatOwner? = nil) {
+        guard let repeating = repeatingKey, owner == nil || owner == repeating.owner else { return }
         repeating.timer.invalidate(); repeatingKey = nil
     }
     private func repeatHeldKey(_ usage: UInt16) {
-        guard let key = physicalKeys[usage] else { stopRepeating(usage); return }
+        guard let key = physicalKeys[usage] else { stopRepeating(.hardware(usage)); return }
         // A repeat waits until the keys before it are taken, so a slow
         // connection never fills the bounded queue with repeats.
         guard session.accounting.pendingEvents == 0 else { return }
         typed { try session.key(key, phase: .repeated) }
     }
-    private func sendRowKey(_ usage: UInt16, modifiers: TerminalKeyModifiers) {
+    private var rowEnabled: Bool { acceptsKeys && !session.document.isMarked }
+    @discardableResult
+    private func sendRowKey(_ usage: UInt16, modifiers: TerminalKeyModifiers, consume: Bool = true) -> Bool {
+        guard rowEnabled else { return false }
+        var admitted = false
         typed {
             try session.key(TerminalHardwareKey(usage: usage, modifiers: modifiers), phase: .press)
-            accessoryModifiers.consume()
+            if consume { accessoryModifiers.consume() }
+            admitted = true
+            TerminalFeedback.key()
         }
+        return admitted
     }
     /// A held arrow repeats with the modifiers set when it was touched.
     private func holdRowKey(_ usage: UInt16) {
+        guard rowEnabled, arrows?.isHidden == false else { return }
         let modifiers = accessoryModifiers.modifiers
         heldRowKeys[usage] = false
-        startRepeating(usage) { view in
-            guard view.session.accounting.pendingEvents == 0 else { return }
-            view.typed {
-                try view.session.key(TerminalHardwareKey(usage: usage, modifiers: modifiers), phase: .press)
-                view.accessoryModifiers.consume(); view.heldRowKeys[usage] = true
+        startRepeating(.row(usage)) { view in
+            guard let repeated = view.heldRowKeys[usage], view.session.accounting.pendingEvents == 0 else { return }
+            if view.sendRowKey(usage, modifiers: modifiers, consume: !repeated), view.heldRowKeys[usage] != nil {
+                view.heldRowKeys[usage] = true
             }
         }
     }
     /// Whether the hold that ends here repeated its key. Another arrow held
     /// meanwhile has its own answer.
     private func endRowHold(_ usage: UInt16) -> Bool {
-        stopRepeating(usage)
+        stopRepeating(.row(usage))
         return heldRowKeys.removeValue(forKey: usage) == true
+    }
+
+    private func cancelArrows() {
+        for usage in heldRowKeys.keys { stopRepeating(.row(usage)) }
+        heldRowKeys.removeAll()
+        endPadDrag()
+    }
+
+    func endPadDrag() {
+        padDrag = nil
+        if padDirection != nil {
+            stopRepeating(.pad)
+            padDirection = nil
+            padButton?.configuration?.image = Self.padImage
+        }
+    }
+
+    @objc private func panPad(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            let delta = gesture.translation(in: gesture.view)
+            movePad(by: delta, starting: gesture.state == .began)
+        default: endPadDrag()
+        }
+    }
+
+    func movePad(by delta: CGPoint, starting: Bool) {
+        guard rowEnabled else { endPadDrag(); return }
+        if starting {
+            endPadDrag()
+            padDrag = (accessoryModifiers.modifiers, false)
+        }
+        guard let drag = padDrag else { return }
+        let next = TerminalArrow.direction(for: delta, holding: padDirection)
+        guard next != padDirection else { return }
+        stopRepeating(.pad)
+        padDirection = next
+        padButton?.configuration?.image = next.flatMap { UIImage(systemName: "arrow.\($0.name).circle.fill") } ?? Self.padImage
+        guard let next else { return }
+        let usage = next.rawValue
+        guard sendRowKey(usage, modifiers: drag.modifiers, consume: !drag.sentKey),
+              padDirection == next else { endPadDrag(); return }
+        padDrag?.sentKey = true
+        startRepeating(.pad) { view in
+            guard view.padDirection == next, view.session.accounting.pendingEvents == 0 else { return }
+            if !view.sendRowKey(usage, modifiers: drag.modifiers, consume: false) { view.endPadDrag() }
+        }
     }
     private func finishPresses(_ presses: Set<UIPress>) -> Set<UIPress> {
         var unhandled = Set<UIPress>()
         for press in presses {
             guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue) else { unhandled.insert(press); continue }
-            stopRepeating(usage)
+            stopRepeating(.hardware(usage))
             if let captured = physicalKeys[usage] {
                 do {
                     try session.key(captured, phase: .up)
@@ -762,90 +864,214 @@ public final class NativeTerminalInputView: UIView, UITextInput {
         if pendingPaste?.id == id { pendingPaste = nil; updateAccessory() }
     }
 
-    /// A row of keycaps over the keyboard in the terminal's own colors: the
-    /// keys a terminal needs that the software keyboard lacks, and, pinned at
-    /// the right edge, the key that puts the keyboard away.
+    private func key(_ label: String, symbol: String? = nil, action: (@MainActor () -> Void)? = nil) -> UIButton {
+        let button = UIButton(type: .system)
+        var config = UIButton.Configuration.filled()
+        config.image = symbol.flatMap { UIImage(systemName: $0) }
+        if config.image == nil { config.title = label }
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        config.contentInsets = .zero
+        config.cornerStyle = .capsule
+        button.configuration = config
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = "terminal.key.\(label)"
+        if let action { button.addAction(UIAction { _ in action() }, for: .touchUpInside) }
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return button
+    }
+
+    private func commandMenu() -> UIMenu {
+        let chords = [("Interrupt  ⌃C", "c"), ("End of file  ⌃D", "d"), ("Clear screen  ⌃L", "l")]
+        let actions = chords.map { title, character in
+            UIAction(title: title) { [weak self] _ in
+                guard let self, self.rowEnabled else { return }
+                self.typed {
+                    let chord = try TerminalHardwareRouting.accessoryKey(text: character, modifiers: [.control])
+                    try self.session.key(chord, phase: .press)
+                    TerminalFeedback.key()
+                }
+            }
+        }
+        let navigation = [("Home", UInt16(0x4A)), ("End", 0x4D), ("Page Up", 0x4B), ("Page Down", 0x4E)]
+        let movement = navigation.map { title, usage in
+            UIAction(title: title) { [weak self] _ in
+                guard let self else { return }
+                self.sendRowKey(usage, modifiers: self.accessoryModifiers.modifiers)
+            }
+        }
+        let feedback = UIDeferredMenuElement.uncached { completion in
+            completion([UIAction(title: "Haptic Feedback", state: TerminalFeedback.enabled ? .on : .off) { _ in
+                TerminalFeedback.enabled.toggle()
+                TerminalFeedback.changed()
+            }])
+        }
+        return UIMenu(children: [UIMenu(options: .displayInline, children: actions),
+                                 UIMenu(options: .displayInline, children: movement), feedback])
+    }
+
+    private func modifier(_ label: String, symbol: String,
+                          cycle: @escaping (inout TerminalAccessoryModifiers) -> Void) -> UIButton {
+        let button = key(label, symbol: symbol) { [weak self] in
+            guard let self, self.rowEnabled else { return }
+            cycle(&self.accessoryModifiers)
+            TerminalFeedback.changed()
+            self.updateAccessory()
+        }
+        button.accessibilityHint = "Tap once for the next key, twice to lock, again to turn off."
+        return button
+    }
+
+    private func shortcutRow() -> UIScrollView {
+        let escape = key("Escape", symbol: "escape") { [weak self] in
+            guard let self else { return }
+            self.sendRowKey(0x29, modifiers: self.accessoryModifiers.modifiers)
+        }
+        let tab = key("Tab", symbol: "arrow.right.to.line") { [weak self] in
+            guard let self else { return }
+            self.sendRowKey(0x2B, modifiers: self.accessoryModifiers.modifiers)
+        }
+        let control = modifier("Control modifier", symbol: "control") { $0.cycleControl() }
+        let alt = modifier("Alt modifier", symbol: "option") { $0.cycleAlt() }
+        let shift = modifier("Shift modifier", symbol: "shift") { $0.cycleShift() }
+        controlButton = control
+        altButton = alt
+        shiftButton = shift
+        let symbols = ["~", "|", "/", "-"].map { character in
+            key(character) { [weak self] in self?.insertText(character) }
+        }
+        terminalButtons += [escape, tab] + symbols
+        let row = UIStackView(arrangedSubviews: [escape, control, alt, shift, tab] + symbols)
+        row.distribution = .fillEqually
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.addSubview(row)
+        let content = scroll.contentLayoutGuide
+        let frame = scroll.frameLayoutGuide
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            row.topAnchor.constraint(equalTo: content.topAnchor),
+            row.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            row.heightAnchor.constraint(equalTo: frame.heightAnchor),
+            row.widthAnchor.constraint(greaterThanOrEqualTo: frame.widthAnchor),
+            escape.widthAnchor.constraint(greaterThanOrEqualToConstant: 38)
+        ])
+        return scroll
+    }
+
+    private func arrowRow() -> UIStackView {
+        let row = UIStackView()
+        row.distribution = .fillEqually
+        for direction in TerminalArrow.allCases {
+            let usage = direction.rawValue
+            let button = key("\(direction.name.capitalized) arrow", symbol: "arrow.\(direction.name)") { [weak self] in
+                guard let self, !self.endRowHold(usage), self.arrows?.isHidden == false else { return }
+                self.sendRowKey(usage, modifiers: self.accessoryModifiers.modifiers)
+            }
+            button.addAction(UIAction { [weak self] _ in self?.holdRowKey(usage) }, for: .touchDown)
+            button.addAction(UIAction { [weak self] _ in _ = self?.endRowHold(usage) }, for: [.touchUpOutside, .touchCancel])
+            row.addArrangedSubview(button)
+            terminalButtons.append(button)
+        }
+        row.isHidden = true
+        return row
+    }
+
+    /// Keep the four directions legible at thumb size even before the first drag.
+    private static let padImage: UIImage = {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+        return renderer.image { context in
+            let path = context.cgContext
+            path.translateBy(x: 12, y: 12)
+            path.setLineWidth(1.5)
+            path.strokeEllipse(in: CGRect(x: -11, y: -11, width: 22, height: 22))
+            path.fillEllipse(in: CGRect(x: -4, y: -4, width: 8, height: 8))
+            for _ in 0..<4 {
+                path.move(to: CGPoint(x: 0, y: -9.5))
+                path.addLine(to: CGPoint(x: 2.5, y: -6))
+                path.addLine(to: CGPoint(x: -2.5, y: -6))
+                path.fillPath()
+                path.rotate(by: .pi / 2)
+            }
+        }.withRenderingMode(.alwaysTemplate)
+    }()
+
+    private func makePad() -> UIButton {
+        let pad = key("Arrow pad") { [weak self] in
+            guard let self, self.rowEnabled, let arrows = self.arrows else { return }
+            self.cancelArrows()
+            arrows.isHidden.toggle()
+            self.shortcuts?.isHidden = !arrows.isHidden
+            TerminalFeedback.changed()
+            self.updateAccessory()
+        }
+        pad.configuration?.title = nil
+        pad.configuration?.image = Self.padImage
+        pad.accessibilityHint = "Tap to switch between arrows and shortcuts, or drag in a direction and hold to repeat."
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panPad(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pad.addGestureRecognizer(pan)
+        return pad
+    }
+
+    /// Only the middle group scrolls. Switching it to arrows keeps the
+    /// keyboard, cursor and terminal viewport in place.
     private func makeAccessory() -> UIInputView {
-        let view = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 50), inputViewStyle: .default)
+        let view = UIInputView(frame: CGRect(x: 0, y: 0, width: 390, height: 50), inputViewStyle: .default)
         view.autoresizingMask = [.flexibleWidth]
         accessoryBar = view
-        let scroll = UIScrollView(); scroll.showsHorizontalScrollIndicator = false
-        let row = UIStackView(); row.axis = .horizontal; row.spacing = 6
-        scroll.translatesAutoresizingMaskIntoConstraints = false; row.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(scroll); scroll.addSubview(row)
-        func key(_ title: String?, symbol: String? = nil, label: String, action: @escaping @MainActor () -> Void) -> UIButton {
-            let value = UIButton(type: .system)
-            var configuration = UIButton.Configuration.filled()
-            configuration.title = title
-            configuration.image = symbol.map { UIImage(systemName: $0) } ?? nil
-            configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-            configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var attributes = attributes
-                attributes.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
-                return attributes
-            }
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 11, bottom: 6, trailing: 11)
-            configuration.background.cornerRadius = 8
-            configuration.cornerStyle = .fixed
-            value.configuration = configuration
-            value.accessibilityLabel = label
-            // An iPad's keyboard has its own Tab and Escape keys; automation
-            // finds this row's by identifier.
-            value.accessibilityIdentifier = "terminal.key.\(label)"
-            value.widthAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
-            value.addAction(UIAction { _ in action() }, for: .touchUpInside)
-            return value
+        let command = key("Terminal commands", symbol: "command")
+        command.menu = commandMenu()
+        command.showsMenuAsPrimaryAction = true
+        let compose = key("Compose command", symbol: "square.and.pencil") { [weak self] in
+            guard let self, self.rowEnabled, let compose = self.onComposeCommand else { return }
+            TerminalFeedback.changed()
+            compose()
         }
-        let dismiss = key(nil, symbol: "keyboard.chevron.compact.down", label: "Hide keyboard") { [weak self] in
+        composeButton = compose
+        let dismiss = key("Hide keyboard", symbol: "keyboard.chevron.compact.down") { [weak self] in
+            TerminalFeedback.changed()
             self?.hideKeyboard()
         }
         dismiss.accessibilityIdentifier = "terminal.keyboard.hide"
-        dismiss.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(dismiss)
         dismissButton = dismiss
+        let pad = makePad()
+        padButton = pad
+        terminalButtons += [command, pad]
+        let leading = UIStackView(arrangedSubviews: [command, compose])
+        let trailing = UIStackView(arrangedSubviews: [pad, dismiss])
+        let scroll = shortcutRow()
+        let directions = arrowRow()
+        arrows = directions
+        shortcuts = scroll
+        groups = [leading, scroll, directions, trailing]
+        for group in groups {
+            group.translatesAutoresizingMaskIntoConstraints = false
+            group.layer.cornerRadius = 22
+            group.layer.borderWidth = 0.5
+            group.clipsToBounds = true
+            group.semanticContentAttribute = .forceLeftToRight
+            view.addSubview(group)
+            group.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            group.centerYAnchor.constraint(equalTo: view.centerYAnchor).isActive = true
+        }
+        leading.distribution = .fillEqually
+        trailing.distribution = .fillEqually
+        let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            dismiss.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -6),
-            dismiss.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            dismiss.heightAnchor.constraint(equalToConstant: 38),
-            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: dismiss.leadingAnchor, constant: -4),
-            scroll.topAnchor.constraint(equalTo: view.topAnchor), scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -6),
-            row.centerYAnchor.constraint(equalTo: scroll.frameLayoutGuide.centerYAnchor),
-            row.topAnchor.constraint(greaterThanOrEqualTo: scroll.contentLayoutGuide.topAnchor),
-            row.heightAnchor.constraint(equalToConstant: 38)
+            leading.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 5),
+            leading.widthAnchor.constraint(equalToConstant: 80),
+            trailing.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -5),
+            trailing.widthAnchor.constraint(equalToConstant: 84),
+            scroll.leadingAnchor.constraint(equalTo: leading.trailingAnchor, constant: 6),
+            scroll.trailingAnchor.constraint(equalTo: trailing.leadingAnchor, constant: -6),
+            directions.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            directions.trailingAnchor.constraint(equalTo: scroll.trailingAnchor)
         ])
-        func add(_ button: UIButton) -> UIButton { row.addArrangedSubview(button); return button }
-        controlButton = add(key("ctrl", label: "Control modifier") { [weak self] in
-            guard let self, self.acceptsKeys, !self.session.document.isMarked else { return }
-            self.accessoryModifiers.cycleControl(); self.updateAccessory()
-        })
-        altButton = add(key("alt", label: "Alt modifier") { [weak self] in
-            guard let self, self.acceptsKeys, !self.session.document.isMarked else { return }
-            self.accessoryModifiers.cycleAlt(); self.updateAccessory()
-        })
-        for (title, symbol, label, usage) in [("esc", nil, "Escape", UInt16(0x29)), ("tab", nil, "Tab", 0x2B),
-                                              (nil, "arrow.left", "Left arrow", 0x50), (nil, "arrow.down", "Down arrow", 0x51),
-                                              (nil, "arrow.up", "Up arrow", 0x52), (nil, "arrow.right", "Right arrow", 0x4F)] {
-            // Arrows repeat while held, like the software keyboard's Delete;
-            // a tap sends one key when the finger lifts.
-            let repeats = (0x4F...0x52).contains(usage)
-            let button = add(key(title, symbol: symbol, label: label) { [weak self] in
-                guard let self, !(repeats && self.endRowHold(usage)) else { return }
-                self.sendRowKey(usage, modifiers: self.accessoryModifiers.modifiers)
-            })
-            if repeats {
-                button.addAction(UIAction { [weak self] _ in self?.holdRowKey(usage) }, for: .touchDown)
-                button.addAction(UIAction { [weak self] _ in _ = self?.endRowHold(usage) }, for: [.touchUpOutside, .touchCancel])
-            }
-            terminalButtons.append(button)
-        }
-        // Characters a shell wants that hide on the keyboard's second pages.
-        for character in ["~", "|", "/", "-"] {
-            terminalButtons.append(add(key(character, label: character) { [weak self] in self?.insertText(character) }))
-        }
-        updateAccessory(); return view
+        updateAccessory()
+        return view
     }
 
     /// Colors the key row from the terminal's theme; the row keeps the
@@ -857,28 +1083,45 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     }
 
     private func updateAccessory() {
-        let enabled = acceptsKeys && !session.document.isMarked
+        let enabled = rowEnabled
+        if !enabled { cancelArrows() }
+        guard accessoryBar != nil else { return }
+        // A new caret arrives on nearly every rendered frame. Don't rebuild
+        // button configurations or interrupt a held key on a redraw.
+        let showingArrows = arrows?.isHidden == false
+        let appearance = AccessoryAppearance(enabled: enabled, canCompose: onComposeCommand != nil,
+                                             showingArrows: showingArrows, modifiers: accessoryModifiers, theme: theme)
+        guard appearance != lastAccessoryAppearance else { return }
+        lastAccessoryAppearance = appearance
         accessoryBar?.backgroundColor = theme.map { $0.tint(0.06) } ?? .secondarySystemBackground
         let cap = theme.map { $0.tint(0.2) } ?? .secondarySystemFill
         let text = theme?.foreground ?? .label
+        for group in groups {
+            group.backgroundColor = cap
+            group.layer.borderColor = text.withAlphaComponent(0.16).cgColor
+        }
         let accent = theme?.accent ?? .tintColor
         func style(_ button: UIButton?, active: Bool = false) {
-            button?.configuration?.baseBackgroundColor = active ? accent : cap
+            button?.configuration?.baseBackgroundColor = active ? accent : .clear
             button?.configuration?.baseForegroundColor = active ? TerminalChromeTheme.label(on: accent) : text
         }
         for button in terminalButtons { button.isEnabled = enabled; style(button) }
+        composeButton?.isEnabled = enabled && onComposeCommand != nil
+        style(composeButton)
         style(dismissButton)
-        func update(_ button: UIButton?, _ state: TerminalAccessoryModifiers.State) {
+        padButton?.accessibilityValue = showingArrows ? "Arrows" : "Shortcuts"
+        style(padButton, active: showingArrows)
+        func update(_ button: UIButton?, _ state: TerminalAccessoryModifiers.State, symbol: String) {
             button?.isEnabled = enabled
             button?.isSelected = state != .off
             button?.accessibilityValue = switch state { case .off: "Off"; case .oneShot: "Next key"; case .locked: "Locked" }
             style(button, active: state != .off)
             // A locked modifier stays on until tapped again; show the lock.
-            button?.configuration?.image = state == .locked ? UIImage(systemName: "lock.fill") : nil
-            button?.configuration?.imagePlacement = .trailing
-            button?.configuration?.imagePadding = 4
+            button?.configuration?.image = UIImage(systemName: state == .locked ? "lock.fill" : symbol)
         }
-        update(controlButton, accessoryModifiers.control); update(altButton, accessoryModifiers.alt)
+        update(controlButton, accessoryModifiers.control, symbol: "control")
+        update(altButton, accessoryModifiers.alt, symbol: "option")
+        update(shiftButton, accessoryModifiers.shift, symbol: "shift")
     }
 }
 
@@ -1134,6 +1377,9 @@ public final class NativeTerminalView: UIView {
     /// A tap on the terminal while the keyboard is down: the owner brings a
     /// keyboard back (a tap while it is up puts it away).
     public var onKeyboardRequest: (@MainActor () -> Void)?
+    public var onComposeCommand: (@MainActor () -> Void)? {
+        didSet { input.onComposeCommand = onComposeCommand }
+    }
     public var onDeferredAllowPaste: (@MainActor (String) -> Void)?
     /// The user changed the text size (pinch or ⌘+ / ⌘- / ⌘0); the owner keeps
     /// it for this terminal's later sessions and the others.
@@ -1157,7 +1403,6 @@ public final class NativeTerminalView: UIView {
     private let selectionOverlay = NativeTerminalSelectionOverlay()
     private let sizeBadge = UILabel()
     private lazy var editMenu = UIEditMenuInteraction(delegate: self)
-    private let feedback = UISelectionFeedbackGenerator()
     private let pasteboard: UIPasteboard?
     /// Press location used to anchor the edit menu when long-pressing without an active selection.
     private var editMenuAnchor: CGPoint?
@@ -1337,6 +1582,7 @@ public final class NativeTerminalView: UIView {
     }
 
     private func bindInput() {
+        input.onComposeCommand = onComposeCommand
         input.onFailure = { [weak self] error in
             guard let self, !self.retired else { return }
             self.onFailure?(error)
@@ -1756,14 +2002,14 @@ public final class NativeTerminalView: UIView {
                   let row = frame.lines.first(where: { $0.stableIndex == grid.row }) else {
                 drag = nil
                 setSelection(nil)
-                feedback.selectionChanged()
+                TerminalFeedback.changed()
                 return
             }
             dragOrigin = point
             let word = TerminalTextSelection.word(at: grid.column, in: row, columns: frame.columns)
             drag = .word(word)
             setSelection(word)
-            feedback.selectionChanged()
+            TerminalFeedback.changed()
             startAutoScroll()
         case .changed:
             extendDrag()
@@ -1815,11 +2061,11 @@ public final class NativeTerminalView: UIView {
             guard let grid = gridPoint(at: dragPoint) else { return }
             let next = grid < word.start ? TerminalTextSelection(grid, word.end)
                                          : TerminalTextSelection(word.start, max(grid, word.end))
-            if next != selection { setSelection(next); feedback.selectionChanged() }
+            if next != selection { setSelection(next); TerminalFeedback.changed() }
         case let .handle(fixed, offset):
             guard let grid = gridPoint(at: CGPoint(x: dragPoint.x + offset.x, y: dragPoint.y + offset.y)) else { return }
             let next = TerminalTextSelection(fixed, grid)
-            if next != selection { setSelection(next); feedback.selectionChanged() }
+            if next != selection { setSelection(next); TerminalFeedback.changed() }
         }
     }
 
@@ -1889,7 +2135,7 @@ public final class NativeTerminalView: UIView {
         guard !text.isEmpty, text.utf8.count <= 1 << 20 else { return }
         UIPasteboard.general.setItems([["public.utf8-plain-text": text]],
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        TerminalFeedback.copied()
         clearSelection()
     }
 
@@ -1941,7 +2187,7 @@ public final class NativeTerminalView: UIView {
         sheet.addAction(UIAlertAction(title: "Copy Link", style: .default) { _ in
             UIPasteboard.general.setItems([["public.utf8-plain-text": link.destination]],
                 options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            TerminalFeedback.copied()
         })
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         sheet.popoverPresentationController?.sourceView = self
@@ -2114,6 +2360,7 @@ public final class NativeTerminalView: UIView {
         input.onPasteAwaitingProjection = nil
         input.onDeferredAllowPaste = nil
         input.onKeyboardDismissed = nil
+        input.onComposeCommand = nil
         input.removeFromSuperview(); input = replacement
         bindInput(); insertSubview(replacement, aboveSubview: renderer)
     }
@@ -2130,7 +2377,7 @@ public final class NativeTerminalView: UIView {
         clearSelection(); stopMomentum()
         onRemotePointer = nil
         onKeyboardRequest = nil; onDeferredAllowPaste = nil; onFontSizeChange = nil; onFontRevision = nil; onRemoteScroll = nil; onRemoteClick = nil
-        onKeyboardDismissed = nil; remoteScroll = nil; panAnchor = nil
+        onKeyboardDismissed = nil; onComposeCommand = nil; remoteScroll = nil; panAnchor = nil
         onLocalViewportChange = nil; localPan = nil
         sceneActivityGeneration = UUID()
         retired = true; wantsKeyboard = false; sceneActive = false; lastCaret = nil; lastAppearance = nil

@@ -3850,6 +3850,8 @@ extension TerminalSessionControllerTests {
         let terminal = try shown(session)
         defer { terminal.removeFromSuperview() }
         let row = terminal.input.inputAccessoryView
+        let pad = try XCTUnwrap(button("terminal.key.Arrow pad", in: row))
+        pad.sendActions(for: .touchUpInside)
         let left = try XCTUnwrap(button("terminal.key.Left arrow", in: row))
         let right = try XCTUnwrap(button("terminal.key.Right arrow", in: row))
         let control = try XCTUnwrap(button("terminal.key.Control modifier", in: row))
@@ -3866,6 +3868,7 @@ extension TerminalSessionControllerTests {
         left.sendActions(for: .touchUpInside)
         right.sendActions(for: .touchUpInside)
         terminal.input.insertText("\n")
+        pad.sendActions(for: .touchUpInside)
         control.sendActions(for: .touchUpInside)
         terminal.input.insertText("d")
         let text = try await hostFile(out, containing: "cat 0")
