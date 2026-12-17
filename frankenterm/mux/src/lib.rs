@@ -11159,6 +11159,13 @@ pub struct Mux {
     /// high-rate Alert. Used by `notify` to drop duplicate repeats within
     /// `HIGH_RATE_ALERT_DEDUPE_WINDOW`. ft-18xgy.
     last_high_rate_alert: Mutex<HashMap<(PaneId, HighRateAlertKind), Instant>>,
+    /// Live typed mux event bus (`Native -> Wasm -> Lua`) owned by this mux
+    /// instance while keeping `mux` free of host scripting runtime dependencies.
+    typed_event_bus: Arc<crate::events::EventBus>,
+    /// Set by an attached host scripting bridge so legacy scripting callback
+    /// paths know not to emit duplicate script deliveries for events already
+    /// dispatched through `typed_event_bus`.
+    typed_event_bus_owns_legacy_delivery: AtomicBool,
 }
 
 /// Maximum number of distinct client incarnations whose latest reliable input
@@ -14776,7 +14783,179 @@ impl Mux {
             main_thread_id: std::thread::current().id(),
             agent,
             last_high_rate_alert: Mutex::new(HashMap::new()),
+            typed_event_bus: Arc::new(crate::events::EventBus::new()),
+            typed_event_bus_owns_legacy_delivery: AtomicBool::new(false),
         }
+    }
+
+    /// Access the live typed mux event bus (`Native -> Wasm -> Lua`) for this
+    /// mux instance.
+    pub fn event_bus(&self) -> &Arc<crate::events::EventBus> {
+        &self.typed_event_bus
+    }
+
+    /// Mark whether a host scripting bridge is currently routing script event
+    /// delivery through [`Self::event_bus`], suppressing duplicate legacy
+    /// script callback emission.
+    pub fn set_typed_event_bus_owns_legacy_delivery(&self, active: bool) {
+        self.typed_event_bus_owns_legacy_delivery
+            .store(active, Ordering::Release);
+    }
+
+    /// Whether a host scripting bridge currently owns script event delivery via
+    /// [`Self::event_bus`].
+    pub fn typed_event_bus_owns_legacy_delivery(&self) -> bool {
+        self.typed_event_bus_owns_legacy_delivery
+            .load(Ordering::Acquire)
+    }
+
+    /// Publish a typed `update-status` event for `pane_id` on [`Self::event_bus`].
+    pub fn publish_status_update(&self, pane_id: PaneId) -> Vec<crate::events::EventAction> {
+        match crate::events::Event::new(
+            crate::events::EventType::UpdateStatus,
+            crate::events::EventPayload::Status {
+                pane_id: pane_id as u64,
+            },
+        ) {
+            Ok(event) => self.typed_event_bus.fire(&event),
+            Err(err) => {
+                log::warn!("failed to timestamp mux UpdateStatus event: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Publish a typed `config-reloaded` event on [`Self::event_bus`].
+    pub fn publish_config_reloaded(&self, keys: Vec<String>) -> Vec<crate::events::EventAction> {
+        match crate::events::Event::new(
+            crate::events::EventType::ConfigReloaded,
+            crate::events::EventPayload::ConfigKeys { keys },
+        ) {
+            Ok(event) => self.typed_event_bus.fire(&event),
+            Err(err) => {
+                log::warn!("failed to timestamp mux ConfigReloaded event: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Publish a typed `window-resized` event on [`Self::event_bus`].
+    pub fn publish_window_resized(
+        &self,
+        window_id: WindowId,
+        rows: u16,
+        cols: u16,
+    ) -> Vec<crate::events::EventAction> {
+        match crate::events::Event::new(
+            crate::events::EventType::WindowResized,
+            crate::events::EventPayload::Resize {
+                window_id: window_id as u64,
+                rows,
+                cols,
+            },
+        ) {
+            Ok(event) => self.typed_event_bus.fire(&event),
+            Err(err) => {
+                log::warn!("failed to timestamp mux WindowResized event: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Publish a typed `pane-output` event carrying text on [`Self::event_bus`].
+    pub fn publish_pane_output_text(
+        &self,
+        pane_id: PaneId,
+        text: impl Into<Arc<str>>,
+    ) -> Vec<crate::events::EventAction> {
+        match crate::events::Event::new(
+            crate::events::EventType::PaneOutput,
+            crate::events::EventPayload::PaneText {
+                pane_id: pane_id as u64,
+                text: text.into(),
+            },
+        ) {
+            Ok(event) => self.typed_event_bus.fire(&event),
+            Err(err) => {
+                log::warn!("failed to timestamp mux PaneOutput event: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn typed_event_from_notification(
+        &self,
+        notification: &MuxNotification,
+    ) -> Option<crate::events::Event> {
+        use crate::events::{Event, EventPayload, EventType};
+
+        let (event_type, payload) = match notification {
+            MuxNotification::PaneOutput(pane_id) => {
+                (EventType::PaneOutput, EventPayload::PaneId(*pane_id as u64))
+            }
+            MuxNotification::Alert {
+                pane_id,
+                alert: frankenterm_term::Alert::SetUserVar { name, value },
+            } => (
+                EventType::UserVarChanged,
+                EventPayload::UserVar {
+                    pane_id: *pane_id as u64,
+                    key: name.clone(),
+                    value: value.clone(),
+                },
+            ),
+            MuxNotification::TabResized(tab_id) => {
+                let window_id = self.window_containing_tab(*tab_id).unwrap_or(*tab_id) as u64;
+                let (rows, cols) = match self.get_tab(*tab_id) {
+                    Some(tab) => {
+                        let sz = tab.get_size();
+                        (
+                            std::convert::TryFrom::try_from(sz.rows).unwrap_or(u16::MAX),
+                            std::convert::TryFrom::try_from(sz.cols).unwrap_or(u16::MAX),
+                        )
+                    }
+                    None => (0, 0),
+                };
+                (
+                    EventType::WindowResized,
+                    EventPayload::Resize {
+                        window_id,
+                        rows,
+                        cols,
+                    },
+                )
+            }
+            MuxNotification::TabTitleChanged { tab_id, .. } => {
+                let pane_id = self
+                    .get_tab(*tab_id)
+                    .and_then(|tab| tab.get_active_pane())
+                    .map(|pane| pane.pane_id() as u64)
+                    .unwrap_or(*tab_id as u64);
+                (EventType::UpdateStatus, EventPayload::Status { pane_id })
+            }
+            MuxNotification::WindowTitleChanged { window_id, .. } => {
+                let pane_id = self
+                    .get_window(*window_id)
+                    .and_then(|win| win.get_active().and_then(|tab| tab.get_active_pane()))
+                    .map(|pane| pane.pane_id() as u64)
+                    .unwrap_or(*window_id as u64);
+                (EventType::UpdateStatus, EventPayload::Status { pane_id })
+            }
+            MuxNotification::PaneFocused(pane_id) => (
+                EventType::PaneFocused,
+                EventPayload::PaneId(*pane_id as u64),
+            ),
+            MuxNotification::PaneAdded(pane_id) => {
+                (EventType::PaneAdded, EventPayload::PaneId(*pane_id as u64))
+            }
+            MuxNotification::PaneRemoved(pane_id) => (
+                EventType::PaneRemoved,
+                EventPayload::PaneId(*pane_id as u64),
+            ),
+            _ => return None,
+        };
+
+        Event::new(event_type, payload).ok()
     }
 
     fn get_default_workspace(&self) -> String {
@@ -17063,6 +17242,12 @@ impl Mux {
     // removed concurrently may still observe the current notification if it
     // was present in the snapshot; removals only affect future notifications.
     pub(crate) fn dispatch_notification_envelope(&self, envelope: MuxNotificationEnvelope) {
+        if self.typed_event_bus.handler_count() > 0 {
+            if let Some(event) = self.typed_event_from_notification(&envelope.notification) {
+                let _ = self.typed_event_bus.fire(&event);
+            }
+        }
+
         let subscribers = self
             .subscribers
             .read()

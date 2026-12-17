@@ -1,22 +1,17 @@
-//! Typed event bus intended for latency-sensitive dispatch.
+//! Typed event bus for latency-sensitive mux event dispatch.
 //!
-//! This models a possible replacement for Lua callbacks in performance-critical
-//! paths (update-status, pane-output, user-var-changed, window-resized) with
-//! typed Rust handlers.
+//! Dispatches mux lifecycle and terminal events (`update-status`,
+//! `pane-output`, `user-var-changed`, `window-resized`, pane focus/add/remove,
+//! and config reload) to typed Rust handlers and connected scripting engines.
 //!
-//! Handler PRIORITY ordering is **Native → WASM → Lua**: native handlers run
-//! first, and any scripting-engine handlers would run after them via the
-//! `ScriptingEngine` trait's `fire_event` method. Dispatch currently clones
-//! matching handler `Arc`s into a temporary vector and collects action vectors;
-//! no allocation or latency bound is claimed.
+//! Handler priority ordering is **Native → WASM → Lua**: native handlers run
+//! first, followed by WASM and Lua scripting bridges registered by the host
+//! runtime (`frankenterm-mux-server-impl::scripting_host`), keeping `mux`
+//! itself independent of host discovery and scripting runtimes.
 //!
-//! NOTE: this bus is currently a benchmark/test substrate rather than a live
-//! mux event path. No production code outside this module constructs or fires
-//! one of these events, and no production code registers a native, WASM, or Lua
-//! handler. The `frankenterm-scripting` crate that could consume the lower
-//! tiers is also not wired into mux. The ordering contract is enforced whenever
-//! handlers are registered (see the priority tests), but it is not production
-//! latency evidence until real producers and consumers are connected.
+//! Each dispatch isolates panicking/trapping handlers via `catch_unwind` and
+//! records live monotonic dispatch latency and bounded backlog telemetry via
+//! [`EventBus::metrics`].
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -52,6 +47,24 @@ pub enum EventType {
     ConfigReloaded,
     /// Caller-defined event type.
     Custom(String),
+}
+
+impl EventType {
+    /// Canonical hyphenated event name shared across native, WASM, and Lua hooks.
+    #[must_use]
+    pub fn canonical_script_name(&self) -> &str {
+        match self {
+            Self::UpdateStatus => "update-status",
+            Self::UserVarChanged => "user-var-changed",
+            Self::PaneOutput => "pane-output",
+            Self::WindowResized => "window-resized",
+            Self::PaneFocused => "pane-focused",
+            Self::PaneAdded => "pane-added",
+            Self::PaneRemoved => "pane-removed",
+            Self::ConfigReloaded => "config-reloaded",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
 }
 
 impl std::fmt::Display for EventType {
@@ -396,6 +409,19 @@ struct HandlerRecord {
 // EventBus
 // ---------------------------------------------------------------------------
 
+/// Live dispatch, trap-isolation, and bounded-backlog metrics for [`EventBus`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventBusMetrics {
+    pub dispatched_events: u64,
+    pub trapped_handlers: u64,
+    pub dropped_backlog_events: u64,
+    pub active_backlog_depth: u64,
+    pub max_backlog_seen: u64,
+    pub last_dispatch_latency_ns: u64,
+    pub max_dispatch_latency_ns: u64,
+    pub total_dispatch_latency_ns: u64,
+}
+
 /// Typed in-memory event bus with deterministic handler-priority ordering.
 ///
 /// Handlers are dispatched in priority order (Native → Wasm → Lua).
@@ -403,10 +429,19 @@ struct HandlerRecord {
 ///
 /// The bus uses a `RwLock` so that event dispatch (read path) can proceed
 /// concurrently, while handler registration/deregistration (write path)
-/// takes exclusive access.
+/// takes exclusive access. Panicking handlers are isolated so one faulty
+/// handler cannot crash the mux or block subsequent handlers.
 pub struct EventBus {
     handlers: RwLock<Vec<HandlerRecord>>,
     next_id: AtomicU64,
+    dispatched_events: AtomicU64,
+    trapped_handlers: AtomicU64,
+    dropped_backlog_events: AtomicU64,
+    active_backlog_depth: AtomicU64,
+    max_backlog_seen: AtomicU64,
+    last_dispatch_latency_ns: AtomicU64,
+    max_dispatch_latency_ns: AtomicU64,
+    total_dispatch_latency_ns: AtomicU64,
 }
 
 impl EventBus {
@@ -415,7 +450,46 @@ impl EventBus {
         Self {
             handlers: RwLock::new(Vec::new()),
             next_id: AtomicU64::new(1),
+            dispatched_events: AtomicU64::new(0),
+            trapped_handlers: AtomicU64::new(0),
+            dropped_backlog_events: AtomicU64::new(0),
+            active_backlog_depth: AtomicU64::new(0),
+            max_backlog_seen: AtomicU64::new(0),
+            last_dispatch_latency_ns: AtomicU64::new(0),
+            max_dispatch_latency_ns: AtomicU64::new(0),
+            total_dispatch_latency_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Snapshot live dispatch latency, trap-isolation, and backlog counters.
+    #[must_use]
+    pub fn metrics(&self) -> EventBusMetrics {
+        EventBusMetrics {
+            dispatched_events: self.dispatched_events.load(Ordering::Relaxed),
+            trapped_handlers: self.trapped_handlers.load(Ordering::Relaxed),
+            dropped_backlog_events: self.dropped_backlog_events.load(Ordering::Relaxed),
+            active_backlog_depth: self.active_backlog_depth.load(Ordering::Relaxed),
+            max_backlog_seen: self.max_backlog_seen.load(Ordering::Relaxed),
+            last_dispatch_latency_ns: self.last_dispatch_latency_ns.load(Ordering::Relaxed),
+            max_dispatch_latency_ns: self.max_dispatch_latency_ns.load(Ordering::Relaxed),
+            total_dispatch_latency_ns: self.total_dispatch_latency_ns.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record a handler trap/fault observed by a scripting tier bridge.
+    pub fn record_trapped_handler(&self) {
+        self.trapped_handlers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record bounded-backlog queue depth after admitting an event.
+    pub fn record_backlog_depth(&self, depth: u64) {
+        self.active_backlog_depth.store(depth, Ordering::Relaxed);
+        self.max_backlog_seen.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    /// Record an event dropped due to bounded-backlog saturation.
+    pub fn record_backlog_dropped(&self) {
+        self.dropped_backlog_events.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Register a handler with the given priority and optional event filter.
@@ -478,13 +552,24 @@ impl EventBus {
     ///
     /// Handlers are invoked in priority order (Native first, then Wasm,
     /// then Lua).  Within the same priority, registration order is preserved.
+    /// Panicking handlers are caught and counted in [`EventBusMetrics::trapped_handlers`].
     pub fn fire(&self, event: &Event) -> Vec<EventAction> {
+        let start = Instant::now();
         let handlers = self.matching_handlers(&event.event_type);
         let mut actions = Vec::new();
         for handler in handlers {
-            let mut handler_actions = handler(event);
-            actions.append(&mut handler_actions);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(event))) {
+                Ok(mut handler_actions) => actions.append(&mut handler_actions),
+                Err(_) => {
+                    self.trapped_handlers.fetch_add(1, Ordering::Relaxed);
+                    log::error!(
+                        "mux typed event bus handler panicked while handling {}",
+                        event.event_type
+                    );
+                }
+            }
         }
+        self.record_dispatch_elapsed(start.elapsed());
         actions
     }
 
@@ -509,12 +594,34 @@ impl EventBus {
 
     /// Fire an event and return a summary: (action_count, handler_count_matched).
     pub fn fire_counted(&self, event: &Event) -> (usize, usize) {
+        let start = Instant::now();
         let handlers = self.matching_handlers(&event.event_type);
         let mut action_count = 0;
         for handler in &handlers {
-            action_count += handler(event).len();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(event))) {
+                Ok(handler_actions) => action_count += handler_actions.len(),
+                Err(_) => {
+                    self.trapped_handlers.fetch_add(1, Ordering::Relaxed);
+                    log::error!(
+                        "mux typed event bus handler panicked while handling {}",
+                        event.event_type
+                    );
+                }
+            }
         }
+        self.record_dispatch_elapsed(start.elapsed());
         (action_count, handlers.len())
+    }
+
+    fn record_dispatch_elapsed(&self, elapsed: Duration) {
+        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.dispatched_events.fetch_add(1, Ordering::Relaxed);
+        self.last_dispatch_latency_ns
+            .store(elapsed_ns, Ordering::Relaxed);
+        self.max_dispatch_latency_ns
+            .fetch_max(elapsed_ns, Ordering::Relaxed);
+        self.total_dispatch_latency_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 
     /// Remove all handlers, returning the count removed.

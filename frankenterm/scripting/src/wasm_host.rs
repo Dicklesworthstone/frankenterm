@@ -2,19 +2,17 @@
 //!
 //! These functions form the FrankenTerm API that WASM extensions can call.
 //! When registered via [`register_host_functions`], each dispatches through the
-//! [`SandboxEnforcer`] for permission checks and audit logging.
-//!
-//! NOTE (ft-0dki4): this host API is NOT yet wired into [`crate::WasmEngine`] —
-//! the engine's linker currently adds only the WASI p1 surface, so these
-//! `ft_*` functions and their permission/audit dispatch are not reachable by
-//! modules the engine runs. Wiring `register_host_functions` (and a
-//! per-extension enforcer built from the manifest `[permissions]`) into the
-//! engine is tracked by ft-rxk40.
+//! per-extension [`SandboxEnforcer`] (constructed from the extension manifest's
+//! `[permissions]`) for permission checks and audit logging before executing
+//! any terminal side effect.
 
 use crate::audit::AuditOutcome;
 use crate::sandbox::SandboxEnforcer;
+use crate::types::Action;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use wasmtime::{Caller, Linker};
+use wasmtime::{Caller, Linker, StoreLimits};
+use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 
 /// State accessible to host functions from within a WASM call.
 pub struct HostState {
@@ -22,10 +20,16 @@ pub struct HostState {
     pub enforcer: Arc<SandboxEnforcer>,
     /// WASI context for preview1 support.
     pub wasi: wasmtime_wasi::p1::WasiP1Ctx,
+    /// Optional captured stdout pipe for `_start` config/event outputs.
+    pub stdout: Option<MemoryOutputPipe>,
+    /// Per-store resource limiter enforcing the memory cap.
+    pub limits: StoreLimits,
     /// Buffer for data returned from host to WASM.
     pub return_buffer: Vec<u8>,
     /// Log messages collected during this invocation.
     pub log_messages: Vec<(i32, String)>,
+    /// Authorized terminal actions emitted by permission-checked host calls.
+    pub emitted_actions: Vec<Action>,
 }
 
 impl HostState {
@@ -34,8 +38,29 @@ impl HostState {
         Self {
             enforcer,
             wasi,
+            stdout: None,
+            limits: StoreLimits::default(),
             return_buffer: Vec::new(),
             log_messages: Vec::new(),
+            emitted_actions: Vec::new(),
+        }
+    }
+
+    /// Create host state with captured stdout and enforced memory limits for [`crate::WasmEngine`].
+    pub fn with_engine_state(
+        enforcer: Arc<SandboxEnforcer>,
+        wasi: wasmtime_wasi::p1::WasiP1Ctx,
+        stdout: MemoryOutputPipe,
+        limits: StoreLimits,
+    ) -> Self {
+        Self {
+            enforcer,
+            wasi,
+            stdout: Some(stdout),
+            limits,
+            return_buffer: Vec::new(),
+            log_messages: Vec::new(),
+            emitted_actions: Vec::new(),
         }
     }
 
@@ -124,6 +149,96 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> anyhow::Result
 
             data[start..end].copy_from_slice(&buf[..to_write]);
             to_write as i32
+        },
+    )?;
+
+    // ft_send_pane_input(pane_id: i64, ptr: i32, len: i32) -> i32
+    // Sends UTF-8 input to `pane_id` iff the extension manifest grants `pane_access`.
+    // Returns bytes accepted, or -1 if denied/invalid (with zero side effect).
+    linker.func_wrap(
+        "frankenterm",
+        "ft_send_pane_input",
+        |mut caller: Caller<'_, HostState>, pane_id: i64, ptr: i32, len: i32| -> i32 {
+            let Ok(pane_id_u64) = u64::try_from(pane_id) else {
+                return -1;
+            };
+            let Some(text) = read_wasm_string(&mut caller, ptr, len) else {
+                return -1;
+            };
+            if caller
+                .data()
+                .enforcer
+                .check_pane_access(pane_id_u64)
+                .is_err()
+            {
+                return -1;
+            }
+            let accepted = i32::try_from(text.len()).unwrap_or(i32::MAX);
+            caller.data().enforcer.record_call(
+                "ft_send_pane_input",
+                &format!("pane_id={pane_id_u64} len={}", text.len()),
+                AuditOutcome::Ok,
+            );
+            caller.data_mut().emitted_actions.push(Action::SendInput {
+                pane_id: Some(pane_id_u64),
+                text,
+            });
+            accepted
+        },
+    )?;
+
+    // ft_set_user_var(pane_id: i64, key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32) -> i32
+    // Emits a `set_user_var` action iff the extension manifest grants `pane_access`.
+    linker.func_wrap(
+        "frankenterm",
+        "ft_set_user_var",
+        |mut caller: Caller<'_, HostState>,
+         pane_id: i64,
+         key_ptr: i32,
+         key_len: i32,
+         val_ptr: i32,
+         val_len: i32|
+         -> i32 {
+            let Ok(pane_id_u64) = u64::try_from(pane_id) else {
+                return -1;
+            };
+            let Some(key) = read_wasm_string(&mut caller, key_ptr, key_len) else {
+                return -1;
+            };
+            let Some(value) = read_wasm_string(&mut caller, val_ptr, val_len) else {
+                return -1;
+            };
+            if caller
+                .data()
+                .enforcer
+                .check_pane_access(pane_id_u64)
+                .is_err()
+            {
+                return -1;
+            }
+            caller.data().enforcer.record_call(
+                "ft_set_user_var",
+                &format!("pane_id={pane_id_u64} key={}", truncate(&key, 64)),
+                AuditOutcome::Ok,
+            );
+            let mut map = BTreeMap::new();
+            map.insert(
+                frankenterm_dynamic::Value::String("pane_id".to_string()),
+                frankenterm_dynamic::Value::U64(pane_id_u64),
+            );
+            map.insert(
+                frankenterm_dynamic::Value::String("key".to_string()),
+                frankenterm_dynamic::Value::String(key),
+            );
+            map.insert(
+                frankenterm_dynamic::Value::String("value".to_string()),
+                frankenterm_dynamic::Value::String(value),
+            );
+            caller.data_mut().emitted_actions.push(Action::Custom {
+                name: "set_user_var".to_string(),
+                payload: frankenterm_dynamic::Value::Object(map.into()),
+            });
+            0
         },
     )?;
 

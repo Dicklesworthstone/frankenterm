@@ -7905,6 +7905,15 @@ impl TermWindow {
     }
 
     pub fn emit_window_event(&mut self, name: &str, pane_id: Option<PaneId>) {
+        // When the typed mux event bus owns scripting delivery, suppress
+        // duplicate legacy Lua window-event dispatch for the same events.
+        if matches!(
+            name,
+            "window-resized" | "update-status" | "user-var-changed" | "pane-output"
+        ) && Mux::try_get().is_some_and(|mux| mux.typed_event_bus_owns_legacy_delivery())
+        {
+            return;
+        }
         if self.get_active_pane_or_overlay().is_none() || self.window.is_none() {
             return;
         }

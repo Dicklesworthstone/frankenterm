@@ -48,6 +48,91 @@ impl ExtensionPermissions {
     pub fn allows_write(&self, path: &str) -> bool {
         path_allowed_by_roots(path, &self.filesystem_write)
     }
+
+    /// Encode permissions into a `frankenterm_dynamic::Value` object for
+    /// transport inside [`crate::types::ExtensionManifest::metadata`].
+    #[must_use]
+    pub fn to_dynamic(&self) -> frankenterm_dynamic::Value {
+        use frankenterm_dynamic::Value;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            Value::String("filesystem_read".to_string()),
+            Value::Array(
+                self.filesystem_read
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        map.insert(
+            Value::String("filesystem_write".to_string()),
+            Value::Array(
+                self.filesystem_write
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        map.insert(
+            Value::String("environment".to_string()),
+            Value::Array(
+                self.environment
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        map.insert(
+            Value::String("network".to_string()),
+            Value::Bool(self.network),
+        );
+        map.insert(
+            Value::String("pane_access".to_string()),
+            Value::Bool(self.pane_access),
+        );
+        Value::Object(map.into())
+    }
+
+    /// Decode permissions from a `frankenterm_dynamic::Value`, failing closed
+    /// (default-deny) for any missing or non-matching field.
+    #[must_use]
+    pub fn from_dynamic(value: &frankenterm_dynamic::Value) -> Self {
+        use frankenterm_dynamic::Value;
+        let Value::Object(map) = value else {
+            return Self::default();
+        };
+        let read_vec = |key: &str| -> Vec<String> {
+            match map.get(&Value::String(key.to_string())) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let read_bool = |key: &str| -> bool {
+            matches!(
+                map.get(&Value::String(key.to_string())),
+                Some(Value::Bool(true))
+            )
+        };
+        Self {
+            filesystem_read: read_vec("filesystem_read"),
+            filesystem_write: read_vec("filesystem_write"),
+            environment: read_vec("environment"),
+            network: read_bool("network"),
+            pane_access: read_bool("pane_access"),
+        }
+    }
 }
 
 /// Engine type for an extension.

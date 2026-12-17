@@ -108,6 +108,79 @@ pub struct ExtensionManifest {
     pub metadata: Value,
 }
 
+impl ExtensionManifest {
+    /// Attach manifest `[permissions]` into `metadata` so engines construct a
+    /// matching [`crate::sandbox::SandboxEnforcer`] before registering host calls.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: &crate::manifest::ExtensionPermissions) -> Self {
+        let mut map = match self.metadata {
+            Value::Object(obj) => obj
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        map.insert(
+            Value::String("permissions".to_string()),
+            permissions.to_dynamic(),
+        );
+        self.metadata = Value::Object(map.into());
+        self
+    }
+
+    /// Attach subscribed event hook names into `metadata`.
+    #[must_use]
+    pub fn with_hooks<I, S>(mut self, hooks: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut map = match self.metadata {
+            Value::Object(obj) => obj
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        let arr = hooks
+            .into_iter()
+            .map(|h| Value::String(h.into()))
+            .collect::<Vec<_>>();
+        map.insert(Value::String("hooks".to_string()), Value::Array(arr.into()));
+        self.metadata = Value::Object(map.into());
+        self
+    }
+
+    /// Extract declared [`crate::manifest::ExtensionPermissions`] from `metadata`,
+    /// defaulting to strict default-deny when absent.
+    #[must_use]
+    pub fn permissions(&self) -> crate::manifest::ExtensionPermissions {
+        match &self.metadata {
+            Value::Object(map) => map
+                .get(&Value::String("permissions".to_string()))
+                .map(crate::manifest::ExtensionPermissions::from_dynamic)
+                .unwrap_or_default(),
+            _ => crate::manifest::ExtensionPermissions::default(),
+        }
+    }
+
+    /// Extract subscribed event hook names from `metadata` (empty means all events).
+    #[must_use]
+    pub fn subscribed_events(&self) -> Vec<String> {
+        match &self.metadata {
+            Value::Object(map) => match map.get(&Value::String("hooks".to_string())) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Default for ExtensionManifest {
     fn default() -> Self {
         Self {

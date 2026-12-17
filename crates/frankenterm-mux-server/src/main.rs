@@ -515,6 +515,12 @@ fn run(generation_lifetime: &mut Option<GenerationLifetimeLease>) -> anyhow::Res
         (mux, None)
     };
     Mux::set_mux(&mux);
+    let _scripting_host =
+        frankenterm_mux_server_impl::scripting_host::HostScriptingBridge::attach(
+            Arc::clone(&mux),
+            frankenterm_mux_server_impl::scripting_host::HostScriptingConfig::default(),
+        )
+        .context("attach host mux typed event bus and scripting runtime")?;
 
     let mut recovery = if let Some(restored) = restored.as_ref() {
         Some(

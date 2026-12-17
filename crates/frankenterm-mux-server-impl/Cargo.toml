@@ -12,6 +12,9 @@ publish = false
 [features]
 default = []
 io-uring = ["dep:io-uring", "asupersync/io-uring"]
+scripting = ["dep:frankenterm-scripting"]
+scripting-wasm = ["scripting", "frankenterm-scripting/wasm"]
+scripting-lua = ["scripting", "frankenterm-scripting/lua"]
 
 [dependencies]
 anyhow.workspace = true
@@ -30,6 +33,7 @@ frankenterm-alloc.workspace = true
 frankenterm-core = { workspace = true, default-features = false, features = ["frankenterm-deps"] }
 frankenterm-core-audit-types = { path = "../frankenterm-core-audit-types" }
 frankenterm-flight-recorder = { path = "../frankenterm-flight-recorder" }
+frankenterm-scripting = { workspace = true, optional = true }
 frankenterm-sigpipe.workspace = true
 futures.workspace = true
 fs2.workspace = true

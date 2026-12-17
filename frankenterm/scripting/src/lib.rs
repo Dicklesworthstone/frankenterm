@@ -1,16 +1,12 @@
 //! Scripting abstraction layer for FrankenTerm runtime engines.
 //!
 //! This crate defines a common `ScriptingEngine` trait and a
-//! `ScriptingDispatcher` that can coordinate multiple engines
-//! (for example Lua + WASM) behind one interface.
-//!
-//! STATUS: experimental / not yet integrated. No production crate depends on
-//! `frankenterm-scripting` (only `fuzz/` does, behind an optional feature); its
-//! engines, dispatcher, and lifecycle are exercised only by tests, benches, and
-//! fuzz targets, so nothing here can affect the running terminal today. Treat
-//! the dispatch-order and security-boundary language throughout as the intended
-//! design, NOT an active runtime guarantee, until the crate is wired into the
-//! mux/gui config-reload + event paths (see ft-rxk40 / ft-0dki4).
+//! `ScriptingDispatcher` that coordinate multiple engines (WASM + Lua) behind
+//! one interface, wired into the host multiplexer via
+//! `frankenterm-mux-server-impl::scripting_host` (`ft-rxk40` / `ft-0dki4`).
+//! Each WASM extension runs with a per-extension [`SandboxEnforcer`] built from
+//! its manifest `[permissions]` and enforces memory, fuel, wall-clock epoch,
+//! environment allow-list, and audited `frankenterm::ft_*` capability checks.
 
 use anyhow::Result;
 use std::path::Path;
@@ -64,6 +60,7 @@ pub use audit::{AuditOutcome, AuditTrail};
 pub use dispatcher::ScriptingDispatcher;
 pub use events::{DispatchTier, EventBus, EventHookId};
 pub use extension::{ExtensionManager, InstalledExtension};
+pub use frankenterm_dynamic;
 pub use keybindings::{KeyCombo, KeybindingId, KeybindingRegistry, Modifiers};
 pub use lifecycle::{ExtensionLifecycle, ExtensionState, ManagedExtension};
 #[cfg(feature = "lua")]
@@ -79,7 +76,7 @@ pub use types::{
 #[cfg(feature = "wasm")]
 pub use wasm_cache::ModuleCache;
 #[cfg(feature = "wasm")]
-pub use wasm_engine::{WasmEngine, WasmEngineConfig};
+pub use wasm_engine::{WasmEngine, WasmEngineConfig, WasmExecutionStats};
 #[cfg(feature = "wasm")]
 pub use wasm_host::{HostState, register_host_functions};
 

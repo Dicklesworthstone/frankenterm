@@ -4555,6 +4555,7 @@ dependencies = [
  "frankenterm-core-audit-types",
  "frankenterm-flight-recorder",
  "frankenterm-pty-guardian",
+ "frankenterm-scripting",
  "frankenterm-sigpipe",
  "frankenterm-term",
  "frankenterm-uds",

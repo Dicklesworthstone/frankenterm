@@ -1,46 +1,39 @@
 //! WASM scripting engine backed by wasmtime.
 //!
-//! Implements [`ScriptingEngine`] using wasmtime's runtime with WASI
-//! support for config evaluation and (eventually) capability-gated extensions.
+//! Implements [`ScriptingEngine`] using wasmtime's runtime with WASI p1 and
+//! permission-checked FrankenTerm host functions (`wasm_host`).
 //!
-//! # Security model — what is ACTUALLY enforced (ft-0dki4)
+//! # Security model — enforced at runtime (ft-0dki4 / ft-rxk40)
 //!
-//! Each WASM module runs in a `Store` with:
+//! Each WASM module runs in a `Store<HostState>` with:
 //! - **Memory limit**: enforced via a [`StoreLimits`] resource limiter capping
 //!   linear-memory growth at `max_memory_bytes` (default 64 MiB per module).
-//! - **Fuel metering**: enforced instruction budget (default 1 billion). This
-//!   is the only CPU bound — see the wall-clock caveat below.
-//! - **No host environment leak**: the guest WASI environment is empty; host
-//!   env vars (including secrets) are NOT inherited. stdout is captured;
-//!   stderr is inherited (output only).
-//! - **No filesystem access**: no directories are preopened, so the guest has
-//!   no host filesystem capability.
-//!
-//! # NOT yet enforced (deferred to ft-rxk40, the crate-wiring effort)
-//!
-//! Do not rely on these — they are intentionally absent until the engine is
-//! wired:
-//! - **Wall-clock timeout**: `max_execution_time` is reported in
-//!   [`EngineCapabilities`] but NOT enforced. A host-call or busy stall that
-//!   does not burn fuel has no wall-clock bound (no epoch interruption /
-//!   watchdog). Only fuel-based CPU limiting applies.
-//! - **Capability / permission enforcement**: the manifest `[permissions]`
-//!   allow-list and the [`crate::sandbox::SandboxEnforcer`] + `ft_*` host API
-//!   (`wasm_host`) are NOT registered into this engine's linker — the engine
-//!   only adds the WASI p1 linker. Manifest permissions are not consulted at
-//!   runtime here.
-//! - **Manifest environment allow-list**: not plumbed into the WASI context
-//!   (the guest simply gets no env at all, which is the safe default).
+//! - **Fuel metering**: enforced instruction budget (default 1 billion).
+//! - **Wall-clock timeout**: enforced via wasmtime epoch interruption driven by
+//!   an engine-owned epoch ticker (`max_execution_time`, default 10 s).
+//! - **Per-extension capability enforcement**: each extension's
+//!   [`SandboxEnforcer`] is constructed from its manifest `[permissions]` before
+//!   registering `frankenterm::ft_*` host functions on the linker; denied calls
+//!   produce audited [`AuditOutcome::Denied`] entries with zero terminal side effects.
+//! - **Strict environment allow-list**: the guest WASI environment never inherits
+//!   host env vars; only variables explicitly permitted by the extension's
+//!   manifest `[permissions].environment` allow-list are exposed.
+//! - **No ambient filesystem access**: no host directories are preopened.
 
 use crate::ScriptingEngine;
+use crate::audit::{AuditOutcome, AuditTrail};
+use crate::manifest::ExtensionPermissions;
+use crate::sandbox::{ResourceLimits, SandboxConfig, SandboxEnforcer};
 use crate::types::{
     Action, ConfigValue, EngineCapabilities, ExtensionId, ExtensionManifest, HookHandler, HookId,
 };
+use crate::wasm_host::{HostState, register_host_functions};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use wasmtime::*;
 use wasmtime_wasi::WasiCtxBuilder;
@@ -48,6 +41,17 @@ use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 
 const MAX_STDOUT_CAPTURE_BYTES: usize = 1024 * 1024;
+const EPOCH_TICK_INTERVAL_MS: u64 = 5;
+
+/// Runtime execution telemetry for [`WasmEngine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WasmExecutionStats {
+    pub invocations: u64,
+    pub traps: u64,
+    pub stalls: u64,
+    pub actions_emitted: u64,
+    pub loaded_extensions: usize,
+}
 
 /// Configuration for the WASM engine.
 #[derive(Clone, Debug)]
@@ -70,53 +74,104 @@ impl Default for WasmEngineConfig {
     }
 }
 
-/// WASM engine runtime state stored in each wasmtime `Store`.
-pub(crate) struct WasmState {
-    wasi: WasiP1Ctx,
-    stdout: MemoryOutputPipe,
-    /// Per-store resource limiter enforcing the memory cap (ft-0dki4).
-    limits: StoreLimits,
-}
-
-impl WasmState {
-    fn wasi_ctx(&mut self) -> &mut WasiP1Ctx {
-        &mut self.wasi
-    }
-}
-
-/// Loaded WASM extension held in memory.
+/// Loaded WASM extension held in memory with its manifest-derived enforcer.
+#[derive(Clone)]
 struct LoadedModule {
     module: Module,
     manifest: ExtensionManifest,
+    enforcer: Arc<SandboxEnforcer>,
+    subscribed_events: Vec<String>,
 }
 
 /// WASM scripting engine implementation using wasmtime.
 pub struct WasmEngine {
     engine: Engine,
     config: WasmEngineConfig,
+    audit: Arc<AuditTrail>,
     hooks: Mutex<HashMap<HookId, (String, HookHandler)>>,
     extensions: Mutex<HashMap<ExtensionId, LoadedModule>>,
     next_hook_id: AtomicU64,
     next_extension_id: AtomicU64,
+    invocations: AtomicU64,
+    traps: AtomicU64,
+    stalls: AtomicU64,
+    actions_emitted: AtomicU64,
+    ticker_stop: Arc<(Mutex<bool>, Condvar)>,
+    ticker_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for WasmEngine {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.ticker_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut handle) = self.ticker_handle.lock()
+            && let Some(join) = handle.take()
+        {
+            let _ = join.join();
+        }
+    }
 }
 
 impl WasmEngine {
-    /// Create a new WASM engine with the given configuration.
+    /// Create a new WASM engine with the given configuration and default audit trail.
     pub fn new(config: WasmEngineConfig) -> Result<Self> {
+        Self::with_audit_trail(config, Arc::new(AuditTrail::new(1024)))
+    }
+
+    /// Create a new WASM engine sharing an explicit [`AuditTrail`].
+    pub fn with_audit_trail(config: WasmEngineConfig, audit: Arc<AuditTrail>) -> Result<Self> {
         let mut engine_config = Config::new();
         engine_config.consume_fuel(true);
+        engine_config.epoch_interruption(true);
         engine_config.wasm_component_model(true);
 
         let engine = Engine::new(&engine_config)
             .map_err(|err| err.context("failed to create wasmtime engine"))?;
 
+        let ticker_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let ticker_engine = engine.clone();
+        let ticker_flag = Arc::clone(&ticker_stop);
+        let ticker_handle = std::thread::Builder::new()
+            .name("ft-wasm-epoch-ticker".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*ticker_flag;
+                let mut stopped = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*stopped {
+                    let (guard, _) = match cvar
+                        .wait_timeout(stopped, Duration::from_millis(EPOCH_TICK_INTERVAL_MS))
+                    {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    ticker_engine.increment_epoch();
+                }
+            })
+            .ok();
+
         Ok(Self {
             engine,
             config,
+            audit,
             hooks: Mutex::new(HashMap::new()),
             extensions: Mutex::new(HashMap::new()),
             next_hook_id: AtomicU64::new(1),
             next_extension_id: AtomicU64::new(1),
+            invocations: AtomicU64::new(0),
+            traps: AtomicU64::new(0),
+            stalls: AtomicU64::new(0),
+            actions_emitted: AtomicU64::new(0),
+            ticker_stop,
+            ticker_handle: Mutex::new(ticker_handle),
         })
     }
 
@@ -125,20 +180,71 @@ impl WasmEngine {
         Self::new(WasmEngineConfig::default())
     }
 
-    /// Build a fresh WASI context for a module invocation.
-    fn build_wasi_ctx(&self) -> Result<(WasiP1Ctx, MemoryOutputPipe)> {
+    /// Access the shared [`AuditTrail`] recording permission checks and traps.
+    #[must_use]
+    pub fn audit_trail(&self) -> Arc<AuditTrail> {
+        Arc::clone(&self.audit)
+    }
+
+    /// Validate an extension manifest and compile its WASM bytes without
+    /// mutating the active extension table (used for transactional reload).
+    pub fn validate_extension(&self, manifest: &ExtensionManifest) -> Result<()> {
+        if manifest.id.trim().is_empty() {
+            bail!("WASM extension manifest requires a non-empty id");
+        }
+        let entrypoint = manifest
+            .entrypoint
+            .as_deref()
+            .ok_or_else(|| anyhow!("WASM extension requires an entrypoint path"))?;
+        let bytes = std::fs::read(entrypoint)
+            .with_context(|| format!("failed to read WASM extension from {entrypoint}"))?;
+        let _module = self.compile_module(&bytes)?;
+        Ok(())
+    }
+
+    /// Snapshot live WASM invocation, stall, trap, and action counters.
+    #[must_use]
+    pub fn stats(&self) -> WasmExecutionStats {
+        WasmExecutionStats {
+            invocations: self.invocations.load(Ordering::Relaxed),
+            traps: self.traps.load(Ordering::Relaxed),
+            stalls: self.stalls.load(Ordering::Relaxed),
+            actions_emitted: self.actions_emitted.load(Ordering::Relaxed),
+            loaded_extensions: self.extensions_guard().len(),
+        }
+    }
+
+    /// Build a fresh WASI context for a module invocation, exposing ONLY
+    /// environment variables explicitly permitted by `permissions`.
+    fn build_wasi_ctx(
+        &self,
+        permissions: &ExtensionPermissions,
+    ) -> Result<(WasiP1Ctx, MemoryOutputPipe)> {
         let stdout = MemoryOutputPipe::new(MAX_STDOUT_CAPTURE_BYTES);
-        // ft-0dki4: do NOT inherit the host environment. `inherit_env()` copied
-        // every host env var (including secrets) into the guest WASI environ,
-        // readable via `environ_get` — a host→guest confidentiality leak that
-        // ignored the manifest environment allow-list. The guest gets no env;
-        // the manifest allow-list will be plumbed here when the capability
-        // enforcer is wired (ft-rxk40).
-        let wasi = WasiCtxBuilder::new()
-            .stdout(stdout.clone())
-            .inherit_stderr()
-            .build_p1();
+        // ft-0dki4 / ft-rxk40: never inherit the full host environment. Only
+        // variables matched by the extension manifest's environment allow-list
+        // are plumbed into the guest WASI environ.
+        let mut builder = WasiCtxBuilder::new();
+        builder.stdout(stdout.clone()).inherit_stderr();
+        if !permissions.environment.is_empty() {
+            for (key, value) in std::env::vars() {
+                if permissions.allows_env_var(&key) {
+                    builder.env(&key, &value);
+                }
+            }
+        }
+        let wasi = builder.build_p1();
         Ok((wasi, stdout))
+    }
+
+    /// Build a linker with WASI p1 and permission-checked `frankenterm::ft_*` host calls.
+    fn create_linker(&self) -> Result<Linker<HostState>> {
+        let mut linker = Linker::new(&self.engine);
+        wasmtime_wasi::p1::add_to_linker_sync(&mut linker, HostState::wasi_ctx)
+            .map_err(|err| err.context("failed to add WASI to linker"))?;
+        register_host_functions(&mut linker)
+            .context("failed to register permission-checked FrankenTerm host functions")?;
+        Ok(linker)
     }
 
     /// Compile a WASM module from bytes.
@@ -147,8 +253,28 @@ impl WasmEngine {
             .map_err(|err| err.context("failed to compile WASM module"))?)
     }
 
-    /// Create a store with enforced fuel and memory limits.
-    fn create_store(&self, wasi: WasiP1Ctx, stdout: MemoryOutputPipe) -> Store<WasmState> {
+    /// Build a per-extension [`SandboxEnforcer`] from manifest `[permissions]`.
+    fn build_enforcer(
+        &self,
+        extension_id: &str,
+        permissions: ExtensionPermissions,
+    ) -> Arc<SandboxEnforcer> {
+        let sandbox_cfg = SandboxConfig::from_permissions(extension_id.to_string(), permissions)
+            .with_limits(ResourceLimits {
+                max_memory_bytes: self.config.max_memory_bytes,
+                fuel_per_call: self.config.fuel_per_call,
+                max_wall_time: self.config.max_execution_time,
+            });
+        Arc::new(SandboxEnforcer::new(sandbox_cfg, Arc::clone(&self.audit)))
+    }
+
+    /// Create a store with enforced fuel, memory, wall-clock epoch, and capability limits.
+    fn create_store(
+        &self,
+        enforcer: Arc<SandboxEnforcer>,
+        wasi: WasiP1Ctx,
+        stdout: MemoryOutputPipe,
+    ) -> Store<HostState> {
         // ft-0dki4: enforce the advertised per-module memory cap. Without a
         // ResourceLimiter a module could grow linear memory to the wasm32
         // 4 GiB ceiling regardless of `max_memory_bytes`.
@@ -157,15 +283,106 @@ impl WasmEngine {
             .build();
         let mut store = Store::new(
             &self.engine,
-            WasmState {
-                wasi,
-                stdout,
-                limits,
-            },
+            HostState::with_engine_state(enforcer, wasi, stdout, limits),
         );
         store.limiter(|state| &mut state.limits);
         store.set_fuel(self.config.fuel_per_call).ok();
+        let ticks = u64::try_from(
+            self.config
+                .max_execution_time
+                .as_millis()
+                .div_ceil(u128::from(EPOCH_TICK_INTERVAL_MS)),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        store.set_epoch_deadline(ticks);
         store
+    }
+
+    fn record_trap_or_stall(&self, enforcer: &SandboxEnforcer, event: &str, err: &wasmtime::Error) {
+        let is_stall = err
+            .downcast_ref::<Trap>()
+            .is_some_and(|trap| matches!(trap, Trap::Interrupt | Trap::OutOfFuel));
+        if is_stall {
+            self.stalls.fetch_add(1, Ordering::Relaxed);
+            enforcer.record_call(
+                "on_event",
+                &format!("event={event}"),
+                AuditOutcome::Error(format!("stalled: {err}")),
+            );
+        } else {
+            self.traps.fetch_add(1, Ordering::Relaxed);
+            enforcer.record_call(
+                "on_event",
+                &format!("event={event}"),
+                AuditOutcome::Error(format!("trapped: {err}")),
+            );
+        }
+    }
+
+    fn invoke_loaded_extension(
+        &self,
+        loaded: &LoadedModule,
+        event: &str,
+        pane_id: i64,
+    ) -> Vec<Action> {
+        self.invocations.fetch_add(1, Ordering::Relaxed);
+        let permissions = loaded.enforcer.config().permissions.clone();
+        let (wasi, stdout) = match self.build_wasi_ctx(&permissions) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.traps.fetch_add(1, Ordering::Relaxed);
+                loaded.enforcer.record_call(
+                    "on_event",
+                    &format!("event={event}"),
+                    AuditOutcome::Error(format!("wasi init failed: {err}")),
+                );
+                return Vec::new();
+            }
+        };
+        let linker = match self.create_linker() {
+            Ok(linker) => linker,
+            Err(err) => {
+                self.traps.fetch_add(1, Ordering::Relaxed);
+                loaded.enforcer.record_call(
+                    "on_event",
+                    &format!("event={event}"),
+                    AuditOutcome::Error(format!("linker init failed: {err}")),
+                );
+                return Vec::new();
+            }
+        };
+        let mut store = self.create_store(Arc::clone(&loaded.enforcer), wasi, stdout);
+        let instance = match linker.instantiate(&mut store, &loaded.module) {
+            Ok(inst) => inst,
+            Err(err) => {
+                self.record_trap_or_stall(&loaded.enforcer, event, &err);
+                return Vec::new();
+            }
+        };
+
+        let call_result = if let Ok(on_event) =
+            instance.get_typed_func::<i64, i32>(&mut store, "on_event")
+        {
+            on_event.call(&mut store, pane_id).map(|_| ())
+        } else if let Ok(on_event_unit) = instance.get_typed_func::<(), i32>(&mut store, "on_event")
+        {
+            on_event_unit.call(&mut store, ()).map(|_| ())
+        } else if let Ok(start_fn) = instance.get_typed_func::<(), ()>(&mut store, "_start") {
+            start_fn.call(&mut store, ())
+        } else {
+            Ok(())
+        };
+
+        if let Err(err) = call_result {
+            self.record_trap_or_stall(&loaded.enforcer, event, &err);
+            return Vec::new();
+        }
+
+        let actions = std::mem::take(&mut store.data_mut().emitted_actions);
+        self.actions_emitted
+            .fetch_add(actions.len() as u64, Ordering::Relaxed);
+        actions
     }
 
     fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, registry: &str) -> MutexGuard<'a, T> {
@@ -194,12 +411,11 @@ impl ScriptingEngine for WasmEngine {
             .with_context(|| format!("failed to read WASM config from {}", path.display()))?;
 
         let module = self.compile_module(&bytes)?;
-        let (wasi, stdout) = self.build_wasi_ctx()?;
-        let mut store = self.create_store(wasi, stdout);
-
-        let mut linker = Linker::new(&self.engine);
-        wasmtime_wasi::p1::add_to_linker_sync(&mut linker, WasmState::wasi_ctx)
-            .map_err(|err| err.context("failed to add WASI to linker"))?;
+        let default_perms = ExtensionPermissions::default();
+        let enforcer = self.build_enforcer("config-eval", default_perms.clone());
+        let (wasi, stdout) = self.build_wasi_ctx(&default_perms)?;
+        let mut store = self.create_store(enforcer, wasi, stdout);
+        let linker = self.create_linker()?;
 
         let instance = linker
             .instantiate(&mut store, &module)
@@ -259,7 +475,12 @@ impl ScriptingEngine for WasmEngine {
                 .map_err(|err| err.context("WASM _start() call failed"))?;
 
             // Read captured stdout
-            let stdout_data = store.data().stdout.contents();
+            let stdout_data = store
+                .data()
+                .stdout
+                .as_ref()
+                .map(|pipe| pipe.contents())
+                .unwrap_or_default();
             if stdout_data.is_empty() {
                 bail!("WASM module produced no output on stdout");
             }
@@ -302,6 +523,25 @@ impl ScriptingEngine for WasmEngine {
             let mut from_handler = handler.call(event, payload)?;
             actions.append(&mut from_handler);
         }
+
+        // Snapshot matching loaded WASM extensions in deterministic ExtensionId order
+        // and release the extensions lock before invoking guest code.
+        let mut matching_extensions: Vec<(ExtensionId, LoadedModule)> = self
+            .extensions_guard()
+            .iter()
+            .filter(|(_, loaded)| {
+                loaded.subscribed_events.is_empty()
+                    || loaded.subscribed_events.iter().any(|h| h == event)
+            })
+            .map(|(id, loaded)| (*id, loaded.clone()))
+            .collect();
+        matching_extensions.sort_by_key(|(id, _)| *id);
+
+        let pane_id = extract_pane_id_from_payload(payload);
+        for (_, loaded) in matching_extensions {
+            let mut from_wasm = self.invoke_loaded_extension(&loaded, event, pane_id);
+            actions.append(&mut from_wasm);
+        }
         Ok(actions)
     }
 
@@ -322,6 +562,9 @@ impl ScriptingEngine for WasmEngine {
             .with_context(|| format!("failed to read WASM extension from {entrypoint}"))?;
 
         let module = self.compile_module(&bytes)?;
+        let permissions = manifest.permissions();
+        let subscribed_events = manifest.subscribed_events();
+        let enforcer = self.build_enforcer(&manifest.id, permissions);
         let id = crate::try_next_unique_id(&self.next_extension_id).ok_or_else(|| {
             anyhow!("WASM extension id space exhausted; refusing to reuse an extension identity")
         })?;
@@ -331,6 +574,8 @@ impl ScriptingEngine for WasmEngine {
             LoadedModule {
                 module,
                 manifest: manifest.clone(),
+                enforcer,
+                subscribed_events,
             },
         );
 
@@ -347,7 +592,9 @@ impl ScriptingEngine for WasmEngine {
 
         match removed {
             Some(loaded) => {
-                let LoadedModule { module, manifest } = loaded;
+                let LoadedModule {
+                    module, manifest, ..
+                } = loaded;
                 let export_count = module.exports().count();
                 log::info!(
                     "unloaded WASM extension {}@{} (id={id}, exports={export_count})",
@@ -373,6 +620,21 @@ impl ScriptingEngine for WasmEngine {
 
     fn engine_name(&self) -> &str {
         "wasmtime-45"
+    }
+}
+
+/// Extract a target `pane_id` from a dynamic event payload (defaulting to 0).
+fn extract_pane_id_from_payload(payload: &frankenterm_dynamic::Value) -> i64 {
+    use frankenterm_dynamic::Value;
+    match payload {
+        Value::U64(id) => i64::try_from(*id).unwrap_or(0),
+        Value::I64(id) => *id,
+        Value::Object(map) => match map.get(&Value::String("pane_id".to_string())) {
+            Some(Value::U64(id)) => i64::try_from(*id).unwrap_or(0),
+            Some(Value::I64(id)) => *id,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -413,7 +675,6 @@ fn json_to_dynamic(json: &serde_json::Value) -> Result<frankenterm_dynamic::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     const WASI_SNAPSHOT_PREVIEW1: &str = "wasi_snapshot_preview1";
     const FD_WRITE: &str = "fd_write";

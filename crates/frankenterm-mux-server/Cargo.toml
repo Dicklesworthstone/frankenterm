@@ -15,9 +15,11 @@ name = "frankenterm-mux-server"
 path = "src/main.rs"
 
 [features]
-default = ["jemalloc"]
+default = ["jemalloc", "scripting"]
 jemalloc = ["dep:frankenterm-alloc", "frankenterm-alloc/jemalloc"]
 io-uring = ["frankenterm-mux-server-impl/io-uring"]
+scripting = ["frankenterm-mux-server-impl/scripting-wasm"]
+scripting-all = ["frankenterm-mux-server-impl/scripting-wasm", "frankenterm-mux-server-impl/scripting-lua"]
 
 [build-dependencies]
 frankenterm-build-identity.workspace = true
