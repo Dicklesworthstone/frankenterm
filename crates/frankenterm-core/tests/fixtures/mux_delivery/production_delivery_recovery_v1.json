@@ -1,0 +1,296 @@
+{
+  "schema_version": "ft.mux-delivery-trace.v1",
+  "fixture_id": "production-delivery-recovery-differential-v1",
+  "description": "Portable differential trace covering interrupted enqueue/write (partial)/application/journal-sync/reply boundaries, redirty during delivery with dropped wake and slow-client reconnect, and mixed model-only + partial guardian adoption with stale registration refusal and preserved unresolved inputs.",
+  "initial_session_incarnation": "11111111111111111111111111111111",
+  "initial_topology_revision": 1,
+  "events": [
+    {
+      "trace_seq": 1,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 1,
+        "pane_id": 1,
+        "pane_uuid": "01010101-0101-0101-0101-010101010101",
+        "pane_registration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ordered_offsets": {
+          "input_serial": 1,
+          "input_bytes_requested": 16,
+          "input_bytes_applied": 0
+        },
+        "stage": "known_not_applied"
+      },
+      "kind": {
+        "input_boundary_interrupted": {
+          "boundary": "enqueue"
+        }
+      },
+      "reported_disposition": "rejected_stale_registration_zero_effect",
+      "independent_pty_bytes_hex": "",
+      "durable_history_state": "empty",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 2,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 1,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "input_serial": 2,
+          "input_bytes_requested": 10,
+          "input_bytes_applied": 4,
+          "journal_sequence": 3
+        },
+        "stage": "durable"
+      },
+      "kind": "input_pty_write_observed",
+      "reported_disposition": "durable_prefix_4_of_10",
+      "independent_pty_bytes_hex": "50415254",
+      "durable_history_state": "durable_prefix(4)",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 3,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 1,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "input_serial": 2,
+          "input_bytes_requested": 10,
+          "input_bytes_applied": 4,
+          "journal_sequence": 3
+        },
+        "stage": "durable"
+      },
+      "kind": "input_retry_reconciled",
+      "reported_disposition": "duplicate_applied_prefix_4_zero_retransmit",
+      "independent_pty_bytes_hex": "",
+      "durable_history_state": "durable_prefix(4)",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 4,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "render_generation": 1,
+          "render_state_sequence": 10,
+          "scheduler_sequence": 1,
+          "attempt": 1
+        },
+        "stage": "queued"
+      },
+      "kind": "render_update_queued",
+      "reported_disposition": "queued_Snapshot",
+      "queue_depth": 1,
+      "queue_limit": 3,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 5,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "render_generation": 1
+        },
+        "stage": "queued"
+      },
+      "kind": "render_wake_dropped",
+      "reported_disposition": "MarkedInFlightRedirty",
+      "queue_depth": 1,
+      "queue_limit": 3,
+      "wake_dropped": true,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 6,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "render_generation": 1,
+          "render_state_sequence": 10,
+          "scheduler_sequence": 1,
+          "attempt": 1
+        },
+        "stage": "applied"
+      },
+      "kind": "render_application_applied",
+      "reported_disposition": "applied_ledger_RequeuedDirty",
+      "queue_depth": 1,
+      "queue_limit": 3,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 7,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "22222222222222222222222222222222",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "render_generation": 1,
+          "render_state_sequence": 14,
+          "scheduler_sequence": 2,
+          "attempt": 2
+        },
+        "stage": "unresolved"
+      },
+      "kind": "slow_client_disconnected",
+      "reported_disposition": "outbound_enqueue_failed_slow_client",
+      "queue_depth": 2,
+      "queue_limit": 3,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 8,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "33333333333333333333333333333333",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "render_generation": 2,
+          "render_state_sequence": 18,
+          "scheduler_sequence": 1,
+          "attempt": 1
+        },
+        "stage": "applied"
+      },
+      "kind": "client_reconnected_snapshot",
+      "reported_disposition": "applied_authoritative_reconnect_snapshot",
+      "queue_depth": 0,
+      "queue_limit": 3,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 9,
+      "authority": {
+        "session_incarnation": "11111111111111111111111111111111",
+        "topology_stream_id": "33333333333333333333333333333333",
+        "topology_revision": 2,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "input_serial": 3,
+          "input_bytes_requested": 8,
+          "journal_sequence": 5
+        },
+        "stage": "unresolved"
+      },
+      "kind": {
+        "input_boundary_interrupted": {
+          "boundary": "journal_sync"
+        }
+      },
+      "reported_disposition": "indeterminate_accepted_not_durable_fence_retained",
+      "independent_pty_bytes_hex": "53594e435f435554",
+      "durable_history_state": "accepted_not_durable",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false
+    },
+    {
+      "trace_seq": 10,
+      "authority": {
+        "session_incarnation": "99999999999999999999999999999999",
+        "topology_revision": 3,
+        "pane_id": 3,
+        "pane_uuid": "03030303-0303-0303-0303-030303030303",
+        "pane_registration": "dededededededededededededededede",
+        "ordered_offsets": {},
+        "stage": "known_not_applied"
+      },
+      "kind": {
+        "stale_registration_refused": {
+          "reason": "registration_wire_identity_mismatch"
+        }
+      },
+      "reported_disposition": "refused_stale_registration_pane_3",
+      "durable_history_state": "inert_model_only",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false,
+      "false_live_refused": true
+    },
+    {
+      "trace_seq": 11,
+      "authority": {
+        "session_incarnation": "99999999999999999999999999999999",
+        "topology_revision": 3,
+        "pane_id": 2,
+        "pane_uuid": "02020202-0202-0202-0202-020202020202",
+        "pane_registration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ordered_offsets": {
+          "input_serial": 3,
+          "input_bytes_requested": 8
+        },
+        "stage": "unresolved"
+      },
+      "kind": "recovery_reconciled",
+      "reported_disposition": "unresolved_input_preserved_indeterminate_no_replay",
+      "independent_pty_bytes_hex": "",
+      "durable_history_state": "accepted_not_durable_quarantined",
+      "queue_depth": 0,
+      "queue_limit": 64,
+      "wake_dropped": false,
+      "replay_permitted": false,
+      "false_live_refused": true
+    }
+  ],
+  "invariants": {
+    "no_duplicate_input_bytes": true,
+    "no_blind_replay_of_unresolved": true,
+    "bounded_queue_respected": true,
+    "eventual_render_converged": true,
+    "no_false_live_state": true,
+    "peak_queue_depth": 2,
+    "max_queue_limit": 64,
+    "preserved_unresolved_count": 1,
+    "live_adopted_panes": 1,
+    "inert_or_refused_panes": 2
+  }
+}

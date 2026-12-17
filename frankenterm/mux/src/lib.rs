@@ -281,6 +281,29 @@ pub struct MuxCapturedClientWorkspaceBinding {
     pub active_workspace: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxCapturedClientFocus {
+    pub client_id: ClientId,
+    pub active_workspace: String,
+    pub focused_window_id: Option<WindowId>,
+    pub focused_tab_id: Option<TabId>,
+    pub focused_pane_id: Option<PaneId>,
+    pub focused_pane_uuid: Option<String>,
+    pub focused_pane_registration: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxUnresolvedPaneWriteRecord {
+    pub client_id: ClientId,
+    pub pane_id: PaneId,
+    pub pane_registration: [u8; 16],
+    pub input_serial: u64,
+    pub payload_sha256: [u8; 32],
+    pub data_len: usize,
+    pub applied_prefix_bytes: Option<usize>,
+    pub in_flight_side_effect_started: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MuxCapturedWorkspace {
     pub name: String,
@@ -15860,6 +15883,242 @@ impl Mux {
                 event: event.clone(),
             },
         )
+    }
+
+    /// Snapshot every registered client's workspace and exact live pane focus.
+    ///
+    /// Only currently registered panes are reported; stale registrations are
+    /// omitted rather than exposing a recycled numeric pane ID.
+    pub fn snapshot_client_focus_bindings(&self) -> Vec<MuxCapturedClientFocus> {
+        let default_workspace = self.active_workspace();
+        let raw_clients: Vec<(ClientId, String, Option<PaneRegistrationHandle>)> = {
+            let clients = self.clients.read();
+            clients
+                .values()
+                .map(|info| {
+                    (
+                        (*info.client_id).clone(),
+                        info.active_workspace
+                            .clone()
+                            .unwrap_or_else(|| default_workspace.clone()),
+                        info.focused_pane_registration(),
+                    )
+                })
+                .collect()
+        };
+
+        let mut bindings = Vec::with_capacity(raw_clients.len());
+        for (client_id, active_workspace, registration) in raw_clients {
+            let resolved = registration.and_then(|reg| {
+                let wire_identity = reg.wire_identity();
+                reg.try_with_current(|current| {
+                    let pane_id = current.pane_id();
+                    let pane_uuid = current
+                        .durable_pane_id()
+                        .map(|bytes| uuid::Uuid::from_bytes(bytes).to_string());
+                    let (_, window_id, tab_id) = self.resolve_pane_id(pane_id)?;
+                    Some((window_id, tab_id, pane_id, pane_uuid, wire_identity))
+                })
+                .flatten()
+            });
+            let (
+                focused_window_id,
+                focused_tab_id,
+                focused_pane_id,
+                focused_pane_uuid,
+                focused_pane_registration,
+            ) = match resolved {
+                Some((window_id, tab_id, pane_id, pane_uuid, wire_identity)) => (
+                    Some(window_id),
+                    Some(tab_id),
+                    Some(pane_id),
+                    pane_uuid,
+                    Some(wire_identity),
+                ),
+                None => (None, None, None, None, None),
+            };
+            bindings.push(MuxCapturedClientFocus {
+                client_id,
+                active_workspace,
+                focused_window_id,
+                focused_tab_id,
+                focused_pane_id,
+                focused_pane_uuid,
+                focused_pane_registration,
+            });
+        }
+        bindings.sort_by(|a, b| {
+            (a.client_id.pid, a.client_id.id, &a.client_id.hostname).cmp(&(
+                b.client_id.pid,
+                b.client_id.id,
+                &b.client_id.hostname,
+            ))
+        });
+        bindings
+    }
+
+    /// Snapshot all unresolved or in-flight-side-effect reliable pane writes
+    /// across all tracked clients so recovery can preserve them without blind
+    /// replay.
+    pub fn snapshot_unresolved_pane_writes(&self) -> Vec<MuxUnresolvedPaneWriteRecord> {
+        let ledgers: Vec<(ClientId, Arc<Mutex<ReliableInputClientLedger>>)> = {
+            let table = self.reliable_input.lock();
+            table
+                .clients
+                .iter()
+                .map(|(client_id, entry)| (client_id.clone(), Arc::clone(&entry.ledger)))
+                .collect()
+        };
+        let mut records = Vec::new();
+        for (client_id, ledger) in ledgers {
+            let guard = ledger.lock();
+            if let Some(pending) = &guard.pending {
+                if pending.side_effect_started {
+                    if let ReliableInputPayloadFingerprint::PaneWrite {
+                        payload_sha256,
+                        data_len,
+                    } = pending.fingerprint.payload
+                    {
+                        records.push(MuxUnresolvedPaneWriteRecord {
+                            client_id: client_id.clone(),
+                            pane_id: pending.fingerprint.registration.pane_id(),
+                            pane_registration: pending.fingerprint.registration.wire_identity(),
+                            input_serial: pending.fingerprint.input_serial,
+                            payload_sha256,
+                            data_len,
+                            applied_prefix_bytes: pending.settled_pane_write_bytes,
+                            in_flight_side_effect_started: true,
+                        });
+                    }
+                }
+            }
+            if let Some(terminal) = &guard.terminal {
+                if terminal.outcome == ReliableInputTerminalOutcome::OutcomeUnknown {
+                    if let ReliableInputPayloadFingerprint::PaneWrite {
+                        payload_sha256,
+                        data_len,
+                    } = terminal.fingerprint.payload
+                    {
+                        records.push(MuxUnresolvedPaneWriteRecord {
+                            client_id: client_id.clone(),
+                            pane_id: terminal.fingerprint.registration.pane_id(),
+                            pane_registration: terminal.fingerprint.registration.wire_identity(),
+                            input_serial: terminal.fingerprint.input_serial,
+                            payload_sha256,
+                            data_len,
+                            applied_prefix_bytes: None,
+                            in_flight_side_effect_started: false,
+                        });
+                    }
+                }
+            }
+        }
+        records.sort_by(|a, b| {
+            (
+                a.pane_id,
+                a.input_serial,
+                a.client_id.pid,
+                a.client_id.id,
+            )
+                .cmp(&(
+                    b.pane_id,
+                    b.input_serial,
+                    b.client_id.pid,
+                    b.client_id.id,
+                ))
+        });
+        records
+    }
+
+    /// Quarantine a preserved unresolved pane write in this mux's reliable input
+    /// ledger so retries of that exact serial return `OutcomeUnknown` instead of
+    /// replaying bytes blindly into a restored PTY.
+    pub fn preserve_unresolved_pane_write(
+        &self,
+        client_id: &ClientId,
+        registration: &PaneRegistrationHandle,
+        input_serial: u64,
+        payload_sha256: [u8; 32],
+        data_len: usize,
+    ) -> bool {
+        if input_serial == 0 || data_len == 0 {
+            return false;
+        }
+        self.install_preserved_pane_write_terminal(
+            client_id,
+            registration,
+            input_serial,
+            payload_sha256,
+            data_len,
+            ReliableInputTerminalOutcome::OutcomeUnknown,
+        )
+    }
+
+    /// Preserve a durably committed partial or full pane-write prefix in this
+    /// mux's reliable input ledger so retries after a lost reply return
+    /// `DuplicateApplied(PaneWritePrefix { bytes })` with zero duplicate writes.
+    pub fn preserve_durable_pane_write_prefix(
+        &self,
+        client_id: &ClientId,
+        registration: &PaneRegistrationHandle,
+        input_serial: u64,
+        payload_sha256: [u8; 32],
+        data_len: usize,
+        applied_bytes: usize,
+    ) -> bool {
+        if input_serial == 0 || data_len == 0 || applied_bytes == 0 || applied_bytes > data_len {
+            return false;
+        }
+        self.install_preserved_pane_write_terminal(
+            client_id,
+            registration,
+            input_serial,
+            payload_sha256,
+            data_len,
+            ReliableInputTerminalOutcome::Applied(ReliableInputAppliedEffect::PaneWritePrefix {
+                bytes: applied_bytes,
+            }),
+        )
+    }
+
+    fn install_preserved_pane_write_terminal(
+        &self,
+        client_id: &ClientId,
+        registration: &PaneRegistrationHandle,
+        input_serial: u64,
+        payload_sha256: [u8; 32],
+        data_len: usize,
+        outcome: ReliableInputTerminalOutcome,
+    ) -> bool {
+        let clients = self.clients.read();
+        let client_ledger = self
+            .reliable_input
+            .lock()
+            .client_ledger(client_id, |candidate| clients.contains_key(candidate));
+        let Some(client_ledger) = client_ledger else {
+            return false;
+        };
+        let mut ledger = client_ledger.lock();
+        if ledger.pending.is_some() {
+            return false;
+        }
+        if let Some(existing) = &ledger.terminal {
+            if existing.fingerprint.input_serial > input_serial {
+                return false;
+            }
+        }
+        ledger.terminal = Some(ReliableInputTerminal {
+            fingerprint: ReliableInputFingerprint {
+                registration: registration.clone(),
+                input_serial,
+                payload: ReliableInputPayloadFingerprint::PaneWrite {
+                    payload_sha256,
+                    data_len,
+                },
+            },
+            outcome,
+        });
+        true
     }
 
     #[cfg(test)]

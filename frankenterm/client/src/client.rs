@@ -1338,19 +1338,20 @@ impl RpcProtocolAuthority {
         // activation. Spell the assigned legacy ranges exactly: a future PDU
         // placed in one of the historical numeric gaps must remain dormant by
         // default instead of inheriting authority from a broad `<=` cutoff.
-        // Above the legacy surface, only the fenced-topology trio, the
-        // explicitly coordinated reliable-input request/reply and sampled
+        // Above the legacy surface, the fenced-topology trio (81-83), the
+        // transactional render-application update/settlement pair (84-85),
+        // the explicitly coordinated reliable-input request/reply and sampled
         // paste request, the reliable-pane-write request/reply, the
         // renderable coordinator's layout-fenced line request/reply, the
-        // selection coordinator's capture/resolve/release pairs, and the
+        // selection coordinator's capture/resolve/release pairs, the
         // user-variable hydration request/reply (115-116, codec 70), whose
-        // coordinator is the ordered `UserVarDeliveryQueue`, and the bounded
+        // coordinator is the ordered `UserVarDeliveryQueue`, the bounded
         // correlated pane identity query (117-118, codec 71), and the joined
         // pane census (121-122) plus exact-pane input coordinator (123-124)
         // are active.
         matches!(
             spec.ident,
-            0..=4 | 8..=14 | 20 | 22..=78 | 81..=83 | 96..=109 | 115..=118 | 121..=124
+            0..=4 | 8..=14 | 20 | 22..=78 | 81..=85 | 96..=109 | 115..=118 | 121..=124
         )
     }
 
@@ -4735,6 +4736,11 @@ macro_rules! rpc_surface {
             ListPanesCoherent,
             ListPanesCoherentResponse
         );
+        rpc!(
+            render_application_result,
+            RenderApplicationResult,
+            UnitResponse
+        );
         rpc!(spawn_v2, SpawnV2, SpawnResponse);
         rpc!(split_pane, SplitPane, SpawnResponse);
         rpc!(
@@ -4942,6 +4948,24 @@ async fn process_unilateral_inner_async(
                     // topology resynchronization is in flight. It cannot be
                     // delivered to a removed or replacement local owner.
                     return Ok(());
+                }
+                if resolved.is_none() {
+                    if let Pdu::RenderApplicationUpdate(update) = &decoded.pdu {
+                        if rpc.render_connection_identity() == Some(update.connection_identity) {
+                            let nack = RenderApplicationResult {
+                                identity: update.identity,
+                                outcome: RenderApplicationOutcome::Nack(RenderApplicationNack {
+                                    reason: RenderApplicationNackReason::ApplicationFailure {
+                                        stage: RenderApplicationStage::Commit,
+                                    },
+                                    observed_state: RenderApplicationObservedState::NotApplicable,
+                                }),
+                                connection_identity: update.connection_identity,
+                            };
+                            let _ = rpc.render_application_result(nack).await;
+                        }
+                        return Ok(());
+                    }
                 }
                 resolved.ok_or_else(|| {
                     anyhow!("remote pane id {} does not have a local pane id", pane_id)
@@ -11939,6 +11963,7 @@ impl TestRpcPeer {
             Pdu::WriteToPane(request) => Pdu::WriteToPane(request.clone()),
             Pdu::SendPaste(request) => Pdu::SendPaste(request.clone()),
             Pdu::SendPasteTracedV1(request) => Pdu::SendPasteTracedV1(request.clone()),
+            Pdu::RenderApplicationResult(request) => Pdu::RenderApplicationResult(request.clone()),
             other => bail!(
                 "test unit-response RPC peer received unexpected {}",
                 other.pdu_name()
@@ -12318,6 +12343,20 @@ impl Client {
             },
             TestRpcPeer { receiver },
         )
+    }
+
+    pub(crate) fn enable_established_capabilities_for_test(
+        &self,
+        capabilities: TopologyCapabilities,
+    ) {
+        let mut lifecycle = self.rpc_transport.lifecycle.lock();
+        let protocol = lifecycle
+            .protocol
+            .as_mut()
+            .expect("test client should have an established protocol authority");
+        protocol.established_capabilities = TopologyCapabilities::from_bits(
+            protocol.established_capabilities.bits() | capabilities.bits(),
+        );
     }
 }
 
@@ -15136,8 +15175,24 @@ mod tests {
                 PduWireRole::Unilateral,
             )
             .expect("topology events activate only after the fenced snapshot");
+        protocol
+            .validate_common(
+                &<RenderApplicationUpdate as PduWireIdent>::WIRE_SPEC,
+                RpcProtocolDirection::Inbound,
+                PduProducer::Server,
+                PduWireRole::Unilateral,
+            )
+            .expect("v2 render application updates activate after the fenced snapshot");
+        protocol
+            .validate_common(
+                &<RenderApplicationResult as PduWireIdent>::WIRE_SPEC,
+                RpcProtocolDirection::Outbound,
+                PduProducer::Client,
+                PduWireRole::Request,
+            )
+            .expect("v2 render application settlements activate after the fenced snapshot");
 
-        for inactive in [79, 80, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95] {
+        for inactive in [79, 80, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95] {
             let spec = Pdu::wire_spec_for_ident(inactive).expect("inactive PDU remains assigned");
             let authority = spec
                 .authorities
@@ -15189,7 +15244,7 @@ mod tests {
         expected.extend(8..=14);
         expected.push(20);
         expected.extend(22..=78);
-        expected.extend(81..=83);
+        expected.extend(81..=85);
         expected.extend(96..=109);
         expected.extend(115..=118);
         expected.extend(121..=124);
@@ -18138,7 +18193,6 @@ mod tests {
         let payload = [0x5a; 31];
         for (ident, serial) in [
             (<RenderApplicationUpdateV1 as PduWireIdent>::IDENT, 0),
-            (<RenderApplicationUpdate as PduWireIdent>::IDENT, 0),
             (<GetPaneRenderDeliveryV1Response as PduWireIdent>::IDENT, 7),
         ] {
             for compressed in [false, true] {

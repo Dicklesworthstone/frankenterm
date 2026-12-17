@@ -1,5 +1,15 @@
 #![allow(clippy::future_not_send)]
 use crate::PKI;
+use crate::delivery_ledger::{
+    DeliveryClaim, DeliveryCounters, DeliveryGeneration, DeliveryLedger, DeliveryScope,
+    DeliveryState, DirtyOutcome, SettleOutcome,
+};
+use crate::delivery_scheduler::{
+    CoordinatorClaimToken, DeliveryCoordinator, DeliveryPlan, ExternalRenderAuthority,
+    HARDENED_DELIVERY_LANE_COUNT, HardenedCounters, HardenedSchedulerLimits, PlanAdmission,
+    PlannedEffect, RenderApplicationSettleOutcome, RenderApplicationSettlementCounters,
+    RenderApplicationSettlementTracker, StableEffectKey,
+};
 use crate::dispatch::EstablishedOrderedWindowAuthority;
 #[cfg(test)]
 use crate::dispatch::established_ordered_window_authority_for_test;
@@ -25,13 +35,21 @@ use codec::{
     ReliableKeyEventRejectionV1, ReliableKeyEventRetryV1, ReliableKeyEventTracedV1,
     ReliableKeyEventV1, ReliableKeyEventV1Response, ReliablePaneRegistrationIdentityV1,
     ReliablePaneWriteOutcomeV1, ReliablePaneWriteRejectionV1, ReliablePaneWriteRetryV1,
-    ReliablePaneWriteV1Response, RemoveFloatingPane, RenameWorkspace, Resize,
+    ReliablePaneWriteV1Response, RemoveFloatingPane, RenameWorkspace,
+    RENDER_APPLICATION_PROTOCOL_VERSION, RenderApplicationIdentity, RenderApplicationKind,
+    RenderApplicationResult, RenderApplicationRetryBudget, RenderApplicationToken,
+    RenderApplicationUpdate, RenderComponentUpdate, RenderConnectionIdentity, RenderStateIdentity,
+    Resize,
     SearchScrollbackRequest, SearchScrollbackResponse, SelectStackPane, SendKeyDown, SendKeyUp,
     SendMouseEvent, SendPaste, SendPasteTracedV1, SetActiveWorkspace, SetClientId,
     SetFloatingPaneZ, SetFocusedPane, SetLayoutCycle, SetPalette, SetPaneZoomed,
     SetWindowWorkspace, SpawnResponse, SpawnV2, SplitPane, SwapToLayout, TabTitleChanged,
     ToggleFloatingPane, TopologyCapabilities, TopologyStreamId, UnitResponse,
     UpdatePaneConstraints, WindowTitleChanged, WriteToPane,
+};
+use frankenterm_core::mux_delivery::{
+    DeliveryAckStage, DeliveryAuthorityEnvelope, DeliveryOrderedOffsets,
+    MuxDeliveryTraceEventKind, MuxDeliveryTraceRecorder, OutstandingRenderObligation,
 };
 use frankenterm_core_audit_types::interaction_flight_recorder_v1::{
     RecorderEpochId, RecorderMode, RecorderSamplerAlgorithm, RecorderSamplerConfigV1,
@@ -4626,19 +4644,11 @@ impl PerPane {
 }
 
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 enum PaneRenderPreparationOutcome {
     NoChange(PaneRenderSettlement),
     Prepared(Box<PreparedPaneRender>),
 }
 
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 struct PaneRenderPreparation {
     state: Arc<Mutex<PerPane>>,
     snapshot: PaneRenderBeginSnapshot,
@@ -4646,10 +4656,6 @@ struct PaneRenderPreparation {
     armed: bool,
 }
 
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 struct PreparedPaneRender {
     state: Arc<Mutex<PerPane>>,
     token: PaneRenderAttemptToken,
@@ -4707,10 +4713,6 @@ fn normalize_prepared_alerts(pane_id: PaneId, notifications: &[Alert]) -> (bool,
     (palette_changed, alerts)
 }
 
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 fn begin_transactional_pane_render(
     state: Arc<Mutex<PerPane>>,
     pane_id: PaneId,
@@ -4733,18 +4735,19 @@ fn begin_transactional_pane_render(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 impl PaneRenderPreparation {
-    fn token(&self) -> PaneRenderAttemptToken {
-        self.snapshot.token
+    #[cfg(test)]
+    fn prepare(
+        self,
+        pane: &CurrentPane<'_>,
+    ) -> Result<PaneRenderPreparationOutcome, PaneRenderPreparationError> {
+        self.prepare_with_force_snapshot(pane, false)
     }
 
-    fn prepare(
+    fn prepare_with_force_snapshot(
         mut self,
         pane: &CurrentPane<'_>,
+        force_snapshot: bool,
     ) -> Result<PaneRenderPreparationOutcome, PaneRenderPreparationError> {
         let pane_id = pane.pane_id();
         if pane_id != self.snapshot.token.pane_id {
@@ -4755,11 +4758,17 @@ impl PaneRenderPreparation {
             normalize_prepared_alerts(pane_id, &self.snapshot.covered_notifications);
         let config_before = config::configuration();
         let config_generation = config_before.generation();
-        let needs_palette = palette_alerted
+        let needs_palette = force_snapshot
+            || palette_alerted
             || !self.snapshot.baseline.sent_initial_palette
             || self.snapshot.baseline.config_generation != config_generation;
-        let force_for_atomic_effects = needs_palette || !alerts.is_empty();
-        let surface = self.snapshot.baseline.prepare_surface_changes(
+        let force_for_atomic_effects = force_snapshot || needs_palette || !alerts.is_empty();
+        let effective_baseline = if force_snapshot {
+            PaneRenderBaseline::default()
+        } else {
+            self.snapshot.baseline.clone()
+        };
+        let surface = effective_baseline.prepare_surface_changes(
             pane,
             self.force_with_input_dispatch_serial,
             force_for_atomic_effects,
@@ -4900,11 +4909,8 @@ impl Drop for PaneRenderPreparation {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "live ownership transfers to the delivery coordinator under ft-interactive-systems-performance-4tenz.5.5.10"
-)]
 impl PreparedPaneRender {
+    #[cfg(test)]
     fn token(&self) -> PaneRenderAttemptToken {
         self.token
     }
@@ -8230,6 +8236,309 @@ impl RemoteSelectionAnchors {
     }
 }
 
+/// Configuration for activating live transactional render delivery on a
+/// [`SessionHandler`] backed by [`DeliveryLedger`], [`DeliveryCoordinator`],
+/// and [`RenderApplicationSettlementTracker`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransactionalRenderDeliveryConfig {
+    pub connection_generation: u64,
+    pub pane_limit: usize,
+    pub max_attempts: u16,
+    pub retry_deadline_millis: u32,
+}
+
+impl Default for TransactionalRenderDeliveryConfig {
+    fn default() -> Self {
+        Self {
+            connection_generation: 1,
+            pane_limit: 64,
+            max_attempts: 4,
+            retry_deadline_millis: 5_000,
+        }
+    }
+}
+
+/// Snapshot of live transactional render-delivery authority, counters, and
+/// per-pane acknowledgement stages (`Queued` vs `Applied` vs `Unresolved`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenderDeliveryStatusSnapshot {
+    pub connection_identity: RenderConnectionIdentity,
+    pub connection_generation: u64,
+    pub ledger_counters: DeliveryCounters,
+    pub coordinator_counters: HardenedCounters,
+    pub tracker_counters: RenderApplicationSettlementCounters,
+    pub in_flight_pane_id: Option<PaneId>,
+    pub in_flight_stage: Option<DeliveryAckStage>,
+    pub last_stage_by_pane: HashMap<PaneId, (u64, DeliveryAckStage)>,
+    pub dropped_wake_count: u64,
+    pub is_closed: bool,
+}
+
+struct InFlightRenderDelivery {
+    pane_id: PaneId,
+    pane_uuid: Option<String>,
+    pane_registration: [u8; 16],
+    prepared: Box<PreparedPaneRender>,
+    ledger_claim: DeliveryClaim,
+    coordinator_claim: CoordinatorClaimToken,
+    identity: RenderApplicationIdentity,
+    topology_revision: mux::TopologyRevision,
+    max_attempts: u16,
+    attempt_ordinal: u16,
+    stage: DeliveryAckStage,
+}
+
+struct PendingRetryRenderDelivery {
+    pane_id: PaneId,
+    pane_uuid: Option<String>,
+    pane_registration: [u8; 16],
+    prepared: Box<PreparedPaneRender>,
+    ledger_claim: DeliveryClaim,
+    prior_identity: RenderApplicationIdentity,
+    topology_revision: mux::TopologyRevision,
+    max_attempts: u16,
+    next_attempt_ordinal: u16,
+    force_snapshot: bool,
+}
+
+struct TransactionalRenderDelivery {
+    config: TransactionalRenderDeliveryConfig,
+    connection_identity: RenderConnectionIdentity,
+    ledger: DeliveryLedger,
+    coordinator: DeliveryCoordinator,
+    tracker: RenderApplicationSettlementTracker,
+    in_flight: Option<InFlightRenderDelivery>,
+    pending_retry: Option<PendingRetryRenderDelivery>,
+    last_applied_state: HashMap<PaneId, RenderStateIdentity>,
+    force_snapshot_panes: HashSet<PaneId>,
+    force_snapshot_all: bool,
+    last_stage_by_pane: HashMap<PaneId, (u64, DeliveryAckStage)>,
+    start_instant: Instant,
+    trace: Option<Arc<Mutex<MuxDeliveryTraceRecorder>>>,
+    dropped_wake_count: u64,
+    pending_resync_panes: VecDeque<PaneId>,
+}
+
+impl TransactionalRenderDelivery {
+    fn new(
+        connection_identity: RenderConnectionIdentity,
+        config: TransactionalRenderDeliveryConfig,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.connection_generation != 0,
+            "transactional render delivery requires nonzero connection generation"
+        );
+        anyhow::ensure!(
+            config.max_attempts != 0
+                && config.max_attempts <= codec::MAX_RENDER_APPLICATION_ATTEMPTS,
+            "transactional render delivery max_attempts out of bounds"
+        );
+        anyhow::ensure!(
+            config.retry_deadline_millis != 0,
+            "transactional render delivery retry_deadline_millis must be nonzero"
+        );
+        let ledger = DeliveryLedger::new(
+            DeliveryGeneration::new(config.connection_generation),
+            config.pane_limit,
+        )
+        .map_err(|err| anyhow!("failed to initialize delivery ledger: {err}"))?;
+        let lane_cap = config.pane_limit.max(4).saturating_add(4);
+        let lane_slots = [lane_cap; HARDENED_DELIVERY_LANE_COUNT];
+        let total_slots = lane_cap.saturating_mul(HARDENED_DELIVERY_LANE_COUNT);
+        let limits = HardenedSchedulerLimits::new(
+            lane_slots,
+            total_slots,
+            16 * 1024 * 1024,
+            4,
+            4 * 1024 * 1024,
+            lane_cap,
+        )
+        .map_err(|err| anyhow!("failed to build hardened scheduler limits: {err:?}"))?;
+        let coordinator =
+            DeliveryCoordinator::try_new(connection_identity, config.connection_generation, limits)
+                .map_err(|err| anyhow!("failed to initialize delivery coordinator: {err}"))?;
+        Ok(Self {
+            config,
+            connection_identity,
+            ledger,
+            coordinator,
+            tracker: RenderApplicationSettlementTracker::new(),
+            in_flight: None,
+            pending_retry: None,
+            last_applied_state: HashMap::new(),
+            force_snapshot_panes: HashSet::new(),
+            force_snapshot_all: false,
+            last_stage_by_pane: HashMap::new(),
+            start_instant: Instant::now(),
+            trace: None,
+            dropped_wake_count: 0,
+            pending_resync_panes: VecDeque::new(),
+        })
+    }
+
+    fn now_millis(&self) -> u64 {
+        u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn queue_depth(&self) -> usize {
+        let cap = self.ledger.capacity();
+        cap.ready_panes + usize::from(self.in_flight.is_some())
+    }
+
+    fn queue_limit(&self) -> usize {
+        self.config.pane_limit.saturating_add(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_trace(
+        &self,
+        topology_revision: u64,
+        pane_id: PaneId,
+        pane_uuid: Option<String>,
+        pane_registration: Option<[u8; 16]>,
+        ordered_offsets: DeliveryOrderedOffsets,
+        stage: DeliveryAckStage,
+        kind: MuxDeliveryTraceEventKind,
+        reported_disposition: impl Into<String>,
+        wake_dropped: bool,
+    ) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        if let Ok(mut recorder) = trace.lock() {
+            let authority = DeliveryAuthorityEnvelope {
+                session_incarnation: hex::encode(
+                    self.connection_identity.session_incarnation.as_bytes(),
+                ),
+                topology_stream_id: Some(hex::encode(
+                    self.connection_identity.stream_id.as_bytes(),
+                )),
+                topology_revision,
+                pane_id,
+                pane_uuid,
+                pane_registration: pane_registration.map(hex::encode),
+                ordered_offsets,
+                stage,
+            };
+            let _ = recorder.record(
+                authority,
+                kind,
+                reported_disposition,
+                None,
+                None,
+                Some(self.queue_depth()),
+                Some(self.queue_limit()),
+                wake_dropped,
+                false,
+                None,
+            );
+        }
+    }
+
+    fn close(&mut self, topology_revision: u64) {
+        if let Some(in_flight) = self.in_flight.take() {
+            let seq = in_flight.identity.resulting_state.state_sequence;
+            self.last_stage_by_pane
+                .insert(in_flight.pane_id, (seq, DeliveryAckStage::Unresolved));
+            self.record_trace(
+                topology_revision,
+                in_flight.pane_id,
+                in_flight.pane_uuid,
+                Some(in_flight.pane_registration),
+                DeliveryOrderedOffsets {
+                    render_generation: Some(in_flight.identity.token.render_generation),
+                    render_state_sequence: Some(seq),
+                    scheduler_sequence: Some(in_flight.identity.token.scheduler_sequence),
+                    attempt: Some(in_flight.identity.token.attempt),
+                    ..Default::default()
+                },
+                DeliveryAckStage::Unresolved,
+                MuxDeliveryTraceEventKind::SlowClientDisconnected,
+                "connection_closed_before_render_application_ack",
+                false,
+            );
+            let _ = in_flight.prepared.nack();
+        }
+        if let Some(retry) = self.pending_retry.take() {
+            let seq = retry.prior_identity.resulting_state.state_sequence;
+            self.last_stage_by_pane
+                .insert(retry.pane_id, (seq, DeliveryAckStage::Unresolved));
+            let _ = retry.prepared.nack();
+        }
+        let _ = self.tracker.close(&mut self.coordinator);
+        let _ = self.ledger.close_generation();
+    }
+
+    fn status(&self) -> RenderDeliveryStatusSnapshot {
+        RenderDeliveryStatusSnapshot {
+            connection_identity: self.connection_identity,
+            connection_generation: self.config.connection_generation,
+            ledger_counters: self.ledger.counters(),
+            coordinator_counters: self.coordinator.counters(),
+            tracker_counters: self.tracker.counters(),
+            in_flight_pane_id: self.in_flight.as_ref().map(|entry| entry.pane_id),
+            in_flight_stage: self.in_flight.as_ref().map(|entry| entry.stage),
+            last_stage_by_pane: self.last_stage_by_pane.clone(),
+            dropped_wake_count: self.dropped_wake_count,
+            is_closed: self.ledger.is_closed() || self.tracker.is_closed(),
+        }
+    }
+
+    fn capture_outstanding_obligations(&self) -> Vec<OutstandingRenderObligation> {
+        let mut out = Vec::new();
+        if let Some(in_flight) = &self.in_flight {
+            let redirtied = matches!(
+                self.ledger.pane_state(in_flight.pane_id),
+                Some(DeliveryState::InFlight {
+                    redirtied: true,
+                    ..
+                })
+            );
+            out.push(OutstandingRenderObligation {
+                session_incarnation: hex::encode(
+                    self.connection_identity.session_incarnation.as_bytes(),
+                ),
+                topology_stream_id: hex::encode(self.connection_identity.stream_id.as_bytes()),
+                topology_revision: in_flight.topology_revision.get(),
+                pane_id: in_flight.pane_id,
+                pane_uuid: in_flight.pane_uuid.clone(),
+                render_generation: in_flight.identity.token.render_generation,
+                attempt: in_flight.identity.token.attempt,
+                base_state_sequence: in_flight
+                    .identity
+                    .base_state
+                    .map(|state| state.state_sequence),
+                resulting_state_sequence: in_flight.identity.resulting_state.state_sequence,
+                stage: in_flight.stage,
+                redirtied_in_flight: redirtied,
+                pending_alerts: in_flight.prepared.alerts.len(),
+            });
+        }
+        if let Some(retry) = &self.pending_retry {
+            out.push(OutstandingRenderObligation {
+                session_incarnation: hex::encode(
+                    self.connection_identity.session_incarnation.as_bytes(),
+                ),
+                topology_stream_id: hex::encode(self.connection_identity.stream_id.as_bytes()),
+                topology_revision: retry.topology_revision.get(),
+                pane_id: retry.pane_id,
+                pane_uuid: retry.pane_uuid.clone(),
+                render_generation: retry.prior_identity.token.render_generation,
+                attempt: retry.prior_identity.token.attempt,
+                base_state_sequence: retry
+                    .prior_identity
+                    .base_state
+                    .map(|state| state.state_sequence),
+                resulting_state_sequence: retry.prior_identity.resulting_state.state_sequence,
+                stage: DeliveryAckStage::Unresolved,
+                redirtied_in_flight: true,
+                pending_alerts: retry.prepared.alerts.len(),
+            });
+        }
+        out
+    }
+}
+
 pub struct SessionHandler {
     to_write_tx: PduSender,
     owner: SessionOwner,
@@ -8239,6 +8548,7 @@ pub struct SessionHandler {
     selection_anchor_expiry_task: Option<promise::spawn::MainThreadSpawnedTask<()>>,
     push_coordinator: Option<Arc<PanePushCoordinator>>,
     push_task: Option<promise::spawn::MainThreadSpawnedTask<()>>,
+    transactional_render: Option<Arc<Mutex<TransactionalRenderDelivery>>>,
     client_id: Option<Arc<ClientId>>,
     #[cfg(test)]
     client_input_activity_updates: usize,
@@ -8249,6 +8559,7 @@ pub struct SessionHandler {
 
 impl Drop for SessionHandler {
     fn drop(&mut self) {
+        self.retire_transactional_render_delivery();
         self.owner.retire();
         drop(self.selection_anchor_expiry_task.take());
         self.selection_anchors.lock().active.clear();
@@ -8319,6 +8630,7 @@ impl SessionHandler {
             selection_anchor_expiry_task: None,
             push_coordinator: Some(coordinator),
             push_task: Some(task),
+            transactional_render: None,
             client_id: None,
             #[cfg(test)]
             client_input_activity_updates: 0,
@@ -8366,6 +8678,7 @@ impl SessionHandler {
             selection_anchor_expiry_task: None,
             push_coordinator: None,
             push_task: None,
+            transactional_render: None,
             client_id: None,
             client_input_activity_updates: 0,
             reliable_input_test_fault: ReliableInputTestFault::None,
@@ -8549,6 +8862,777 @@ impl SessionHandler {
         self.schedule_tracked_pane_push(pane_id);
     }
 
+    /// Return this session's server-owned topology stream identity.
+    #[must_use]
+    pub fn topology_stream_id(&self) -> TopologyStreamId {
+        self.topology_stream_id
+    }
+
+    /// Activate live transactional render delivery backed by [`DeliveryLedger`],
+    /// [`DeliveryCoordinator`], [`RenderApplicationSettlementTracker`], and
+    /// [`PreparedPaneRender`] (`RenderApplicationUpdate` / `RenderApplicationResult`).
+    pub fn enable_transactional_render_delivery(
+        &mut self,
+        config: TransactionalRenderDeliveryConfig,
+    ) -> anyhow::Result<RenderConnectionIdentity> {
+        let (session_incarnation, _) = self.owner.mux().topology_snapshot_authority()?;
+        let connection_identity =
+            RenderConnectionIdentity::new(self.topology_stream_id, session_incarnation);
+        let delivery = TransactionalRenderDelivery::new(connection_identity, config)?;
+        self.transactional_render = Some(Arc::new(Mutex::new(delivery)));
+        Ok(connection_identity)
+    }
+
+    /// Attach a portable differential trace recorder (`ft.mux-delivery-trace.v1`)
+    /// to observe live transactional render-delivery stage transitions.
+    pub fn attach_delivery_trace_recorder(&self, recorder: Arc<Mutex<MuxDeliveryTraceRecorder>>) {
+        if let Some(delivery) = &self.transactional_render
+            && let Ok(mut guard) = delivery.lock()
+        {
+            guard.trace = Some(recorder);
+        }
+    }
+
+    /// Snapshot current transactional render-delivery counters and stages.
+    #[must_use]
+    pub fn render_delivery_status(&self) -> Option<RenderDeliveryStatusSnapshot> {
+        let delivery = self.transactional_render.as_ref()?;
+        delivery.lock().ok().map(|guard| guard.status())
+    }
+
+    /// Export unacknowledged in-flight render obligations for recovery
+    /// reconciliation across disconnect or mux restart.
+    #[must_use]
+    pub fn capture_outstanding_render_obligations(&self) -> Vec<OutstandingRenderObligation> {
+        let Some(delivery) = self.transactional_render.as_ref() else {
+            return Vec::new();
+        };
+        delivery
+            .lock()
+            .ok()
+            .map(|guard| guard.capture_outstanding_obligations())
+            .unwrap_or_default()
+    }
+
+    /// Retire transactional render delivery cleanly, ensuring unacknowledged
+    /// baselines are never committed and in-flight work becomes `Unresolved`.
+    pub fn retire_transactional_render_delivery(&mut self) {
+        if let Some(delivery) = self.transactional_render.take()
+            && let Ok(mut guard) = delivery.lock()
+        {
+            let rev = self
+                .owner
+                .mux()
+                .topology_snapshot_authority()
+                .map(|(_, rev)| rev.get())
+                .unwrap_or(0);
+            guard.close(rev);
+        }
+    }
+
+    /// Record a durable pane render invalidation into [`DeliveryLedger`].
+    ///
+    /// When `drop_wake` is `true`, any coalesced wake edge is intentionally
+    /// dropped without waking the push loop to prove that durable obligations in
+    /// the ledger survive lost wakes and still converge on the next pump.
+    pub fn mark_pane_render_dirty(
+        &mut self,
+        pane_id: PaneId,
+        drop_wake: bool,
+    ) -> anyhow::Result<DirtyOutcome> {
+        let authority = self.owner.authority();
+        let registration = authority.capture_current_pane(pane_id)?;
+        let per_pane = self.per_pane_for_registration(&registration);
+        if let Ok(mut state) = per_pane.lock() {
+            state.mark_transactional_dirty();
+        }
+        let delivery = self
+            .transactional_render
+            .as_ref()
+            .ok_or_else(|| anyhow!("transactional render delivery is not active"))?;
+        let (_, topology_revision) = self.owner.mux().topology_snapshot_authority()?;
+        let pane_uuid = registration
+            .try_with_current(|pane| {
+                pane.durable_pane_id()
+                    .map(|bytes| uuid::Uuid::from_bytes(bytes).to_string())
+            })
+            .flatten();
+        let mut guard = delivery
+            .lock()
+            .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+        let outcome = guard.ledger.mark_dirty(pane_id);
+        if drop_wake {
+            // Deliberately drop the wake edge while preserving durable ledger state.
+            let _ = guard.ledger.take_pending_wake();
+            guard.dropped_wake_count = guard.dropped_wake_count.saturating_add(1);
+        }
+        let stage = match outcome {
+            DirtyOutcome::MarkedInFlightRedirty => DeliveryAckStage::Queued,
+            DirtyOutcome::IgnoredClosed => DeliveryAckStage::Unresolved,
+            _ => DeliveryAckStage::Queued,
+        };
+        let event_kind = if drop_wake {
+            MuxDeliveryTraceEventKind::RenderWakeDropped
+        } else if outcome == DirtyOutcome::MarkedInFlightRedirty {
+            MuxDeliveryTraceEventKind::RenderRedirtiedInFlight
+        } else {
+            MuxDeliveryTraceEventKind::RenderMarkedDirty
+        };
+        guard.record_trace(
+            topology_revision.get(),
+            pane_id,
+            pane_uuid,
+            Some(registration.wire_identity()),
+            DeliveryOrderedOffsets {
+                render_generation: Some(guard.config.connection_generation),
+                ..Default::default()
+            },
+            stage,
+            event_kind,
+            format!("{outcome:?}"),
+            drop_wake,
+        );
+        Ok(outcome)
+    }
+
+    /// Claim and enqueue at most one bounded `Pdu::RenderApplicationUpdate`
+    /// from [`DeliveryLedger`] + [`DeliveryCoordinator`] +
+    /// [`RenderApplicationSettlementTracker`] + [`PreparedPaneRender`].
+    ///
+    /// Enqueueing sets the stage to [`DeliveryAckStage::Queued`] only; the
+    /// per-pane baseline and alerts are NEVER committed until the client replies
+    /// with a matching `Pdu::RenderApplicationResult(Applied)`.
+    pub fn pump_transactional_render_delivery(
+        &mut self,
+    ) -> anyhow::Result<Option<RenderApplicationIdentity>> {
+        let Some(delivery_arc) = self.transactional_render.as_ref().map(Arc::clone) else {
+            return Ok(None);
+        };
+
+        let (_, topology_revision) = self.owner.mux().topology_snapshot_authority()?;
+
+        loop {
+            // Phase 1: Check for pending retry or claim next durable obligation.
+            enum NextAction {
+                None,
+                Retry(Box<PendingRetryRenderDelivery>),
+                PaneClaim(PaneId, DeliveryClaim),
+            }
+
+            let action = {
+                let mut guard = delivery_arc
+                    .lock()
+                    .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                if guard.ledger.is_closed()
+                    || guard.tracker.is_closed()
+                    || guard.in_flight.is_some()
+                {
+                    return Ok(None);
+                }
+                if let Some(retry) = guard.pending_retry.take() {
+                    NextAction::Retry(Box::new(retry))
+                } else {
+                    match guard.ledger.claim_next() {
+                        Ok(None) => {
+                            if let Some(next_pane) = guard.pending_resync_panes.pop_front() {
+                                let _ = guard.ledger.mark_dirty(next_pane);
+                                continue;
+                            }
+                            NextAction::None
+                        }
+                        Ok(Some(claim)) => match claim.scope() {
+                            DeliveryScope::Pane(pane_id) => NextAction::PaneClaim(pane_id, claim),
+                            DeliveryScope::ResyncAll => {
+                                // Bounded global resync: promote every currently
+                                // tracked live pane to authoritative snapshot
+                                // without exceeding pane_limit.
+                                guard.force_snapshot_all = true;
+                                let _ = guard.ledger.commit(claim);
+                                let mut live_panes: Vec<PaneId> = self
+                                    .per_pane
+                                    .iter()
+                                    .filter(|(_, tracked)| tracked.live.load(Ordering::Acquire))
+                                    .map(|(&pane_id, _)| pane_id)
+                                    .collect();
+                                live_panes.sort_unstable();
+                                for pane_id in live_panes {
+                                    if !guard.pending_resync_panes.contains(&pane_id) {
+                                        guard.pending_resync_panes.push_back(pane_id);
+                                    }
+                                }
+                                if let Some(next_pane) = guard.pending_resync_panes.pop_front() {
+                                    let _ = guard.ledger.mark_dirty(next_pane);
+                                }
+                                continue;
+                            }
+                        },
+                        Err(err) => {
+                            guard.close(topology_revision.get());
+                            anyhow::bail!("delivery ledger claim failed: {err:?}");
+                        }
+                    }
+                }
+            };
+
+            match action {
+                NextAction::None => return Ok(None),
+                NextAction::Retry(mut retry) => {
+                    let mut guard = delivery_arc
+                        .lock()
+                        .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                    let now_millis = guard.now_millis();
+                    let Some(coord_claim) = guard
+                        .coordinator
+                        .claim_next()
+                        .map_err(|err| anyhow!("delivery coordinator retry claim failed: {err:?}"))?
+                    else {
+                        let _ = retry.prepared.nack();
+                        guard.close(topology_revision.get());
+                        anyhow::bail!("delivery coordinator had no ready retry plan");
+                    };
+                    let remaining_millis = guard
+                        .tracker
+                        .deadline_millis()
+                        .map(|deadline| deadline.saturating_sub(now_millis))
+                        .unwrap_or(u64::from(guard.config.retry_deadline_millis));
+                    let remaining_millis = u32::try_from(remaining_millis).unwrap_or(u32::MAX);
+                    if remaining_millis == 0 {
+                        let state = &mut *guard;
+                        let _ = state
+                            .tracker
+                            .expire_deadline(&mut state.coordinator, now_millis);
+                        let _ = retry.prepared.nack();
+                        let _ = state.ledger.close_generation();
+                        return Ok(None);
+                    }
+                    let mut identity = retry.prior_identity;
+                    identity.token.attempt = coord_claim.token().attempt();
+                    if retry.force_snapshot {
+                        identity.kind = RenderApplicationKind::Snapshot;
+                        identity.base_state = None;
+                        // If the live pane is still at the exact resulting seqno,
+                        // rebuild full viewport lines for the authoritative snapshot.
+                        if let Some(tracked) = self.per_pane.get(&retry.pane_id)
+                            && let Some(reg) = tracked.registration.as_ref()
+                        {
+                            let target_seq = retry.prepared.surface.seqno;
+                            let _ = reg.try_with_current(|pane| {
+                                if pane.get_current_seqno() == target_seq
+                                    && let SurfacePreparation::Changes(full) =
+                                        PaneRenderBaseline::default().prepare_surface_changes(
+                                            &pane,
+                                            None,
+                                            true,
+                                            std::time::Duration::ZERO,
+                                        )
+                                    && full.response.seqno == target_seq
+                                {
+                                    retry.prepared.surface = full.response;
+                                }
+                            });
+                        }
+                    }
+                    let update = RenderApplicationUpdate {
+                        identity,
+                        retry_budget: RenderApplicationRetryBudget {
+                            attempt_ordinal: retry.next_attempt_ordinal,
+                            max_attempts: retry.max_attempts,
+                            remaining_millis,
+                        },
+                        surface: retry.prepared.surface.clone(),
+                        semantic_zones: RenderComponentUpdate::Replace(
+                            retry.prepared.semantic_zones.clone(),
+                        ),
+                        palette: retry
+                            .prepared
+                            .palette
+                            .clone()
+                            .map_or(RenderComponentUpdate::Unchanged, RenderComponentUpdate::Replace),
+                        alerts: retry.prepared.alerts.clone(),
+                        connection_identity: guard.connection_identity,
+                    };
+                    guard
+                        .tracker
+                        .begin(&coord_claim, &update, now_millis)
+                        .map_err(|err| anyhow!("render retry tracker begin failed: {err:?}"))?;
+                    let send_result = self.to_write_tx.send_bulk(DecodedPdu {
+                        pdu: Pdu::RenderApplicationUpdate(update),
+                        serial: 0,
+                    });
+                    if let Err(err) = send_result {
+                        let _ = retry.prepared.nack();
+                        guard.close(topology_revision.get());
+                        return Err(err);
+                    }
+                    let seq = identity.resulting_state.state_sequence;
+                    guard
+                        .last_stage_by_pane
+                        .insert(retry.pane_id, (seq, DeliveryAckStage::Queued));
+                    guard.record_trace(
+                        topology_revision.get(),
+                        retry.pane_id,
+                        retry.pane_uuid.clone(),
+                        Some(retry.pane_registration),
+                        DeliveryOrderedOffsets {
+                            render_generation: Some(identity.token.render_generation),
+                            render_state_sequence: Some(seq),
+                            scheduler_sequence: Some(identity.token.scheduler_sequence),
+                            attempt: Some(identity.token.attempt),
+                            ..Default::default()
+                        },
+                        DeliveryAckStage::Queued,
+                        MuxDeliveryTraceEventKind::RenderUpdateQueued,
+                        format!("queued_retry_attempt_{}", retry.next_attempt_ordinal),
+                        false,
+                    );
+                    guard.in_flight = Some(InFlightRenderDelivery {
+                        pane_id: retry.pane_id,
+                        pane_uuid: retry.pane_uuid,
+                        pane_registration: retry.pane_registration,
+                        prepared: retry.prepared,
+                        ledger_claim: retry.ledger_claim,
+                        coordinator_claim: coord_claim.token().clone(),
+                        identity,
+                        topology_revision,
+                        max_attempts: retry.max_attempts,
+                        attempt_ordinal: retry.next_attempt_ordinal,
+                        stage: DeliveryAckStage::Queued,
+                    });
+                    return Ok(Some(identity));
+                }
+                NextAction::PaneClaim(pane_id, ledger_claim) => {
+                    let Some(tracked) = self.per_pane.get(&pane_id).cloned() else {
+                        let mut guard = delivery_arc
+                            .lock()
+                            .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                        let _ = guard.ledger.settle_no_change(ledger_claim);
+                        continue;
+                    };
+                    let Some(registration) = tracked.registration.as_ref() else {
+                        let mut guard = delivery_arc
+                            .lock()
+                            .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                        let _ = guard.ledger.settle_no_change(ledger_claim);
+                        continue;
+                    };
+                    let force_snapshot = {
+                        let guard = delivery_arc
+                            .lock()
+                            .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                        guard.force_snapshot_all
+                            || guard.force_snapshot_panes.contains(&pane_id)
+                            || !guard.last_applied_state.contains_key(&pane_id)
+                    };
+                    let prep = match begin_transactional_pane_render(
+                        Arc::clone(&tracked.state),
+                        pane_id,
+                        None,
+                    ) {
+                        Ok(prep) => prep,
+                        Err(PaneRenderPreparationError::Busy) => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.retry(ledger_claim);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.settle_no_change(ledger_claim);
+                            return Err(anyhow!(
+                                "failed to begin transactional pane render for pane {pane_id}: {err}"
+                            ));
+                        }
+                    };
+                    let (pane_uuid, prepared_outcome) = match registration.try_with_current(|pane| {
+                        let uuid = pane
+                            .durable_pane_id()
+                            .map(|bytes| uuid::Uuid::from_bytes(bytes).to_string());
+                        (uuid, prep.prepare_with_force_snapshot(&pane, force_snapshot))
+                    }) {
+                        Some((uuid, outcome)) => (uuid, outcome),
+                        None => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.settle_no_change(ledger_claim);
+                            continue;
+                        }
+                    };
+                    let prepared = match prepared_outcome {
+                        Ok(PaneRenderPreparationOutcome::NoChange(settlement)) => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.settle_no_change(ledger_claim);
+                            if settlement == PaneRenderSettlement::SettledNoChangeRedirtied {
+                                let _ = guard.ledger.mark_dirty(pane_id);
+                            }
+                            continue;
+                        }
+                        Ok(PaneRenderPreparationOutcome::Prepared(prepared)) => prepared,
+                        Err(
+                            PaneRenderPreparationError::MetadataBusy
+                            | PaneRenderPreparationError::SourceChanged,
+                        ) => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.retry(ledger_claim);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            let mut guard = delivery_arc.lock().map_err(|_| {
+                                anyhow!("transactional render delivery lock poisoned")
+                            })?;
+                            let _ = guard.ledger.retry(ledger_claim);
+                            return Err(anyhow!(
+                                "transactional render prepare failed for pane {pane_id}: {err}"
+                            ));
+                        }
+                    };
+
+                    let resulting_seqno = u64::try_from(prepared.surface.seqno)
+                        .map_err(|_| anyhow!("negative render sequence number"))?;
+                    let render_generation = ledger_claim.token().generation().get();
+                    let resulting_state = RenderStateIdentity {
+                        render_generation,
+                        state_sequence: resulting_seqno,
+                    };
+
+                    let mut guard = delivery_arc
+                        .lock()
+                        .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+                    let base_state = if force_snapshot {
+                        None
+                    } else {
+                        guard.last_applied_state.get(&pane_id).copied().filter(|base| {
+                            base.render_generation == render_generation
+                                && base.state_sequence < resulting_seqno
+                        })
+                    };
+                    let kind = if base_state.is_some() {
+                        RenderApplicationKind::Delta
+                    } else {
+                        RenderApplicationKind::Snapshot
+                    };
+                    let external = ExternalRenderAuthority::from_delivery_claim(
+                        guard.coordinator.generation(),
+                        ledger_claim,
+                        resulting_seqno,
+                    );
+                    let effect = match external.ledger_scope() {
+                        DeliveryScope::Pane(scope_pane_id) => PlannedEffect::RenderAuthority {
+                            key: StableEffectKey::new(scope_pane_id as u64, render_generation),
+                            claim: external,
+                            telemetry_through: None,
+                            retained_bytes: 0,
+                        },
+                        DeliveryScope::ResyncAll => PlannedEffect::RenderResync {
+                            authority: external,
+                            retained_bytes: 0,
+                        },
+                    };
+                    let plan = DeliveryPlan::new(vec![effect])
+                        .map_err(|err| anyhow!("failed to build render delivery plan: {err:?}"))?;
+                    match guard.coordinator.admit_plan(plan) {
+                        PlanAdmission::Admitted { .. } => {}
+                        PlanAdmission::Rejected { reason, .. } => {
+                            let _ = prepared.nack();
+                            let _ = guard.ledger.retry(ledger_claim);
+                            anyhow::bail!("delivery coordinator rejected render plan: {reason:?}");
+                        }
+                        PlanAdmission::Closed { .. } => {
+                            let _ = prepared.nack();
+                            guard.close(topology_revision.get());
+                            return Ok(None);
+                        }
+                    }
+                    let Some(coord_claim) = guard
+                        .coordinator
+                        .claim_next()
+                        .map_err(|err| anyhow!("delivery coordinator claim failed: {err:?}"))?
+                    else {
+                        let _ = prepared.nack();
+                        let _ = guard.ledger.retry(ledger_claim);
+                        return Ok(None);
+                    };
+
+                    let identity = RenderApplicationIdentity {
+                        protocol_version: RENDER_APPLICATION_PROTOCOL_VERSION,
+                        token: RenderApplicationToken {
+                            coordinator_instance: guard.coordinator.instance_id().get(),
+                            connection_generation: guard.coordinator.generation().get(),
+                            scheduler_sequence: coord_claim.token().obligation_sequence(),
+                            attempt: coord_claim.token().attempt(),
+                            ledger_instance: ledger_claim.token().instance().get(),
+                            render_generation,
+                            ledger_obligation: ledger_claim.token().sequence(),
+                        },
+                        pane_id,
+                        base_state,
+                        resulting_state,
+                        kind,
+                    };
+                    let update = RenderApplicationUpdate {
+                        identity,
+                        retry_budget: RenderApplicationRetryBudget {
+                            attempt_ordinal: 1,
+                            max_attempts: guard.config.max_attempts,
+                            remaining_millis: guard.config.retry_deadline_millis,
+                        },
+                        surface: prepared.surface.clone(),
+                        semantic_zones: RenderComponentUpdate::Replace(
+                            prepared.semantic_zones.clone(),
+                        ),
+                        palette: prepared
+                            .palette
+                            .clone()
+                            .map_or(RenderComponentUpdate::Unchanged, RenderComponentUpdate::Replace),
+                        alerts: prepared.alerts.clone(),
+                        connection_identity: guard.connection_identity,
+                    };
+                    let now_millis = guard.now_millis();
+                    guard
+                        .tracker
+                        .begin(&coord_claim, &update, now_millis)
+                        .map_err(|err| anyhow!("render tracker begin failed: {err:?}"))?;
+
+                    let send_result = self.to_write_tx.send_bulk(DecodedPdu {
+                        pdu: Pdu::RenderApplicationUpdate(update),
+                        serial: 0,
+                    });
+                    if let Err(err) = send_result {
+                        // Slow/disconnected transport: baseline is NOT advanced
+                        // and the unacknowledged obligation becomes Unresolved.
+                        let _ = prepared.nack();
+                        guard.last_stage_by_pane.insert(
+                            pane_id,
+                            (resulting_seqno, DeliveryAckStage::Unresolved),
+                        );
+                        guard.record_trace(
+                            topology_revision.get(),
+                            pane_id,
+                            pane_uuid,
+                            Some(registration.wire_identity()),
+                            DeliveryOrderedOffsets {
+                                render_generation: Some(render_generation),
+                                render_state_sequence: Some(resulting_seqno),
+                                scheduler_sequence: Some(identity.token.scheduler_sequence),
+                                attempt: Some(identity.token.attempt),
+                                ..Default::default()
+                            },
+                            DeliveryAckStage::Unresolved,
+                            MuxDeliveryTraceEventKind::SlowClientDisconnected,
+                            format!("outbound_enqueue_failed: {err}"),
+                            false,
+                        );
+                        guard.close(topology_revision.get());
+                        return Err(err);
+                    }
+
+                    guard.force_snapshot_panes.remove(&pane_id);
+                    if guard.pending_resync_panes.is_empty() {
+                        guard.force_snapshot_all = false;
+                    }
+                    guard
+                        .last_stage_by_pane
+                        .insert(pane_id, (resulting_seqno, DeliveryAckStage::Queued));
+                    guard.record_trace(
+                        topology_revision.get(),
+                        pane_id,
+                        pane_uuid.clone(),
+                        Some(registration.wire_identity()),
+                        DeliveryOrderedOffsets {
+                            render_generation: Some(render_generation),
+                            render_state_sequence: Some(resulting_seqno),
+                            scheduler_sequence: Some(identity.token.scheduler_sequence),
+                            attempt: Some(identity.token.attempt),
+                            ..Default::default()
+                        },
+                        DeliveryAckStage::Queued,
+                        MuxDeliveryTraceEventKind::RenderUpdateQueued,
+                        format!("queued_{kind:?}"),
+                        false,
+                    );
+                    guard.in_flight = Some(InFlightRenderDelivery {
+                        pane_id,
+                        pane_uuid,
+                        pane_registration: registration.wire_identity(),
+                        prepared,
+                        ledger_claim,
+                        coordinator_claim: coord_claim.token().clone(),
+                        identity,
+                        topology_revision,
+                        max_attempts: guard.config.max_attempts,
+                        attempt_ordinal: 1,
+                        stage: DeliveryAckStage::Queued,
+                    });
+                    return Ok(Some(identity));
+                }
+            }
+        }
+    }
+
+    fn handle_render_application_result(
+        &mut self,
+        result: RenderApplicationResult,
+    ) -> anyhow::Result<Pdu> {
+        let Some(delivery_arc) = self.transactional_render.as_ref().map(Arc::clone) else {
+            return Err(MuxServerRejection::invalid_request().into());
+        };
+        let topology_revision = self
+            .owner
+            .mux()
+            .topology_snapshot_authority()
+            .map(|(_, rev)| rev.get())
+            .unwrap_or(0);
+        let mut guard = delivery_arc
+            .lock()
+            .map_err(|_| anyhow!("transactional render delivery lock poisoned"))?;
+        let now_millis = guard.now_millis();
+        let outcome = {
+            let TransactionalRenderDelivery {
+                tracker,
+                coordinator,
+                ..
+            } = &mut *guard;
+            tracker.settle(coordinator, result, now_millis)
+        };
+        match outcome {
+            RenderApplicationSettleOutcome::Acknowledged => {
+                let Some(in_flight) = guard.in_flight.take() else {
+                    return Ok(Pdu::UnitResponse(UnitResponse {}));
+                };
+                let _ = in_flight.coordinator_claim;
+                let pane_settlement = in_flight.prepared.acknowledge();
+                let ledger_settlement = guard.ledger.commit(in_flight.ledger_claim);
+                if pane_settlement == PaneRenderSettlement::AcknowledgedRedirtied
+                    && !matches!(ledger_settlement, SettleOutcome::RequeuedDirty)
+                {
+                    let _ = guard.ledger.mark_dirty(in_flight.pane_id);
+                }
+                let resulting = in_flight.identity.resulting_state;
+                guard
+                    .last_applied_state
+                    .insert(in_flight.pane_id, resulting);
+                guard.last_stage_by_pane.insert(
+                    in_flight.pane_id,
+                    (resulting.state_sequence, DeliveryAckStage::Applied),
+                );
+                guard.record_trace(
+                    topology_revision,
+                    in_flight.pane_id,
+                    in_flight.pane_uuid,
+                    Some(in_flight.pane_registration),
+                    DeliveryOrderedOffsets {
+                        render_generation: Some(resulting.render_generation),
+                        render_state_sequence: Some(resulting.state_sequence),
+                        scheduler_sequence: Some(in_flight.identity.token.scheduler_sequence),
+                        attempt: Some(in_flight.identity.token.attempt),
+                        ..Default::default()
+                    },
+                    DeliveryAckStage::Applied,
+                    MuxDeliveryTraceEventKind::RenderApplicationApplied,
+                    format!("applied_ledger_{ledger_settlement:?}"),
+                    false,
+                );
+                Ok(Pdu::UnitResponse(UnitResponse {}))
+            }
+            RenderApplicationSettleOutcome::Retried => {
+                if let Some(in_flight) = guard.in_flight.take() {
+                    let seq = in_flight.identity.resulting_state.state_sequence;
+                    guard.record_trace(
+                        topology_revision,
+                        in_flight.pane_id,
+                        in_flight.pane_uuid.clone(),
+                        Some(in_flight.pane_registration),
+                        DeliveryOrderedOffsets {
+                            render_generation: Some(in_flight.identity.token.render_generation),
+                            render_state_sequence: Some(seq),
+                            scheduler_sequence: Some(in_flight.identity.token.scheduler_sequence),
+                            attempt: Some(in_flight.identity.token.attempt),
+                            ..Default::default()
+                        },
+                        DeliveryAckStage::Queued,
+                        MuxDeliveryTraceEventKind::RenderApplicationNacked {
+                            reason: "bounded_retry".into(),
+                        },
+                        "nack_bounded_retry_scheduled",
+                        false,
+                    );
+                    guard.pending_retry = Some(PendingRetryRenderDelivery {
+                        pane_id: in_flight.pane_id,
+                        pane_uuid: in_flight.pane_uuid,
+                        pane_registration: in_flight.pane_registration,
+                        prepared: in_flight.prepared,
+                        ledger_claim: in_flight.ledger_claim,
+                        prior_identity: in_flight.identity,
+                        topology_revision: in_flight.topology_revision,
+                        max_attempts: in_flight.max_attempts,
+                        next_attempt_ordinal: in_flight.attempt_ordinal.saturating_add(1),
+                        force_snapshot: false,
+                    });
+                }
+                Ok(Pdu::UnitResponse(UnitResponse {}))
+            }
+            RenderApplicationSettleOutcome::AuthoritativeResyncScheduled { reason } => {
+                if let Some(in_flight) = guard.in_flight.take() {
+                    let seq = in_flight.identity.resulting_state.state_sequence;
+                    guard.force_snapshot_panes.insert(in_flight.pane_id);
+                    guard.record_trace(
+                        topology_revision,
+                        in_flight.pane_id,
+                        in_flight.pane_uuid.clone(),
+                        Some(in_flight.pane_registration),
+                        DeliveryOrderedOffsets {
+                            render_generation: Some(in_flight.identity.token.render_generation),
+                            render_state_sequence: Some(seq),
+                            scheduler_sequence: Some(in_flight.identity.token.scheduler_sequence),
+                            attempt: Some(in_flight.identity.token.attempt),
+                            ..Default::default()
+                        },
+                        DeliveryAckStage::Queued,
+                        MuxDeliveryTraceEventKind::RenderApplicationNacked {
+                            reason: format!("{reason:?}"),
+                        },
+                        "nack_authoritative_resync_scheduled",
+                        false,
+                    );
+                    guard.pending_retry = Some(PendingRetryRenderDelivery {
+                        pane_id: in_flight.pane_id,
+                        pane_uuid: in_flight.pane_uuid,
+                        pane_registration: in_flight.pane_registration,
+                        prepared: in_flight.prepared,
+                        ledger_claim: in_flight.ledger_claim,
+                        prior_identity: in_flight.identity,
+                        topology_revision: in_flight.topology_revision,
+                        max_attempts: in_flight.max_attempts,
+                        next_attempt_ordinal: in_flight.attempt_ordinal.saturating_add(1),
+                        force_snapshot: true,
+                    });
+                }
+                Ok(Pdu::UnitResponse(UnitResponse {}))
+            }
+            RenderApplicationSettleOutcome::StaleOrDuplicate => {
+                Ok(Pdu::UnitResponse(UnitResponse {}))
+            }
+            RenderApplicationSettleOutcome::Rejected(_) => {
+                Err(MuxServerRejection::invalid_request().into())
+            }
+            RenderApplicationSettleOutcome::FailedClosed { .. }
+            | RenderApplicationSettleOutcome::RetryExhausted { .. }
+            | RenderApplicationSettleOutcome::DeadlineExpired { .. }
+            | RenderApplicationSettleOutcome::CoordinatorDiverged(_)
+            | RenderApplicationSettleOutcome::TrackerClosed => {
+                guard.close(topology_revision);
+                Ok(Pdu::UnitResponse(UnitResponse {}))
+            }
+        }
+    }
+
     /// Push cached pane changes only for panes this session already tracks.
     ///
     /// Mux notifications can arrive after `PaneRemoved`; those notifications
@@ -8559,6 +9643,44 @@ impl SessionHandler {
     /// The session's coordinator paces these output-driven pushes per pane
     /// unless the pane received input recently (ft-4p4uo).
     pub(crate) fn schedule_tracked_pane_push(&self, pane_id: PaneId) {
+        if let Some(delivery) = &self.transactional_render {
+            if let Some(tracked) = self.per_pane.get(&pane_id) {
+                if tracked.registration.is_some() {
+                    if let Ok(mut state) = tracked.state.lock() {
+                        state.mark_transactional_dirty();
+                    }
+                    if let Ok(mut guard) = delivery.lock() {
+                        let outcome = guard.ledger.mark_dirty(pane_id);
+                        if let Some(wake) = guard.ledger.take_pending_wake() {
+                            wake.wake();
+                        }
+                        if outcome == DirtyOutcome::MarkedInFlightRedirty {
+                            let rev = self
+                                .owner
+                                .mux()
+                                .topology_snapshot_authority()
+                                .map(|(_, rev)| rev.get())
+                                .unwrap_or(0);
+                            guard.record_trace(
+                                rev,
+                                pane_id,
+                                None,
+                                tracked.registration.as_ref().map(|r| r.wire_identity()),
+                                DeliveryOrderedOffsets {
+                                    render_generation: Some(guard.config.connection_generation),
+                                    ..Default::default()
+                                },
+                                DeliveryAckStage::Queued,
+                                MuxDeliveryTraceEventKind::RenderRedirtiedInFlight,
+                                "redirtied_in_flight",
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some(tracked) = self.per_pane.get(&pane_id) {
             let Some(_) = tracked.registration.as_ref() else {
                 return;
@@ -11883,7 +13005,11 @@ impl SessionHandler {
                     send_response,
                 );
             }
-            Pdu::RenderApplicationResult(_) | Pdu::RenderApplicationResultV1(_) => {
+            Pdu::RenderApplicationResult(result) => {
+                let response = self.handle_render_application_result(result);
+                send_response(response);
+            }
+            Pdu::RenderApplicationResultV1(_) => {
                 send_response(Err(MuxServerRejection::invalid_request().into()));
             }
             Pdu::GetPaneRenderDeliveryV1(_) => {

@@ -2521,7 +2521,6 @@ fn validate_render_claim_binding(
             RenderApplicationClaimMismatch::GlobalResyncRequiresManifest,
         ));
     }
-    let expected_kind = retry_kind.unwrap_or(plan_kind);
     if token.ledger_instance != authority.ledger_instance().get() {
         return Err(RenderApplicationBeginError::ClaimMismatch(
             RenderApplicationClaimMismatch::LedgerInstance,
@@ -2537,7 +2536,21 @@ fn validate_render_claim_binding(
             RenderApplicationClaimMismatch::LedgerObligation,
         ));
     }
-    if identity.kind != expected_kind {
+    // On retries, `retry_kind` pins the exact required kind (e.g., `Snapshot`
+    // after `AuthoritativeResync`, or the original kind on `BoundedRetry`).
+    // On an initial per-pane `PlannedEffect::RenderAuthority` claim, the server
+    // may legitimately emit either an initial/reconnect `Snapshot` (`base_state
+    // == None`) or an incremental `Delta` (`base_state == Some(..)`), whose
+    // structural invariants are enforced by `update.validate()`.
+    if let Some(expected_kind) = retry_kind {
+        if identity.kind != expected_kind {
+            return Err(RenderApplicationBeginError::ClaimMismatch(
+                RenderApplicationClaimMismatch::Kind,
+            ));
+        }
+    } else if matches!(plan_kind, RenderApplicationKind::Snapshot)
+        && identity.kind != RenderApplicationKind::Snapshot
+    {
         return Err(RenderApplicationBeginError::ClaimMismatch(
             RenderApplicationClaimMismatch::Kind,
         ));

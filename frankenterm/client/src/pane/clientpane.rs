@@ -4789,10 +4789,6 @@ impl ClientPane {
         self.render_application_state.lock().counters
     }
 
-    #[allow(
-        dead_code,
-        reason = "the render-application endpoint is activated by ft-interactive-systems-performance-4tenz.5.5.10"
-    )]
     pub(crate) async fn apply_render_application(
         &self,
         registration: &mux::PaneRegistrationHandle,
@@ -5086,6 +5082,28 @@ impl ClientPane {
         }
 
         match pdu {
+            Pdu::RenderApplicationUpdate(update) => {
+                match self
+                    .apply_render_application(registration, rpc, update)
+                    .await
+                {
+                    ClientRenderApplicationDisposition::Settlement(result) => {
+                        rpc.render_application_result(result).await?;
+                    }
+                    ClientRenderApplicationDisposition::DuplicateInProgress => {
+                        log::trace!(
+                            "duplicate render application already in progress for client pane {}",
+                            self.local_pane_id
+                        );
+                    }
+                    ClientRenderApplicationDisposition::ProtocolViolation(error) => {
+                        rpc.abort_exact_generation(
+                            "render application update violated wire contract",
+                        );
+                        return Err(anyhow::Error::new(error));
+                    }
+                }
+            }
             Pdu::GetPaneRenderChangesResponse(mut delta) => {
                 if delta.pane_id != self.remote_pane_id {
                     bail!(
@@ -13544,5 +13562,124 @@ mod tests {
             callback_ran.load(Ordering::Acquire),
             "the clipboard callback should reenter set_clipboard without deadlocking"
         );
+    }
+
+    #[test]
+    fn process_unilateral_render_application_update_emits_applied_and_nack_settlements() {
+        let scope = MuxTestScope::enter();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        scope.set_mux(&mux);
+
+        let (inner, peer) = test_client_inner_with_rpc_peer(23);
+        inner
+            .client
+            .enable_established_capabilities_for_test(codec::TopologyCapabilities::FENCED_SNAPSHOT_V1);
+        let pane = register_resize_test_pane(&mux, &executor, &inner, &peer, 50, 31);
+        let pane_for_mux: Arc<dyn Pane> = pane.clone();
+        let registration = mux
+            .capture_pane_registration(&pane_for_mux)
+            .expect("render-application unilateral test pane should retain exact registration");
+        let rpc = inner.client.rpc_scope();
+
+        // 1. Valid snapshot update: ClientPane::process_unilateral must apply
+        //    atomically and emit Pdu::RenderApplicationResult(Applied) on the
+        //    same generation scope.
+        let mut snapshot_update = test_render_application_update(
+            rpc.connection_generation().unwrap().get(),
+            pane.remote_pane_id,
+            109,
+            1,
+            RenderApplicationKind::Snapshot,
+            None,
+            10,
+        );
+        snapshot_update.connection_identity = rpc.render_connection_identity().unwrap();
+        let expected_identity = snapshot_update.identity;
+        let expected_connection = snapshot_update.connection_identity;
+
+        let sent_ack = promise::spawn::block_on(async {
+            let apply_fut = pane.process_unilateral(
+                &registration,
+                &rpc,
+                Pdu::RenderApplicationUpdate(snapshot_update),
+            );
+            let peer_fut = peer.respond_next_unit();
+            let ((), sent) = futures::future::try_join(apply_fut, peer_fut)
+                .await
+                .expect("valid RenderApplicationUpdate should apply and emit RenderApplicationResult");
+            sent
+        });
+
+        match sent_ack {
+            Pdu::RenderApplicationResult(result) => {
+                assert_eq!(result.identity, expected_identity);
+                assert_eq!(result.connection_identity, expected_connection);
+                assert_eq!(
+                    result.outcome,
+                    RenderApplicationOutcome::Applied {
+                        applied_state: expected_identity.resulting_state,
+                    }
+                );
+            }
+            other => panic!(
+                "expected Pdu::RenderApplicationResult(Applied), got {:?}",
+                other
+            ),
+        }
+
+        // 2. Forward-skipped delta update must NOT advance the surface and must
+        //    emit Pdu::RenderApplicationResult(Nack(DetectedGap)) carrying the
+        //    client's observed applied state for authoritative resync.
+        let mut bad_delta = test_render_application_update(
+            rpc.connection_generation().unwrap().get(),
+            pane.remote_pane_id,
+            110,
+            2,
+            RenderApplicationKind::Delta,
+            Some(RenderStateIdentity {
+                render_generation: expected_identity.resulting_state.render_generation,
+                state_sequence: 99,
+            }),
+            100,
+        );
+        bad_delta.connection_identity = expected_connection;
+        let bad_identity = bad_delta.identity;
+
+        let sent_nack = promise::spawn::block_on(async {
+            let apply_fut = pane.process_unilateral(
+                &registration,
+                &rpc,
+                Pdu::RenderApplicationUpdate(bad_delta),
+            );
+            let peer_fut = peer.respond_next_unit();
+            let ((), sent) = futures::future::try_join(apply_fut, peer_fut)
+                .await
+                .expect("gap delta should emit NACK settlement cleanly");
+            sent
+        });
+
+        match sent_nack {
+            Pdu::RenderApplicationResult(result) => {
+                assert_eq!(result.identity, bad_identity);
+                assert_eq!(result.connection_identity, expected_connection);
+                match result.outcome {
+                    RenderApplicationOutcome::Nack(nack) => {
+                        assert_eq!(nack.reason, RenderApplicationNackReason::DetectedGap);
+                        assert_eq!(
+                            nack.observed_state,
+                            RenderApplicationObservedState::Applied(
+                                expected_identity.resulting_state
+                            )
+                        );
+                    }
+                    other => panic!("expected Nack(DetectedGap), got {:?}", other),
+                }
+            }
+            other => panic!(
+                "expected Pdu::RenderApplicationResult(Nack), got {:?}",
+                other
+            ),
+        }
     }
 }

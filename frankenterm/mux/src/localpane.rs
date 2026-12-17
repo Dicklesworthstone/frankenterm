@@ -2634,12 +2634,21 @@ impl Pane for LocalPane {
             .map(|s| s.is_connecting())
             .unwrap_or(false);
         let is_failed_spawn = pty.is::<crate::domain::FailedSpawnPty>();
+        let is_model_only_inert = pty.is::<crate::domain::InertModelOnlyPanePty>();
 
-        if is_ssh_connecting || is_failed_spawn {
+        if is_model_only_inert {
+            Some(ExitBehavior::Hold)
+        } else if is_ssh_connecting || is_failed_spawn {
             Some(ExitBehavior::CloseOnCleanExit)
         } else {
             None
         }
+    }
+
+    fn is_model_only_inert(&self) -> bool {
+        self.pty
+            .lock()
+            .is::<crate::domain::InertModelOnlyPanePty>()
     }
 
     fn kill(&self) {
@@ -2735,14 +2744,16 @@ impl Pane for LocalPane {
                         }
                         (ExitBehavior::CloseOnCleanExit, ..) => *proc = ProcessState::Dead,
                         (ExitBehavior::Hold, success, false) => {
-                            trailer = format!("{EXIT_BEHAVIOR}=\"Hold\"");
+                            if !self.is_model_only_inert() {
+                                trailer = format!("{EXIT_BEHAVIOR}=\"Hold\"");
 
-                            if success {
-                                brief = format!("👍 Process {cmd} completed.");
-                                terse = "done".to_string();
-                            } else {
-                                brief = format!("⚠️  Process {cmd} didn't exit cleanly");
-                                terse = format!("{status}");
+                                if success {
+                                    brief = format!("👍 Process {cmd} completed.");
+                                    terse = "done".to_string();
+                                } else {
+                                    brief = format!("⚠️  Process {cmd} didn't exit cleanly");
+                                    terse = format!("{status}");
+                                }
                             }
                             *proc = ProcessState::DeadPendingClose { killed: false }
                         }

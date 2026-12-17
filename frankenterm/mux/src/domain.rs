@@ -421,6 +421,35 @@ impl UnpublishedPane {
         )))
     }
 
+    /// Construct an explicitly non-live restored pane backed by a verified
+    /// terminal checkpoint (`InertTerminal`).
+    ///
+    /// Unlike [`Self::ended_recovered`], this preserves the restored terminal
+    /// screen/title/scrollback for layout and model-only inspection, while
+    /// keeping `is_dead() == true` and failing every PTY write with
+    /// `BrokenPipe` so a model-only or unadopted pane can never masquerade as a
+    /// live child process.
+    pub fn model_only_inert(
+        pane_id: PaneId,
+        domain_id: DomainId,
+        durable_pane_id: [u8; 16],
+        inert_terminal: frankenterm_term::terminal::InertTerminal,
+    ) -> anyhow::Result<Self> {
+        let terminal = inert_terminal
+            .into_live(Box::new(InertModelOnlyPaneWriter))
+            .map_err(|err| anyhow::anyhow!("failed to convert inert checkpoint terminal: {err:#}"))?;
+        Ok(Self::new(Arc::new(LocalPane::new(
+            pane_id,
+            terminal,
+            Box::new(EndedPaneChild),
+            Box::new(InertModelOnlyPanePty),
+            Box::new(InertModelOnlyPaneWriter),
+            domain_id,
+            durable_pane_id,
+            String::new(),
+        ))))
+    }
+
     /// Observe publication without acquiring pane ownership or mutation authority.
     #[must_use]
     pub fn guardian_publication_receipt(&self) -> Option<GuardianPanePublicationReceipt> {
@@ -1650,6 +1679,61 @@ impl portable_pty::ChildKiller for FailedProcessSpawn {
     }
     fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
         Box::new(FailedProcessSpawn {})
+    }
+}
+
+/// Writer for an explicitly non-live restored pane (`UnpublishedPane::model_only_inert`).
+/// Always fails closed with `BrokenPipe` so an unadopted or model-only pane never
+/// silently swallows input or pretends to be a live PTY.
+pub(crate) struct InertModelOnlyPaneWriter;
+
+impl std::io::Write for InertModelOnlyPaneWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "restored pane is non-live (model-only or unadopted); live PTY unavailable",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The PTY of an [`UnpublishedPane::model_only_inert`] pane.
+///
+/// Distinguished from [`EndedPanePty`] so `LocalPane` holds the restored screen
+/// and layout open via `ExitBehavior::Hold` (without auto-reaping on EOF or
+/// printing a fake completion banner) while refusing every PTY write fail-closed.
+pub(crate) struct InertModelOnlyPanePty;
+
+impl portable_pty::MasterPty for InertModelOnlyPanePty {
+    fn resize(&self, _new_size: PtySize) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn get_size(&self) -> anyhow::Result<PtySize> {
+        Ok(PtySize::default())
+    }
+    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send + 'static>> {
+        Ok(Box::new(std::io::empty()))
+    }
+    fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send + 'static>> {
+        Ok(Box::new(InertModelOnlyPaneWriter))
+    }
+
+    #[cfg(unix)]
+    fn process_group_leader(&self) -> Option<i32> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
     }
 }
 

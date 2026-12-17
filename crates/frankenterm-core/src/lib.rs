@@ -484,6 +484,7 @@ pub mod mission_objective_plan;
 pub mod mission_twin_replay;
 pub mod mission_twin_snapshot;
 pub mod mux_client;
+pub mod mux_delivery;
 pub mod mux_recovery_image;
 pub mod namespace_isolation;
 pub mod network_calculus_bound;

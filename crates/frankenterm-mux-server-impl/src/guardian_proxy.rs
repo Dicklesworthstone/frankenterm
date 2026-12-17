@@ -7941,6 +7941,569 @@ pub fn restore_authenticated_topology(
     Ok(published)
 }
 
+/// Output of mixed recovery combining model-only inert panes, partial live
+/// guardian adoption, stale-registration refusal, per-client focus restoration,
+/// and unresolved input preservation.
+pub struct MixedTopologyRestoreResult {
+    pub published: frankenterm_core::session_restore::PublishedWholeMuxTopology,
+    pub reconciliation: frankenterm_core::mux_delivery::MixedRecoveryReconciliation,
+}
+
+/// Reconcile and publish a mixed recovery image that may contain both
+/// `CheckpointAuthority::ModelOnly` panes and `CheckpointAuthority::Guardian`
+/// panes, under partial guardian availability or injected stale registrations.
+///
+/// Unlike [`restore_authenticated_topology`] (which fails closed unless every
+/// pane is live guardian-backed), this entry point:
+/// 1. Refuses false live state: `ModelOnly` panes, unavailable guardian panes,
+///    held/unsettled guardian panes, ended panes, and stale-registration
+///    candidates are NEVER promoted to live PTYs; they are restored as inert
+///    non-live panes (`is_dead() == true`, PTY writes rejected with
+///    `BrokenPipe`) while preserving exact window/tab/split layout and terminal
+///    screen content.
+/// 2. Adopts genuinely live guardian panes whose lease custody, pane UUID,
+///    guardian incarnation, generation, and registration match.
+/// 3. Preserves valid per-client workspace and focus bindings while fencing
+///    stale focus registrations.
+/// 4. Quarantines unresolved input obligations (`OutcomeUnknown`) and settles
+///    known durable prefixes (`DuplicateApplied`) inside the target mux's
+///    reliable input ledger so unresolved entries are never blindly replayed.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_mixed_topology_with_reconciliation(
+    owner: Arc<mux::Mux>,
+    recovery: frankenterm_core::session_restore::ValidatedWholeMuxRecovery,
+    guardian_paths: Option<(PathBuf, PathBuf)>,
+    extra_candidates: &[frankenterm_core::mux_delivery::GuardianAdoptionCandidate],
+    client_focus: &[frankenterm_core::mux_delivery::RecoveryClientFocusEntry],
+    client_identities: &HashMap<String, Arc<mux::client::ClientId>>,
+    unresolved_inputs: &[frankenterm_core::mux_delivery::UnresolvedInputObligation],
+    outstanding_renders: &[frankenterm_core::mux_delivery::OutstandingRenderObligation],
+    limits: TerminalCheckpointLimits,
+    cx: &frankenterm_core::cx::Cx,
+    timeout: Duration,
+) -> anyhow::Result<MixedTopologyRestoreResult> {
+    use frankenterm_core::mux_delivery::{
+        GuardianAdoptionCandidate, GuardianCandidateStatus, ReconciledClientFocus,
+        ReconciledInputObligation, RestoredPaneDisposition, reconcile_mixed_recovery,
+    };
+    use frankenterm_core::mux_recovery_image::{
+        CheckpointAuthority, RecoveryDomainPolicy, RecoverySpawnCustody,
+    };
+
+    let started = Instant::now();
+    let budget = frankenterm_core::snapshot_engine::whole_mux_recovery_budget(
+        timeout,
+        recovery.pane_count(),
+    );
+    let deadline = started
+        .checked_add(budget)
+        .context("mixed startup recovery deadline overflow")?;
+    let checkpoint = || -> anyhow::Result<()> {
+        cx.checkpoint()
+            .map_err(|_| anyhow::anyhow!("mixed startup recovery cancelled"))?;
+        anyhow::ensure!(
+            started.elapsed() < budget,
+            "mixed startup recovery deadline of {} ms expired",
+            budget.as_millis()
+        );
+        Ok(())
+    };
+    checkpoint()?;
+    recovery.image().require_live_topology_state()?;
+    let (session, revision) = owner.topology_snapshot_authority()?;
+    let target = Uuid::from_bytes(session.as_bytes());
+    anyhow::ensure!(
+        revision == mux::TopologyRevision::INITIAL
+            && owner.is_empty()
+            && owner.iter_windows().is_empty()
+            && owner.iter_domains().is_empty()
+            && Uuid::parse_str(&recovery.image().header.mux_incarnation_id)? != target,
+        "mixed startup recovery requires a fresh empty mux"
+    );
+
+    let domain_id_by_name: HashMap<&str, DomainId> = recovery
+        .image()
+        .topology
+        .domains
+        .iter()
+        .map(|d| (d.domain_name.as_str(), d.incarnation_domain_id))
+        .collect();
+    let domain_policy_by_name: HashMap<&str, &RecoveryDomainPolicy> = recovery
+        .image()
+        .topology
+        .domains
+        .iter()
+        .filter_map(|d| {
+            d.recovery_policy
+                .as_ref()
+                .map(|p| (d.domain_name.as_str(), p))
+        })
+        .collect();
+
+    let extra_by_pane: HashMap<usize, &GuardianAdoptionCandidate> = extra_candidates
+        .iter()
+        .map(|candidate| (candidate.pane_id, candidate))
+        .collect();
+
+    let mut effective_candidates: Vec<GuardianAdoptionCandidate> = Vec::new();
+    let mut staged_live_by_pane: HashMap<usize, GuardianProxyStaging> = HashMap::new();
+    let mut census_cache: HashMap<Uuid, Arc<GuardianCensusCoordinator>> = HashMap::new();
+    let mut any_guardian_reachable = false;
+
+    for pane in &recovery.image().panes {
+        checkpoint()?;
+        let expected_reg_hex = hex::encode(pane.checkpoint.registration_wire_identity);
+        if let Some(override_candidate) = extra_by_pane.get(&pane.pane_id) {
+            // Caller explicitly supplied adoption/stale evidence for this pane;
+            // never attempt live adoption if it fails reconciliation checks or
+            // if the pane checkpoint is ModelOnly.
+            effective_candidates.push((*override_candidate).clone());
+            continue;
+        }
+
+        match &pane.checkpoint.authority {
+            CheckpointAuthority::ModelOnly { .. } => {
+                // Model-only checkpoints never claim live guardian custody.
+            }
+            CheckpointAuthority::Guardian {
+                guardian_generation,
+                publication,
+                ..
+            } => {
+                let Some((socket, token)) = guardian_paths.as_ref() else {
+                    effective_candidates.push(GuardianAdoptionCandidate {
+                        pane_id: pane.pane_id,
+                        pane_uuid: pane.pane_uuid.clone(),
+                        observed_registration: Some(expected_reg_hex),
+                        observed_mux_incarnation: Some(
+                            recovery.image().header.mux_incarnation_id.clone(),
+                        ),
+                        observed_guardian_incarnation: Some(
+                            publication.guardian_incarnation.to_string(),
+                        ),
+                        observed_guardian_generation: Some(*guardian_generation),
+                        output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                        status: GuardianCandidateStatus::GuardianUnavailable,
+                    });
+                    continue;
+                };
+                let guardian_domain_matches = matches!(
+                    domain_policy_by_name.get(pane.domain_name.as_str()),
+                    Some(RecoveryDomainPolicy::GuardianLocal {
+                        socket_path,
+                        token_path,
+                        ..
+                    }) if socket.as_os_str() == std::ffi::OsStr::new(socket_path)
+                        && token.as_os_str() == std::ffi::OsStr::new(token_path)
+                );
+                let RecoverySpawnCustody::Original(custody) = &pane.spawn_custody else {
+                    effective_candidates.push(GuardianAdoptionCandidate {
+                        pane_id: pane.pane_id,
+                        pane_uuid: pane.pane_uuid.clone(),
+                        observed_registration: Some(expected_reg_hex),
+                        observed_mux_incarnation: Some(
+                            recovery.image().header.mux_incarnation_id.clone(),
+                        ),
+                        observed_guardian_incarnation: Some(
+                            publication.guardian_incarnation.to_string(),
+                        ),
+                        observed_guardian_generation: Some(*guardian_generation),
+                        output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                        status: GuardianCandidateStatus::NotFound,
+                    });
+                    continue;
+                };
+                if !guardian_domain_matches {
+                    effective_candidates.push(GuardianAdoptionCandidate {
+                        pane_id: pane.pane_id,
+                        pane_uuid: pane.pane_uuid.clone(),
+                        observed_registration: Some(expected_reg_hex),
+                        observed_mux_incarnation: Some(
+                            recovery.image().header.mux_incarnation_id.clone(),
+                        ),
+                        observed_guardian_incarnation: Some(
+                            custody.guardian_incarnation.to_string(),
+                        ),
+                        observed_guardian_generation: Some(*guardian_generation),
+                        output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                        status: GuardianCandidateStatus::GuardianUnavailable,
+                    });
+                    continue;
+                }
+
+                let census = match census_cache.get(&custody.guardian_incarnation) {
+                    Some(existing) => Ok(Arc::clone(existing)),
+                    None => GuardianCensusCoordinator::connect(
+                        socket,
+                        token,
+                        custody.guardian_incarnation,
+                        target,
+                    )
+                    .map(|coord| {
+                        let shared = Arc::new(coord);
+                        census_cache.insert(custody.guardian_incarnation, Arc::clone(&shared));
+                        shared
+                    }),
+                };
+                let Ok(census) = census else {
+                    effective_candidates.push(GuardianAdoptionCandidate {
+                        pane_id: pane.pane_id,
+                        pane_uuid: pane.pane_uuid.clone(),
+                        observed_registration: Some(expected_reg_hex),
+                        observed_mux_incarnation: Some(
+                            recovery.image().header.mux_incarnation_id.clone(),
+                        ),
+                        observed_guardian_incarnation: Some(
+                            custody.guardian_incarnation.to_string(),
+                        ),
+                        observed_guardian_generation: Some(*guardian_generation),
+                        output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                        status: GuardianCandidateStatus::GuardianUnavailable,
+                    });
+                    continue;
+                };
+                any_guardian_reachable = true;
+                let pane_uuid = Uuid::parse_str(&pane.pane_uuid)?;
+                let size = PtySize {
+                    rows: pane.size.rows.try_into()?,
+                    cols: pane.size.cols.try_into()?,
+                    pixel_width: pane.size.pixel_width.try_into()?,
+                    pixel_height: pane.size.pixel_height.try_into()?,
+                };
+                let claim_result = GuardianProxyLeasePlan::prepare_from_recovery_with_budget(
+                    socket,
+                    token,
+                    size,
+                    census,
+                    &recovery,
+                    pane_uuid,
+                    GuardianRestoreBudget { cx, deadline },
+                )
+                .and_then(|plan| {
+                    plan.claim(
+                        pane_uuid,
+                        *guardian_generation,
+                        Uuid::new_v4(),
+                        Uuid::new_v4(),
+                    )
+                });
+                match claim_result {
+                    Ok(proxy) => {
+                        staged_live_by_pane.insert(pane.pane_id, proxy);
+                        effective_candidates.push(GuardianAdoptionCandidate {
+                            pane_id: pane.pane_id,
+                            pane_uuid: pane.pane_uuid.clone(),
+                            observed_registration: Some(expected_reg_hex),
+                            observed_mux_incarnation: Some(
+                                recovery.image().header.mux_incarnation_id.clone(),
+                            ),
+                            observed_guardian_incarnation: Some(
+                                custody.guardian_incarnation.to_string(),
+                            ),
+                            observed_guardian_generation: Some(*guardian_generation),
+                            output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                            status: GuardianCandidateStatus::LiveClaimedBySuccessor,
+                        });
+                    }
+                    Err(GuardianProxyError::LeaseNotAttached | GuardianProxyError::PaneNotFound) => {
+                        effective_candidates.push(GuardianAdoptionCandidate {
+                            pane_id: pane.pane_id,
+                            pane_uuid: pane.pane_uuid.clone(),
+                            observed_registration: Some(expected_reg_hex),
+                            observed_mux_incarnation: Some(
+                                recovery.image().header.mux_incarnation_id.clone(),
+                            ),
+                            observed_guardian_incarnation: Some(
+                                custody.guardian_incarnation.to_string(),
+                            ),
+                            observed_guardian_generation: Some(*guardian_generation),
+                            output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                            status: GuardianCandidateStatus::Ended,
+                        });
+                    }
+                    Err(
+                        GuardianProxyError::MutationOutcomeIndeterminate
+                        | GuardianProxyError::LeaseFenced,
+                    ) => {
+                        effective_candidates.push(GuardianAdoptionCandidate {
+                            pane_id: pane.pane_id,
+                            pane_uuid: pane.pane_uuid.clone(),
+                            observed_registration: Some(expected_reg_hex),
+                            observed_mux_incarnation: Some(
+                                recovery.image().header.mux_incarnation_id.clone(),
+                            ),
+                            observed_guardian_incarnation: Some(
+                                custody.guardian_incarnation.to_string(),
+                            ),
+                            observed_guardian_generation: Some(*guardian_generation),
+                            output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                            status: GuardianCandidateStatus::LiveHeldUnsettled,
+                        });
+                    }
+                    Err(_) => {
+                        effective_candidates.push(GuardianAdoptionCandidate {
+                            pane_id: pane.pane_id,
+                            pane_uuid: pane.pane_uuid.clone(),
+                            observed_registration: Some(expected_reg_hex),
+                            observed_mux_incarnation: Some(
+                                recovery.image().header.mux_incarnation_id.clone(),
+                            ),
+                            observed_guardian_incarnation: Some(
+                                custody.guardian_incarnation.to_string(),
+                            ),
+                            observed_guardian_generation: Some(*guardian_generation),
+                            output_watermark_bytes: pane.checkpoint.parser_capture.watermark_bytes,
+                            status: GuardianCandidateStatus::GuardianUnavailable,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Include any orphan extra candidates (panes not in recovery.image().panes)
+    // so reconciliation explicitly records their stale-registration refusal.
+    let known_pane_ids: std::collections::HashSet<usize> =
+        recovery.image().panes.iter().map(|p| p.pane_id).collect();
+    for candidate in extra_candidates {
+        if !known_pane_ids.contains(&candidate.pane_id) {
+            effective_candidates.push(candidate.clone());
+        }
+    }
+
+    let guardian_available = any_guardian_reachable
+        || guardian_paths.is_some()
+        || !extra_candidates.is_empty();
+
+    let reconciliation = reconcile_mixed_recovery(
+        recovery.image(),
+        &target.to_string(),
+        guardian_available,
+        &effective_candidates,
+        client_focus,
+        unresolved_inputs,
+        outstanding_renders,
+    )?;
+
+    // Assemble unpublished panes: ONLY panes whose reconciliation disposition
+    // is `LiveAdopted` AND which have a verified staged guardian proxy become
+    // live panes. All other panes become explicitly non-live `model_only_inert`
+    // panes preserving exact terminal state and window layout.
+    let mut unpublished = Vec::with_capacity(recovery.pane_count());
+    let mut restored_guardian_uuids = Vec::new();
+    let restore_budget = GuardianRestoreBudget { cx, deadline };
+    for pane in &recovery.image().panes {
+        checkpoint()?;
+        let domain_id = *domain_id_by_name
+            .get(pane.domain_name.as_str())
+            .context("missing domain for recovered pane")?;
+        let pane_uuid = Uuid::parse_str(&pane.pane_uuid)?;
+        let reconciled = reconciliation
+            .panes
+            .iter()
+            .find(|entry| entry.pane_id == pane.pane_id)
+            .context("reconciled pane entry missing")?;
+
+        if matches!(
+            reconciled.disposition,
+            RestoredPaneDisposition::LiveAdopted { .. }
+        ) && let Some(proxy) = staged_live_by_pane.remove(&pane.pane_id)
+        {
+            let config: Arc<dyn TerminalConfiguration> =
+                Arc::new(config::TermConfig::new_for_pane(
+                    pane.pane_id,
+                    domain_id,
+                    *pane_uuid.as_bytes(),
+                    String::new(),
+                ));
+            let activated = proxy.restore_and_activate_with_budget(
+                config,
+                limits,
+                restore_budget.for_next_pane(),
+            )?;
+            restored_guardian_uuids.push(pane_uuid);
+            unpublished.push(UnpublishedPane::from_guardian_proxy(
+                activated.into_local_pane(pane.pane_id, domain_id, String::new()),
+            )?);
+            continue;
+        }
+
+        // Drop any unapproved staged proxy cleanly before constructing inert pane.
+        let _ = staged_live_by_pane.remove(&pane.pane_id);
+        let payload = recovery
+            .checkpoint_payload(&pane.checkpoint.checkpoint_ref.object_id)
+            .context("missing verified terminal checkpoint payload for non-live pane")?;
+        let validated_checkpoint =
+            wezterm_term::terminalstate::checkpoint::TerminalCheckpointV3::decode_canonical_json(
+                payload, limits,
+            )
+            .map_err(|err| anyhow::anyhow!("decode model-only checkpoint failed: {err:#}"))?;
+        #[derive(Debug)]
+        struct InertModelOnlyTermConfig(config::TermConfig);
+        impl TerminalConfiguration for InertModelOnlyTermConfig {
+            fn scrollback_size(&self) -> usize {
+                self.0.scrollback_size()
+            }
+
+            fn scrollback_tier_config(&self) -> wezterm_term::config::ScrollbackTierConfig {
+                wezterm_term::config::ScrollbackTierConfig {
+                    enabled: false,
+                    hot_lines: self.0.scrollback_size().max(1),
+                    warm_max_bytes: 0,
+                }
+            }
+
+            fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+                self.0.color_palette()
+            }
+        }
+
+        let term_config = config::TermConfig::new_for_pane(
+            pane.pane_id,
+            domain_id,
+            *pane_uuid.as_bytes(),
+            String::new(),
+        );
+        let inert_config: Arc<dyn TerminalConfiguration> =
+            if term_config.scrollback_spill_sink().is_some() {
+                Arc::new(term_config)
+            } else {
+                Arc::new(InertModelOnlyTermConfig(term_config))
+            };
+        let inert_terminal = validated_checkpoint
+            .restore_inert(inert_config)
+            .map_err(|err| anyhow::anyhow!("restore inert terminal model failed: {err:#}"))?;
+        unpublished.push(UnpublishedPane::model_only_inert(
+            pane.pane_id,
+            domain_id,
+            *pane_uuid.as_bytes(),
+            inert_terminal,
+        )?);
+    }
+
+    let prepared = frankenterm_core::session_restore::prepare_unpublished_whole_mux_topology(
+        recovery,
+        unpublished,
+    )?;
+
+    let mut domains: Vec<Arc<dyn Domain>> = Vec::with_capacity(prepared.captured_domains().len());
+    for domain in prepared.captured_domains() {
+        let recovered: Arc<dyn Domain> = match &domain.policy {
+            mux::domain::DomainRecoveryPolicy::Local(commands) => Arc::new(
+                LocalDomain::from_recovery_policy(
+                    domain.domain_id,
+                    domain.name.clone(),
+                    commands.clone(),
+                )?,
+            ),
+            mux::domain::DomainRecoveryPolicy::GuardianLocal { .. } => Arc::new(
+                GuardianDomain::from_recovery_policy(
+                    &owner,
+                    domain.domain_id,
+                    domain.name.clone(),
+                    domain.policy.clone(),
+                )?,
+            ),
+        };
+        domains.push(recovered);
+    }
+
+    let cancellation = mux::CancellationObserver::from_cx(cx);
+    let published = prepared.publish(&owner, domains, Some(deadline), Some(&cancellation))?;
+    if !restored_guardian_uuids.is_empty() {
+        owner.note_restored_guardian_panes(restored_guardian_uuids);
+    }
+
+    // Restore reconciled per-client workspace & focus bindings; stale focus is
+    // strictly fenced and never applied to a mismatched or absent pane.
+    for focus in &reconciliation.client_focus {
+        match focus {
+            ReconciledClientFocus::Preserved {
+                client_id,
+                active_workspace,
+                focused_pane_id,
+                ..
+            } => {
+                if let Some(ident) = client_identities.get(client_id) {
+                    owner.register_client(Arc::clone(ident));
+                    owner.set_active_workspace_for_client(ident, active_workspace);
+                    if let Some(pane_id) = focused_pane_id {
+                        let _ = owner.record_focus_for_client(ident, *pane_id);
+                    }
+                }
+            }
+            ReconciledClientFocus::FencedStaleFocus {
+                client_id,
+                active_workspace,
+                ..
+            } => {
+                if let Some(ident) = client_identities.get(client_id) {
+                    owner.register_client(Arc::clone(ident));
+                    owner.set_active_workspace_for_client(ident, active_workspace);
+                }
+            }
+        }
+    }
+
+    // Preserve unresolved input obligations and known durable prefixes inside
+    // the restored mux's reliable input ledger so no unresolved entry is ever
+    // replayed blindly on retry.
+    for input in &reconciliation.input_obligations {
+        match input {
+            ReconciledInputObligation::PreservedUnresolved { obligation, .. } => {
+                if let Some(ident) = client_identities.get(&obligation.client_id)
+                    && let Some(reg) = owner.capture_current_pane(obligation.pane_id)
+                    && let Some(digest_hex) = &obligation.payload_sha256_hex
+                    && let Ok(digest_bytes) = hex::decode(digest_hex)
+                    && let Ok(payload_sha256) = <[u8; 32]>::try_from(digest_bytes.as_slice())
+                {
+                    let _ = owner.preserve_unresolved_pane_write(
+                        ident.as_ref(),
+                        &reg,
+                        obligation.input_serial,
+                        payload_sha256,
+                        obligation.requested_bytes as usize,
+                    );
+                }
+            }
+            ReconciledInputObligation::SettledDurablePrefix {
+                client_id,
+                pane_id,
+                input_serial,
+                requested_bytes,
+                applied_bytes,
+                ..
+            } => {
+                if let Some(ident) = client_identities.get(client_id)
+                    && let Some(reg) = owner.capture_current_pane(*pane_id)
+                    && let Some(src) = unresolved_inputs.iter().find(|entry| {
+                        entry.client_id == *client_id
+                            && entry.pane_id == *pane_id
+                            && entry.input_serial == *input_serial
+                    })
+                    && let Some(digest_hex) = &src.payload_sha256_hex
+                    && let Ok(digest_bytes) = hex::decode(digest_hex)
+                    && let Ok(payload_sha256) = <[u8; 32]>::try_from(digest_bytes.as_slice())
+                {
+                    let _ = owner.preserve_durable_pane_write_prefix(
+                        ident.as_ref(),
+                        &reg,
+                        *input_serial,
+                        payload_sha256,
+                        *requested_bytes as usize,
+                        *applied_bytes as usize,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(MixedTopologyRestoreResult {
+        published,
+        reconciliation,
+    })
+}
+
 /// What adoption makes of a guardian pane that no recovery root names
 /// (ft-upal7), from its census entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

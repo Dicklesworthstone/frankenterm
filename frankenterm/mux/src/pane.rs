@@ -1370,6 +1370,12 @@ pub trait Pane: Downcast + Send + Sync {
         Err(LiveParserPaneCaptureError::Unsupported)
     }
     fn is_dead(&self) -> bool;
+    /// Returns `true` when this pane holds a model-only or unadopted recovery
+    /// checkpoint with no live PTY child process (retained in layout via
+    /// `ExitBehavior::Hold`, refusing writes fail-closed with `BrokenPipe`).
+    fn is_model_only_inert(&self) -> bool {
+        false
+    }
     fn kill(&self) {}
     fn palette(&self) -> ColorPalette;
     fn domain_id(&self) -> DomainId;

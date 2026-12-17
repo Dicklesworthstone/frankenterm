@@ -110,15 +110,14 @@ impl Default for TopologyRetentionLimits {
 /// topology negotiation.  Those request-implied authorities do not require
 /// the server to guess the client's otherwise-unobservable codec window.
 ///
-/// In contrast, render-application and exact-render delivery have no live
-/// ordinary-server coordinator, and ordered-window support is intentionally
-/// absent from `TopologyCapabilities::SERVER_SUPPORTED`. Keep every
-/// server-produced PDU in those dormant families fail-closed until its own
-/// activation work lands.
+/// In contrast, legacy v1 render-application (PDU 79) and exact-render delivery
+/// (PDU 92) remain dormant on the ordinary server, and ordered-window support
+/// is intentionally absent from `TopologyCapabilities::SERVER_SUPPORTED`.
+/// Authoritative v2 render application (`RenderApplicationUpdate`, PDU 84) is
+/// live when activated by a fenced session's transactional delivery coordinator.
 fn is_dormant_server_wire_spec(spec: &codec::PduWireSpec) -> bool {
     let ident = spec.ident;
     ident == <codec::RenderApplicationUpdateV1 as codec::PduWireIdent>::IDENT
-        || ident == <codec::RenderApplicationUpdate as codec::PduWireIdent>::IDENT
         || ident == <codec::ListPanesOrderedV1Response as codec::PduWireIdent>::IDENT
         || ident == <codec::ReorderWindowTabsV1Response as codec::PduWireIdent>::IDENT
         || ident == <codec::WindowOrderEventV1 as codec::PduWireIdent>::IDENT
@@ -3243,7 +3242,7 @@ impl TopologyStreamCoordinator {
         let valid_class = matches!(
             (&pdu, delivery_class),
             (
-                Pdu::GetPaneRenderChangesResponse(_),
+                Pdu::GetPaneRenderChangesResponse(_) | Pdu::RenderApplicationUpdate(_),
                 PduDeliveryClass::Control | PduDeliveryClass::Bulk,
             ) | (
                 Pdu::SetPalette(_) | Pdu::NotifyAlert(_),
@@ -6993,7 +6992,10 @@ fn pdu_sender_for_topology(topology: &Arc<TopologyStreamCoordinator>) -> PduSend
         let is_unilateral_render = pdu.serial == 0
             && matches!(
                 &pdu.pdu,
-                Pdu::GetPaneRenderChangesResponse(_) | Pdu::SetPalette(_) | Pdu::NotifyAlert(_)
+                Pdu::GetPaneRenderChangesResponse(_)
+                    | Pdu::RenderApplicationUpdate(_)
+                    | Pdu::SetPalette(_)
+                    | Pdu::NotifyAlert(_)
             );
         if is_unilateral_render {
             topology.queue_unilateral_render_response(pdu, delivery_class)
@@ -16426,8 +16428,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             dormant,
-            [79, 84, 87, 89, 90, 92],
-            "only the unactivated render and ordered-window server families may be frozen"
+            [79, 87, 89, 90, 92],
+            "only the unactivated legacy-v1/exact-render and ordered-window server families may be frozen"
         );
         for ident in &dormant {
             let spec = Pdu::wire_spec_for_ident(*ident)
@@ -16441,7 +16443,7 @@ mod tests {
             assert!(!spec.authorizes(codec::PduProducer::Client, codec::PduWireRole::Request));
         }
 
-        for ident in [76, 78, 82, 83, 116] {
+        for ident in [76, 78, 82, 83, 84, 116] {
             let spec = Pdu::wire_spec_for_ident(ident)
                 .expect("every request-implied post-v46 server family must remain registered");
             assert!(
