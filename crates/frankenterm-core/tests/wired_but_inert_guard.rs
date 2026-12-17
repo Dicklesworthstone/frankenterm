@@ -11,11 +11,10 @@
 //! first, so a lingering test-only copy of a needle cannot keep the guard green
 //! after the production wiring is removed.
 //!
-//! IMPORTANT — honesty about scope (verified 2026-06-15, updated 2026-10-10):
-//! `RetentionManager` (recorder_retention.rs) is NOT wired and is intentionally
-//! **excluded** from the asserted matrix (asserting it would be a lie): only
-//! test constructors exist; tracked OPEN by ft-y7x56 ("built but never wired to
-//! any scheduler"). When it lands, add its production callsite to `WIRED`.
+//! IMPORTANT — honesty about scope (updated for ft-y7x56 / GH #172):
+//! `RetentionManager` (`recorder_retention.rs`) is now wired into the
+//! production `RecorderRetentionEngine` (reachable via `ft record retention
+//! preview|sweep`) and pinned in `WIRED` below alongside the other live gates.
 //!
 //! The `segment_embeddings` writer did land (ft-xx5cl): segment appends call
 //! `index_segment_embedding_backend` on the writer transaction, which
@@ -87,6 +86,12 @@ fn production_only(src: &str) -> String {
 /// (source file, production needle, why it must stay wired).
 /// Every needle below was confirmed to live in a production (non-test) callsite.
 const WIRED: &[(&str, &str, &str)] = &[
+    // RetentionManager — wired into RecorderRetentionEngine (ft-y7x56 / GH #172).
+    (
+        "recorder_retention.rs",
+        "RetentionManager::new(",
+        "RetentionManager must stay wired into the operational RecorderRetentionEngine sweep planner (ft-y7x56)",
+    ),
     // FilteredEventStream — live IPC streaming, not just a library type.
     (
         "ipc.rs",

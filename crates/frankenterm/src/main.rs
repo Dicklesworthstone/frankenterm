@@ -3733,6 +3733,152 @@ enum RobotRecorderCommands {
     Audit(RecordAuditVerifyArgs),
 }
 
+#[derive(Args, Clone)]
+struct RecordRetentionCommonArgs {
+    /// Override recorder storage directory (default: `<ft_dir>/recorder-log`)
+    #[arg(long)]
+    recorder_dir: Option<PathBuf>,
+
+    /// Override durable retention state directory (default: `<ft_dir>/recorder-retention`)
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+
+    /// Override recorder backend selector (`append_log`, `rusqlite`, `frankensqlite`)
+    #[arg(long)]
+    backend: Option<String>,
+
+    /// Explicitly enable the segment retention policy for this invocation
+    #[arg(long)]
+    enable_policy: bool,
+
+    /// Explicitly disable the segment retention policy for this invocation
+    #[arg(long)]
+    disable_policy: bool,
+
+    /// Override hot-phase duration in hours
+    #[arg(long)]
+    hot_hours: Option<u32>,
+
+    /// Override warm-phase duration in days (Sealed -> Archived)
+    #[arg(long)]
+    warm_days: Option<u32>,
+
+    /// Override cold-phase duration in days (Archived -> Purged for T2)
+    #[arg(long)]
+    cold_days: Option<u32>,
+
+    /// Override T3 restricted max retention hours
+    #[arg(long)]
+    t3_max_hours: Option<u32>,
+
+    /// Override T1 extended archived retention days (<= 90)
+    #[arg(long)]
+    t1_extended_days: Option<u32>,
+
+    /// Controlled clock timestamp in ms since epoch (default: current time)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Output format (`text` or `json`)
+    #[arg(short = 'f', long, default_value = "text")]
+    format: String,
+}
+
+#[derive(Subcommand, Clone)]
+enum RecordRetentionCommands {
+    /// Report retention policy status, backend support, holds, readers, and any interrupted sweep
+    Status {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+    },
+    /// Read-only preview of eligible segment transitions and active holds
+    Preview {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+    },
+    /// Execute a bounded, resumable, policy-bound retention sweep (requires `--apply`)
+    Sweep {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+
+        /// Explicit authorization to apply transitions/purges (without this flag, execution refuses)
+        #[arg(long)]
+        apply: bool,
+
+        /// Explicitly resume an interrupted sweep from its persisted checkpoint
+        #[arg(long)]
+        resume: bool,
+
+        /// Maximum segment transitions processed during this invocation
+        #[arg(long, default_value_t = 64)]
+        max_transitions: usize,
+
+        /// Deterministic interruption point: checkpoint and stop after N processed steps
+        #[arg(long)]
+        interrupt_after: Option<usize>,
+    },
+    /// Pin a durable hold protecting a segment from purge
+    Hold {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+
+        /// Target segment ID (e.g. `seg-00000000000000000000`)
+        #[arg(long)]
+        segment: String,
+
+        /// Holder identity recorded on the pin
+        #[arg(long)]
+        holder: String,
+
+        /// Human-readable reason for the hold
+        #[arg(long, default_value = "operator hold")]
+        reason: String,
+    },
+    /// Release a previously pinned segment hold
+    ReleaseHold {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+
+        /// Target segment ID
+        #[arg(long)]
+        segment: String,
+
+        /// Holder identity to release
+        #[arg(long)]
+        holder: String,
+    },
+    /// Register an active live reader lease protecting a segment or ordinal range
+    RegisterReader {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+
+        /// Unique reader identifier
+        #[arg(long)]
+        reader_id: String,
+
+        /// Optional exact segment ID pinned by this reader
+        #[arg(long)]
+        segment: Option<String>,
+
+        /// Optional minimum ordinal pinned by this reader
+        #[arg(long)]
+        min_ordinal: Option<u64>,
+
+        /// Optional lease expiration timestamp (ms since epoch)
+        #[arg(long)]
+        expires_at_ms: Option<u64>,
+    },
+    /// Release a registered live reader lease
+    ReleaseReader {
+        #[command(flatten)]
+        common: RecordRetentionCommonArgs,
+
+        /// Reader identifier to release
+        #[arg(long)]
+        reader_id: String,
+    },
+}
+
 #[derive(Subcommand)]
 enum RecordCommands {
     /// Query live flight recorder events through authorization, redaction, and durable audit
@@ -3745,6 +3891,11 @@ enum RecordCommands {
     Revoke(RecordRevokeArgs),
     /// Verify the durable hash-chained recorder audit log
     AuditVerify(RecordAuditVerifyArgs),
+    /// Inspect, preview, and enforce recoverable policy-bound recorder segment retention windows
+    Retention {
+        #[command(subcommand)]
+        command: RecordRetentionCommands,
+    },
     /// Export one pane's native flight recorder as a redacted CASR session bundle
     #[cfg(feature = "session-resume")]
     #[command(after_help = r#"EXAMPLES:
@@ -45693,6 +45844,304 @@ fn build_query_request_from_args(
     })
 }
 
+fn build_retention_engine_from_args(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    common: &RecordRetentionCommonArgs,
+) -> anyhow::Result<frankenterm_core::recorder_retention::RecorderRetentionEngine> {
+    use frankenterm_core::recorder_retention::{
+        RecorderRetentionEngine, RecorderRetentionEngineConfig,
+    };
+
+    let mut cfg = RecorderRetentionEngineConfig::from_storage_config(&layout.ft_dir, &config.storage);
+    cfg.backend = parse_cli_recorder_backend(common.backend.as_deref(), cfg.backend)?;
+    if let Some(ref dir) = common.recorder_dir {
+        cfg.recorder_dir = dir.clone();
+    }
+    if let Some(ref dir) = common.state_dir {
+        cfg.retention_state_dir = dir.clone();
+    }
+    if common.enable_policy {
+        cfg.enabled = true;
+    }
+    if common.disable_policy {
+        cfg.enabled = false;
+    }
+    if let Some(v) = common.hot_hours {
+        cfg.policy.hot_hours = v;
+    }
+    if let Some(v) = common.warm_days {
+        cfg.policy.warm_days = v;
+    }
+    if let Some(v) = common.cold_days {
+        cfg.policy.cold_days = v;
+    }
+    if let Some(v) = common.t3_max_hours {
+        cfg.policy.t3_max_hours = v;
+    }
+    if let Some(v) = common.t1_extended_days {
+        cfg.policy.t1_extended_days = v;
+    }
+    Ok(RecorderRetentionEngine::new(cfg))
+}
+
+fn emit_retention_cli_error(
+    as_json: bool,
+    err: &frankenterm_core::recorder_retention::RetentionEngineError,
+) -> anyhow::Result<()> {
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": false,
+            "error_code": err.error_code(),
+            "error": err.to_string(),
+            "detail": err,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        std::process::exit(1);
+    }
+    anyhow::bail!("{}: {}", err.error_code(), err);
+}
+
+fn handle_record_retention_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    command: RecordRetentionCommands,
+) -> anyhow::Result<()> {
+    use frankenterm_core::recorder_retention::{ActiveReaderLease, RetentionSweepOptions};
+
+    match command {
+        RecordRetentionCommands::Status { common } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let eval_now = common.now_ms.unwrap_or_else(now_ms);
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            match engine.status(eval_now) {
+                Ok(report) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "status": report,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Recorder retention status: backend={} supported={} policy_enabled={} segments={} holds={} active_readers={} active_writer={} interrupted_sweep={}",
+                            report.backend,
+                            report.backend_supported,
+                            report.policy_enabled,
+                            report.segment_count,
+                            report.holds.len(),
+                            report.active_readers.len(),
+                            report.active_writer_detected,
+                            report.interrupted_sweep.is_some()
+                        );
+                        if let Some(reason) = &report.status_reason {
+                            println!("  reason: {reason}");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::Preview { common } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let eval_now = common.now_ms.unwrap_or_else(now_ms);
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            match engine.preview_sweep(eval_now) {
+                Ok(preview) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "preview": preview,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Retention preview (backend={}, eligible={}, held={}, active_writer={}):",
+                            preview.backend,
+                            preview.eligible_transitions.len(),
+                            preview.held_segments.len(),
+                            preview.active_writer_detected
+                        );
+                        for step in &preview.eligible_transitions {
+                            println!(
+                                "  ELIGIBLE {} ({}): {:?} -> {:?}",
+                                step.segment_id, step.file_name, step.from_phase, step.to_phase
+                            );
+                        }
+                        for held in &preview.held_segments {
+                            println!(
+                                "  HELD     {} ({}): {:?} blocked ({})",
+                                held.segment_id, held.file_name, held.attempted_phase, held.reason
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::Sweep {
+            common,
+            apply,
+            resume,
+            max_transitions,
+            interrupt_after,
+        } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let eval_now = common.now_ms.unwrap_or_else(now_ms);
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            let opts = RetentionSweepOptions {
+                authorized: apply,
+                now_ms: eval_now,
+                resume,
+                max_transitions,
+                interrupt_after_steps: interrupt_after,
+            };
+            match engine.execute_sweep(opts) {
+                Ok(report) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "report": report,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Retention sweep {}: resumed={} interrupted={} applied={} deferred={} remaining={}",
+                            report.sweep_id,
+                            report.resumed,
+                            report.interrupted,
+                            report.applied_transitions.len(),
+                            report.deferred_at_application.len(),
+                            report.remaining_steps
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::Hold {
+            common,
+            segment,
+            holder,
+            reason,
+        } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let eval_now = common.now_ms.unwrap_or_else(now_ms);
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            match engine.add_hold(segment, holder, reason, eval_now) {
+                Ok(hold) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "hold": hold,
+                            }))?
+                        );
+                    } else {
+                        println!("Pinned hold on {} by {}", hold.segment_id, hold.holder);
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::ReleaseHold {
+            common,
+            segment,
+            holder,
+        } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            match engine.release_hold(&segment, &holder) {
+                Ok(released) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "segment": segment,
+                                "holder": holder,
+                                "released": released,
+                            }))?
+                        );
+                    } else {
+                        println!("Release hold on {segment} ({holder}): {released}");
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::RegisterReader {
+            common,
+            reader_id,
+            segment,
+            min_ordinal,
+            expires_at_ms,
+        } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let eval_now = common.now_ms.unwrap_or_else(now_ms);
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            let lease = ActiveReaderLease {
+                reader_id,
+                segment_id: segment,
+                min_ordinal,
+                registered_at_ms: eval_now,
+                expires_at_ms,
+            };
+            match engine.register_reader(lease) {
+                Ok(registered) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "reader": registered,
+                            }))?
+                        );
+                    } else {
+                        println!("Registered active reader lease {}", registered.reader_id);
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+        RecordRetentionCommands::ReleaseReader { common, reader_id } => {
+            let engine = build_retention_engine_from_args(config, layout, &common)?;
+            let as_json = common.format.eq_ignore_ascii_case("json");
+            match engine.release_reader(&reader_id) {
+                Ok(released) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "reader_id": reader_id,
+                                "released": released,
+                            }))?
+                        );
+                    } else {
+                        println!("Release reader {reader_id}: {released}");
+                    }
+                    Ok(())
+                }
+                Err(err) => emit_retention_cli_error(as_json, &err),
+            }
+        }
+    }
+}
+
 fn handle_record_query_cli(
     config: &frankenterm_core::config::Config,
     layout: &frankenterm_core::config::WorkspaceLayout,
@@ -74781,6 +75230,9 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
             }
             RecordCommands::AuditVerify(args) => {
                 handle_record_audit_verify_cli(&config, &layout, args)?;
+            }
+            RecordCommands::Retention { command } => {
+                handle_record_retention_cli(&config, &layout, command)?;
             }
             #[cfg(feature = "session-resume")]
             RecordCommands::ExportCasr(args) => {
