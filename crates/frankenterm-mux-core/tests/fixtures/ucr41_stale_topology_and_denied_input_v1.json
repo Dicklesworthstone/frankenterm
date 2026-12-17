@@ -1,0 +1,102 @@
+{
+  "schema_version": "ft.mux-core-differential-fixture.v1",
+  "fixture_id": "ucr41-stale-topology-and-denied-input-v1",
+  "description": "Stale topology revision writes and AuthorizationPort-denied inputs fail closed with zero PTY bytes written",
+  "session_seed_byte": 33,
+  "guardian_seed_byte": 171,
+  "renderer_queue_capacity": 4,
+  "steps": [
+    {
+      "op": "create_window",
+      "client_id": "client-primary",
+      "workspace": "ops",
+      "title": "admin",
+      "cols": 80,
+      "rows": 24,
+      "guardian_attached": true
+    },
+    {
+      "op": "split_pane",
+      "client_id": "client-primary",
+      "target_pane_id": 1,
+      "axis": "horizontal",
+      "ratio_bps": 5000,
+      "cols": 80,
+      "rows": 12,
+      "guardian_attached": true
+    },
+    {
+      "op": "send_input",
+      "client_id": "client-primary",
+      "pane_id": 1,
+      "input_serial": 1,
+      "payload_utf8": "STALE_WRITE_MUST_FAIL",
+      "stale_revision_offset": 1,
+      "expect_error": "StaleTopologyRevision"
+    },
+    {
+      "op": "wire_send_key",
+      "client_id": "client-primary",
+      "pane_id": 1,
+      "request_id": "req-stale-epoch-key",
+      "text": "x",
+      "expect_disposition": "denied"
+    },
+    {
+      "op": "deny_action",
+      "client_id": "client-primary",
+      "action": "input",
+      "pane_id": 2
+    },
+    {
+      "op": "send_input",
+      "client_id": "client-primary",
+      "pane_id": 2,
+      "input_serial": 2,
+      "payload_utf8": "DENIED_BY_POLICY",
+      "stale_revision_offset": null,
+      "expect_error": "AuthorizationDenied"
+    },
+    {
+      "op": "wire_send_paste",
+      "client_id": "client-primary",
+      "pane_id": 2,
+      "request_id": "req-denied-paste",
+      "text": "forbidden",
+      "expect_disposition": "denied"
+    },
+    {
+      "op": "allow_action",
+      "client_id": "client-primary",
+      "action": "input",
+      "pane_id": 2
+    },
+    {
+      "op": "wire_send_paste",
+      "client_id": "client-primary",
+      "pane_id": 2,
+      "request_id": "req-allowed-paste",
+      "text": "echo ok",
+      "expect_disposition": "accepted"
+    }
+  ],
+  "expected": {
+    "expected_final_topology_revision": 3,
+    "expected_live_panes": [1, 2],
+    "expected_inert_panes": [],
+    "expected_pty_input_sha256_by_pane": [
+      [1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
+      [2, "7d10fced96b38c84f90db07708f266e83da48ca763189eaed7fe1a00348385eb"]
+    ],
+    "expected_pty_write_calls_by_pane": [
+      [1, 0],
+      [2, 1]
+    ],
+    "expected_max_renderer_queue_depth": 4,
+    "expect_no_duplicate_input": true,
+    "expect_bounded_queues": true,
+    "expected_preserved_unresolved_inputs": 0,
+    "expected_transcript_digest_hex": "05d105429284608bd32589a680b95fdf811dbb43ee096f725d6258896ba017ea",
+    "expected_wire_digest_hex": "52e9f32dfc3a32ccb0e26c78adfb7102c9ba0e82fc7ce7439213ac73f48b68de"
+  }
+}

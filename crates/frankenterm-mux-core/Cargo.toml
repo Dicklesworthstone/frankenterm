@@ -1,0 +1,21 @@
+[package]
+name = "frankenterm-mux-core"
+description = "Portable FrankenTerm multiplexer core with injected PTY, clock, persistence, authorization, and renderer ports (UCR-41)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+frankenterm-terminal-wire = { path = "../frankenterm-terminal-wire" }
+hex = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

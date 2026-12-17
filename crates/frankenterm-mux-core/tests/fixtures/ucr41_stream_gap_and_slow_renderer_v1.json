@@ -1,0 +1,109 @@
+{
+  "schema_version": "ft.mux-core-differential-fixture.v1",
+  "fixture_id": "ucr41-stream-gap-and-slow-renderer-v1",
+  "description": "Stream gap via ft.terminal.v1 Resync(Gap), redirty during in-flight delivery, slow renderer with queue capacity 1, and bounded reconnect convergence",
+  "session_seed_byte": 68,
+  "guardian_seed_byte": 173,
+  "renderer_queue_capacity": 1,
+  "steps": [
+    {
+      "op": "create_window",
+      "client_id": "client-primary",
+      "workspace": "work",
+      "title": "stream-pane",
+      "cols": 80,
+      "rows": 24,
+      "guardian_attached": true
+    },
+    {
+      "op": "push_pty_output_and_mark_dirty",
+      "pane_id": 1,
+      "output_utf8": "LINE_1\r\n"
+    },
+    {
+      "op": "pump_render",
+      "client_id": "client-primary",
+      "expect_queued": true
+    },
+    {
+      "op": "push_pty_output_and_mark_dirty",
+      "pane_id": 1,
+      "output_utf8": "LINE_2_REDIRTY\r\n"
+    },
+    {
+      "op": "pump_render",
+      "client_id": "client-primary",
+      "expect_queued": false
+    },
+    {
+      "op": "wire_send_resync_gap",
+      "client_id": "client-primary",
+      "pane_id": 1,
+      "last_applied": 0
+    },
+    {
+      "op": "pump_render",
+      "client_id": "client-primary",
+      "expect_queued": true
+    },
+    {
+      "op": "apply_next_render",
+      "client_id": "client-primary"
+    },
+    {
+      "op": "reconnect_slow_client",
+      "client_id": "client-primary",
+      "new_capacity": 1,
+      "subscribe_panes": [1]
+    },
+    {
+      "op": "push_pty_output_and_mark_dirty",
+      "pane_id": 1,
+      "output_utf8": "LINE_3_POST_RECONNECT\r\n"
+    },
+    {
+      "op": "pump_render",
+      "client_id": "client-primary",
+      "expect_queued": true
+    },
+    {
+      "op": "apply_next_render",
+      "client_id": "client-primary"
+    },
+    {
+      "op": "send_input",
+      "client_id": "client-primary",
+      "pane_id": 1,
+      "input_serial": 1,
+      "payload_utf8": "ls -la\r",
+      "stale_revision_offset": null,
+      "expect_error": null
+    },
+    {
+      "op": "send_input",
+      "client_id": "client-primary",
+      "pane_id": 1,
+      "input_serial": 1,
+      "payload_utf8": "ls -la\r",
+      "stale_revision_offset": null,
+      "expect_error": null
+    }
+  ],
+  "expected": {
+    "expected_final_topology_revision": 2,
+    "expected_live_panes": [1],
+    "expected_inert_panes": [],
+    "expected_pty_input_sha256_by_pane": [
+      [1, "bee73bd50eb0edee3592c11e8d8f965d45e0ec95e7659a7a9b35c42f864a3e75"]
+    ],
+    "expected_pty_write_calls_by_pane": [
+      [1, 1]
+    ],
+    "expected_max_renderer_queue_depth": 1,
+    "expect_no_duplicate_input": true,
+    "expect_bounded_queues": true,
+    "expected_preserved_unresolved_inputs": 0,
+    "expected_transcript_digest_hex": "a2083cedb662dc2be5720a37c00411b6681c0788ab7cac461b64f0bafd4ab858",
+    "expected_wire_digest_hex": "eb94fdaa7dadd3c403c647dcf456cfbfb64981a65cd48f4cc438703e2b886877"
+  }
+}

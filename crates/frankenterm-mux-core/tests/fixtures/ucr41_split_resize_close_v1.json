@@ -1,0 +1,81 @@
+{
+  "schema_version": "ft.mux-core-differential-fixture.v1",
+  "fixture_id": "ucr41-split-resize-close-v1",
+  "description": "Split, resize, wire key/paste delivery, and close through pinned ft.terminal.v1 wire protocol preserving stable identities and monotonic topology revisions",
+  "session_seed_byte": 17,
+  "guardian_seed_byte": 170,
+  "renderer_queue_capacity": 4,
+  "steps": [
+    {
+      "op": "create_window",
+      "client_id": "client-primary",
+      "workspace": "work",
+      "title": "main",
+      "cols": 80,
+      "rows": 24,
+      "guardian_attached": true
+    },
+    {
+      "op": "advance_clock",
+      "delta_ms": 10
+    },
+    {
+      "op": "split_pane",
+      "client_id": "client-primary",
+      "target_pane_id": 1,
+      "axis": "vertical",
+      "ratio_bps": 5000,
+      "cols": 40,
+      "rows": 24,
+      "guardian_attached": true
+    },
+    {
+      "op": "advance_clock",
+      "delta_ms": 15
+    },
+    {
+      "op": "wire_send_paste",
+      "client_id": "client-primary",
+      "pane_id": 2,
+      "request_id": "req-paste-1",
+      "text": "echo ok",
+      "expect_disposition": "accepted"
+    },
+    {
+      "op": "wire_resize_pane",
+      "client_id": "client-primary",
+      "pane_id": 2,
+      "cols": 100,
+      "rows": 32,
+      "stale_revision_offset": null
+    },
+    {
+      "op": "advance_clock",
+      "delta_ms": 20
+    },
+    {
+      "op": "close_pane",
+      "client_id": "client-primary",
+      "pane_id": 1
+    }
+  ],
+  "expected": {
+    "expected_final_topology_revision": 5,
+    "expected_live_panes": [2],
+    "expected_inert_panes": [],
+    "expected_pty_input_sha256_by_pane": [
+      [1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
+      [2, "7d10fced96b38c84f90db07708f266e83da48ca763189eaed7fe1a00348385eb"]
+    ],
+    "expected_pty_write_calls_by_pane": [
+      [1, 0],
+      [2, 1]
+    ],
+    "expected_max_renderer_queue_depth": 4,
+    "expect_no_duplicate_input": true,
+    "expect_bounded_queues": true,
+    "expected_preserved_unresolved_inputs": 0,
+    "expected_transcript_digest_hex": "a2e4cc3e184b9e03898760cc93732ba5efcbd3889f958651c25f08b6341ee314",
+    "expected_wire_digest_hex": "209d57872cf1d3f78807ba01d460d94cbec9fa14bdcf93914a1ecb607e9c9a76"
+  }
+}
