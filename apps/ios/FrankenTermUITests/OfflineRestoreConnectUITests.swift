@@ -562,6 +562,26 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     }
 
     @MainActor
+    private func readyShell(_ app: XCUIApplication, inputs: Inputs) -> XCUIElement? {
+        let terminal = reopen(app, inputs)
+        // A reopened terminal may still show the previous run's edit markers.
+        let tag = UUID().uuidString.prefix(6)
+        app.typeText("clear; echo READY-\(tag)-$((40+2))\n")
+        guard waitFor("READY-\(tag)-42", in: terminal, timeout: 30, "the shell must accept input") else { return nil }
+        return terminal
+    }
+
+    /// Run the real shell edits independently of rotation, backgrounding and Safari.
+    @MainActor
+    func test2CArrowPadDragTapAndHoldInShell() throws {
+        let inputs = try inputs()
+        let app = launch()
+        guard let terminal = readyShell(app, inputs: inputs) else { return }
+        checkArrowPad(app, terminal: terminal)
+        snapshot("arrow-pad-shell-edits")
+    }
+
+    @MainActor
     private func checkArrowPad(_ app: XCUIApplication, terminal: XCUIElement) {
         // Drag straight from the closed pad. A hold must repeat to the start,
         // and lifting must leave the shortcut row in place.
@@ -595,9 +615,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
     func test2TerminalKeysFullScreenRotationAndBackground() throws {
         let inputs = try inputs()
         let app = launch()
-        let terminal = reopen(app, inputs)
-        app.typeText("echo READY-$((40+2))\n")
-        guard waitFor("READY-42", in: terminal, timeout: 30, "the shell must accept input") else { return }
+        guard let terminal = readyShell(app, inputs: inputs) else { return }
 
         // Ctrl from the accessory row: without a delivered ^C the sleep keeps
         // the typed-ahead echo waiting for 30 s, well past this wait. The
@@ -668,6 +686,7 @@ final class OfflineRestoreConnectUITests: XCTestCase {
         sleep(2)
         let landscape = try XCTUnwrap(shellSize(app, terminal, unlike: portrait), screen(terminal))
         snapshot("8-landscape")
+        XCTAssertGreaterThanOrEqual(landscape.rows, 2, "the keyboard must leave room for output above the prompt")
         XCTAssertGreaterThan(landscape.columns, portrait.columns, "landscape must widen the PTY")
         XCTAssertLessThan(landscape.rows, portrait.rows, "landscape must shorten the PTY")
         XCUIDevice.shared.orientation = .portrait

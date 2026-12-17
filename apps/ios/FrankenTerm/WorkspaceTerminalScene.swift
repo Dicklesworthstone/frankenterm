@@ -2402,6 +2402,7 @@ struct WorkspaceTerminalScreen: View {
     }
     @State private var visit = UUID()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// A presentation returning to this screen is not another Connect action.
     @State private var initialConnectionConsumed = false
     @State private var pickingTheme = false
@@ -2421,38 +2422,7 @@ struct WorkspaceTerminalScreen: View {
         // background, so their text follows it.
         let chrome: ColorScheme = TerminalSessionTarget.isDark(backgroundHex) ? .dark : .light
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                MachineStrip(scene: scene)
-                if let session = scene.selectedSession, let target = scene.toolbarPasteTarget {
-                    // The navigation bar's glass filter makes iOS ask again even
-                    // after a real paste-button tap. Keep the system control on
-                    // the unfiltered machine strip, accessible with no keyboard.
-                    PasteButton(payloadType: String.self) { strings in
-                        Task { @MainActor in scene.deliverToolbarPaste(strings, to: target) }
-                    }
-                    .id(target)
-                    .labelStyle(.iconOnly)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
-                    .accessibilityIdentifier("terminal.paste")
-                    .padding(.trailing, 8)
-                }
-            }
-            .environment(\.colorScheme, chrome)
-            if let machine, scene.additionalSessions[machine.id]?.isEmpty == false
-                || scene.sessions[machine.id]?.additionalTerminalTarget != nil {
-                directTerminalStrip(machine).environment(\.colorScheme, chrome)
-            }
-            if let session = scene.selectedSession, session.phase == .live, let mux = session.muxState {
-                if !mux.panes.isEmpty {
-                    PaneStrip(session: session, state: mux,
-                              accent: Color(ftHex: machine.flatMap { scene.themes[$0.id]?.accent } ?? "#3B82F6"),
-                              onKeyboard: { Task { await scene.activateKeyboard() } },
-                              onNewTab: { session.newPersistentShell() })
-                        .environment(\.colorScheme, chrome)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
+            navigationStrips(machine, chrome: chrome)
             if let notice = scene.selectedSession?.persistentShellNotice {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -2586,6 +2556,48 @@ struct WorkspaceTerminalScreen: View {
         }
         .onChange(of: scene.selectedSession?.id) { _, _ in
             hostKeyReview = nil
+        }
+    }
+
+    private func navigationStrips(_ machine: SceneMachine?, chrome: ColorScheme) -> some View {
+        // Two stacked strips can leave just one terminal row above a landscape
+        // keyboard. Keep the same scroll views and paste target across rotations.
+        let strips = verticalSizeClass == .compact
+            ? AnyLayout(HStackLayout(spacing: 0))
+            : AnyLayout(VStackLayout(spacing: 0))
+        return strips {
+            HStack(spacing: 0) {
+                MachineStrip(scene: scene)
+                if let session = scene.selectedSession, let target = scene.toolbarPasteTarget {
+                    // The navigation bar's glass filter makes iOS ask again even
+                    // after a real paste-button tap. Keep the system control on
+                    // the unfiltered machine strip, accessible with no keyboard.
+                    PasteButton(payloadType: String.self) { strings in
+                        Task { @MainActor in scene.deliverToolbarPaste(strings, to: target) }
+                    }
+                    .id(target)
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(session.isViewingOnly || session.clipboardIsPresenting || session.localInputNeedsDecision)
+                    .accessibilityIdentifier("terminal.paste")
+                    .padding(.trailing, 8)
+                }
+            }
+            .environment(\.colorScheme, chrome)
+            if let machine, scene.additionalSessions[machine.id]?.isEmpty == false
+                || scene.sessions[machine.id]?.additionalTerminalTarget != nil {
+                directTerminalStrip(machine).environment(\.colorScheme, chrome)
+            }
+            if let session = scene.selectedSession, session.phase == .live, let mux = session.muxState {
+                if !mux.panes.isEmpty {
+                    PaneStrip(session: session, state: mux,
+                              accent: Color(ftHex: machine.flatMap { scene.themes[$0.id]?.accent } ?? "#3B82F6"),
+                              onKeyboard: { Task { await scene.activateKeyboard() } },
+                              onNewTab: { session.newPersistentShell() })
+                        .environment(\.colorScheme, chrome)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
         }
     }
 
