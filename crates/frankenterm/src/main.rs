@@ -9851,6 +9851,73 @@ enum StorageCommands {
         #[arg(long, default_value_t = 0)]
         checkpoint_lag_bytes: u64,
     },
+    /// Inspect a FrankenSQLite store and report precise recovery state
+    #[cfg(feature = "frankensqlite-backend")]
+    Inspect {
+        /// Path to the FrankenSQLite database file
+        #[arg(long)]
+        path: PathBuf,
+
+        /// Optional hard byte ceiling for full-storage diagnostics
+        #[arg(long)]
+        max_db_bytes: Option<u64>,
+
+        /// Output format (auto, plain, json)
+        #[arg(long, short = 'f', default_value = "json")]
+        format: String,
+    },
+    /// Losslessly convert control-plane tables between rusqlite and frankensqlite
+    /// while retaining the source database intact until equivalence passes
+    #[cfg(feature = "frankensqlite-backend")]
+    Convert {
+        /// Source backend (`rusqlite` or `frankensqlite`)
+        #[arg(long)]
+        from: String,
+
+        /// Destination backend (`rusqlite` or `frankensqlite`)
+        #[arg(long)]
+        to: String,
+
+        /// Path to the existing source database
+        #[arg(long)]
+        source: PathBuf,
+
+        /// Path to the destination database (must carry matching DDL or tables)
+        #[arg(long)]
+        dest: PathBuf,
+
+        /// Explicit tables to convert (if omitted, converts all user tables on source)
+        #[arg(long = "table")]
+        tables: Vec<String>,
+
+        /// Output format (auto, plain, json)
+        #[arg(long, short = 'f', default_value = "json")]
+        format: String,
+    },
+    /// Run a crash-safe, resumable migration from a JSONL recorder export into
+    /// FrankenSQLite while retaining the source file untouched until reconciliation
+    #[cfg(feature = "frankensqlite-recorder")]
+    MigrateRecorder {
+        /// Path to the source append-log JSONL file
+        #[arg(long)]
+        source: PathBuf,
+
+        /// Path to the destination FrankenSQLite recorder database (`events.fsqlite3`)
+        #[arg(long)]
+        dest: PathBuf,
+
+        /// Stable migration identifier recorded in `recorder_migration_journal`
+        #[arg(long, default_value = "cli-migration-v1")]
+        migration_id: String,
+
+        /// Number of records per atomic batch
+        #[arg(long, default_value_t = 64)]
+        chunk_size: usize,
+
+        /// Output format (auto, plain, json)
+        #[arg(long, short = 'f', default_value = "json")]
+        format: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -47024,6 +47091,14 @@ fn export_record_casr_snapshot(
             recorder_dir.join("events.sqlite3"),
             read_limits.max_record_payload_bytes,
         )?),
+        #[cfg(feature = "frankensqlite-recorder")]
+        RecorderBackendSelection::FrankenSqlite => Box::new(
+            frankenterm_core::recorder_storage::FrankenSqliteEventReader::open_bounded_with_cx(
+                cx,
+                recorder_dir.join("events.fsqlite3"),
+                read_limits.max_record_payload_bytes,
+            )?,
+        ),
     };
     let actor = ActorIdentity::new(ActorKind::Human, "cli.record.export_casr");
     let audit_log = AuditLog::new(Default::default());
@@ -52223,7 +52298,12 @@ async fn run_watcher(
         frankenterm_core::cx::Cx::current().unwrap_or_else(frankenterm_core::cx::for_request);
     let storage =
         StorageHandle::with_config_with_cx(&watch_storage_cx, &db_path, storage_config).await?;
-    tracing::info!(db_path = %db_path, "Storage initialized");
+    tracing::info!(
+        db_path = %db_path,
+        control_plane_backend = storage.backend_name(),
+        recorder_backend = %recorder_startup_selection.selected_backend,
+        "Storage initialized"
+    );
     let scrollback_status = storage.scrollback_mmap_status();
     match scrollback_status.state {
         frankenterm_core::storage::ScrollbackMmapBackendState::Active => {
@@ -82214,6 +82294,171 @@ fn handle_storage_command(command: StorageCommands) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 print!("{}", doctor.render_text(&report));
+            }
+        }
+        #[cfg(feature = "frankensqlite-backend")]
+        StorageCommands::Inspect {
+            path,
+            max_db_bytes,
+            format,
+        } => {
+            let open_cfg = frankenterm_frankensqlite::FsqlOpenConfig {
+                read_only: true,
+                wal_mode: false,
+                max_db_bytes,
+                ..frankenterm_frankensqlite::FsqlOpenConfig::default()
+            };
+            let state = match frankenterm_frankensqlite::FrankenSqliteRecorderStore::open(
+                &path, &open_cfg,
+            ) {
+                Ok(store) => store.audit_recovery_state(),
+                Err(_) => frankenterm_frankensqlite::FrankenSqliteEngine::inspect_path_recovery_state(
+                    &path, &open_cfg,
+                ),
+            };
+            let clean = matches!(
+                state,
+                frankenterm_frankensqlite::FsqlRecoveryState::Clean { .. }
+            );
+            if format.eq_ignore_ascii_case("json") {
+                let payload = serde_json::json!({
+                    "ok": clean,
+                    "backend": "frankensqlite",
+                    "path": path.display().to_string(),
+                    "recovery_state": state,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "backend=frankensqlite path={} recovery_state={:?}",
+                    path.display(),
+                    state
+                );
+            }
+            if !clean {
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "frankensqlite-backend")]
+        StorageCommands::Convert {
+            from,
+            to,
+            source,
+            dest,
+            tables,
+            format,
+        } => {
+            use frankenterm_core::storage_backend_converter::{convert_db, verify_equivalence};
+            use frankenterm_core::storage_backend_frankensqlite_stub::FrankenSQLiteBackend;
+            use frankenterm_core::storage_backend_helpers::list_user_tables;
+            use frankenterm_core::storage_backend_trait::{
+                OpenConfig, RusqliteBackend, StorageBackend,
+            };
+
+            let open_backend = |kind: &str,
+                                path: &Path,
+                                read_only: bool|
+             -> anyhow::Result<Box<dyn StorageBackend>> {
+                let cfg = OpenConfig {
+                    read_only,
+                    wal_mode: !read_only,
+                    page_size_hint: None,
+                };
+                match kind.trim().to_ascii_lowercase().as_str() {
+                    "rusqlite" => Ok(Box::new(RusqliteBackend::open_path(path, &cfg)?)),
+                    "frankensqlite" => Ok(Box::new(FrankenSQLiteBackend::open_path(path, &cfg)?)),
+                    other => anyhow::bail!(
+                        "unsupported storage backend '{other}' (use 'rusqlite' or 'frankensqlite')"
+                    ),
+                }
+            };
+
+            let src_bytes_before = std::fs::read(&source)?;
+            let src_sha_before = frankenterm_frankensqlite::sha256_hex(&src_bytes_before);
+            let src_backend = open_backend(&from, &source, true)?;
+            let dst_backend = open_backend(&to, &dest, false)?;
+
+            let target_tables = if tables.is_empty() {
+                list_user_tables(src_backend.as_ref())?
+            } else {
+                tables
+            };
+            let table_refs: Vec<&str> = target_tables.iter().map(String::as_str).collect();
+            let outcome = convert_db(src_backend.as_ref(), dst_backend.as_ref(), &table_refs)?;
+            verify_equivalence(src_backend.as_ref(), dst_backend.as_ref(), &table_refs)?;
+
+            let src_bytes_after = std::fs::read(&source)?;
+            let src_sha_after = frankenterm_frankensqlite::sha256_hex(&src_bytes_after);
+            anyhow::ensure!(
+                src_sha_before == src_sha_after,
+                "source database digest drifted during conversion"
+            );
+
+            if format.eq_ignore_ascii_case("json") {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "from_backend": src_backend.backend_name(),
+                    "to_backend": dst_backend.backend_name(),
+                    "source": source.display().to_string(),
+                    "dest": dest.display().to_string(),
+                    "source_preserved": true,
+                    "source_sha256": src_sha_after,
+                    "tables": outcome.tables,
+                    "rows_per_table": outcome.rows_per_table,
+                    "total_rows": outcome.total_rows,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Converted {} rows across {} table(s) from {} to {} (source preserved, verified).",
+                    outcome.total_rows,
+                    outcome.tables.len(),
+                    src_backend.backend_name(),
+                    dst_backend.backend_name()
+                );
+            }
+        }
+        #[cfg(feature = "frankensqlite-recorder")]
+        StorageCommands::MigrateRecorder {
+            source,
+            dest,
+            migration_id,
+            chunk_size,
+            format,
+        } => {
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let store = frankenterm_frankensqlite::FrankenSqliteRecorderStore::open(
+                &dest,
+                &frankenterm_frankensqlite::FsqlOpenConfig::default(),
+            )?;
+            let report = frankenterm_frankensqlite::CrashSafeMigrator::migrate_append_log_file(
+                &migration_id,
+                &source,
+                &[],
+                &store,
+                chunk_size.max(1),
+                now_ms(),
+                &frankenterm_frankensqlite::MigrationFaultConfig::default(),
+            )?;
+            if format.eq_ignore_ascii_case("json") {
+                let payload = serde_json::json!({
+                    "ok": report.reconciled,
+                    "backend": "frankensqlite",
+                    "report": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Migrated {} recorder events into {} (reconciled={}, source_preserved={}).",
+                    report.total_target_events,
+                    dest.display(),
+                    report.reconciled,
+                    report.source_preserved
+                );
             }
         }
     }
@@ -123537,6 +123782,7 @@ recorder_backend = "rusqlite"
         );
     }
 
+    #[cfg(not(feature = "frankensqlite-recorder"))]
     #[test]
     fn watcher_startup_frankensqlite_selection_fails_closed_without_side_effects() {
         run_async_test(async {
@@ -123812,6 +124058,11 @@ recorder_backend = "rusqlite"
                             .unwrap();
                         assert!(in_use_bytes <= 2 * 1024 * 1024, "{in_use_bytes}");
                         Box::new(sqlite.event_reader())
+                    }
+                    #[cfg(feature = "frankensqlite-recorder")]
+                    RecorderStorageInstance::FrankenSqlite(fsql) => {
+                        assert!(!append_log.data_path.exists());
+                        Box::new(fsql.event_reader())
                     }
                 };
                 let mut cursor = reader.open_cursor_from_start().unwrap();
@@ -157034,12 +157285,23 @@ A  docs/new-proof.md\n";
             directory.path(),
             &CasrExportRequest::default(),
         )
-        .expect_err("unavailable backend must fail before source I/O");
+        .expect_err("unavailable or missing backend store must fail closed");
+        #[cfg(not(feature = "frankensqlite-recorder"))]
         assert!(
             error
                 .downcast_ref::<RecorderBackendSelectionError>()
                 .is_some()
         );
+        #[cfg(feature = "frankensqlite-recorder")]
+        {
+            let _ = std::any::type_name::<RecorderBackendSelectionError>();
+            assert!(
+                error
+                    .downcast_ref::<frankenterm_core::recorder_storage::EventCursorError>()
+                    .is_some(),
+                "missing frankensqlite store must fail closed with EventCursorError: {error:?}"
+            );
+        }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 

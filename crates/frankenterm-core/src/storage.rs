@@ -1833,6 +1833,8 @@ impl SessionCheckpointReceipt {
 /// Configuration for the storage handle
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
+    /// Control-plane database engine selector (`rusqlite` or `frankensqlite`).
+    pub control_plane_backend: crate::config::ControlPlaneStorageBackend,
     /// Maximum number of pending write commands before backpressure
     pub write_queue_size: usize,
     /// Maximum number of idle read connections retained per database path.
@@ -1910,6 +1912,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            control_plane_backend: crate::config::ControlPlaneStorageBackend::default(),
             write_queue_size: 1024,
             read_pool_size: DEFAULT_READ_POOL_MAX_PER_PATH,
             reservation_config: PaneReservationConfig::default(),
@@ -1979,6 +1982,7 @@ impl From<&crate::config::StorageConfig> for StorageConfig {
     /// zeros cannot collapse the writer channel or read-pool retention.
     fn from(app: &crate::config::StorageConfig) -> Self {
         Self {
+            control_plane_backend: app.control_plane_backend,
             write_queue_size: (app.writer_queue_size as usize).max(1),
             read_pool_size: (app.read_pool_size as usize).max(1),
             background_fts: app.fts.clone(),
@@ -4182,6 +4186,166 @@ fn default_storage_backend_provider_with_read_pool_size(
     Arc::new(RusqliteStorageBackendProvider::new(read_pool_size))
 }
 
+#[cfg(feature = "frankensqlite-backend")]
+#[derive(Debug, Default)]
+struct FrankenSQLiteStorageBackendProvider;
+
+#[cfg(feature = "frankensqlite-backend")]
+struct FrankenSQLiteReadBackendLoan {
+    backend: crate::storage_backend_frankensqlite_stub::FrankenSQLiteBackend,
+}
+
+#[cfg(feature = "frankensqlite-backend")]
+impl StorageBackendLoan for FrankenSQLiteReadBackendLoan {
+    fn backend(&self) -> &dyn StorageBackend {
+        &self.backend
+    }
+}
+
+#[cfg(feature = "frankensqlite-backend")]
+fn initialize_control_plane_schema_on_backend(
+    backend: &crate::storage_backend_frankensqlite_stub::FrankenSQLiteBackend,
+) -> Result<()> {
+    let current = i32::try_from(
+        backend
+            .user_version()
+            .map_err(|err| storage_backend_error("Read control-plane user_version", err))?,
+    )
+    .map_err(|_| StorageError::Corruption {
+        details: "control-plane user_version exceeds i32::MAX".to_string(),
+    })?;
+    if current > SCHEMA_VERSION {
+        return Err(StorageError::SchemaTooNew {
+            current,
+            supported: SCHEMA_VERSION,
+        }
+        .into());
+    }
+    let has_panes = backend
+        .query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'panes' LIMIT 1",
+        )
+        .map_err(|err| storage_backend_error("Inspect control-plane panes table", err))?
+        .is_some();
+    if current != 0 && !has_panes {
+        return Err(StorageError::Corruption {
+            details: format!(
+                "schema version {current} is missing mandatory panes authority table"
+            ),
+        }
+        .into());
+    }
+    if current == 0 || !has_panes {
+        backend.execute_batch(SCHEMA_SQL).map_err(|err| {
+            StorageError::MigrationFailed(format!("FrankenSQLite SCHEMA_SQL init failed: {err}"))
+        })?;
+        let now = now_ms();
+        let _ = backend.query_row_cells(
+            "INSERT OR REPLACE INTO ft_meta (id, schema_version, min_compatible_ft, created_by_ft, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            &[
+                crate::storage_backend_trait::ToSqlValue::Integer(i64::from(SCHEMA_VERSION)),
+                crate::storage_backend_trait::ToSqlValue::Text(crate::VERSION),
+                crate::storage_backend_trait::ToSqlValue::Text(crate::VERSION),
+                crate::storage_backend_trait::ToSqlValue::Integer(now),
+            ],
+        );
+        backend
+            .set_user_version(u32::try_from(SCHEMA_VERSION).unwrap_or(0))
+            .map_err(|err| storage_backend_error("Set control-plane user_version", err))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "frankensqlite-backend")]
+impl StorageBackendProvider for FrankenSQLiteStorageBackendProvider {
+    fn open_writer_backend(
+        &self,
+        request: StorageWriterOpenRequest,
+    ) -> Result<Box<dyn StorageBackend>> {
+        if let Some(cx) = request.cx.as_ref() {
+            StorageHandle::checkpoint_storage_open(cx, "before frankensqlite database open")?;
+        }
+        let open_config = crate::storage_backend_trait::OpenConfig {
+            read_only: false,
+            wal_mode: true,
+            page_size_hint: None,
+        };
+        let backend = crate::storage_backend_frankensqlite_stub::FrankenSQLiteBackend::open_path(
+            Path::new(&request.db_path),
+            &open_config,
+        )
+        .map_err(|e| {
+            StorageError::Database(format!("Failed to open frankensqlite database: {e}"))
+        })?;
+        backend
+            .set_busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|err| storage_backend_error("Set frankensqlite busy timeout", err))?;
+        backend
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| {
+                StorageError::Database(format!("Failed to enable foreign_keys PRAGMA: {e}"))
+            })?;
+        initialize_control_plane_schema_on_backend(&backend)?;
+        ensure_db_permissions(Path::new(&request.db_path), !request.db_existed)?;
+        Ok(Box::new(backend))
+    }
+
+    fn lend_read_backend<'a>(&'a self, db_path: &str) -> Result<Box<dyn StorageBackendLoan + 'a>> {
+        let config = crate::storage_backend_trait::OpenConfig {
+            read_only: true,
+            wal_mode: false,
+            page_size_hint: None,
+        };
+        let backend = crate::storage_backend_frankensqlite_stub::FrankenSQLiteBackend::open(
+            db_path, &config,
+        )
+        .map_err(|err| storage_backend_error("Open frankensqlite read connection", err))?;
+        backend
+            .set_busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|err| storage_backend_error("Set frankensqlite reader busy timeout", err))?;
+        Ok(Box::new(FrankenSQLiteReadBackendLoan { backend }))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "frankensqlite"
+    }
+}
+
+fn resolve_control_plane_backend_provider(
+    backend: crate::config::ControlPlaneStorageBackend,
+    read_pool_size: usize,
+) -> Result<Arc<dyn StorageBackendProvider>> {
+    let effective = match std::env::var("FT_STORAGE_BACKEND") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "rusqlite" => crate::config::ControlPlaneStorageBackend::Rusqlite,
+            "frankensqlite" => crate::config::ControlPlaneStorageBackend::FrankenSqlite,
+            other => {
+                return Err(StorageError::Database(format!(
+                    "unsupported FT_STORAGE_BACKEND '{other}' (expected 'rusqlite' or 'frankensqlite')"
+                ))
+                .into());
+            }
+        },
+        _ => backend,
+    };
+    match effective {
+        crate::config::ControlPlaneStorageBackend::Rusqlite => Ok(
+            default_storage_backend_provider_with_read_pool_size(read_pool_size),
+        ),
+        #[cfg(feature = "frankensqlite-backend")]
+        crate::config::ControlPlaneStorageBackend::FrankenSqlite => {
+            Ok(Arc::new(FrankenSQLiteStorageBackendProvider))
+        }
+        #[cfg(not(feature = "frankensqlite-backend"))]
+        crate::config::ControlPlaneStorageBackend::FrankenSqlite => Err(StorageError::Database(
+            "control-plane backend frankensqlite is unavailable: build with --features frankensqlite-backend"
+                .to_string(),
+        )
+        .into()),
+    }
+}
+
 fn register_storage_backend_provider(db_path: &str, provider: &Arc<dyn StorageBackendProvider>) {
     let provider_name = provider.provider_name();
     let mut registry = storage_backend_provider_registry()
@@ -4291,6 +4455,13 @@ pub struct StorageHandle {
 }
 
 impl StorageHandle {
+    /// Return the actual active control-plane storage backend name
+    /// (`"rusqlite"` or `"frankensqlite"`).
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        self.backend_provider.provider_name()
+    }
+
     /// Report the effective per-pane v2 scrollback ring backend, limit, policy
     /// contracts, and live counters (available both before and during capture).
     #[must_use]
@@ -5099,13 +5270,9 @@ impl StorageHandle {
         cx: Option<&crate::cx::Cx>,
     ) -> Result<Self> {
         let read_pool_size = config.read_pool_size.max(1);
-        Self::with_config_inner_with_provider(
-            db_path,
-            config,
-            cx,
-            default_storage_backend_provider_with_read_pool_size(read_pool_size),
-        )
-        .await
+        let provider =
+            resolve_control_plane_backend_provider(config.control_plane_backend, read_pool_size)?;
+        Self::with_config_inner_with_provider(db_path, config, cx, provider).await
     }
 
     async fn with_config_inner_with_provider(
@@ -24308,6 +24475,9 @@ fn implemented_recorder_backend_name(backend: RecorderBackendKind) -> Result<&'s
     match backend {
         RecorderBackendKind::AppendLog => Ok("append_log"),
         RecorderBackendKind::Rusqlite => Ok("rusqlite"),
+        #[cfg(feature = "frankensqlite-recorder")]
+        RecorderBackendKind::FrankenSqlite => Ok("frankensqlite"),
+        #[cfg(not(feature = "frankensqlite-recorder"))]
         RecorderBackendKind::FrankenSqlite => Err(StorageError::Database(
             "reserved FrankenSQLite backend cannot own a recorder delivery obligation".to_string(),
         )
@@ -24319,6 +24489,8 @@ fn parse_implemented_recorder_backend(value: &str) -> Result<RecorderBackendKind
     match value {
         "append_log" => Ok(RecorderBackendKind::AppendLog),
         "rusqlite" => Ok(RecorderBackendKind::Rusqlite),
+        #[cfg(feature = "frankensqlite-recorder")]
+        "frankensqlite" => Ok(RecorderBackendKind::FrankenSqlite),
         other => Err(StorageError::Database(format!(
             "recorder delivery ledger contains unsupported target backend {other:?}"
         ))

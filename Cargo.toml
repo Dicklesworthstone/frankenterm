@@ -11,6 +11,7 @@ members = [
     "crates/frankenterm-terminal-wire",
     "crates/frankenterm-mux-core",
     "crates/frankenterm-vt-fixtures",
+    "crates/frankenterm-frankensqlite",
     "crates/frankenterm-redactor",
     "crates/frankenterm-core-ars",
     "crates/frankenterm-core-tantivy",
@@ -622,6 +623,9 @@ criterion = "0.8.2"
 # here puts two incompatible asupersync crates in one graph (dependabot's 0.7.0 bump in b0dabae29 did).
 asupersync = { version = "=0.6.2" }
 asupersync-macros = { version = "=0.6.0" }
+# FrankenSQLite (pure-Rust SQLite engine aligned with asupersync =0.6.2; zero C SQLite)
+fsqlite = { version = "=0.5.1", default-features = false, features = ["native", "fts5", "misc"] }
+frankenterm-frankensqlite = { path = "crates/frankenterm-frankensqlite" }
 log = "0.4.32"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 glob = "0.3.3"

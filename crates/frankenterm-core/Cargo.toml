@@ -100,6 +100,7 @@ hex = "0.4"
 
 # Database
 rusqlite.workspace = true
+frankenterm-frankensqlite = { workspace = true, optional = true }
 hostname.workspace = true
 procinfo = { path = "../../frankenterm/procinfo", default-features = false }
 
@@ -1007,13 +1008,10 @@ sync = []
 # no-op until those are gone.
 asupersync-runtime = []
 recorder-lexical = ["dep:tantivy"]
-frankensqlite-recorder = []
-# br-ft-kcdqp: feature gate for the StorageBackend implementation
-# backed by frankensqlite (vs the default rusqlite). Default OFF;
-# this is empty integration scaffolding, not a live fsqlite dependency.
-# Run scripts/check_frankensqlite_readiness.py and complete the one-runtime
-# dependency-cohort migration before adding or enabling the backend.
-frankensqlite-backend = []
+frankensqlite-recorder = ["dep:frankenterm-frankensqlite"]
+# br-ft-kcdqp / Dicklesworthstone/frankenterm#164: live pure-Rust FrankenSQLite
+# StorageBackend implementation backed by `frankenterm-frankensqlite` (`fsqlite = "=0.5.1"`).
+frankensqlite-backend = ["dep:frankenterm-frankensqlite"]
 disk-pressure = ["dep:nix"]
 semantic-search = ["dep:tokenizers", "dep:safetensors", "dep:half", "dep:fastembed", "dep:rmp-serde"]
 # Feature gate for FrankenSearch integration.

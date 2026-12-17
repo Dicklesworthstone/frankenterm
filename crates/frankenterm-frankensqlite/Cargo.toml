@@ -1,0 +1,25 @@
+[package]
+name = "frankenterm-frankensqlite"
+description = "Pure-Rust FrankenSQLite storage, recorder, and crash-safe migration engine for FrankenTerm (zero bundled C SQLite, aligned with asupersync =0.6.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+frankenterm-redactor = { path = "../frankenterm-redactor" }
+fsqlite.workspace = true
+hex = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

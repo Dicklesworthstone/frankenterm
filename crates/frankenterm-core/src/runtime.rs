@@ -19356,6 +19356,22 @@ mod tests {
                     .map(|record| record.event)
                     .collect()
             }
+            #[cfg(feature = "frankensqlite-recorder")]
+            RecorderBackendKind::FrankenSqlite => {
+                let fsql_cfg = config.frankensqlite_config();
+                let reader =
+                    crate::recorder_storage::FrankenSqliteEventReader::new(fsql_cfg.db_path);
+                let mut cursor = reader
+                    .open_cursor_from_start()
+                    .expect("open selected frankensqlite recorder cursor");
+                cursor
+                    .next_batch(16)
+                    .expect("read selected frankensqlite recorder events")
+                    .into_iter()
+                    .map(|record| record.event)
+                    .collect()
+            }
+            #[cfg(not(feature = "frankensqlite-recorder"))]
             RecorderBackendKind::FrankenSqlite => {
                 panic!("reserved FrankenSQLite backend has no delivery test reader")
             }

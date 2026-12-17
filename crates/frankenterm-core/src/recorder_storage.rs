@@ -45,6 +45,11 @@ use crate::runtime_async::Mutex;
 
 use crate::recording::RecorderEvent;
 
+#[cfg(feature = "frankensqlite-recorder")]
+pub use crate::recorder_storage_frankensqlite::{
+    FrankenSqliteEventReader, FrankenSqliteRecorderStorage, FrankenSqliteStorageConfig,
+};
+
 /// Stable backend identity for recorder storage implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,11 +112,19 @@ pub enum RecorderBackendSelection {
     AppendLog,
     /// Recorder database implemented with the `rusqlite` crate.
     Rusqlite,
+    /// Pure-Rust recorder database implemented with FrankenSQLite (`fsqlite = "=0.5.1"`).
+    #[cfg(feature = "frankensqlite-recorder")]
+    FrankenSqlite,
 }
 
 impl RecorderBackendSelection {
     /// Every backend that is implemented and safe to construct.
+    #[cfg(not(feature = "frankensqlite-recorder"))]
     pub const ALL: [Self; 2] = [Self::AppendLog, Self::Rusqlite];
+
+    /// Every backend that is implemented and safe to construct.
+    #[cfg(feature = "frankensqlite-recorder")]
+    pub const ALL: [Self; 3] = [Self::AppendLog, Self::Rusqlite, Self::FrankenSqlite];
 
     /// Return the public backend identity represented by this selection.
     #[must_use]
@@ -119,6 +132,8 @@ impl RecorderBackendSelection {
         match self {
             Self::AppendLog => RecorderBackendKind::AppendLog,
             Self::Rusqlite => RecorderBackendKind::Rusqlite,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite => RecorderBackendKind::FrankenSqlite,
         }
     }
 }
@@ -149,6 +164,9 @@ pub fn select_recorder_backend(
     match requested {
         RecorderBackendKind::AppendLog => Ok(RecorderBackendSelection::AppendLog),
         RecorderBackendKind::Rusqlite => Ok(RecorderBackendSelection::Rusqlite),
+        #[cfg(feature = "frankensqlite-recorder")]
+        RecorderBackendKind::FrankenSqlite => Ok(RecorderBackendSelection::FrankenSqlite),
+        #[cfg(not(feature = "frankensqlite-recorder"))]
         RecorderBackendKind::FrankenSqlite => Err(RecorderBackendSelectionError { requested }),
     }
 }
@@ -1067,6 +1085,14 @@ impl RecorderStorageConfig {
     ) -> std::result::Result<RecorderBackendSelection, RecorderBackendSelectionError> {
         select_recorder_backend(self.backend)
     }
+
+    /// Derive the live FrankenSQLite recorder configuration from this config's
+    /// database directory and batch limits.
+    #[cfg(feature = "frankensqlite-recorder")]
+    #[must_use]
+    pub fn frankensqlite_config(&self) -> FrankenSqliteStorageConfig {
+        FrankenSqliteStorageConfig::from_rusqlite_sibling(&self.rusqlite)
+    }
 }
 
 impl Default for RecorderStorageConfig {
@@ -1084,6 +1110,8 @@ impl Default for RecorderStorageConfig {
 pub enum RecorderStorageInstance {
     AppendLog(AppendLogRecorderStorage),
     Rusqlite(RusqliteRecorderStorage),
+    #[cfg(feature = "frankensqlite-recorder")]
+    FrankenSqlite(FrankenSqliteRecorderStorage),
 }
 
 impl RecorderStorageInstance {
@@ -1094,6 +1122,8 @@ impl RecorderStorageInstance {
                 .retention
                 .is_some_and(AppendLogRetention::has_time_policy),
             Self::Rusqlite(_) => false,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(_) => false,
         }
     }
 
@@ -1103,6 +1133,8 @@ impl RecorderStorageInstance {
         match self {
             Self::AppendLog(storage) => Self::AppendLog(storage.with_retention(retention)),
             other @ Self::Rusqlite(_) => other,
+            #[cfg(feature = "frankensqlite-recorder")]
+            other @ Self::FrankenSqlite(_) => other,
         }
     }
 
@@ -1112,11 +1144,13 @@ impl RecorderStorageInstance {
         match self {
             Self::Rusqlite(storage) => Self::Rusqlite(storage.with_retention(retention)),
             other @ Self::AppendLog(_) => other,
+            #[cfg(feature = "frankensqlite-recorder")]
+            other @ Self::FrankenSqlite(_) => other,
         }
     }
 
     /// Run opted-in append-log time retention, including during idle capture.
-    /// The selected rusqlite backend has no segment age policy.
+    /// The selected SQLite backends have no segment age policy.
     pub async fn maintain_retention_with_cx(
         &self,
         cx: &crate::cx::Cx,
@@ -1124,6 +1158,13 @@ impl RecorderStorageInstance {
         match self {
             Self::AppendLog(storage) => storage.maintain_retention_with_cx(cx).await,
             Self::Rusqlite(_) => {
+                if let Some(error) = recorder_pre_cancelled_error("retention", cx) {
+                    return Err(error);
+                }
+                Ok(RecorderRetentionMaintenance::default())
+            }
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(_) => {
                 if let Some(error) = recorder_pre_cancelled_error("retention", cx) {
                     return Err(error);
                 }
@@ -1138,6 +1179,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.backend_kind(),
             Self::Rusqlite(inner) => inner.backend_kind(),
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.backend_kind(),
         }
     }
 
@@ -1145,6 +1188,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.append_log_data_path(),
             Self::Rusqlite(inner) => inner.append_log_data_path(),
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.append_log_data_path(),
         }
     }
 
@@ -1155,6 +1200,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.append_batch(req).await,
             Self::Rusqlite(inner) => inner.append_batch(req).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.append_batch(req).await,
         }
     }
 
@@ -1166,6 +1213,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.append_batch_with_cx(cx, req).await,
             Self::Rusqlite(inner) => inner.append_batch_with_cx(cx, req).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.append_batch_with_cx(cx, req).await,
         }
     }
 
@@ -1176,6 +1225,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.flush(mode).await,
             Self::Rusqlite(inner) => inner.flush(mode).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.flush(mode).await,
         }
     }
 
@@ -1187,6 +1238,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.flush_with_cx(cx, mode).await,
             Self::Rusqlite(inner) => inner.flush_with_cx(cx, mode).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.flush_with_cx(cx, mode).await,
         }
     }
 
@@ -1197,6 +1250,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.read_checkpoint(consumer).await,
             Self::Rusqlite(inner) => inner.read_checkpoint(consumer).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.read_checkpoint(consumer).await,
         }
     }
 
@@ -1208,6 +1263,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.read_checkpoint_with_cx(cx, consumer).await,
             Self::Rusqlite(inner) => inner.read_checkpoint_with_cx(cx, consumer).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.read_checkpoint_with_cx(cx, consumer).await,
         }
     }
 
@@ -1218,6 +1275,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.commit_checkpoint(checkpoint).await,
             Self::Rusqlite(inner) => inner.commit_checkpoint(checkpoint).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.commit_checkpoint(checkpoint).await,
         }
     }
 
@@ -1229,6 +1288,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.commit_checkpoint_with_cx(cx, checkpoint).await,
             Self::Rusqlite(inner) => inner.commit_checkpoint_with_cx(cx, checkpoint).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.commit_checkpoint_with_cx(cx, checkpoint).await,
         }
     }
 
@@ -1236,6 +1297,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.health().await,
             Self::Rusqlite(inner) => inner.health().await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.health().await,
         }
     }
 
@@ -1243,6 +1306,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.health_with_cx(cx).await,
             Self::Rusqlite(inner) => inner.health_with_cx(cx).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.health_with_cx(cx).await,
         }
     }
 
@@ -1250,6 +1315,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.lag_metrics().await,
             Self::Rusqlite(inner) => inner.lag_metrics().await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.lag_metrics().await,
         }
     }
 
@@ -1260,6 +1327,8 @@ impl RecorderStorage for RecorderStorageInstance {
         match self {
             Self::AppendLog(inner) => inner.lag_metrics_with_cx(cx).await,
             Self::Rusqlite(inner) => inner.lag_metrics_with_cx(cx).await,
+            #[cfg(feature = "frankensqlite-recorder")]
+            Self::FrankenSqlite(inner) => inner.lag_metrics_with_cx(cx).await,
         }
     }
 }
@@ -1291,7 +1360,35 @@ pub fn bootstrap_recorder_storage(
             let storage = RusqliteRecorderStorage::open(config.rusqlite)?;
             Ok(RecorderStorageInstance::Rusqlite(storage))
         }
+        #[cfg(feature = "frankensqlite-recorder")]
+        RecorderBackendSelection::FrankenSqlite => {
+            let fsql_cfg = config.frankensqlite_config();
+            tracing::info!(
+                target: "recorder::bootstrap",
+                backend = %RecorderBackendKind::FrankenSqlite,
+                db_path = %fsql_cfg.db_path.display(),
+                "Bootstrapping recorder frankensqlite backend"
+            );
+            let storage = FrankenSqliteRecorderStorage::open(fsql_cfg)?;
+            Ok(RecorderStorageInstance::FrankenSqlite(storage))
+        }
     }
+}
+
+/// Bootstrap a live FrankenSQLite recorder backend with an explicit
+/// [`FrankenSqliteStorageConfig`] (including optional `max_db_bytes` ceiling).
+#[cfg(feature = "frankensqlite-recorder")]
+pub fn bootstrap_recorder_storage_with_frankensqlite(
+    fsql_cfg: FrankenSqliteStorageConfig,
+) -> std::result::Result<RecorderStorageInstance, RecorderStorageError> {
+    tracing::info!(
+        target: "recorder::bootstrap",
+        backend = %RecorderBackendKind::FrankenSqlite,
+        db_path = %fsql_cfg.db_path.display(),
+        "Bootstrapping recorder frankensqlite backend"
+    );
+    let storage = FrankenSqliteRecorderStorage::open(fsql_cfg)?;
+    Ok(RecorderStorageInstance::FrankenSqlite(storage))
 }
 
 /// Baseline append-only recorder backend.
@@ -6395,6 +6492,8 @@ mod tests {
                     RecorderBlockingTestOperation::Flush => inner.flush_test_hook = Some(hook),
                 }
             }
+            #[cfg(feature = "frankensqlite-recorder")]
+            RecorderStorageInstance::FrankenSqlite(_) => {}
         }
     }
 
@@ -6423,6 +6522,8 @@ mod tests {
                     RecorderBlockingTestOperation::Flush => inner.flush_test_hook = None,
                 }
             }
+            #[cfg(feature = "frankensqlite-recorder")]
+            RecorderStorageInstance::FrankenSqlite(_) => {}
         }
     }
 
@@ -6473,6 +6574,21 @@ mod tests {
             (RecorderStorageInstance::Rusqlite(storage), RecorderBlockingTestOperation::Flush) => {
                 storage.flush_in_flight.load(Ordering::Acquire)
             }
+            #[cfg(feature = "frankensqlite-recorder")]
+            (
+                RecorderStorageInstance::FrankenSqlite(storage),
+                RecorderBlockingTestOperation::Append,
+            ) => storage.in_flight_count(),
+            #[cfg(feature = "frankensqlite-recorder")]
+            (
+                RecorderStorageInstance::FrankenSqlite(storage),
+                RecorderBlockingTestOperation::Checkpoint,
+            ) => storage.checkpoint_in_flight_count(),
+            #[cfg(feature = "frankensqlite-recorder")]
+            (
+                RecorderStorageInstance::FrankenSqlite(storage),
+                RecorderBlockingTestOperation::Flush,
+            ) => storage.flush_in_flight_count(),
         }
     }
 
@@ -6767,6 +6883,7 @@ mod tests {
         assert_eq!(storage.backend_kind(), RecorderBackendKind::Rusqlite);
     }
 
+    #[cfg(not(feature = "frankensqlite-recorder"))]
     #[test]
     fn bootstrap_rejects_frankensqlite_before_creating_a_database() {
         let dir = tempdir().unwrap();
@@ -6798,6 +6915,36 @@ recorder_backend = "frankensqlite"
         assert!(!db_path.exists());
     }
 
+    #[cfg(feature = "frankensqlite-recorder")]
+    #[test]
+    fn bootstrap_opens_live_frankensqlite_and_refuses_corrupt_file_without_mutation() {
+        let dir = tempdir().unwrap();
+        let mut config = recorder_test_config(dir.path());
+        config.backend = RecorderBackendKind::FrankenSqlite;
+
+        assert_eq!(
+            config.select_backend().unwrap(),
+            RecorderBackendSelection::FrankenSqlite
+        );
+        let storage = bootstrap_recorder_storage(config.clone()).unwrap();
+        assert_eq!(storage.backend_kind(), RecorderBackendKind::FrankenSqlite);
+        let expected_db = config.frankensqlite_config().db_path;
+        assert!(expected_db.exists(), "live events.fsqlite3 must be created");
+
+        // Corrupt existing file must fail closed without mutating its sentinel bytes.
+        let corrupt_path = dir.path().join("corrupt.fsqlite3");
+        let sentinel = b"not-a-database-and-must-remain-byte-identical";
+        std::fs::write(&corrupt_path, sentinel).unwrap();
+        let err = FrankenSqliteRecorderStorage::open(FrankenSqliteStorageConfig {
+            db_path: corrupt_path.clone(),
+            ..FrankenSqliteStorageConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.class(), RecorderStorageErrorClass::Corruption);
+        assert_eq!(std::fs::read(&corrupt_path).unwrap().as_slice(), sentinel);
+    }
+
+    #[cfg(not(feature = "frankensqlite-recorder"))]
     #[test]
     fn bootstrap_rejection_does_not_mutate_an_existing_database_path() {
         let dir = tempdir().unwrap();
@@ -13130,9 +13277,9 @@ recorder_backend = "frankensqlite"
         };
         assert_eq!(err.class(), RecorderStorageErrorClass::Corruption);
 
-        let err = RecorderStorageError::BackendSelection(
-            select_recorder_backend(RecorderBackendKind::FrankenSqlite).unwrap_err(),
-        );
+        let err = RecorderStorageError::BackendSelection(RecorderBackendSelectionError {
+            requested: RecorderBackendKind::FrankenSqlite,
+        });
         assert_eq!(err.class(), RecorderStorageErrorClass::TerminalConfig);
 
         let err = RecorderStorageError::BackendUnavailable {

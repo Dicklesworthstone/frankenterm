@@ -1430,6 +1430,17 @@ pub fn open_selected_recorder_reader(
             .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
             Box::new(r)
         }
+        #[cfg(feature = "frankensqlite-recorder")]
+        RecorderBackendSelection::FrankenSqlite => {
+            let db_path = recorder_dir.join("events.fsqlite3");
+            let r = crate::recorder_storage::FrankenSqliteEventReader::open_bounded_with_cx(
+                &cx,
+                db_path,
+                limits.max_record_payload_bytes,
+            )
+            .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+            Box::new(r)
+        }
     };
     Ok(StorageBackedEventReader::new(reader).with_max_scan_events(max_scan_events))
 }

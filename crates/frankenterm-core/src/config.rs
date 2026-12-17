@@ -1769,12 +1769,36 @@ pub struct CaptureBudgetConfig {
 // Storage Config
 // =============================================================================
 
+/// Control-plane database backend selector for `StorageHandle` (`ft.db`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPlaneStorageBackend {
+    /// Legacy `rusqlite` / bundled C SQLite engine.
+    #[default]
+    Rusqlite,
+    /// Pure-Rust FrankenSQLite engine (`fsqlite = "=0.5.1"`).
+    FrankenSqlite,
+}
+
+impl std::fmt::Display for ControlPlaneStorageBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rusqlite => write!(f, "rusqlite"),
+            Self::FrankenSqlite => write!(f, "frankensqlite"),
+        }
+    }
+}
+
 /// Storage configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     /// Database file path (relative to workspace .ft dir if not absolute)
     pub db_path: String,
+
+    /// Control-plane database engine selector (`rusqlite` or `frankensqlite`).
+    #[serde(default)]
+    pub control_plane_backend: ControlPlaneStorageBackend,
 
     /// Recorder backend selector for startup bootstrap policy. Defaults to
     /// `append_log` on Unix and `rusqlite` elsewhere; see
@@ -2002,6 +2026,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             db_path: "ft.db".to_string(),
+            control_plane_backend: ControlPlaneStorageBackend::default(),
             recorder_backend: crate::recorder_storage::RecorderBackendKind::platform_default(),
             recorder_max_total_mb: 2048,
             recorder_roll_mb: 256,
@@ -2601,6 +2626,12 @@ impl StorageConfig {
 
         self.recorder_backend_selection()
             .map_err(|error| error.to_string())?;
+        #[cfg(not(feature = "frankensqlite-backend"))]
+        if self.control_plane_backend == ControlPlaneStorageBackend::FrankenSqlite {
+            return Err(
+                "storage.control_plane_backend = frankensqlite is unavailable: build with --features frankensqlite-backend".to_string(),
+            );
+        }
         self.recorder_retention_policies()?;
 
         // br-ft-at5kq: reject db_path that can redirect runtime state
@@ -5594,6 +5625,14 @@ impl Config {
             forbidden.push(ForbiddenChange {
                 name: "storage.recorder_backend".to_string(),
                 reason: "Recorder backend cannot be changed at runtime; requires restart"
+                    .to_string(),
+            });
+        }
+
+        if self.storage.control_plane_backend != new_config.storage.control_plane_backend {
+            forbidden.push(ForbiddenChange {
+                name: "storage.control_plane_backend".to_string(),
+                reason: "Control-plane backend cannot be changed at runtime; requires restart"
                     .to_string(),
             });
         }
@@ -10785,6 +10824,7 @@ recorder_backend = "rusqlite"
         }
     }
 
+    #[cfg(not(feature = "frankensqlite-recorder"))]
     #[test]
     fn storage_recorder_backend_toml_rejects_frankensqlite_through_shared_selector() {
         // The not-yet-implemented backend is still deserializable so config
@@ -10825,6 +10865,27 @@ recorder_backend = "frankensqlite"
         assert!(err.contains("rusqlite"), "unexpected error: {err}");
         let after = std::fs::read(&sentinel_path).expect("read sentinel after validation");
         assert_eq!(after.as_slice(), sentinel);
+    }
+
+    #[cfg(feature = "frankensqlite-recorder")]
+    #[test]
+    fn storage_recorder_backend_toml_accepts_frankensqlite_when_wired() {
+        let config = Config::from_toml_unvalidated(
+            r#"
+[storage]
+recorder_backend = "frankensqlite"
+"#,
+        )
+        .expect("frankensqlite backend parses");
+        assert_eq!(
+            config.storage.recorder_backend,
+            crate::recorder_storage::RecorderBackendKind::FrankenSqlite
+        );
+        assert_eq!(
+            config.recorder_backend_selection().expect("frankensqlite selected"),
+            crate::recorder_storage::RecorderBackendSelection::FrankenSqlite
+        );
+        config.validate().expect("frankensqlite config validates");
     }
 
     #[test]
