@@ -3723,6 +3723,7 @@ dependencies = [
  "frankenterm-core-replay",
  "frankenterm-frankensqlite",
  "frankenterm-mux-server-impl",
+ "frankenterm-robot-contracts",
  "frankenterm-sigpipe",
  "hex",
  "memchr",
@@ -4735,6 +4736,22 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "raw-window-handle",
+]
+
+[[package]]
+name = "frankenterm-robot-contracts"
+version = "0.15.21"
+dependencies = [
+ "frankenterm-frankensqlite",
+ "frankenterm-redactor",
+ "hex",
+ "jsonschema",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

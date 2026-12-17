@@ -1,0 +1,33 @@
+[package]
+name = "frankenterm-robot-contracts"
+description = "Portable ft robot schemas, deterministic wait predicates, redaction fixtures, and injected OS journal/policy/clock contracts (FrankenOS UCR-17)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["frankensqlite-journal"]
+# Optional durable journal backed by pure-Rust FrankenSQLite (`fsqlite = "=0.5.1"`,
+# single `asupersync = "=0.6.2"` closure, zero bundled C SQLite).
+frankensqlite-journal = ["dep:frankenterm-frankensqlite"]
+
+[dependencies]
+frankenterm-frankensqlite = { workspace = true, optional = true }
+frankenterm-redactor.workspace = true
+hex = { workspace = true, features = ["alloc"] }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+jsonschema = { version = "0.61.2", default-features = false }
+tempfile.workspace = true

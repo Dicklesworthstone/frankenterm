@@ -166,3 +166,4 @@ predicates = "3.1.4"
 # targets need it here.
 tempfile.workspace = true
 frankenterm-frankensqlite.workspace = true
+frankenterm-robot-contracts.workspace = true

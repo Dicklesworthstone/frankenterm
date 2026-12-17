@@ -12,6 +12,7 @@ members = [
     "crates/frankenterm-mux-core",
     "crates/frankenterm-vt-fixtures",
     "crates/frankenterm-frankensqlite",
+    "crates/frankenterm-robot-contracts",
     "crates/frankenterm-redactor",
     "crates/frankenterm-core-ars",
     "crates/frankenterm-core-tantivy",
@@ -626,6 +627,7 @@ asupersync-macros = { version = "=0.6.0" }
 # FrankenSQLite (pure-Rust SQLite engine aligned with asupersync =0.6.2; zero C SQLite)
 fsqlite = { version = "=0.5.1", default-features = false, features = ["native", "fts5", "misc"] }
 frankenterm-frankensqlite = { path = "crates/frankenterm-frankensqlite" }
+frankenterm-robot-contracts = { path = "crates/frankenterm-robot-contracts" }
 log = "0.4.32"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 glob = "0.3.3"
