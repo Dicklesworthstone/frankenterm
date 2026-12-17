@@ -957,31 +957,50 @@ For the saved package journey, use the following setup.
 3. Keep the simulator unlocked. Freshly imported keys sign automatically. For the strip test, dismiss the keyboard’s slide-to-type tip before testing so it cannot resize the terminal during the SIGWINCH check.
 4. Run `TEST_RUNNER_FT_UI_AIRGAP_PATH=<file> TEST_RUNNER_FT_UI_AIRGAP_CODE=<code> TEST_RUNNER_FT_UI_WORKSPACE_NAME=<name> TEST_RUNNER_FT_UI_MACHINE_NAME=<name> xcodebuild test … -only-testing:FrankenTermUITests`. Set `TEST_RUNNER_FT_UI_CONNECT_ON_OPEN=1` for a package with automatic entry enabled to check opening from the list and on cold launch. Optionally also set `TEST_RUNNER_FT_UI_THEME_BACKGROUND=#RRGGBB` to the machine theme's background, and the journey test will check that the terminal renders in that color. If the package's group has a second machine, set `TEST_RUNNER_FT_UI_SECOND_MACHINE_NAME` to its name. The strip test then checks that the second machine signs in in the background and that each keeps its own shell and screen. Another test switches the second machine off **Connect with Group**. It then checks that the group opens without that machine, also after a relaunch, that Connect still connects it, and that **Use Workspace Default** puts it back in the group's background sign-in. Another test ends the app while a silent `read -s` holds typed input unanswered. It checks that the next launch comes back with no notice, sends nothing again, and still runs commands. For the re-import test, set `TEST_RUNNER_FT_UI_REIMPORT_{PATH,CODE}` to a second package of the same workspace (same workspace, machine and exporter IDs) whose routes use changed host-trust references. That test replaces the saved workspace with it in one tap, then connects again. The result bundle keeps a screenshot of every step.
 
-**Hosted live-test runner notes.** The live tests in `FrankenTermTests` skip unless `TEST_RUNNER_FT_LIVE_SSH_{PORT,USER,KEY_PEM_B64,HOST_KEY_B64,OUT}` describe the loopback sshd above: its port and user, the base64 PEM client key, the base64 host key blob, and a host file that the remote shells write. The host-key test also needs `TEST_RUNNER_FT_LIVE_SSH_IMPOSTOR_PORT`, a second loopback sshd with its own scratch host key; set `PerSourcePenalties no` there, since none of its connections authenticate. The mux tests also need `TEST_RUNNER_FT_LIVE_MUX_COMMAND`, a command the loopback shell runs to reach a disposable mux server (`nc -U <socket>`). The restart test also needs `TEST_RUNNER_FT_LIVE_MUX_RESTART`, a script that restarts that server from one of its own panes. It takes the server's pid, a file and a marker; it writes `STOPPING-<marker>` to the file at once, ends the server 2 s later, starts it again with the same config, and writes `RESTARTED-<marker>` once the new server holds the socket. When `TEST_RUNNER_FT_LIVE_SSH_DEFAULT_MUX_PORT` is set, the reconnect test also drops and returns a plain SSH route through it: a third loopback sshd with the first one's host key, whose `ForceCommand` recognizes the app's default mux command (`ft mobile attach --stdio --no-auto-start`) and executes the updated `ft` with `--socket <disposable-socket>`; other commands run as usual. Earlier recorded qualification used the previous `nc` default and does not qualify this new attachment command. Never point it at your own mux: these tests type into its panes, stop and resume its server, and kill the processes running that command. Start the server with its own `HOME`, `FRANKENTERM_LUA_CONFIG=1`, and a config whose `mux-startup` opens one window split into two panes. Restart it before each run. One test ends a pane, and on a one-pane mux the tests that need a second pane skip.
+**Hosted live-test runner.** From the repository root, run
+`python3 -B scripts/ios_live_fixture.py -- xcodebuild test-without-building …`
+with a freshly built test bundle. Start without any `FT_LIVE_*` or
+`TEST_RUNNER_FT_LIVE_*` settings. Never run an older test bundle against a
+personal SSH account. Loopback alone can still reach a real desktop.
 
-**Isolate the test server before running the hosted tests.** A loopback
-connection can still discover a live desktop. For the plain SSH fixture, set
-`SetEnv FRANKENTERM_UNIX_SOCKET=/absolute/private/fixture/empty.sock` in its
-temporary sshd configuration. Use a fresh directory owned by the test user
-with mode 0700. Leave that socket absent. Check through the pinned SSH
-connection that the variable survives shell startup and that default
-discovery cannot attach. The disconnect tests send shell commands.
-Use an explicit `--socket` pointing at a disposable mux for shared-pane
-tests. Only supply `TEST_RUNNER_FT_LIVE_SSH_DEFAULT_MUX_PORT` for a separate
-server whose default socket has been verified to belong to that disposable mux.
+The runner starts private loopback servers with fresh client and host
+keys, a scratch SFTP directory, an impostor for pinning tests and an
+absent `FRANKENTERM_UNIX_SOCKET` under a new 0700 directory. A forced
+command starts a clean interactive shell, handles SFTP and refuses unknown
+exec requests. It never evaluates the app’s discovery command. The runner
+checks the dispatcher over pinned SSH before passing the test settings to
+Xcode. Both live test classes verify the settings against the preflight
+digest in setup. No live settings means normal offline tests and live
+skips. Missing or stale proof fails setup before the test body. The digest
+detects accidental changes. It is not an authentication credential.
 
-**Hosted Remote Files checks.** Export the five loopback SSH variables above
-and enable `Subsystem sftp internal-sftp -d <absolute scratch directory>` on
-that disposable server. The three live cases use a Simulator on the same Mac
-so they can check the files written by SFTP. The other six cover picker and
-prompt ownership. Set `XCTESTRUN` to the arm64 Simulator build's `.xctestrun`,
+For a shared-pane test add `--mux-server /absolute/path/to/frankenterm-mux-server`
+before `--`. Only use a trusted binary. The runner starts a new server with a
+private home and socket and only routes the explicit fixture command there.
+For the reconnect test add `--default-mux` as well. Only that separate port
+maps the exact known discovery request to the disposable server. A changed
+discovery request must be reviewed before updating its digest. Run destructive
+cases separately with fresh fixtures. The basic server starts with one pane.
+Specialized restart, multi-pane and geometry fixtures still need their own
+isolated configuration. Do not supply ad hoc commands through the environment.
+
+Run `python3 -B scripts/test_ios_live_fixture.py` on the Mac to verify refusal
+with a listening decoy socket and confirm the shell’s isolated environment.
+Add `--mux-server /path/to/frankenterm-mux-server` and export `XCTESTRUN`
+and `UDID` as below to also exercise both XCTest setup hooks.
+This negative test deliberately substitutes the disposable default-mux port.
+It requires both setup errors and zero new connections to that port.
+
+**Hosted Remote Files checks.** The three live cases use a Simulator on the
+same Mac so they can check the files written by SFTP. The other six cover
+picker and prompt ownership. Set `XCTESTRUN` to the arm64 Simulator build's `.xctestrun`,
 `UDID` to the test Simulator and `RESULT` to a new private `.xcresult` path.
 Complete the host's Simulator audio safety check before running this block.
 
 ```sh
 set -eu
 suite=FrankenTermTests/TerminalSessionControllerTests
-xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+python3 -B scripts/ios_live_fixture.py -- xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
   -destination "platform=iOS Simulator,id=$UDID" -parallel-testing-enabled NO \
   -only-testing:FrankenTermTests/WorkspaceFilesScreenTests \
   -only-testing:"$suite/testRemoteFilesStagesInterruptedPickerOnceAndShowsCreatedFileWithoutRefresh" \
