@@ -5,6 +5,8 @@
 //! Every request uses the desktop codec's negotiated decoder. Current peers
 //! answer coherent pane lists and topology changes; legacy PDU 4 is built
 //! from copies of the v0.13 `mux::tab` types.
+// This strict peer panics on unexpected requests and belongs only in test binaries.
+#![cfg(test)]
 #![allow(dead_code)]
 
 use codec::{
