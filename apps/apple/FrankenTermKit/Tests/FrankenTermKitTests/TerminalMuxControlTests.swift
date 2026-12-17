@@ -153,6 +153,44 @@ final class TerminalMuxControlTests: XCTestCase {
         XCTAssertNil(control.takeShellCreation(), "a refusal never schedules a retry")
     }
 
+    func testRefusedFitKeepsInputButStopsViewportResizesForOnlyThatVisit() throws {
+        let control = TerminalMuxControl(), routing = control.inputRouting
+        try routing.replaceInventory([1, 2])
+        let first = try routing.select(pane: 1)
+        let panes = [queryPane(1), queryPane(2)]
+        control.publish(panes: panes, shown: 1)
+        XCTAssertFalse(control.acceptsViewportResize)
+        control.setVisible(true)
+        XCTAssertTrue(control.acceptsViewportResize)
+        control.recordRefusedFit(pane: 1)
+        XCTAssertFalse(control.acceptsViewportResize)
+        XCTAssertFalse(routing.current.ready, "the refusal is not a frame")
+        control.didApplyPaneOutput(first)
+        try routing.validateAdmission(first)
+        XCTAssertNil(control.current.notice)
+        let revision = control.current.revision
+        control.recordRefusedFit(pane: 1)
+        XCTAssertEqual(control.current.revision, revision)
+        control.publish(panes: panes, shown: 1)
+        control.setVisible(false)
+        control.setVisible(true)
+        XCTAssertEqual(control.current.refusedFitPane, 1)
+        XCTAssertFalse(control.acceptsViewportResize)
+
+        _ = try routing.select(pane: 2)
+        control.publish(shown: 2)
+        control.recordRefusedFit(pane: 1)
+        XCTAssertNil(control.current.refusedFitPane)
+        XCTAssertTrue(control.acceptsViewportResize)
+        XCTAssertThrowsError(try routing.validateAdmission(first))
+        control.recordRefusedFit(pane: 2)
+        control.remove(pane: 2)
+        XCTAssertNil(control.current.refusedFitPane)
+        XCTAssertFalse(control.acceptsViewportResize)
+        control.publish(shown: 1)
+        XCTAssertTrue(control.acceptsViewportResize)
+    }
+
     func testVisibleCompanionCanRelinquishSizeWithoutChangingInputOrSelection() throws {
         for mode in [TerminalMuxAccessMode.viewOnly, .inputOnly, .interactive] {
             let control = TerminalMuxControl(accessMode: mode), routing = control.inputRouting
@@ -163,6 +201,7 @@ final class TerminalMuxControlTests: XCTestCase {
             let before = control.current.revision
             control.setSizeControlEnabled(false)
             XCTAssertFalse(control.controlsSize)
+            XCTAssertFalse(control.acceptsViewportResize)
             XCTAssertTrue(control.current.visible)
             XCTAssertEqual(control.current.shown, 1)
             XCTAssertEqual(routing.current.destination, destination)
@@ -173,6 +212,7 @@ final class TerminalMuxControlTests: XCTestCase {
             XCTAssertEqual(control.current.revision, released, "repeated layout does not generate work")
             control.setSizeControlEnabled(true)
             XCTAssertEqual(control.controlsSize, mode.controlsSize, "presentation cannot escalate connection permission")
+            XCTAssertEqual(control.acceptsViewportResize, mode.controlsSize)
             XCTAssertEqual(routing.current.destination, destination)
         }
     }
@@ -1263,6 +1303,7 @@ final class TerminalMuxNavigationRequestTests: XCTestCase {
         try control.request(plan)
         control.endQueries()
         XCTAssertEqual(control.current.rejectedNavigation, plan)
+        XCTAssertFalse(control.acceptsViewportResize)
         XCTAssertNil(control.takeRequest())
         XCTAssertThrowsError(try control.request(plan))
         control.request(pane: 30)
@@ -1342,7 +1383,8 @@ final class TerminalMuxNavigationRequestTests: XCTestCase {
         XCTAssertEqual(control.current.shown, 10)
     }
 
-    func testOutputOffScreenIsUnreadUntilShownAndARedrawJustAfterLeavingIsNot() {
+    @MainActor
+    func testOutputOffScreenIsUnreadUntilShownAndARedrawJustAfterLeavingIsNot() async throws {
         let control = TerminalMuxControl(settle: .milliseconds(200))
         final class Flips: @unchecked Sendable { let lock = NSLock(); var values: [Bool] = [] }
         let flips = Flips()
@@ -1362,7 +1404,7 @@ final class TerminalMuxNavigationRequestTests: XCTestCase {
         XCTAssertEqual(control.current.unread, [3], "the pane put on screen is read")
         control.noteActivity(pane: 1)
         XCTAssertEqual(control.current.unread, [3])
-        Thread.sleep(forTimeInterval: 0.3)
+        try await Task.sleep(for: .milliseconds(300))
         control.noteActivity(pane: 1)
         XCTAssertEqual(control.current.unread, [1, 3])
 
@@ -1370,7 +1412,7 @@ final class TerminalMuxNavigationRequestTests: XCTestCase {
         control.setVisible(false)
         control.noteActivity(pane: 2)
         XCTAssertEqual(control.current.unread, [1, 3])
-        Thread.sleep(forTimeInterval: 0.3)
+        try await Task.sleep(for: .milliseconds(300))
         control.noteActivity(pane: 2)
         XCTAssertEqual(control.current.unread, [1, 2, 3])
         control.setVisible(true)

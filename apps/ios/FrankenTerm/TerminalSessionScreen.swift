@@ -938,9 +938,11 @@ final class TerminalSessionController {
     let muxAccessMode: TerminalMuxAccessMode
     private(set) var requiresExistingMux: Bool
     var isViewingOnly: Bool { connection?.muxControl?.accessMode == .viewOnly }
-    /// Observers and shared-size input clients keep the authoritative grid.
-    /// Keyboard permission alone never grants shared resize authority.
-    var keepsSharedMuxSize: Bool { connection?.muxControl?.accessMode.controlsSize == false }
+    /// A refused fit keeps this visit interactive at the shared size. The
+    /// local fit and pan controls work just as they do for shared-size input.
+    var keepsSharedMuxSize: Bool {
+        connection?.muxControl?.accessMode.controlsSize == false || muxState?.refusedFitPane != nil
+    }
     /// A local viewing preference for this controller, retained when its pane
     /// view is rebuilt. It never changes the mux access mode or remote size.
     private(set) var prefersReadableViewport = false
@@ -1757,7 +1759,11 @@ extension TerminalSessionController {
             [weak self, weak control] state, routing in
             guard let self, let control, !self.stopped, self.connection?.muxControl === control else { return }
             let wasTooLarge = self.paneTooLargeToView
+            let keptSharedSize = self.keepsSharedMuxSize
             self.muxState = state
+            if keptSharedSize != self.keepsSharedMuxSize {
+                self.updateViewportSizing(focused: self.hasFocusedPresentation)
+            }
             if state.paneTooLargeToView, self.requestedMuxPane == state.shown {
                 self.requestedMuxPane = nil; self.requestedMuxNavigation = nil
             }
@@ -1863,14 +1869,7 @@ extension TerminalSessionController {
             terminal?.requestKeyboard(false)
         }
         terminal?.isUserInteractionEnabled = focused
-        if let resize, !resize.isRetired {
-            do { try resize.setActive(focused, source: resize.source) }
-            catch { fail(Self.describe(error)) }
-        }
-        if let renderer = terminal?.renderer {
-            do { try renderer.setFitsRemoteGrid(!focused || keepsSharedMuxSize) }
-            catch { fail(Self.describe(error)) }
-        }
+        updateViewportSizing(focused: focused)
         if !focused {
             cancelInputActivations()
             if focus?.retainsSelectionDuringTransientDeactivation(
@@ -2735,6 +2734,16 @@ extension TerminalSessionController {
         case .consumerFailed: "The terminal couldn't show this session's output."
         case .ownershipConflict: "Another window took over this session."
         }
+    }
+
+    private func updateViewportSizing(focused: Bool) {
+        let fitsLocally = !focused || keepsSharedMuxSize
+        do {
+            if let resize, !resize.isRetired {
+                try resize.setActive(!fitsLocally, source: resize.source)
+            }
+            try terminal?.renderer.setFitsRemoteGrid(fitsLocally)
+        } catch { fail(Self.describe(error)) }
     }
 
     /// One latest-value owner coalesces layouts until the pump reports actual

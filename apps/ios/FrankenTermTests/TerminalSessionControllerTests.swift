@@ -349,7 +349,10 @@ final class TerminalSessionControllerTests: XCTestCase {
             "bundle_id": "scene-test", "source": ["exporter_id": "scene-test"], "required_capabilities": [],
             "workspace": workspace], options: [.sortedKeys]))
     }
+}
 
+// MARK: - Live SSH scene lifecycle
+extension TerminalSessionControllerTests {
     private struct LiveScene {
         let connections: MobileConnections, scene: WorkspaceTerminalScene, outPath: String
         let store: WorkspaceStore
@@ -409,6 +412,9 @@ final class TerminalSessionControllerTests: XCTestCase {
                                                    workspaceName: "Scene", machines: machines, initialMachineID: "alpha",
                                                    connections: connections, autoConnect: autoConnect,
                                                    watchesNetworkPath: false, initialMuxAccessMode: initialMuxAccessMode)
+            // Cover every launch, even if appearance or a later unwrap throws.
+            // XCTest joins the scene before the next test can reuse the mux.
+            addTeardownBlock { await scene.close() }
             try await appear(scene, selecting: "alpha", entry: entry)
             return LiveScene(connections: connections, scene: scene, outPath: outPath, store: store, relaunch: launch)
         }
@@ -470,7 +476,6 @@ extension TerminalSessionControllerTests {
     func testRemoteFilesKeepsASeparateOwnerAcrossTemporaryInactivityAndClosesOnBackground() async throws {
         guard NativeSSHSession.supportsSFTP else { throw XCTSkip("SFTP dependency patch is unavailable") }
         let live = try await liveScene(), scene = live.scene
-        defer { Task { await scene.close() } }
         let terminal = try await connect(scene, "alpha")
         XCTAssertEqual(terminal.phase, .live)
         let terminalTarget = try XCTUnwrap(terminal.remoteFilesTarget)
@@ -539,7 +544,6 @@ extension TerminalSessionControllerTests {
     func testRemoteFilesFreezesUploadBytesAndRejectsStalePickerAndReviewCallbacks() async throws {
         guard NativeSSHSession.supportsSFTP else { throw XCTSkip("SFTP dependency patch is unavailable") }
         let live = try await liveScene(), scene = live.scene
-        defer { Task { await scene.close() } }
         _ = try await connect(scene, "alpha")
         let files = try await openRemoteFiles(live)
         let source = FileManager.default.temporaryDirectory.appendingPathComponent("file-review-\(UUID().uuidString).bin")
@@ -594,7 +598,6 @@ extension TerminalSessionControllerTests {
 
     func testRemoteFilesStagesInterruptedPickerOnceAndShowsCreatedFileWithoutRefresh() async throws {
         let live = try await liveScene(), scene = live.scene
-        defer { Task { await scene.close() } }
         _ = try await connect(scene, "alpha")
         let files = try await openRemoteFiles(live)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -829,7 +832,6 @@ extension TerminalSessionControllerTests {
 
     func testAColdLaunchReopensOnlyAPreviouslyOpenManualTerminal() async throws {
         let signedIn = try await liveScene(creation: .manual, machineIDs: ["alpha"], entry: .resume)
-        addTeardownBlock { [scene = signedIn.scene] in await scene.close() }
         for _ in 0..<400 where signedIn.scene.sessions["alpha"]?.phase != .ready {
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -842,7 +844,6 @@ extension TerminalSessionControllerTests {
         await signedIn.scene.close()
 
         let restored = try await liveScene(creation: .manual, machineIDs: ["alpha", "beta"])
-        addTeardownBlock { [scene = restored.scene] in await scene.close() }
         try await appear(restored.scene, selecting: "beta", entry: .resumeTerminal)
         for _ in 0..<400 where restored.scene.sessions["beta"]?.terminal == nil {
             try await Task.sleep(for: .milliseconds(25))
@@ -1073,7 +1074,6 @@ extension TerminalSessionControllerTests {
 
     func testKeyboardTapCannotFollowSelectionOrSurviveSceneDeactivation() async throws {
         let live = try await liveScene(), scene = live.scene
-        defer { Task { await scene.close() } }
         let first = try await connect(scene, "alpha")
         let alpha = try shown(first)
         defer { alpha.removeFromSuperview() }
@@ -1874,7 +1874,6 @@ extension TerminalSessionControllerTests {
 
     func testCancelledToolbarPasteCannotEraseImmediateRetryWhileInactive() async throws {
         let live = try await liveScene(), scene = live.scene, path = live.outPath
-        addTeardownBlock { await scene.close() }
         let session = try await connect(scene, "alpha")
         let terminal = try shown(session)
         defer { terminal.removeFromSuperview() }
@@ -2047,7 +2046,6 @@ extension TerminalSessionControllerTests {
 
     func testHistoryJumpUsesOnlyTheDisplayedPreviewAndReplacesTheReturnTarget() async throws {
         let live = try await liveScene(), scene = live.scene
-        defer { Task { await scene.close() } }
         let session = try await connect(scene, "alpha")
         let terminal = try shown(session)
         defer { terminal.removeFromSuperview() }
@@ -3035,7 +3033,6 @@ extension TerminalSessionControllerTests {
             throw XCTSkip("Set TEST_RUNNER_FT_LIVE_IDLE_MUX_COMMAND to a fresh single-pane 24-by-80 mux")
         }
         let reader = try await liveScene(muxCommand: command, machineIDs: ["alpha"], initialMuxAccessMode: .viewOnly)
-        addTeardownBlock { [scene = reader.scene] in await scene.close() }
         let observer = try await connect(reader.scene, "alpha")
         XCTAssertEqual(observer.muxState?.panes.count, 1)
         let pane = try XCTUnwrap(observer.muxState?.shown)
@@ -3051,7 +3048,6 @@ extension TerminalSessionControllerTests {
         XCTAssertFalse((observed.renderer.accessibilityValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
         let writer = try await liveScene(muxCommand: command, machineIDs: ["alpha"], initialMuxAccessMode: .inputOnly)
-        addTeardownBlock { [scene = writer.scene] in await scene.close() }
         let active = try await connect(writer.scene, "alpha")
         XCTAssertEqual(active.muxState?.shown, pane)
         let input = try shown(active)
@@ -3641,6 +3637,25 @@ extension TerminalSessionControllerTests {
         for session in scene.sessions.values { await assertReleased(session, connections: live.connections) }
     }
 
+    /// A concurrent restore can refuse the phone fit. In that case the new
+    /// interactive view fits locally instead of sending another resize.
+    private func assertFocusedMuxSizing(_ session: TerminalSessionController, view: NativeTerminalView,
+                                        file: StaticString = #filePath, line: UInt = #line) async throws {
+        let control = try XCTUnwrap(session.muxControl, file: file, line: line)
+        XCTAssertEqual(control.accessMode, .interactive, file: file, line: line)
+        for _ in 0..<200 {
+            let local = control.current.refusedFitPane != nil
+            if view.renderer.configuration.fitsRemoteGrid == local,
+               session.canAdjustLocalViewport == local, control.acceptsViewportResize != local { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let local = control.current.refusedFitPane != nil
+        XCTAssertEqual(view.renderer.configuration.fitsRemoteGrid, local, file: file, line: line)
+        XCTAssertEqual(session.canAdjustLocalViewport, local, file: file, line: line)
+        XCTAssertEqual(control.acceptsViewportResize, !local, file: file, line: line)
+        XCTAssertTrue(control.inputRouting.current.ready, file: file, line: line)
+    }
+
     /// Next New Output: when a mux pane prints on a machine off screen, one
     /// action shows that machine and then that pane, not the pane the machine
     /// last showed; the fleet overview's New output filter lists the same
@@ -3652,7 +3667,6 @@ extension TerminalSessionControllerTests {
             throw XCTSkip("Set TEST_RUNNER_FT_LIVE_MUX_COMMAND to reach a disposable mux on the loopback host")
         }
         let live = try await liveScene(muxCommand: command), scene = live.scene, out = live.outPath + ".next"
-        addTeardownBlock { await scene.close() }
         let run = UUID().uuidString.prefix(8)
         func show(_ pane: Int, _ session: TerminalSessionController, replacing view: NativeTerminalView,
                   file: StaticString = #filePath, line: UInt = #line) async throws
@@ -3681,6 +3695,7 @@ extension TerminalSessionControllerTests {
         alpha.removeFromSuperview()
         let betaSession = try await connect(scene, "beta")
         var beta = try await shownAfterSelecting(scene, "beta", connected: betaSession)
+        try await assertFocusedMuxSizing(betaSession, view: beta)
         if betaSession.muxState?.shown != other { beta = try await show(other, betaSession, replacing: beta) }
         // Past the settle for alpha's pane leaving the screen.
         try await Task.sleep(for: .milliseconds(3_500))
@@ -4779,6 +4794,18 @@ extension TerminalSessionControllerTests {
 
 // MARK: - Authentication prompt ownership
 extension TerminalSessionControllerTests {
+    /// A different failure must not pass a cancellation test. Avoid printing
+    /// the prompt result or an error payload in an XCTest failure.
+    private func assertPromptCancelled<Value: Sendable>(_ task: Task<Value, Error>, _ message: String,
+                                                        file: StaticString = #filePath, line: UInt = #line) async {
+        switch await task.result {
+        case .success:
+            XCTFail(message, file: file, line: line)
+        case .failure(let error):
+            XCTAssertTrue(error is CancellationError, "Expected prompt cancellation", file: file, line: line)
+        }
+    }
+
     func testPasswordEditorSubmitsOnceAndClearsItsSecret() async throws {
         let (broker, selected, prompt) = try await passwordPromptFixture()
         let task = Task { try await broker.password(for: selected, transportID: UUID(), prompter: prompt) }
@@ -4811,7 +4838,7 @@ extension TerminalSessionControllerTests {
             XCTAssertNil(prompt.request); XCTAssertTrue(prompt.secret.isEmpty)
             prompt.setActive(true)
             prompt.submit(requestID: request.id)
-            do { _ = try await task.value; XCTFail("Retired prompt leaked a password") } catch {}
+            await assertPromptCancelled(task, "Retired prompt leaked a password")
         }
     }
 
@@ -4846,8 +4873,7 @@ extension TerminalSessionControllerTests {
         let request = try await waitForPasswordPrompt(prompt)
         let owner = UUID()
         prompt.setScope(scope, ownerID: owner)
-        do { _ = try await original.value; XCTFail("Changing only the owner must retire the old prompt") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(original, "Changing only the owner must retire the old prompt")
 
         do { _ = try await prompt.password(for: request); XCTFail("A terminal request borrowed the same-route Files editor") }
         catch { XCTAssertEqual(error as? SSHAuthenticationError, .stale) }
@@ -4864,8 +4890,7 @@ extension TerminalSessionControllerTests {
         let pending = try await waitForPasswordPrompt(prompt)
         prompt.editSecret("must clear on owner rotation", requestID: pending.id)
         prompt.setScope(scope, ownerID: UUID())
-        do { _ = try await retiring.value; XCTFail("A replaced Files owner returned its password") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(retiring, "A replaced Files owner returned its password")
         XCTAssertNil(prompt.request); XCTAssertTrue(prompt.secret.isEmpty)
 
         prompt.setScope(scope)
@@ -4885,7 +4910,7 @@ extension TerminalSessionControllerTests {
         let seed = Task { try await broker.password(for: selected, transportID: UUID(), prompter: seedPrompt) }
         let request = try await waitForPasswordPrompt(seedPrompt)
         seedPrompt.cancel(requestID: request.id)
-        do { _ = try await seed.value; XCTFail("The seed editor should cancel") } catch {}
+        await assertPromptCancelled(seed, "The seed editor should cancel")
         let (connections, scene, _) = try dormantScene()
         let scope = MobileSSHPasswordPrompt.Scope(workspaceID: selected.authorization.workspaceID,
             revision: selected.authorization.workspaceRevision, machineID: "machine-alpha",
@@ -4904,8 +4929,7 @@ extension TerminalSessionControllerTests {
         let shown = try await waitForPasswordPrompt(connections.passwordPrompt)
         connections.passwordPrompt.editSecret("first tab only", requestID: shown.id)
         connections.selectTerminalAuthenticationOwner(second)
-        do { _ = try await pending.value; XCTFail("Switching exact tabs must retire the old password") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(pending, "Switching exact tabs must retire the old password")
         XCTAssertTrue(connections.passwordPrompt.secret.isEmpty)
         connections.setAuthenticationScope(scope) // The app repeats the same machine-level route scope.
         connections.releaseTerminalAuthenticationOwner(first.id) // A hidden scene finishes the old controller's cleanup.
@@ -5044,7 +5068,7 @@ extension TerminalSessionControllerTests {
             XCTAssertNil(prompt.request); XCTAssertTrue(prompt.answers.isEmpty)
             prompt.setActive(true)
             prompt.submit(requestID: request.id)
-            do { _ = try await task.value; XCTFail("A retired round returned an answer") } catch {}
+            await assertPromptCancelled(task, "A retired round returned an answer")
             await broker.finishKeyboardInteractiveAttempt(selected)
         }
     }
@@ -5063,8 +5087,7 @@ extension TerminalSessionControllerTests {
         let request = try await waitForInteractivePrompt(prompt)
         let owner = UUID()
         prompt.setScope(scope, ownerID: owner)
-        do { _ = try await original.value; XCTFail("Changing only the owner must retire the old round") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(original, "Changing only the owner must retire the old round")
         await broker.finishKeyboardInteractiveAttempt(selected)
 
         do { _ = try await prompt.responses(for: request); XCTFail("A terminal request borrowed the same-route Files editor") }
@@ -5082,8 +5105,7 @@ extension TerminalSessionControllerTests {
         let pending = try await waitForInteractivePrompt(prompt)
         prompt.editAnswer("must clear on owner rotation", index: 0, requestID: pending.id)
         prompt.setScope(scope, ownerID: UUID())
-        do { _ = try await retiring.value; XCTFail("A replaced Files owner returned its answers") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(retiring, "A replaced Files owner returned its answers")
         XCTAssertNil(prompt.request); XCTAssertTrue(prompt.answers.isEmpty)
 
         prompt.setScope(scope)
@@ -5108,7 +5130,7 @@ extension TerminalSessionControllerTests {
         }
         let request = try await waitForInteractivePrompt(seedPrompt)
         seedPrompt.cancel(requestID: request.id)
-        do { _ = try await seed.value; XCTFail("The seed challenge should cancel") } catch {}
+        await assertPromptCancelled(seed, "The seed challenge should cancel")
         await broker.finishKeyboardInteractiveAttempt(selected)
         let (connections, scene, _) = try dormantScene()
         let scope = MobileSSHPasswordPrompt.Scope(workspaceID: selected.authorization.workspaceID,
@@ -5127,8 +5149,7 @@ extension TerminalSessionControllerTests {
         let shown = try await waitForInteractivePrompt(connections.keyboardInteractivePrompt)
         connections.keyboardInteractivePrompt.editAnswer("first code", index: 0, requestID: shown.id)
         connections.selectTerminalAuthenticationOwner(second)
-        do { _ = try await pending.value; XCTFail("The old tab's MFA editor must retire") }
-        catch { XCTAssertTrue(error is CancellationError) }
+        await assertPromptCancelled(pending, "The old tab's MFA editor must retire")
         XCTAssertTrue(connections.keyboardInteractivePrompt.answers.isEmpty)
         connections.setAuthenticationScope(scope)
         connections.releaseTerminalAuthenticationOwner(first.id)

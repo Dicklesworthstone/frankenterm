@@ -825,7 +825,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         /// The shown pane is subscribed, independently of size ownership.
         var showing = false
         var oversizedPane: Int?
-        var refusedFitPane: Int?
+        var refusedFitPane: Int? { control.current.refusedFitPane }
         /// A rejected reset can still have a palette and cells in the native
         /// queue, even after show() has requested a fresh screen.
         var discardedReset: (pane: Int, rows: Int, columns: Int)?
@@ -1232,9 +1232,8 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             case .phoneSize(let pane, let desktop, let rows, let columns):
                 state.rememberPhoneSize(pane: pane, desktop: desktop, rows: rows, columns: columns)
             case .phoneSizeRefused(let pane, let withdrawRecord):
-                if state.shown == pane { state.refusedFitPane = pane }
                 if withdrawRecord { state.sizes.remove(pane: pane) }
-                state.control.recordNotice("The mux left the shared pane at its current size.")
+                state.control.recordRefusedFit(pane: pane)
             case .phoneSizeRestored(let pane), .phoneSizeSuperseded(let pane):
                 // Keep the visible view's sizing policy. Clearing controllingSize
                 // here would immediately fit a superseding desktop grid back to the phone.
@@ -1284,7 +1283,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 if state.controllingSize { try state.client.restoreSize(pane: old) }
             }
             state.shown = pane; state.showing = false; state.controllingSize = false
-            state.oversizedPane = nil; state.refusedFitPane = nil
+            state.oversizedPane = nil
             state.discardedReset = nil
             state.shownPane.set(state.panes.first { $0.paneId == pane }, incarnation: state.incarnation,
                                 identity: state.identities[pane])
@@ -1663,7 +1662,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
             if let state = mux {
                 // The immutable observing connection never owns remote size.
                 // Its renderer fits the received grid locally instead.
-                guard state.control.controlsSize, state.control.current.visible else { return .skipped }
+                guard state.control.acceptsViewportResize else { return .skipped }
                 let size = try TerminalSessionGeometry(columns: geometry.columns, rows: geometry.rows,
                     pixelWidth: geometry.pixelWidth, pixelHeight: geometry.pixelHeight)
                 let cells = (size.rows, size.columns)

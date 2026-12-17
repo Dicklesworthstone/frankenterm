@@ -631,6 +631,9 @@ public final class TerminalMuxControl: @unchecked Sendable {
         /// A visible companion keeps receiving output while the focused view
         /// alone fits the pane to the phone's grid.
         public var sizeControlEnabled = true
+        /// Keep the shared grid locally for this pane visit after the mux
+        /// declined a fit. Input and shell permissions are unchanged.
+        public fileprivate(set) var refusedFitPane: Int?
         public var search: Search?
         public var context: Context?
         /// Why the mux server ended an attached session (a reply this app
@@ -699,6 +702,23 @@ public final class TerminalMuxControl: @unchecked Sendable {
 
     /// Presentation can narrow, never expand, the connection's permissions.
     public var controlsSize: Bool { accessMode.controlsSize && lock.withLock { state.sizeControlEnabled } }
+
+    /// Check again at transport admission. The view can have a layout in
+    /// flight when the server refuses an earlier change to this pane.
+    public var acceptsViewportResize: Bool {
+        accessMode.controlsSize && lock.withLock {
+            !queriesEnded && state.visible && state.shown != nil
+                && state.sizeControlEnabled && state.refusedFitPane == nil
+        }
+    }
+
+    public func recordRefusedFit(pane: Int) {
+        update { state in
+            guard !queriesEnded, state.shown == pane, state.refusedFitPane == nil else { return false }
+            state.refusedFitPane = pane
+            return true
+        }
+    }
 
     public var canCreateShell: Bool { lock.withLock { canCreateShellLocked } }
 
@@ -1445,7 +1465,10 @@ public final class TerminalMuxControl: @unchecked Sendable {
                 leftScreen = leftScreen.filter { existing.contains($0.key) }
             }
             _ = moveScreen(shown: shown, visible: state.visible)
-            if shown != state.shown { state.paneTooLargeToView = false }
+            if shown != state.shown {
+                state.paneTooLargeToView = false
+                state.refusedFitPane = nil
+            }
             state.shown = shown
             state.revision = UUID()
             return (observer, state, hadUnread && state.unread.isEmpty ? unreadObserver : nil)
@@ -1470,7 +1493,11 @@ public final class TerminalMuxControl: @unchecked Sendable {
     public func remove(pane: Int) {
         let (notify, snapshot, read) = lock.withLock { () -> ((@Sendable (State) -> Void)?, State, (@Sendable (Bool) -> Void)?) in
             state.panes.removeAll { $0.paneId == pane }
-            if state.shown == pane { state.shown = nil; state.paneTooLargeToView = false }
+            if state.shown == pane {
+                state.shown = nil
+                state.paneTooLargeToView = false
+                state.refusedFitPane = nil
+            }
             removeQueryPane(pane)
             if requested?.paneID == pane {
                 state.rejectedNavigation = requested; requested = nil
