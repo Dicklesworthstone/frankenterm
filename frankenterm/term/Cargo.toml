@@ -45,6 +45,7 @@ frankenterm-dynamic = {workspace = true, features=["std"]}
 frankenterm-cell = {workspace = true, features=["std", "use_image"]}
 frankenterm-escape-parser = {workspace = true, features=["std", "use_image"]}
 frankenterm-surface = {workspace = true, features=["std", "appdata", "use_image"]}
+frankenterm-vt-fixtures = { path = "../../crates/frankenterm-vt-fixtures" }
 frankenterm-sigpipe = { workspace = true, optional = true }
 # The phone's mux client, exported through native_mux_ffi in the same staticlib.
 frankenterm-mobile-mux = { path = "../../crates/frankenterm-mobile-mux", optional = true }

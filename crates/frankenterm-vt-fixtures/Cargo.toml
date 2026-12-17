@@ -1,0 +1,20 @@
+[package]
+name = "frankenterm-vt-fixtures"
+description = "Portable, dependency-isolated VT differential fixture schema, verifier, ddmin minimizer, and profile audit contract for FrankenTerm (#166)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hex = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

@@ -69,6 +69,11 @@ pub use crate::screen::*;
 /// Canonical semantic row capture and bounded owned native render transactions.
 pub mod render;
 
+/// Host-only legacy terminal oracle replay adapter emitting and verifying
+/// versioned portable VT differential fixtures (`frankenterm-vt-fixtures`, #166).
+#[cfg(feature = "use_serde")]
+pub mod oracle_replay;
+
 /// Caller-driven canonical terminal model for native direct-SSH embeddings.
 #[cfg(feature = "native")]
 pub mod native;

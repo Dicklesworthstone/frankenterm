@@ -1,0 +1,3634 @@
+{
+  "schema_version": "ft.vt-differential-fixture.v1",
+  "bundle_id": "vt-real-sessions-core-v1",
+  "oracle_engine": "frankenterm-term (Legacy)",
+  "oracle_version": "0.1.0",
+  "description": "Real terminal sessions and ddmin-minimized documented legacy divergences emitted by frankenterm-term HostOracleReplayAdapter covering fragmented escapes, wide/combining graphemes, resize reflow, scrollback, selections, alt screen, terminal responses, and checkpoint recovery",
+  "denominator": {
+    "vttest_sessions": 10,
+    "vttest_total_screens": 230,
+    "vttest_pass": 222,
+    "vttest_xfail": 8,
+    "esctest_total_cases": 180,
+    "esctest_pass": 175,
+    "esctest_xfail": 5,
+    "pinned_public_total": 410,
+    "pinned_public_pass": 397,
+    "pinned_public_xfail": 13,
+    "real_session_cases": 8,
+    "unsupported_items": [
+      {
+        "item_id": "vttest/DECCOLM-132",
+        "suite": "vttest 2.7",
+        "reason": "frankenterm-term does not resize on DECCOLM; recordings run at 24x80.80"
+      },
+      {
+        "item_id": "vttest/menu-5-keyboard-and-11.1.7-DECUDK",
+        "suite": "vttest 2.7",
+        "reason": "Interactive human keyboard entry tests excluded from automated PTY capture"
+      },
+      {
+        "item_id": "vttest/menu-7-VT52",
+        "suite": "vttest 2.7",
+        "reason": "frankenterm-term does not implement legacy VT52 mode"
+      },
+      {
+        "item_id": "vttest/menu-10-RIS-DECTST",
+        "suite": "vttest 2.7",
+        "reason": "vttest sleeps on a wall-clock timer after reset, making PTY screen framing timing-dependent"
+      },
+      {
+        "item_id": "vttest/menu-6-11.1.1-11.8.2-11.8.7",
+        "suite": "vttest 2.7",
+        "reason": "Interactive report/cursor/altscreen query menus require a live emulator; covered instead by Rust esctest + real-session fixtures"
+      }
+    ],
+    "known_disagreements": [
+      {
+        "case_id": "vttest/character-sets/{04,06,08,09}",
+        "category": "iso2022",
+        "legacy_behavior": "No 96-character sets (ESC - A / . A / / A) or LS2/LS3/SS2/SS3 shifts; Latin-1 prints as ASCII",
+        "spec_behavior": "ISO-2022 96-set maps GL 2/1-7/14 to Latin-1 upper half"
+      },
+      {
+        "case_id": "vttest/double-sized-characters/{05,06}",
+        "category": "dw-tab",
+        "legacy_behavior": "HT on a double-width line advances past column 40 to column 41",
+        "spec_behavior": "VT100 stops HT at column 40 on double-width lines"
+      },
+      {
+        "case_id": "vttest/{iso6429-misc/03,iso6429-colors/65}",
+        "category": "rep",
+        "legacy_behavior": "REP repeats again after a preceding REP",
+        "spec_behavior": "xterm repeats only immediately after a graphic character"
+      },
+      {
+        "case_id": "esctest/altscreen/1049-switches-to-a-blank-screen",
+        "category": "altscreen",
+        "legacy_behavior": "Mode 1049 homes cursor and resets pen on switch (WezTerm legacy)",
+        "spec_behavior": "xterm saves cursor, switches and clears without moving cursor"
+      },
+      {
+        "case_id": "esctest/decrqss/sgr",
+        "category": "decrqss",
+        "legacy_behavior": "Replies 0$r (invalid); only DECSCL/DECSTBM/DECSLRM answered",
+        "spec_behavior": "xterm reports current SGR rendition via 1$r"
+      },
+      {
+        "case_id": "esctest/utf8/{lone-continuation-byte,encoded-surrogate,overlong-form}",
+        "category": "utf8-c1",
+        "legacy_behavior": "Raw 0x80 executes as 8-bit C1 PAD rather than emitting U+FFFD",
+        "spec_behavior": "Unicode 3.9 maximal-subpart replaces every ill-formed UTF-8 byte sequence with U+FFFD"
+      }
+    ]
+  },
+  "profile_audits": [
+    {
+      "schema_version": "ft.vt-profile-audit.v1",
+      "profile_name": "portable-consumer",
+      "root_package": "frankenterm-vt-fixtures",
+      "forbids_unsafe_code": true,
+      "workspace_unsafe_token_counts": [
+        [
+          "frankenterm-vt-fixtures",
+          0
+        ]
+      ],
+      "forbidden_categories_absent": [
+        "window",
+        "frankenterm-font",
+        "freetype",
+        "harfbuzz",
+        "fontconfig",
+        "cairo-rs",
+        "mlua",
+        "frankenterm-ssh",
+        "rusqlite",
+        "libsqlite3-sys",
+        "image",
+        "rav1e",
+        "frankenterm-term",
+        "termwiz",
+        "libc",
+        "nix",
+        "rustix"
+      ],
+      "native_or_host_dependency_paths": []
+    },
+    {
+      "schema_version": "ft.vt-profile-audit.v1",
+      "profile_name": "host-oracle",
+      "root_package": "frankenterm-term",
+      "forbids_unsafe_code": false,
+      "workspace_unsafe_token_counts": [
+        [
+          "frankenterm/term",
+          122
+        ],
+        [
+          "frankenterm/termwiz",
+          52
+        ],
+        [
+          "frankenterm/escape-parser",
+          8
+        ],
+        [
+          "frankenterm/cell",
+          6
+        ],
+        [
+          "frankenterm/vtparse",
+          3
+        ],
+        [
+          "frankenterm/surface",
+          0
+        ]
+      ],
+      "forbidden_categories_absent": [
+        "window",
+        "frankenterm-font",
+        "freetype",
+        "harfbuzz",
+        "fontconfig",
+        "mlua",
+        "frankenterm-ssh",
+        "rusqlite",
+        "libsqlite3-sys"
+      ],
+      "native_or_host_dependency_paths": [
+        "frankenterm-term -> termwiz -> libc / nix / termios / signal-hook / filedescriptor",
+        "frankenterm-term -> frankenterm-surface -> frankenterm-cell -> frankenterm-escape-parser -> nix",
+        "frankenterm-term -> frankenterm-cell -> image -> ravif -> rav1e",
+        "frankenterm-term (dev-dependencies, non-Windows) -> tikv-jemallocator -> tikv-jemalloc-sys"
+      ]
+    },
+    {
+      "schema_version": "ft.vt-profile-audit.v1",
+      "profile_name": "host-gui-workspace",
+      "root_package": "frankenterm-gui",
+      "forbids_unsafe_code": false,
+      "workspace_unsafe_token_counts": [
+        [
+          "frankenterm/window",
+          492
+        ],
+        [
+          "frankenterm/font",
+          210
+        ],
+        [
+          "frankenterm/term",
+          122
+        ],
+        [
+          "frankenterm/termwiz",
+          52
+        ],
+        [
+          "frankenterm/ssh",
+          13
+        ],
+        [
+          "frankenterm/escape-parser",
+          8
+        ],
+        [
+          "frankenterm/cell",
+          6
+        ],
+        [
+          "frankenterm/vtparse",
+          3
+        ]
+      ],
+      "forbidden_categories_absent": [],
+      "native_or_host_dependency_paths": [
+        "frankenterm-gui -> window (X11/Wayland/AppKit/Win32 host windowing)",
+        "frankenterm-gui -> frankenterm-font -> cairo-rs / freetype / harfbuzz / fontconfig|core-text|dwrote",
+        "frankenterm-gui -> frankenterm-client -> codec -> config -> mlua (Lua scripting)",
+        "frankenterm-gui -> frankenterm-client -> codec -> config -> frankenterm-ssh (libssh2/OpenSSL)",
+        "frankenterm-gui -> frankenterm-core -> rusqlite -> libsqlite3-sys (bundled C SQLite)",
+        "frankenterm-gui -> smol -> async-net -> async-io -> rustix / libc"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "real-session/fragmented-escapes-csi-osc-utf8",
+      "category": "fragmented_escapes",
+      "description": "Fragmented CSI/OSC0/OSC8/UTF-8 across arbitrary chunk cuts and mid-stream checkpoint recovery",
+      "disposition": "defined_match",
+      "source_artifact": null,
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 6,
+        "cols": 32,
+        "scrollback_limit": 16
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "1b5d303b4f7261636c6553657373696f6e071b5b313b33316d526564426f6c641b5b306d201b5d383b3b68747470733a2f2f6578616d706c652e696e76616c69642f76741b5c4c696e6b1b5d383b3b1b5c0d0a4d6964555446383a20e697a5e69cace8aa9e",
+          "preview": "OSC0 title + SGR bold/red + OSC8 hyperlink + CJK"
+        },
+        {
+          "kind": "checkpoint_boundary",
+          "label": "mid_fragmented_session"
+        },
+        {
+          "kind": "bytes",
+          "hex": "201b5b333b346d5374796c65641b5b306d0d0a1b5b353b3348506f7328352c33291b5b376d496e761b5b306d",
+          "preview": "italic/underline + CUP(5,3) + reverse video"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        },
+        {
+          "mode": "fixed",
+          "size": 2
+        },
+        {
+          "mode": "split_at_offsets",
+          "offsets": [
+            1,
+            2,
+            5,
+            8,
+            19,
+            24,
+            33,
+            55,
+            62,
+            63,
+            66
+          ]
+        }
+      ],
+      "selection_queries": [
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_hyperlink_line",
+          "start_row": 0,
+          "start_col": 0,
+          "end_row": 0,
+          "end_col": 11
+        },
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_cjk_styled",
+          "start_row": 1,
+          "start_col": 0,
+          "end_row": 1,
+          "end_col": 21
+        }
+      ],
+      "expected": {
+        "geometry": {
+          "rows": 6,
+          "cols": 32,
+          "scrollback_limit": 16
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "RedBold Link",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "RedBold",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Bold",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "PaletteIndex(1)",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              },
+              {
+                "start_col": 7,
+                "text": " ",
+                "widths": [
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              },
+              {
+                "start_col": 8,
+                "text": "Link",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": "https://example.invalid/vt"
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "MidUTF8: 日本語 Styled",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "MidUTF8: 日本語 ",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  2,
+                  2,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              },
+              {
+                "start_col": 16,
+                "text": "Styled",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "Single",
+                  "italic": true,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "  Pos(5,3)Inv",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "  Pos(5,3)",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              },
+              {
+                "start_col": 10,
+                "text": "Inv",
+                "widths": [
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": true,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 13,
+          "y": 4,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 6,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [
+          {
+            "query_id": "sel_hyperlink_line",
+            "extracted_text": "RedBold Link",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_cjk_styled",
+            "extracted_text": "MidUTF8: 日本語 Styled",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          }
+        ],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "OracleSession",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..6"
+            ],
+            [
+              "left_and_right_margins",
+              "0..32"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"OracleSession\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "c2140b982d2ba9aa14af62b9d6916cb69efc7c919063f85ee228c36bcb1b72dd"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": true,
+      "minimized_discrepancy": null
+    },
+    {
+      "case_id": "real-session/wide-combining-and-margin-wrap",
+      "category": "wide_and_combining",
+      "description": "Double-width CJK/emoji, combining clusters, right-margin wide wrap, wide-cell selection boundaries, and checkpoint recovery",
+      "disposition": "defined_match",
+      "source_artifact": null,
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 5,
+        "cols": 12,
+        "scrollback_limit": 16
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "3132333435363738393031e6bca265cc810d0af09f9280736b756c6c2061cc880d0a",
+          "preview": "right-margin wide CJK wrap + combining acute + skull emoji + umlaut"
+        },
+        {
+          "kind": "checkpoint_boundary",
+          "label": "after_wide_and_combining"
+        },
+        {
+          "kind": "bytes",
+          "hex": "656e642de697a5e69cac",
+          "preview": "post-checkpoint wide CJK tail"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        },
+        {
+          "mode": "fixed",
+          "size": 3
+        },
+        {
+          "mode": "split_at_offsets",
+          "offsets": [
+            11,
+            12,
+            13,
+            15,
+            16,
+            19,
+            20
+          ]
+        }
+      ],
+      "selection_queries": [
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_wide_wrapped_join",
+          "start_row": 0,
+          "start_col": 9,
+          "end_row": 1,
+          "end_col": 2
+        },
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_emoji_mid_cell_skip",
+          "start_row": 2,
+          "start_col": 1,
+          "end_row": 2,
+          "end_col": 6
+        },
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_emoji_inclusive",
+          "start_row": 2,
+          "start_col": 0,
+          "end_row": 2,
+          "end_col": 6
+        }
+      ],
+      "expected": {
+        "geometry": {
+          "rows": 5,
+          "cols": 12,
+          "scrollback_limit": 16
+        },
+        "visible_rows": [
+          {
+            "wrapped": true,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "12345678901",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "12345678901",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "漢é",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "漢é",
+                "widths": [
+                  2,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "💀skull ä",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "💀skull ä",
+                "widths": [
+                  2,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "end-日本",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "end-日本",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  2
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 8,
+          "y": 3,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 5,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [
+          {
+            "query_id": "sel_wide_wrapped_join",
+            "extracted_text": "01漢é",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_emoji_mid_cell_skip",
+            "extracted_text": "skull",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_emoji_inclusive",
+            "extracted_text": "💀skull",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          }
+        ],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..5"
+            ],
+            [
+              "left_and_right_margins",
+              "0..12"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "1bb7b37c49f9bd91bf8af587be168f0a748df93ec127a61d5a077fbf5f94b2f4"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": true,
+      "minimized_discrepancy": null
+    },
+    {
+      "case_id": "real-session/resize-reflow-scrollback-and-selection",
+      "category": "resize_reflow",
+      "description": "Scrollback retention, checkpoint recovery, selection-anchor capture/resolve across 12->24->16 resize reflow, and linear/rectangular/scrollback selections",
+      "disposition": "defined_match",
+      "source_artifact": null,
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 4,
+        "cols": 12,
+        "scrollback_limit": 32
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "7363726f6c6c2d30310d0a7363726f6c6c2d30320d0a7363726f6c6c2d30330d0a777261702d616c7068612d626574612d67616d6d610d0a7461696c2d726f77",
+          "preview": "3 scrollback rows + soft-wrapped line + tail"
+        },
+        {
+          "kind": "checkpoint_boundary",
+          "label": "before_resize_reflow"
+        },
+        {
+          "kind": "capture_selection_anchor",
+          "anchor_id": "wrapped_word_anchor",
+          "visible_row": 1,
+          "col": 5
+        },
+        {
+          "kind": "resize",
+          "rows": 4,
+          "cols": 24
+        },
+        {
+          "kind": "bytes",
+          "hex": "2d6f6b",
+          "preview": "post-resize append"
+        },
+        {
+          "kind": "resize",
+          "rows": 5,
+          "cols": 16
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        },
+        {
+          "mode": "fixed",
+          "size": 5
+        }
+      ],
+      "selection_queries": [
+        {
+          "kind": "scrollback_linear",
+          "query_id": "sel_scrollback_oldest",
+          "phys_start_row": 0,
+          "start_col": 0,
+          "phys_end_row": 1,
+          "end_col": 8
+        },
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_reflowed_visible",
+          "start_row": 0,
+          "start_col": 0,
+          "end_row": 3,
+          "end_col": 10
+        },
+        {
+          "kind": "visible_rectangular",
+          "query_id": "sel_rect_block",
+          "start_row": 0,
+          "start_col": 0,
+          "end_row": 2,
+          "end_col": 4
+        },
+        {
+          "kind": "resolve_anchor",
+          "query_id": "anchor_after_resize",
+          "anchor_id": "wrapped_word_anchor"
+        }
+      ],
+      "expected": {
+        "geometry": {
+          "rows": 5,
+          "cols": 16,
+          "scrollback_limit": 32
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "scroll-02",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "scroll-02",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "scroll-03",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "scroll-03",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": true,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "wrap-alpha-beta-",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "wrap-alpha-beta-",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "gamma",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "gamma",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "tail-row-ok",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "tail-row-ok",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          }
+        ],
+        "cursor": {
+          "x": 11,
+          "y": 4,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 6,
+          "scrollback_only_rows": 1,
+          "window_rows": [
+            {
+              "wrapped": false,
+              "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+              "text": "scroll-01",
+              "runs": [
+                {
+                  "start_col": 0,
+                  "text": "scroll-01",
+                  "widths": [
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1
+                  ],
+                  "attrs": {
+                    "intensity": "Normal",
+                    "underline": "None",
+                    "italic": false,
+                    "reverse": false,
+                    "strikethrough": false,
+                    "invisible": false,
+                    "blink": "None",
+                    "fg": "Default",
+                    "bg": "Default",
+                    "hyperlink_uri": null
+                  }
+                }
+              ]
+            }
+          ],
+          "all_scrollback_digest_hex": "902f13c82a3a4fdbc4eebaa6008c631eb6378909e5479df419617737eaf522f0"
+        },
+        "selections": [
+          {
+            "query_id": "sel_scrollback_oldest",
+            "extracted_text": "scroll-01\nscroll-02",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_reflowed_visible",
+            "extracted_text": "scroll-02\nscroll-03\nwrap-alpha-beta-gamma",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_rect_block",
+            "extracted_text": "scrol\nscrol\nwrap-",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "anchor_after_resize",
+            "extracted_text": null,
+            "resolved_stable_row": 3,
+            "resolved_col": 5
+          }
+        ],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..5"
+            ],
+            [
+              "left_and_right_margins",
+              "0..16"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "ba87aa4518ead8c39af270a576fd765c7b4d3371c7ed534b031a8763c10ce53f"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": true,
+      "minimized_discrepancy": null
+    },
+    {
+      "case_id": "real-session/alt-screen-1049-checkpoint-and-restore",
+      "category": "alternate_screen",
+      "description": "Primary scrollback + ESC[?1049h alt screen + checkpoint inside alt screen + ESC[?1049l restore",
+      "disposition": "defined_match",
+      "source_artifact": null,
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 5,
+        "cols": 24,
+        "scrollback_limit": 16
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "7072696d6172792d6c696e652d310d0a7072696d6172792d6c696e652d320d0a7072696d6172792d6c696e652d330d0a7072696d6172792d6c696e652d340d0a7072696d6172792d6c696e652d350d0a1b5b33326d5052494d4152595f4b4545501b5b306d1b5b3f31303439681b5b323b3348414c545f5455495f424f4459",
+          "preview": "primary scrollback + green text + 1049h alt-screen draw"
+        },
+        {
+          "kind": "checkpoint_boundary",
+          "label": "inside_alt_screen"
+        },
+        {
+          "kind": "bytes",
+          "hex": "1b5b343b3148414c545f5354415455531b5b3f313034396c5f4146544552",
+          "preview": "alt-screen status + 1049l restore + primary append"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        },
+        {
+          "mode": "fixed",
+          "size": 4
+        }
+      ],
+      "selection_queries": [
+        {
+          "kind": "visible_linear",
+          "query_id": "sel_restored_primary",
+          "start_row": 4,
+          "start_col": 0,
+          "end_row": 4,
+          "end_col": 17
+        },
+        {
+          "kind": "scrollback_linear",
+          "query_id": "sel_preserved_scrollback",
+          "phys_start_row": 0,
+          "start_col": 0,
+          "phys_end_row": 0,
+          "end_col": 13
+        }
+      ],
+      "expected": {
+        "geometry": {
+          "rows": 5,
+          "cols": 24,
+          "scrollback_limit": 16
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "primary-line-2",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "primary-line-2",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "primary-line-3",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "primary-line-3",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "primary-line-4",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "primary-line-4",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "primary-line-5",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "primary-line-5",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "PRIMARY_KEEP_AFTER",
+            "runs": [
+              {
+                "start_col": 0,
+                "text": "PRIMARY_KEEP",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "PaletteIndex(2)",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              },
+              {
+                "start_col": 12,
+                "text": "_AFTER",
+                "widths": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1
+                ],
+                "attrs": {
+                  "intensity": "Normal",
+                  "underline": "None",
+                  "italic": false,
+                  "reverse": false,
+                  "strikethrough": false,
+                  "invisible": false,
+                  "blink": "None",
+                  "fg": "Default",
+                  "bg": "Default",
+                  "hyperlink_uri": null
+                }
+              }
+            ]
+          }
+        ],
+        "cursor": {
+          "x": 18,
+          "y": 4,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 6,
+          "scrollback_only_rows": 1,
+          "window_rows": [
+            {
+              "wrapped": false,
+              "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+              "text": "primary-line-1",
+              "runs": [
+                {
+                  "start_col": 0,
+                  "text": "primary-line-1",
+                  "widths": [
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1
+                  ],
+                  "attrs": {
+                    "intensity": "Normal",
+                    "underline": "None",
+                    "italic": false,
+                    "reverse": false,
+                    "strikethrough": false,
+                    "invisible": false,
+                    "blink": "None",
+                    "fg": "Default",
+                    "bg": "Default",
+                    "hyperlink_uri": null
+                  }
+                }
+              ]
+            }
+          ],
+          "all_scrollback_digest_hex": "2257bc4396b71d0f1c122c198304b54516ff99472c0287d731af795d14186081"
+        },
+        "selections": [
+          {
+            "query_id": "sel_restored_primary",
+            "extracted_text": "PRIMARY_KEEP_AFTER",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          },
+          {
+            "query_id": "sel_preserved_scrollback",
+            "extracted_text": "primary-line-1",
+            "resolved_stable_row": null,
+            "resolved_col": null
+          }
+        ],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..5"
+            ],
+            [
+              "left_and_right_margins",
+              "0..24"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "Some(SavedCursor { position: CursorPosition { x: 12, y: 4, shape: Default, visibility: Visible, seqno: 0 }, wrap_next: false, wrap_next_column: None, pen: CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }, dec_origin_mode: false, g0_charset: Ascii, g1_charset: Ascii })"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "456baf43bee19f23fa150e97d8007b165ce3595d0368e5bace084104bd61d38a"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": true,
+      "minimized_discrepancy": null
+    },
+    {
+      "case_id": "real-session/terminal-queries-and-responses",
+      "category": "terminal_responses",
+      "description": "DA1, DA2, DSR, CPR, DECRQM, and DECRQSS replies verified byte-for-byte across chunking and checkpoint recovery",
+      "disposition": "defined_match",
+      "source_artifact": null,
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 6,
+        "cols": 40,
+        "scrollback_limit": 8
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "1b5b3f32303034681b5b333b37481b5b631b5b3e631b5b356e",
+          "preview": "bracketed paste + CUP(3,7) + DA1 + DA2 + DSR"
+        },
+        {
+          "kind": "checkpoint_boundary",
+          "label": "between_terminal_queries"
+        },
+        {
+          "kind": "bytes",
+          "hex": "1b5b366e1b5b3f3230303424701b50247122701b5c",
+          "preview": "CPR + DECRQM(?2004) + DECRQSS(DECSCL)"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        },
+        {
+          "mode": "fixed",
+          "size": 2
+        }
+      ],
+      "selection_queries": [],
+      "expected": {
+        "geometry": {
+          "rows": 6,
+          "cols": 40,
+          "scrollback_limit": 8
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 6,
+          "y": 2,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 6,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [],
+        "responses": {
+          "bytes_hex": "1b5b3f36353b343b31383b32323b3532631b5b3e313b3237373b30631b5b306e1b5b333b37521b5b3f323030343b3124791b5031247236353b3122701b5c",
+          "utf8_lossy": "\u001b[?65;4;18;22;52c\u001b[>1;277;0c\u001b[0n\u001b[3;7R\u001b[?2004;1$y\u001bP1$r65;1\"p\u001b\\",
+          "byte_len": 62,
+          "sha256_hex": "4104851d1d239d4b3bbed15b9469c992b7c98d78c567e258b17eb36a1dc6783f"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..6"
+            ],
+            [
+              "left_and_right_margins",
+              "0..40"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "true"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "103b80995306195607802d9e983f7c27daf432dd402c8ee130bd1aeb22d9503e"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": true,
+      "minimized_discrepancy": null
+    },
+    {
+      "case_id": "divergence/esctest-altscreen-1049-cursor-home",
+      "category": "esctest_documented_divergence",
+      "description": "Documented legacy divergence: ESC[?1049h homes cursor on entry (ddmin-minimized)",
+      "disposition": "documented_divergence",
+      "source_artifact": "fixtures/conformance/xfail.txt",
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 5,
+        "cols": 20,
+        "scrollback_limit": 8
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "701b5b3f3130343968",
+          "preview": "p\u001b[?1049h"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        }
+      ],
+      "selection_queries": [],
+      "expected": {
+        "geometry": {
+          "rows": 5,
+          "cols": 20,
+          "scrollback_limit": 8
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 0,
+          "y": 0,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 5,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": true,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..5"
+            ],
+            [
+              "left_and_right_margins",
+              "0..20"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "true"
+            ],
+            [
+              "saved_cursor_primary",
+              "Some(SavedCursor { position: CursorPosition { x: 1, y: 0, shape: Default, visibility: Visible, seqno: 0 }, wrap_next: false, wrap_next_column: None, pen: CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }, dec_origin_mode: false, g0_charset: Ascii, g1_charset: Ascii })"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "9b171b65bcf0805b8b43d3002b08dea780b4e4e8c94451e4cd995bed8bb5a39c"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": false,
+      "minimized_discrepancy": {
+        "reference_case_id": "esctest/altscreen/1049-switches-to-a-blank-screen",
+        "original_input_bytes": 23,
+        "minimized_input_bytes": 9,
+        "minimized_input_hex": "701b5b3f3130343968",
+        "spec_expected": "xterm: ESC[?1049h saves cursor, switches to blank alt screen, and preserves cursor position",
+        "legacy_observed": "frankenterm-term (WezTerm legacy): ESC[?1049h homes cursor to (0, 0) and resets pen",
+        "reason": "Inherited WezTerm mode-1049 home-on-enter behavior; retained as documented divergence in fixtures/conformance/xfail.txt"
+      }
+    },
+    {
+      "case_id": "divergence/esctest-utf8-lone-continuation-byte",
+      "category": "esctest_documented_divergence",
+      "description": "Documented legacy divergence: raw 0x80 executes as C1 PAD rather than U+FFFD (ddmin-minimized)",
+      "disposition": "documented_divergence",
+      "source_artifact": "fixtures/conformance/xfail.txt",
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 4,
+        "cols": 20,
+        "scrollback_limit": 8
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "80",
+          "preview": "0x80"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        }
+      ],
+      "selection_queries": [],
+      "expected": {
+        "geometry": {
+          "rows": 4,
+          "cols": 20,
+          "scrollback_limit": 8
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 0,
+          "y": 0,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 4,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [],
+        "responses": {
+          "bytes_hex": "",
+          "utf8_lossy": "",
+          "byte_len": 0,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..4"
+            ],
+            [
+              "left_and_right_margins",
+              "0..20"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "2569cf581db3d1b5a9053145d7b3f66c660573285c641f728f980688a82fc5f8"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": false,
+      "minimized_discrepancy": {
+        "reference_case_id": "esctest/utf8/lone-continuation-byte",
+        "original_input_bytes": 7,
+        "minimized_input_bytes": 1,
+        "minimized_input_hex": "80",
+        "spec_expected": "Unicode 3.9 maximal-subpart UTF-8: raw 0x80 renders as U+FFFD",
+        "legacy_observed": "frankenterm-term (8-bit C1 legacy contract): raw 0x80 executes as C1 PAD and prints nothing",
+        "reason": "Legacy 8-bit C1 PAD handling retained in frankenterm-term; documented in fixtures/conformance/xfail.txt"
+      }
+    },
+    {
+      "case_id": "divergence/esctest-decrqss-sgr",
+      "category": "esctest_documented_divergence",
+      "description": "Documented legacy divergence: DECRQSS SGR returns 0$r invalid reply (ddmin-minimized)",
+      "disposition": "documented_divergence",
+      "source_artifact": "fixtures/conformance/xfail.txt",
+      "source_artifact_sha256_hex": null,
+      "initial_geometry": {
+        "rows": 4,
+        "cols": 20,
+        "scrollback_limit": 8
+      },
+      "events": [
+        {
+          "kind": "bytes",
+          "hex": "1b5024716d1b5c",
+          "preview": "\u001bP$qm\u001b\\"
+        }
+      ],
+      "chunk_plans": [
+        {
+          "mode": "whole"
+        },
+        {
+          "mode": "single_byte"
+        }
+      ],
+      "selection_queries": [],
+      "expected": {
+        "geometry": {
+          "rows": 4,
+          "cols": 20,
+          "scrollback_limit": 8
+        },
+        "visible_rows": [
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          },
+          {
+            "wrapped": false,
+            "line_bits": "double_width=false double_height_top=false double_height_bottom=false bidi=false/LeftToRight",
+            "text": "",
+            "runs": []
+          }
+        ],
+        "cursor": {
+          "x": 0,
+          "y": 0,
+          "shape": "Default",
+          "visibility": "Visible"
+        },
+        "scrollback": {
+          "retained_total_rows": 4,
+          "scrollback_only_rows": 0,
+          "window_rows": [],
+          "all_scrollback_digest_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "selections": [],
+        "responses": {
+          "bytes_hex": "1b503024721b5c",
+          "utf8_lossy": "\u001bP0$r\u001b\\",
+          "byte_len": 7,
+          "sha256_hex": "9b63b9ee4dcd7934b6ccb5630046b68554e8b547151559f074ff7c7fe8677d80"
+        },
+        "modes": {
+          "alt_screen_active": false,
+          "title": "frankenterm",
+          "entries": [
+            [
+              "wrap_next",
+              "false"
+            ],
+            [
+              "insert",
+              "false"
+            ],
+            [
+              "dec_auto_wrap",
+              "true"
+            ],
+            [
+              "dec_origin_mode",
+              "false"
+            ],
+            [
+              "reverse_wraparound_mode",
+              "false"
+            ],
+            [
+              "reverse_video_mode",
+              "false"
+            ],
+            [
+              "top_and_bottom_margins",
+              "0..4"
+            ],
+            [
+              "left_and_right_margins",
+              "0..20"
+            ],
+            [
+              "left_and_right_margin_mode",
+              "false"
+            ],
+            [
+              "newline_mode",
+              "false"
+            ],
+            [
+              "saved_dec_private_modes",
+              "[]"
+            ],
+            [
+              "application_cursor_keys",
+              "false"
+            ],
+            [
+              "application_keypad",
+              "false"
+            ],
+            [
+              "modify_other_keys",
+              "None"
+            ],
+            [
+              "dec_ansi_mode",
+              "false"
+            ],
+            [
+              "bracketed_paste",
+              "false"
+            ],
+            [
+              "focus_tracking",
+              "false"
+            ],
+            [
+              "mouse_tracking",
+              "false"
+            ],
+            [
+              "button_event_mouse",
+              "false"
+            ],
+            [
+              "any_event_mouse",
+              "false"
+            ],
+            [
+              "mouse_encoding",
+              "X10"
+            ],
+            [
+              "cursor_visible",
+              "true"
+            ],
+            [
+              "keyboard_encoding",
+              "Xterm"
+            ],
+            [
+              "synchronized_output",
+              "false"
+            ],
+            [
+              "sixel_display_mode",
+              "false"
+            ],
+            [
+              "sixel_scrolls_right",
+              "false"
+            ],
+            [
+              "use_private_color_registers_for_each_graphic",
+              "false"
+            ],
+            [
+              "color_map",
+              "[(0, RgbColor { bits: 0 }), (1, RgbColor { bits: 3355596 }), (2, RgbColor { bits: 13378339 }), (3, RgbColor { bits: 3394611 }), (4, RgbColor { bits: 13382604 }), (5, RgbColor { bits: 3394764 }), (6, RgbColor { bits: 13421772 }), (7, RgbColor { bits: 7829367 }), (8, RgbColor { bits: 4473924 }), (9, RgbColor { bits: 5658265 }), (10, RgbColor { bits: 10044484 }), (11, RgbColor { bits: 5675350 }), (12, RgbColor { bits: 10049177 }), (13, RgbColor { bits: 5675417 }), (14, RgbColor { bits: 10066262 }), (15, RgbColor { bits: 13421772 })]"
+            ],
+            [
+              "g0_charset",
+              "Ascii"
+            ],
+            [
+              "g1_charset",
+              "Ascii"
+            ],
+            [
+              "shift_out",
+              "false"
+            ],
+            [
+              "tab_stops",
+              "[true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false] width 8"
+            ],
+            [
+              "pen",
+              "CellAttributes { attributes: 0, intensity: Normal, underline: None, blink: None, italic: false, reverse: false, strikethrough: false, invisible: false, wrapped: false, overline: false, semantic_type: Output, protected: false, foreground: Default, background: Default, fat: None }"
+            ],
+            [
+              "alt_screen_active",
+              "false"
+            ],
+            [
+              "saved_cursor_primary",
+              "None"
+            ],
+            [
+              "saved_cursor_alt",
+              "None"
+            ],
+            [
+              "keyboard_stack_primary",
+              "[]"
+            ],
+            [
+              "keyboard_stack_alt",
+              "[]"
+            ],
+            [
+              "title",
+              "\"frankenterm\""
+            ],
+            [
+              "icon_title",
+              "None"
+            ],
+            [
+              "accumulating_title",
+              "None"
+            ],
+            [
+              "suppress_initial_title_change",
+              "false"
+            ],
+            [
+              "progress",
+              "None"
+            ],
+            [
+              "current_dir",
+              "None"
+            ],
+            [
+              "user_vars",
+              "[]"
+            ],
+            [
+              "palette_override",
+              "None"
+            ],
+            [
+              "unicode_version",
+              "UnicodeVersion { version: 14, ambiguous_are_wide: false, cell_widths: None }"
+            ],
+            [
+              "unicode_version_stack",
+              "[]"
+            ],
+            [
+              "clear_semantic_attribute_on_newline",
+              "false"
+            ],
+            [
+              "last_semantic_command_status",
+              "None"
+            ],
+            [
+              "bidi_enabled",
+              "None"
+            ],
+            [
+              "bidi_hint",
+              "None"
+            ]
+          ]
+        },
+        "state_digest_hex": "732e78b9b974a9d5cbf9248c4184c949639e788780a9987cc20260a7289d8efa"
+      },
+      "chunk_invariance_required": true,
+      "checkpoint_recovery_required": false,
+      "minimized_discrepancy": {
+        "reference_case_id": "esctest/decrqss/sgr",
+        "original_input_bytes": 23,
+        "minimized_input_bytes": 7,
+        "minimized_input_hex": "1b5024716d1b5c",
+        "spec_expected": "xterm: DECRQSS SGR (DCS $q m ST) replies with 1$r<sgr>m",
+        "legacy_observed": "frankenterm-term: replies 0$r (invalid request) because DECRQSS only answers DECSCL/DECSTBM/DECSLRM",
+        "reason": "Documented in fixtures/conformance/xfail.txt"
+      }
+    }
+  ]
+}

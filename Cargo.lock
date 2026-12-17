@@ -4779,6 +4779,7 @@ dependencies = [
  "frankenterm-sigpipe",
  "frankenterm-surface",
  "frankenterm-term",
+ "frankenterm-vt-fixtures",
  "hex",
  "humansize",
  "image",
@@ -4848,6 +4849,17 @@ dependencies = [
  "futures",
  "libc",
  "uds_windows",
+]
+
+[[package]]
+name = "frankenterm-vt-fixtures"
+version = "0.15.21"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
