@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 import FrankenTermKit
 @testable import FrankenTermSSH
-import FrankenTermSSHIntegration
+@testable import FrankenTermSSHIntegration
 
 private enum ObservationFixtureError: Error { case timeout, unexpectedSource }
 
@@ -270,6 +270,22 @@ final class MuxObservationTests: XCTestCase {
                 throw ObservationFixtureError.timeout
             }
             try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testRefusedFitKeepsTheRestoredSharedGridDrawableWithinTheModelBudget() throws {
+        let phone = try TerminalSessionGeometry(columns: 80, rows: 24)
+        // Another attachment restores its desktop as this phone takes focus.
+        // The 294 x 103 grid fits both screens but leaves less than 256 rows of history.
+        XCTAssertFalse(phone.canDisplayMuxGrid(rows: 103, columns: 294, controlsSize: true, fitRefused: false))
+        XCTAssertTrue(phone.canDisplayMuxGrid(rows: 103, columns: 294, controlsSize: true, fitRefused: true))
+        XCTAssertTrue(phone.canDisplayMuxGrid(rows: 103, columns: 294, controlsSize: false, fitRefused: false))
+        let desktop = try TerminalSessionGeometry(columns: 294, rows: 103)
+        XCTAssertTrue(desktop.canDisplayMuxGrid(rows: 103, columns: 294, controlsSize: true, fitRefused: false))
+
+        XCTAssertTrue(phone.canDisplayMuxGrid(rows: 64, columns: 512, controlsSize: true, fitRefused: true))
+        for (rows, columns) in [(65, 512), (120, 300), (1, 513), (513, 1), (0, 80), (24, 0), (Int.max, Int.max)] {
+            XCTAssertFalse(phone.canDisplayMuxGrid(rows: rows, columns: columns, controlsSize: true, fitRefused: true))
         }
     }
 

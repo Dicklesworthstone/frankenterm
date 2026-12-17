@@ -757,6 +757,21 @@ public actor WorkspaceNativeSSHConnection {
     }
 }
 
+extension TerminalSessionGeometry {
+    /// A focused phone normally asks for its own grid to preserve 256 history
+    /// rows. If another client changed the grid and the mux refused that fit,
+    /// draw the shared grid with whatever history fits, just like a companion.
+    /// Both terminal screens must still fit in the model.
+    func canDisplayMuxGrid(rows: Int, columns: Int, controlsSize: Bool, fitRefused: Bool) -> Bool {
+        guard (1...512).contains(rows), (1...512).contains(columns),
+              rows * columns <= Self.maximumShownCells else { return false }
+        if !controlsSize || fitRefused || (rows == Int(self.rows) && columns == Int(self.columns)) {
+            return true
+        }
+        return (rows * 2 + 256) * columns <= 65_536
+    }
+}
+
 /// The sole byte-service capability stays inside the connection and its pump.
 /// No cycle points back to the public owner, and every native operation repeats
 /// the current foreground and durable workspace authorization checks.
@@ -815,13 +830,9 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         /// queue, even after show() has requested a fresh screen.
         var discardedReset: (pane: Int, rows: Int, columns: Int)?
 
-        func exceedsDisplayLimit(rows: Int, columns: Int) -> Bool {
-            guard rows > 0, columns > 0 else { return false }
-            if rows > 512 || columns > 512 || rows > TerminalSessionGeometry.maximumShownCells / columns {
-                return true
-            }
-            let own = rows == Int(geometry.rows) && columns == Int(geometry.columns)
-            return control.controlsSize && !own && (rows * 2 + 256) * columns > 65_536
+        func canDisplay(pane: Int, rows: Int, columns: Int) -> Bool {
+            geometry.canDisplayMuxGrid(rows: rows, columns: columns, controlsSize: control.controlsSize,
+                                       fitRefused: refusedFitPane == pane)
         }
 
         func suspendOversizedPane(_ pane: Int) throws {
@@ -1123,7 +1134,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                 state.panes = panes; state.listed = true
                 if let blocked = state.oversizedPane,
                    !panes.contains(where: { $0.paneId == blocked &&
-                       state.exceedsDisplayLimit(rows: $0.size.rows, columns: $0.size.cols) }) {
+                       !state.canDisplay(pane: blocked, rows: $0.size.rows, columns: $0.size.cols) }) {
                     // A smaller listed grid permits a fresh subscription. The
                     // screen stays unavailable until its own output is consumed.
                     state.oversizedPane = nil
@@ -1147,13 +1158,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
                     }
                 }
                 guard pane == state.shown, state.showing else { continue }
-                // The phone draws its own size (at most maximumShownCells), and
-                // a size someone else gave the pane while 256 history rows
-                // still fit beside both screens. A pane someone else made
-                // larger is asked back to the phone's size: by the focused
-                // view, and by an interactive companion when the phone could
-                // not draw it at all.
-                guard rows > 0, columns > 0, !state.exceedsDisplayLimit(rows: rows, columns: columns) else {
+                guard state.canDisplay(pane: pane, rows: rows, columns: columns) else {
                     // A real pane bigger than the phone can be taken at the
                     // phone's size; a grid no pane can have cannot.
                     let real = rows > 0 && columns > 0
@@ -1335,7 +1340,7 @@ private actor WorkspaceNativeSSHTransport: TerminalSessionTransport {
         guard !visible || state.identifiedPanes.contains(pane) else { return }
         // Inventory already carries the authenticated shared geometry.
         let tooLarge = state.panes.first(where: { $0.paneId == pane }).map { listed in
-            state.exceedsDisplayLimit(rows: listed.size.rows, columns: listed.size.cols)
+            !state.canDisplay(pane: pane, rows: listed.size.rows, columns: listed.size.cols)
         } ?? false
         if state.oversizedPane == pane {
             if !visible, state.controllingSize {
