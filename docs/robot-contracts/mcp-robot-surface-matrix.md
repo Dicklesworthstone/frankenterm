@@ -41,6 +41,7 @@ MCP policy column: `mutation gate` means the tool calls
 | `SearchIndex` | `search-index` | — | robot-only | Index maintenance is operator-side. |
 | `Cass` | `search`, `view`, `status` | `wa.cass_search`, `wa.cass_view`, `wa.cass_status` | mirrored | read |
 | `Events` | `events`, `annotate`, `triage`, `label`, `subscriptions` | `wa.events`, `wa.events_annotate`, `wa.events_triage`, `wa.events_label` | partial | Annotate/triage/label: mutation gate. `wa.events` is a non-resumable snapshot; Robot cursor modes and `subscriptions` introspection have no MCP form. |
+| `Recorder` | `query`, `export`, `grant`, `revoke`, `audit` | `wa.recorder_query` | partial | Policy-gated read via `AuthorizedRecorderService` (durable grants, pane scope, redaction, hash-chained audit). `export`, `grant`, `revoke`, and `audit` are robot-only; bulk export over MCP stays explicitly disabled. |
 | `WatchEvents` | `watch-events` | — | robot-only | Streaming; MCP callers use `wa.await_event`. |
 | `Await` | `await` | `wa.await_event` | partial | Storage-derived quiescence is CLI-only. |
 | `Workflow` | `run`, `list`, `status`, `abort` | `wa.workflow_run`, `wa.workflow_status` | partial | Run: policy gate with approval tokens. `list` and `abort` are robot-only. |

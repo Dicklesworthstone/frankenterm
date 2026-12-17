@@ -80,6 +80,8 @@ mod mcp_missions;
 #[cfg(feature = "mcp-client")]
 #[path = "mcp_proxy.rs"]
 mod mcp_proxy;
+#[path = "mcp_recorder.rs"]
+mod mcp_recorder;
 #[path = "mcp_resources.rs"]
 mod mcp_resources;
 #[path = "mcp_tools.rs"]
@@ -116,6 +118,9 @@ pub use mcp_proxy::{
     mcp_proxy_call_dispatch_failure_count, mcp_proxy_destructive_filtered_count,
     mcp_proxy_mount_failure_count, mcp_proxy_unaudited_degraded_skip_count,
 };
+#[cfg(feature = "fuzz")]
+use mcp_recorder::RecorderQueryParams;
+use mcp_recorder::WaRecorderQueryTool;
 pub use mcp_resources::read_agent_mail_outbox_mcp_resource_json;
 use mcp_resources::{
     WaAccountsByServiceTemplateResource, WaAccountsResource, WaAgentMailOutboxResource,
@@ -246,6 +251,7 @@ fn fuzz_parse_tool_arguments(tool_name: &str, arguments: Value) -> &'static str 
         "wa.events_annotate" => fuzz_parse_params::<EventsAnnotateParams>(arguments),
         "wa.events_triage" => fuzz_parse_params::<EventsTriageParams>(arguments),
         "wa.events_label" => fuzz_parse_params::<EventsLabelParams>(arguments),
+        "wa.recorder_query" => fuzz_parse_params_or_default::<RecorderQueryParams>(arguments),
         _ => "unknown_tool",
     }
 }

@@ -19,11 +19,11 @@ use super::{
     WaMissionResumeTool, WaMissionStateTool, WaOperatingEnvelopeCurrentResource,
     WaOperatingEnvelopeRunTemplateResource, WaOperatingEnvelopeTool, WaPanesResource,
     WaProofHistoryReleaseBlockingResource, WaProofHistoryResource, WaProofHistoryTemplateResource,
-    WaRehearsalScoreCurrentResource, WaRehearsalScoreSurfaceTemplateResource, WaRehearsalScoreTool,
-    WaReleaseTool, WaRendererInputToPhotonResource, WaRendererSsimParityResource,
-    WaReservationsByPaneTemplateResource, WaReservationsResource, WaReservationsTool,
-    WaReserveTool, WaRulesByAgentTemplateResource, WaRulesListTool, WaRulesResource,
-    WaRulesTestTool, WaSearchTool, WaSendTool, WaStateTool, WaSteerPlanTool,
+    WaRecorderQueryTool, WaRehearsalScoreCurrentResource, WaRehearsalScoreSurfaceTemplateResource,
+    WaRehearsalScoreTool, WaReleaseTool, WaRendererInputToPhotonResource,
+    WaRendererSsimParityResource, WaReservationsByPaneTemplateResource, WaReservationsResource,
+    WaReservationsTool, WaReserveTool, WaRulesByAgentTemplateResource, WaRulesListTool,
+    WaRulesResource, WaRulesTestTool, WaSearchTool, WaSendTool, WaStateTool, WaSteerPlanTool,
     WaSwarmCapacityCurrentResource, WaSwarmCapacityRunTemplateResource, WaSwarmScentResource,
     WaTxPlanTool, WaTxRollbackTool, WaTxRunTool, WaTxShowTool, WaWaitForTool, WaWorkflowRunTool,
     WaWorkflowStatusTool, WaWorkflowsResource, build_mcp_shared_rate_limiter,
@@ -93,6 +93,7 @@ pub const DB_GATED_AUDITED_TOOL_NAMES: &[&str] = &[
     "wa.events_annotate",
     "wa.events_triage",
     "wa.events_label",
+    "wa.recorder_query",
     "wa.reservations",
     "wa.reserve",
     "wa.release",
@@ -477,6 +478,11 @@ async fn build_server_inner(
                     Arc::clone(&shared_rate_limiter),
                 ),
                 "wa.events_label",
+                Arc::clone(db_path),
+            )))
+            .tool(output.tool(output.audited_tool(
+                WaRecorderQueryTool::new(Arc::clone(&config), Arc::clone(db_path)),
+                "wa.recorder_query",
                 Arc::clone(db_path),
             )))
             .tool(output.tool(output.audited_tool(

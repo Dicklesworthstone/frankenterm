@@ -3422,10 +3422,329 @@ struct RecordCasrExportArgs {
     /// Maximum source bytes admitted to the bounded read
     #[arg(long, default_value_t = 268_435_456)]
     max_source_bytes: u64,
+
+    /// Requesting principal identifier recorded in audit and matched against elevation grants
+    #[arg(long)]
+    principal: Option<String>,
+
+    /// Actor kind (`human`, `robot`, `mcp`, `workflow`)
+    #[arg(long)]
+    actor_kind: Option<String>,
+
+    /// Explicit allowed pane scope (comma-separated pane IDs)
+    #[arg(long, value_delimiter = ',')]
+    allowed_panes: Option<Vec<u64>>,
+
+    /// Restrict principal to A0 metadata-only tier
+    #[arg(long)]
+    metadata_only: bool,
+
+    /// Override base tier (`a0`, `a1`, `a2`, `a3`, `a4`)
+    #[arg(long)]
+    base_tier: Option<String>,
+
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Explicit evaluation clock timestamp (ms since epoch)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Treat recorder storage as disabled (fail closed with recorder.storage_disabled)
+    #[arg(long)]
+    recorder_disabled: bool,
+
+    /// Treat policy dependency as unavailable (fail closed with recorder.policy_unavailable)
+    #[arg(long)]
+    policy_unavailable: bool,
+}
+
+#[derive(Args, Clone)]
+struct RecordQueryArgs {
+    /// Filter by pane IDs (comma-separated or repeatable)
+    #[arg(long = "pane", value_delimiter = ',')]
+    panes: Vec<u64>,
+
+    /// Explicit allowed pane scope for the requesting principal (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    allowed_panes: Option<Vec<u64>>,
+
+    /// Requesting principal identifier (recorded in audit and matched against grants)
+    #[arg(long)]
+    principal: Option<String>,
+
+    /// Actor kind (`human`, `robot`, `mcp`, `workflow`)
+    #[arg(long)]
+    actor_kind: Option<String>,
+
+    /// Restrict principal to A0 metadata-only tier
+    #[arg(long)]
+    metadata_only: bool,
+
+    /// Override base access tier (`a0`, `a1`, `a2`, `a3`, `a4`)
+    #[arg(long)]
+    base_tier: Option<String>,
+
+    /// Whether persisted elevation grants apply to this principal
+    #[arg(long)]
+    allow_elevation: Option<bool>,
+
+    /// Whether to include text content (false for metadata-only queries)
+    #[arg(long)]
+    include_text: Option<bool>,
+
+    /// Free-text search pattern (requires A2)
+    #[arg(long)]
+    text_pattern: Option<String>,
+
+    /// Inclusive start timestamp (ms since epoch)
+    #[arg(long)]
+    start_ms: Option<u64>,
+
+    /// Inclusive end timestamp (ms since epoch)
+    #[arg(long)]
+    end_ms: Option<u64>,
+
+    /// Maximum results per page
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Maximum sensitivity tier filter (`t1`, `t2`, `t3`)
+    #[arg(long)]
+    max_sensitivity: Option<String>,
+
+    /// Explicit evaluation clock timestamp (ms since epoch)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Output format (`text` or `json`)
+    #[arg(short = 'f', long, default_value = "text")]
+    format: String,
+
+    /// Override recorder storage directory (default: `<ft_dir>/recorder-log`)
+    #[arg(long)]
+    recorder_dir: Option<PathBuf>,
+
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Override recorder backend selector (`append_log`, `rusqlite`, `frankensqlite`)
+    #[arg(long)]
+    backend: Option<String>,
+
+    /// Treat recorder storage as disabled (returns recorder.storage_disabled)
+    #[arg(long)]
+    recorder_disabled: bool,
+
+    /// Treat policy dependency as unavailable (returns recorder.policy_unavailable)
+    #[arg(long)]
+    policy_unavailable: bool,
+}
+
+#[derive(Args, Clone)]
+struct RecordExportEventsArgs {
+    /// Export format (`jsonl`, `csv`, `transcript`; unsupported formats are explicitly refused)
+    #[arg(short = 'f', long, default_value = "jsonl")]
+    format: String,
+
+    /// New private output file path (default: write export to stdout)
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+
+    /// Filter by pane IDs (comma-separated or repeatable)
+    #[arg(long = "pane", value_delimiter = ',')]
+    panes: Vec<u64>,
+
+    /// Explicit allowed pane scope for the requesting principal (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    allowed_panes: Option<Vec<u64>>,
+
+    /// Requesting principal identifier
+    #[arg(long)]
+    principal: Option<String>,
+
+    /// Actor kind (`human`, `robot`, `mcp`, `workflow`)
+    #[arg(long)]
+    actor_kind: Option<String>,
+
+    /// Restrict principal to A0 metadata-only tier
+    #[arg(long)]
+    metadata_only: bool,
+
+    /// Override base access tier (`a0`, `a1`, `a2`, `a3`, `a4`)
+    #[arg(long)]
+    base_tier: Option<String>,
+
+    /// Whether persisted elevation grants apply to this principal
+    #[arg(long)]
+    allow_elevation: Option<bool>,
+
+    /// Whether to include text content
+    #[arg(long)]
+    include_text: Option<bool>,
+
+    /// Inclusive start timestamp (ms since epoch)
+    #[arg(long)]
+    start_ms: Option<u64>,
+
+    /// Inclusive end timestamp (ms since epoch)
+    #[arg(long)]
+    end_ms: Option<u64>,
+
+    /// Maximum number of events to export
+    #[arg(long, default_value_t = 0)]
+    max_events: usize,
+
+    /// Maximum sensitivity tier filter (`t1`, `t2`, `t3`)
+    #[arg(long)]
+    max_sensitivity: Option<String>,
+
+    /// Human-readable audit label for the export
+    #[arg(long)]
+    label: Option<String>,
+
+    /// Explicit evaluation clock timestamp (ms since epoch)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Emit JSON envelope/receipt
+    #[arg(long)]
+    json: bool,
+
+    /// Override recorder storage directory (default: `<ft_dir>/recorder-log`)
+    #[arg(long)]
+    recorder_dir: Option<PathBuf>,
+
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Override recorder backend selector (`append_log`, `rusqlite`, `frankensqlite`)
+    #[arg(long)]
+    backend: Option<String>,
+
+    /// Treat recorder storage as disabled
+    #[arg(long)]
+    recorder_disabled: bool,
+
+    /// Treat policy dependency as unavailable
+    #[arg(long)]
+    policy_unavailable: bool,
+}
+
+#[derive(Args, Clone)]
+struct RecordGrantArgs {
+    /// Principal identifier to grant elevation to
+    #[arg(long)]
+    principal: String,
+
+    /// Actor kind (`human`, `robot`, `mcp`, `workflow`)
+    #[arg(long, default_value = "robot")]
+    actor_kind: String,
+
+    /// Elevated access tier (`a1`, `a2`, `a3`, `a4`)
+    #[arg(long)]
+    tier: String,
+
+    /// Recorded justification for elevation
+    #[arg(long)]
+    justification: String,
+
+    /// Grant TTL in milliseconds (overrides `--ttl-secs` when set)
+    #[arg(long)]
+    ttl_ms: Option<u64>,
+
+    /// Grant TTL in seconds (default: 300)
+    #[arg(long, default_value_t = 300)]
+    ttl_secs: u64,
+
+    /// Optional pane scope restricting this elevation grant
+    #[arg(long, value_delimiter = ',')]
+    allowed_panes: Option<Vec<u64>>,
+
+    /// Explicit clock timestamp (ms since epoch)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Output format (`text` or `json`)
+    #[arg(short = 'f', long, default_value = "text")]
+    format: String,
+}
+
+#[derive(Args, Clone)]
+struct RecordRevokeArgs {
+    /// Principal identifier whose elevation grant will be revoked
+    #[arg(long)]
+    principal: String,
+
+    /// Actor kind (`human`, `robot`, `mcp`, `workflow`)
+    #[arg(long, default_value = "robot")]
+    actor_kind: String,
+
+    /// Explicit clock timestamp (ms since epoch)
+    #[arg(long)]
+    now_ms: Option<u64>,
+
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Output format (`text` or `json`)
+    #[arg(short = 'f', long, default_value = "text")]
+    format: String,
+}
+
+#[derive(Args, Clone)]
+struct RecordAuditVerifyArgs {
+    /// Override durable policy directory (default: `<ft_dir>/recorder-policy`)
+    #[arg(long)]
+    policy_dir: Option<PathBuf>,
+
+    /// Include full verified audit entries in JSON output
+    #[arg(long)]
+    entries: bool,
+
+    /// Output format (`text` or `json`)
+    #[arg(short = 'f', long, default_value = "text")]
+    format: String,
+}
+
+#[derive(Subcommand)]
+enum RobotRecorderCommands {
+    /// Query live flight recorder events through the authoritative policy boundary
+    Query(RecordQueryArgs),
+    /// Export live flight recorder events (jsonl, csv, transcript) through the policy boundary
+    Export(RecordExportEventsArgs),
+    /// Persist a time-bounded elevation grant in the durable recorder policy store
+    Grant(RecordGrantArgs),
+    /// Revoke an active elevation grant in the durable recorder policy store
+    Revoke(RecordRevokeArgs),
+    /// Verify and inspect the durable hash-chained recorder audit log
+    Audit(RecordAuditVerifyArgs),
 }
 
 #[derive(Subcommand)]
 enum RecordCommands {
+    /// Query live flight recorder events through authorization, redaction, and durable audit
+    Query(RecordQueryArgs),
+    /// Export live flight recorder events (jsonl, csv, transcript) through the policy boundary
+    ExportEvents(RecordExportEventsArgs),
+    /// Grant a durable time-bounded recorder elevation for a principal
+    Grant(RecordGrantArgs),
+    /// Revoke an active recorder elevation grant for a principal
+    Revoke(RecordRevokeArgs),
+    /// Verify the durable hash-chained recorder audit log
+    AuditVerify(RecordAuditVerifyArgs),
     /// Export one pane's native flight recorder as a redacted CASR session bundle
     #[cfg(feature = "session-resume")]
     #[command(after_help = r#"EXAMPLES:
@@ -4430,6 +4749,12 @@ enum RobotCommands {
     Cass {
         #[command(subcommand)]
         command: RobotCassCommands,
+    },
+
+    /// Policy-gated live flight recorder query, export, grant/revoke, and audit commands
+    Recorder {
+        #[command(subcommand)]
+        command: RobotRecorderCommands,
     },
 
     /// Get recent events
@@ -45206,6 +45531,959 @@ fn recorder_rusqlite_storage_config(
     }
 }
 
+fn parse_cli_actor_kind(
+    raw: Option<&str>,
+    default_kind: frankenterm_core::policy::ActorKind,
+) -> anyhow::Result<frankenterm_core::policy::ActorKind> {
+    use frankenterm_core::policy::ActorKind;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(default_kind),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "human" => Ok(ActorKind::Human),
+            "robot" => Ok(ActorKind::Robot),
+            "mcp" => Ok(ActorKind::Mcp),
+            "workflow" => Ok(ActorKind::Workflow),
+            other => anyhow::bail!(
+                "recorder.invalid_request: invalid actor kind '{other}' (use human, robot, mcp, workflow)"
+            ),
+        },
+    }
+}
+
+fn parse_cli_access_tier(
+    raw: &str,
+) -> anyhow::Result<frankenterm_core::recorder_audit::AccessTier> {
+    use frankenterm_core::recorder_audit::AccessTier;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "a0" | "a0_public_metadata" | "metadata" => Ok(AccessTier::A0PublicMetadata),
+        "a1" | "a1_redacted_query" | "redacted" => Ok(AccessTier::A1RedactedQuery),
+        "a2" | "a2_full_query" | "full" => Ok(AccessTier::A2FullQuery),
+        "a3" | "a3_privileged_raw" | "raw" => Ok(AccessTier::A3PrivilegedRaw),
+        "a4" | "a4_admin" | "admin" => Ok(AccessTier::A4Admin),
+        other => anyhow::bail!(
+            "recorder.invalid_request: invalid access tier '{other}' (use a0, a1, a2, a3, a4)"
+        ),
+    }
+}
+
+fn parse_cli_sensitivity(
+    raw: &str,
+) -> anyhow::Result<frankenterm_core::recorder_retention::SensitivityTier> {
+    use frankenterm_core::recorder_retention::SensitivityTier;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "t1" | "t1_standard" | "standard" => Ok(SensitivityTier::T1Standard),
+        "t2" | "t2_sensitive" | "sensitive" => Ok(SensitivityTier::T2Sensitive),
+        "t3" | "t3_restricted" | "restricted" => Ok(SensitivityTier::T3Restricted),
+        other => anyhow::bail!(
+            "recorder.invalid_request: invalid sensitivity '{other}' (use t1, t2, t3)"
+        ),
+    }
+}
+
+fn parse_cli_recorder_backend(
+    raw: Option<&str>,
+    default_backend: frankenterm_core::recorder_storage::RecorderBackendKind,
+) -> anyhow::Result<frankenterm_core::recorder_storage::RecorderBackendKind> {
+    use frankenterm_core::recorder_storage::RecorderBackendKind;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(default_backend),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "append_log" | "append-log" => Ok(RecorderBackendKind::AppendLog),
+            "rusqlite" | "sqlite" => Ok(RecorderBackendKind::Rusqlite),
+            "frankensqlite" => Ok(RecorderBackendKind::FrankenSqlite),
+            other => anyhow::bail!(
+                "recorder.invalid_request: unknown recorder backend '{other}' (use append_log, rusqlite, frankensqlite)"
+            ),
+        },
+    }
+}
+
+fn build_authorized_recorder_service(
+    config: &frankenterm_core::config::Config,
+    ft_dir: &Path,
+    backend_override: Option<&str>,
+    recorder_dir_override: Option<&Path>,
+    policy_dir_override: Option<&Path>,
+    recorder_disabled: bool,
+    policy_unavailable: bool,
+) -> anyhow::Result<frankenterm_core::recorder_query::AuthorizedRecorderService> {
+    use frankenterm_core::recorder_query::{AuthorizedRecorderConfig, AuthorizedRecorderService};
+    let backend = parse_cli_recorder_backend(backend_override, config.storage.recorder_backend)?;
+    let mut svc_cfg = AuthorizedRecorderConfig::from_ft_dir(ft_dir, backend);
+    if let Some(dir) = recorder_dir_override {
+        svc_cfg.recorder_dir = dir.to_path_buf();
+    }
+    if let Some(dir) = policy_dir_override {
+        svc_cfg.policy_dir = dir.to_path_buf();
+    }
+    svc_cfg.storage_enabled = !recorder_disabled;
+    svc_cfg.policy_available = !policy_unavailable;
+    svc_cfg
+        .extra_redaction_patterns
+        .clone_from(&config.safety.redaction.patterns);
+    Ok(AuthorizedRecorderService::new(svc_cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_principal_scope(
+    principal_arg: Option<&str>,
+    default_principal: &str,
+    actor_kind_arg: Option<&str>,
+    default_kind: frankenterm_core::policy::ActorKind,
+    metadata_only: bool,
+    base_tier_arg: Option<&str>,
+    allow_elevation_arg: Option<bool>,
+    allowed_panes: Option<Vec<u64>>,
+    surface: &str,
+) -> anyhow::Result<frankenterm_core::recorder_query::PrincipalScope> {
+    use frankenterm_core::recorder_audit::{AccessTier, ActorIdentity};
+    use frankenterm_core::recorder_query::PrincipalScope;
+
+    let actor_kind = parse_cli_actor_kind(actor_kind_arg, default_kind)?;
+    let principal_id = principal_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_principal);
+    let allow_elevation = allow_elevation_arg.unwrap_or(!metadata_only);
+
+    let mut scope = PrincipalScope::new(ActorIdentity::new(actor_kind, principal_id), surface)
+        .with_allow_elevation(allow_elevation);
+    if let Some(tier_str) = base_tier_arg {
+        scope = scope.with_base_tier(parse_cli_access_tier(tier_str)?);
+    } else if metadata_only {
+        scope = scope.with_base_tier(AccessTier::A0PublicMetadata);
+    }
+    if let Some(panes) = allowed_panes {
+        scope = scope.with_allowed_panes(panes);
+    }
+    Ok(scope)
+}
+
+fn build_query_request_from_args(
+    args: &RecordQueryArgs,
+) -> anyhow::Result<frankenterm_core::recorder_query::RecorderQueryRequest> {
+    use frankenterm_core::recorder_query::{RecorderQueryRequest, TimeRange};
+    let time_range = match (args.start_ms, args.end_ms) {
+        (Some(start_ms), Some(end_ms)) => Some(TimeRange { start_ms, end_ms }),
+        (Some(start_ms), None) => Some(TimeRange {
+            start_ms,
+            end_ms: u64::MAX,
+        }),
+        (None, Some(end_ms)) => Some(TimeRange {
+            start_ms: 0,
+            end_ms,
+        }),
+        (None, None) => None,
+    };
+    let max_sensitivity = match args.max_sensitivity.as_deref() {
+        Some(raw) => Some(parse_cli_sensitivity(raw)?),
+        None => None,
+    };
+    let include_text = args.include_text.unwrap_or(!args.metadata_only);
+    Ok(RecorderQueryRequest {
+        time_range,
+        pane_ids: args.panes.clone(),
+        sources: Vec::new(),
+        text_pattern: args.text_pattern.clone(),
+        limit: args.limit,
+        offset: args.offset,
+        include_text,
+        min_sensitivity: None,
+        max_sensitivity,
+    })
+}
+
+fn handle_record_query_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    args: RecordQueryArgs,
+) -> anyhow::Result<()> {
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        args.backend.as_deref(),
+        args.recorder_dir.as_deref(),
+        args.policy_dir.as_deref(),
+        args.recorder_disabled,
+        args.policy_unavailable,
+    )?;
+    let principal = build_cli_principal_scope(
+        args.principal.as_deref(),
+        "cli.human",
+        args.actor_kind.as_deref(),
+        frankenterm_core::policy::ActorKind::Human,
+        args.metadata_only,
+        args.base_tier.as_deref(),
+        args.allow_elevation,
+        args.allowed_panes.clone(),
+        "cli",
+    )?;
+    let request = build_query_request_from_args(&args)?;
+    let eval_now = args.now_ms.unwrap_or_else(now_ms);
+    let as_json = args.format.eq_ignore_ascii_case("json");
+
+    match service.query(&principal, &request, eval_now) {
+        Ok(response) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "surface": "cli",
+                    "backend": service.config().backend.to_string(),
+                    "principal": principal.actor.identity,
+                    "response": response,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Recorder query ({} matched, {} returned, tier={}, redaction_applied={}):",
+                    response.total_count,
+                    response.events.len(),
+                    response.effective_tier,
+                    response.redaction_applied
+                );
+                for ev in &response.events {
+                    let preview = ev.text.as_deref().unwrap_or("<metadata-only>");
+                    println!(
+                        "  [{}] pane={} seq={} id={} redacted={} | {}",
+                        ev.occurred_at_ms,
+                        ev.pane_id,
+                        ev.sequence,
+                        ev.event_id,
+                        ev.redacted,
+                        preview
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "surface": "cli",
+                    "error_code": err.error_code(),
+                    "error": err.content_free_message(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                std::process::exit(1);
+            }
+            anyhow::bail!("{}: {}", err.error_code(), err.content_free_message());
+        }
+    }
+}
+
+fn handle_record_export_events_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    args: RecordExportEventsArgs,
+) -> anyhow::Result<()> {
+    use frankenterm_core::recorder_export::{
+        DEFAULT_MAX_EXPORT_EVENTS, ExportFormat, ExportRequest, export_authorized,
+        refuse_disabled_export_surface,
+    };
+    use frankenterm_core::recorder_query::TimeRange;
+
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        args.backend.as_deref(),
+        args.recorder_dir.as_deref(),
+        args.policy_dir.as_deref(),
+        args.recorder_disabled,
+        args.policy_unavailable,
+    )?;
+    let principal = build_cli_principal_scope(
+        args.principal.as_deref(),
+        "cli.human",
+        args.actor_kind.as_deref(),
+        frankenterm_core::policy::ActorKind::Human,
+        args.metadata_only,
+        args.base_tier.as_deref(),
+        args.allow_elevation,
+        args.allowed_panes.clone(),
+        "cli.export",
+    )?;
+    let eval_now = args.now_ms.unwrap_or_else(now_ms);
+    let export_format = match ExportFormat::parse_supported(&args.format) {
+        Ok(fmt) => fmt,
+        Err(err) => {
+            let refused = refuse_disabled_export_surface(
+                &service,
+                &principal,
+                &args.format,
+                &err.content_free_message(),
+                eval_now,
+            );
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "surface": "cli.export",
+                    "error_code": refused.error_code(),
+                    "error": refused.content_free_message(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                std::process::exit(1);
+            }
+            anyhow::bail!(
+                "{}: {}",
+                refused.error_code(),
+                refused.content_free_message()
+            );
+        }
+    };
+    let time_range = match (args.start_ms, args.end_ms) {
+        (Some(start_ms), Some(end_ms)) => Some(TimeRange { start_ms, end_ms }),
+        (Some(start_ms), None) => Some(TimeRange {
+            start_ms,
+            end_ms: u64::MAX,
+        }),
+        (None, Some(end_ms)) => Some(TimeRange {
+            start_ms: 0,
+            end_ms,
+        }),
+        (None, None) => None,
+    };
+    let max_sensitivity = match args.max_sensitivity.as_deref() {
+        Some(raw) => Some(parse_cli_sensitivity(raw)?),
+        None => None,
+    };
+    let include_text = args.include_text.unwrap_or(!args.metadata_only);
+    let export_req = ExportRequest {
+        format: export_format,
+        time_range,
+        pane_ids: args.panes.clone(),
+        kind_filter: Vec::new(),
+        max_events: args.max_events,
+        include_text,
+        max_sensitivity,
+        label: args.label.clone(),
+    };
+
+    match export_authorized(
+        &service,
+        &principal,
+        &export_req,
+        eval_now,
+        DEFAULT_MAX_EXPORT_EVENTS,
+    ) {
+        Ok(result) => {
+            if let Some(output_path) = args.output {
+                // Only write output AFTER authorization, redaction, and durable audit succeed.
+                let receipt = write_new_private_artifact(&output_path, result.data.as_bytes())?;
+                if args.json {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "surface": "cli.export",
+                        "format": result.format.to_string(),
+                        "event_count": result.event_count,
+                        "data_bytes": receipt.bytes,
+                        "sha256": receipt.sha256,
+                        "redaction_applied": result.redaction_applied,
+                        "effective_tier": result.effective_tier.to_string(),
+                        "output_path": output_path.display().to_string(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    eprintln!(
+                        "Exported {} event(s) ({} bytes, format={}, tier={}, redaction_applied={}, SHA-256 {}) to {}",
+                        result.event_count,
+                        receipt.bytes,
+                        result.format,
+                        result.effective_tier,
+                        result.redaction_applied,
+                        receipt.sha256,
+                        output_path.display()
+                    );
+                }
+            } else if args.json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "surface": "cli.export",
+                    "format": result.format.to_string(),
+                    "event_count": result.event_count,
+                    "data_bytes": result.data_bytes,
+                    "redaction_applied": result.redaction_applied,
+                    "effective_tier": result.effective_tier.to_string(),
+                    "data": result.data,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let stdout = std::io::stdout();
+                let mut handle = stdout.lock();
+                handle.write_all(result.data.as_bytes())?;
+                handle.flush()?;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "surface": "cli.export",
+                    "error_code": err.error_code(),
+                    "error": err.content_free_message(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                std::process::exit(1);
+            }
+            anyhow::bail!("{}: {}", err.error_code(), err.content_free_message());
+        }
+    }
+}
+
+fn handle_record_grant_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    args: RecordGrantArgs,
+) -> anyhow::Result<()> {
+    use frankenterm_core::recorder_audit::ActorIdentity;
+
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        None,
+        None,
+        args.policy_dir.as_deref(),
+        false,
+        false,
+    )?;
+    let actor_kind = parse_cli_actor_kind(
+        Some(args.actor_kind.as_str()),
+        frankenterm_core::policy::ActorKind::Robot,
+    )?;
+    let tier = parse_cli_access_tier(&args.tier)?;
+    let ttl_ms = args
+        .ttl_ms
+        .unwrap_or_else(|| args.ttl_secs.saturating_mul(1000));
+    let eval_now = args.now_ms.unwrap_or_else(now_ms);
+    let actor = ActorIdentity::new(actor_kind, args.principal.clone());
+    let grant = service
+        .grant_elevation(
+            actor,
+            tier,
+            args.justification,
+            args.allowed_panes,
+            eval_now,
+            ttl_ms,
+        )
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message()))?;
+
+    if args.format.eq_ignore_ascii_case("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "grant": grant,
+            }))?
+        );
+    } else {
+        println!(
+            "Granted {} elevation to {} (ttl={}ms, granted_at_ms={})",
+            grant.tier, grant.actor.identity, grant.ttl_ms, grant.granted_at_ms
+        );
+    }
+    Ok(())
+}
+
+fn handle_record_revoke_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    args: RecordRevokeArgs,
+) -> anyhow::Result<()> {
+    use frankenterm_core::recorder_audit::ActorIdentity;
+
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        None,
+        None,
+        args.policy_dir.as_deref(),
+        false,
+        false,
+    )?;
+    let actor_kind = parse_cli_actor_kind(
+        Some(args.actor_kind.as_str()),
+        frankenterm_core::policy::ActorKind::Robot,
+    )?;
+    let eval_now = args.now_ms.unwrap_or_else(now_ms);
+    let actor = ActorIdentity::new(actor_kind, args.principal.clone());
+    let revoked = service
+        .revoke_elevation(&actor, eval_now)
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message()))?;
+
+    if args.format.eq_ignore_ascii_case("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "principal": args.principal,
+                "revoked": revoked,
+            }))?
+        );
+    } else {
+        println!(
+            "Revocation for {}: {}",
+            args.principal,
+            if revoked {
+                "active grant revoked"
+            } else {
+                "no active grant found"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn handle_record_audit_verify_cli(
+    config: &frankenterm_core::config::Config,
+    layout: &frankenterm_core::config::WorkspaceLayout,
+    args: RecordAuditVerifyArgs,
+) -> anyhow::Result<()> {
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        None,
+        None,
+        args.policy_dir.as_deref(),
+        false,
+        false,
+    )?;
+    let report = service
+        .verify_audit_chain()
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message()))?;
+    let entries = if args.entries {
+        Some(service.read_audit_entries().map_err(|err| {
+            anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message())
+        })?)
+    } else {
+        None
+    };
+
+    if args.format.eq_ignore_ascii_case("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": report.chain_intact,
+                "report": report,
+                "entries": entries,
+            }))?
+        );
+    } else {
+        println!(
+            "Recorder audit chain ({}): entries={}, intact={}",
+            report.audit_path, report.total_entries, report.chain_intact
+        );
+    }
+    if !report.chain_intact {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn handle_robot_recorder_command(
+    config: &frankenterm_core::config::Config,
+    workspace_root: &Path,
+    command: RobotRecorderCommands,
+    elapsed: u64,
+) -> RobotResponse<serde_json::Value> {
+    use frankenterm_core::policy::ActorKind;
+    use frankenterm_core::recorder_audit::ActorIdentity;
+    use frankenterm_core::recorder_export::{
+        DEFAULT_MAX_EXPORT_EVENTS, ExportFormat, ExportRequest, export_authorized,
+        refuse_disabled_export_surface,
+    };
+    use frankenterm_core::recorder_query::TimeRange;
+
+    let ft_dir = config
+        .workspace_layout(Some(workspace_root))
+        .map(|l| l.ft_dir)
+        .unwrap_or_else(|_| workspace_root.join(".ft"));
+
+    match command {
+        RobotRecorderCommands::Query(args) => {
+            let service = match build_authorized_recorder_service(
+                config,
+                &ft_dir,
+                args.backend.as_deref(),
+                args.recorder_dir.as_deref(),
+                args.policy_dir.as_deref(),
+                args.recorder_disabled,
+                args.policy_unavailable,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let principal = match build_cli_principal_scope(
+                args.principal.as_deref(),
+                "robot.client",
+                args.actor_kind.as_deref(),
+                ActorKind::Robot,
+                args.metadata_only,
+                args.base_tier.as_deref(),
+                args.allow_elevation,
+                args.allowed_panes.clone(),
+                "robot",
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let request = match build_query_request_from_args(&args) {
+                Ok(r) => r,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let eval_now = args.now_ms.unwrap_or_else(now_ms);
+            match service.query(&principal, &request, eval_now) {
+                Ok(response) => RobotResponse::success(
+                    serde_json::json!({
+                        "surface": "robot",
+                        "backend": service.config().backend.to_string(),
+                        "principal": principal.actor.identity,
+                        "response": response,
+                    }),
+                    elapsed,
+                ),
+                Err(err) => RobotResponse::error_with_code(
+                    err.error_code(),
+                    err.content_free_message(),
+                    None,
+                    elapsed,
+                ),
+            }
+        }
+        RobotRecorderCommands::Export(args) => {
+            let service = match build_authorized_recorder_service(
+                config,
+                &ft_dir,
+                args.backend.as_deref(),
+                args.recorder_dir.as_deref(),
+                args.policy_dir.as_deref(),
+                args.recorder_disabled,
+                args.policy_unavailable,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let principal = match build_cli_principal_scope(
+                args.principal.as_deref(),
+                "robot.client",
+                args.actor_kind.as_deref(),
+                ActorKind::Robot,
+                args.metadata_only,
+                args.base_tier.as_deref(),
+                args.allow_elevation,
+                args.allowed_panes.clone(),
+                "robot.export",
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let eval_now = args.now_ms.unwrap_or_else(now_ms);
+            let export_format = match ExportFormat::parse_supported(&args.format) {
+                Ok(fmt) => fmt,
+                Err(err) => {
+                    let refused = refuse_disabled_export_surface(
+                        &service,
+                        &principal,
+                        &args.format,
+                        &err.content_free_message(),
+                        eval_now,
+                    );
+                    return RobotResponse::error_with_code(
+                        refused.error_code(),
+                        refused.content_free_message(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let time_range = match (args.start_ms, args.end_ms) {
+                (Some(start_ms), Some(end_ms)) => Some(TimeRange { start_ms, end_ms }),
+                (Some(start_ms), None) => Some(TimeRange {
+                    start_ms,
+                    end_ms: u64::MAX,
+                }),
+                (None, Some(end_ms)) => Some(TimeRange {
+                    start_ms: 0,
+                    end_ms,
+                }),
+                (None, None) => None,
+            };
+            let max_sensitivity = match args.max_sensitivity.as_deref() {
+                Some(raw) => match parse_cli_sensitivity(raw) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        return RobotResponse::error_with_code(
+                            "recorder.invalid_request",
+                            err.to_string(),
+                            None,
+                            elapsed,
+                        );
+                    }
+                },
+                None => None,
+            };
+            let include_text = args.include_text.unwrap_or(!args.metadata_only);
+            let export_req = ExportRequest {
+                format: export_format,
+                time_range,
+                pane_ids: args.panes.clone(),
+                kind_filter: Vec::new(),
+                max_events: args.max_events,
+                include_text,
+                max_sensitivity,
+                label: args.label.clone(),
+            };
+            match export_authorized(
+                &service,
+                &principal,
+                &export_req,
+                eval_now,
+                DEFAULT_MAX_EXPORT_EVENTS,
+            ) {
+                Ok(result) => {
+                    if let Some(output_path) = args.output {
+                        match write_new_private_artifact(&output_path, result.data.as_bytes()) {
+                            Ok(receipt) => RobotResponse::success(
+                                serde_json::json!({
+                                    "surface": "robot.export",
+                                    "format": result.format.to_string(),
+                                    "event_count": result.event_count,
+                                    "data_bytes": receipt.bytes,
+                                    "sha256": receipt.sha256,
+                                    "redaction_applied": result.redaction_applied,
+                                    "effective_tier": result.effective_tier.to_string(),
+                                    "output_path": output_path.display().to_string(),
+                                }),
+                                elapsed,
+                            ),
+                            Err(err) => RobotResponse::error_with_code(
+                                "recorder.export_write_failed",
+                                format!("failed to write export artifact: {err}"),
+                                None,
+                                elapsed,
+                            ),
+                        }
+                    } else {
+                        RobotResponse::success(
+                            serde_json::json!({
+                                "surface": "robot.export",
+                                "format": result.format.to_string(),
+                                "event_count": result.event_count,
+                                "data_bytes": result.data_bytes,
+                                "redaction_applied": result.redaction_applied,
+                                "effective_tier": result.effective_tier.to_string(),
+                                "data": result.data,
+                            }),
+                            elapsed,
+                        )
+                    }
+                }
+                Err(err) => RobotResponse::error_with_code(
+                    err.error_code(),
+                    err.content_free_message(),
+                    None,
+                    elapsed,
+                ),
+            }
+        }
+        RobotRecorderCommands::Grant(args) => {
+            let service = match build_authorized_recorder_service(
+                config,
+                &ft_dir,
+                None,
+                None,
+                args.policy_dir.as_deref(),
+                false,
+                false,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let actor_kind = match parse_cli_actor_kind(Some(&args.actor_kind), ActorKind::Robot) {
+                Ok(k) => k,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let tier = match parse_cli_access_tier(&args.tier) {
+                Ok(t) => t,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let ttl_ms = args
+                .ttl_ms
+                .unwrap_or_else(|| args.ttl_secs.saturating_mul(1000));
+            let eval_now = args.now_ms.unwrap_or_else(now_ms);
+            match service.grant_elevation(
+                ActorIdentity::new(actor_kind, args.principal),
+                tier,
+                args.justification,
+                args.allowed_panes,
+                eval_now,
+                ttl_ms,
+            ) {
+                Ok(grant) => RobotResponse::success(serde_json::json!({ "grant": grant }), elapsed),
+                Err(err) => RobotResponse::error_with_code(
+                    err.error_code(),
+                    err.content_free_message(),
+                    None,
+                    elapsed,
+                ),
+            }
+        }
+        RobotRecorderCommands::Revoke(args) => {
+            let service = match build_authorized_recorder_service(
+                config,
+                &ft_dir,
+                None,
+                None,
+                args.policy_dir.as_deref(),
+                false,
+                false,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let actor_kind = match parse_cli_actor_kind(Some(&args.actor_kind), ActorKind::Robot) {
+                Ok(k) => k,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let eval_now = args.now_ms.unwrap_or_else(now_ms);
+            let actor = ActorIdentity::new(actor_kind, args.principal.clone());
+            match service.revoke_elevation(&actor, eval_now) {
+                Ok(revoked) => RobotResponse::success(
+                    serde_json::json!({ "principal": args.principal, "revoked": revoked }),
+                    elapsed,
+                ),
+                Err(err) => RobotResponse::error_with_code(
+                    err.error_code(),
+                    err.content_free_message(),
+                    None,
+                    elapsed,
+                ),
+            }
+        }
+        RobotRecorderCommands::Audit(args) => {
+            let service = match build_authorized_recorder_service(
+                config,
+                &ft_dir,
+                None,
+                None,
+                args.policy_dir.as_deref(),
+                false,
+                false,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        "recorder.invalid_request",
+                        err.to_string(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let report = match service.verify_audit_chain() {
+                Ok(r) => r,
+                Err(err) => {
+                    return RobotResponse::error_with_code(
+                        err.error_code(),
+                        err.content_free_message(),
+                        None,
+                        elapsed,
+                    );
+                }
+            };
+            let entries = if args.entries {
+                match service.read_audit_entries() {
+                    Ok(list) => Some(list),
+                    Err(err) => {
+                        return RobotResponse::error_with_code(
+                            err.error_code(),
+                            err.content_free_message(),
+                            None,
+                            elapsed,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            RobotResponse::success(
+                serde_json::json!({ "report": report, "entries": entries }),
+                elapsed,
+            )
+        }
+    }
+}
+
 #[cfg(feature = "session-resume")]
 fn export_record_casr_snapshot(
     cx: &frankenterm_core::cx::Cx,
@@ -45264,6 +46542,10 @@ async fn handle_record_export_casr(
     layout: &frankenterm_core::config::WorkspaceLayout,
     args: RecordCasrExportArgs,
 ) -> anyhow::Result<()> {
+    use frankenterm_core::recorder_audit::{
+        AccessTier, AuditEventBuilder, AuditEventType, AuditScope, AuthzDecision,
+    };
+
     let request = frankenterm_core::recorder_export::CasrExportRequest {
         pane_id: args.pane,
         max_events: args.max_events,
@@ -45272,6 +46554,48 @@ async fn handle_record_export_casr(
         max_source_bytes: args.max_source_bytes,
     };
     request.validate()?;
+
+    // Route live CLI CASR export through the authoritative recorder policy
+    // boundary (principal, pane scope, durable grants/revocations, and durable audit).
+    let service = build_authorized_recorder_service(
+        config,
+        &layout.ft_dir,
+        None,
+        None,
+        args.policy_dir.as_deref(),
+        args.recorder_disabled,
+        args.policy_unavailable,
+    )?;
+    let principal = build_cli_principal_scope(
+        args.principal.as_deref(),
+        "cli.record.export_casr",
+        args.actor_kind.as_deref(),
+        frankenterm_core::policy::ActorKind::Human,
+        args.metadata_only,
+        args.base_tier.as_deref(),
+        None,
+        args.allowed_panes.clone(),
+        "cli.export_casr",
+    )?;
+    let eval_now = args.now_ms.unwrap_or_else(now_ms);
+    let auth = service
+        .authorize_request(
+            &principal,
+            &[request.pane_id],
+            AccessTier::A1RedactedQuery,
+            None,
+            Some("export_casr"),
+            AuditEventType::RecorderExport,
+            eval_now,
+        )
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message()))?;
+    if !service.config().storage_enabled {
+        let err = frankenterm_core::recorder_query::QueryError::StorageDisabled(
+            "recorder storage is disabled by configuration".to_string(),
+        );
+        anyhow::bail!("{}: {}", err.error_code(), err.content_free_message());
+    }
+
     let backend = config.storage.recorder_backend;
     let redaction = config.safety.redaction.clone();
     let recorder_dir = layout.ft_dir.join("recorder-log");
@@ -45281,6 +46605,35 @@ async fn handle_record_export_casr(
         export_record_casr_snapshot(&read_cx, backend, &redaction, &recorder_dir, &request)
     })
     .await?;
+
+    // Persist durable release-bound export audit entry BEFORE publishing output.
+    service
+        .policy_store()
+        .append_audit_entry(
+            AuditEventBuilder::new(
+                AuditEventType::RecorderExport,
+                principal.actor.clone(),
+                eval_now,
+            )
+            .with_decision(AuthzDecision::Allow)
+            .with_scope(AuditScope {
+                pane_ids: vec![export.pane_id],
+                result_count: Some(export.events_exported as u64),
+                ..AuditScope::default()
+            })
+            .with_details(serde_json::json!({
+                "surface": principal.surface,
+                "format": "ft.recorder.casr.v1",
+                "outcome": "exported",
+                "effective_tier": auth.effective_tier.to_string(),
+                "sessions_exported": export.sessions_exported,
+                "events_exported": export.events_exported,
+                "redacted_events": export.redacted_events,
+                "data_bytes": export.data.len(),
+                "allowed_pane_ids": principal.allowed_pane_ids,
+            })),
+        )
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.error_code(), err.content_free_message()))?;
 
     if let Some(output) = args.output {
         let data = export.data;
@@ -53566,6 +54919,15 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                     let response = handle_robot_incident_command(&command, elapsed_ms(start));
                     print_robot_response(&response, format, stats)?;
                 }
+                RobotCommands::Recorder { command } => {
+                    let response = handle_robot_recorder_command(
+                        &config,
+                        &workspace_root,
+                        command,
+                        elapsed_ms(start),
+                    );
+                    print_robot_response(&response, format, stats)?;
+                }
                 #[cfg(feature = "session-resume")]
                 RobotCommands::SessionResume { command } => match command {
                     RobotSessionResumeCommands::List {
@@ -53644,6 +55006,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         RobotCommands::Attention { .. } => unreachable!("handled above"),
                         RobotCommands::Rehearsal { .. } => unreachable!("handled above"),
                         RobotCommands::Incidents { .. } => unreachable!("handled above"),
+                        RobotCommands::Recorder { .. } => unreachable!("handled above"),
                         #[cfg(feature = "session-resume")]
                         RobotCommands::SessionResume { .. } => unreachable!("handled above"),
                         RobotCommands::Perf { .. } => unreachable!("handled above"),
@@ -73404,6 +74767,21 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
         }
 
         Some(Commands::Record { command }) => match command {
+            RecordCommands::Query(args) => {
+                handle_record_query_cli(&config, &layout, args)?;
+            }
+            RecordCommands::ExportEvents(args) => {
+                handle_record_export_events_cli(&config, &layout, args)?;
+            }
+            RecordCommands::Grant(args) => {
+                handle_record_grant_cli(&config, &layout, args)?;
+            }
+            RecordCommands::Revoke(args) => {
+                handle_record_revoke_cli(&config, &layout, args)?;
+            }
+            RecordCommands::AuditVerify(args) => {
+                handle_record_audit_verify_cli(&config, &layout, args)?;
+            }
             #[cfg(feature = "session-resume")]
             RecordCommands::ExportCasr(args) => {
                 handle_record_export_casr(cx, &config, &layout, args).await?;

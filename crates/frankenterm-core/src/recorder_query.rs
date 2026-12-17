@@ -5,24 +5,28 @@
 //! Implements the intended "inner loop" read path for recorder data: every
 //! query goes through authorization check → execution → redaction → audit.
 //!
-//! # Wiring status (ft-ja9i1)
+//! # Wiring status (ft-ja9i1 / GH #171)
 //!
-//! **This gate is NOT enforced on any production read path today.** No CLI,
-//! robot-mode, or MCP surface routes recorder reads through
-//! `RecorderQueryExecutor::execute`; there is no `ft recorder query` / `export`
-//! subcommand; and the executor, its elevation grants (`grant_elevation` /
-//! `revoke_elevation`), and the elevation-TTL sweep (`expire_grants`) are
-//! exercised only by tests and the test-only `RecorderExporter`. Real backend
-//! readers already exist: `recorder_storage::RusqliteEventReader` and
-//! `frankenterm-core-tantivy`'s `AppendLogEventSource`. Their existence does not
-//! connect this executor's authorization, redaction, or audit gate to callers.
+//! Supported production recorder reads and exports route through the
+//! authoritative [`AuthorizedRecorderService`] policy boundary in this module,
+//! backed by the workspace's selected storage reader
+//! (`recorder_storage::AppendLogEventReader` or
+//! `recorder_storage::RusqliteEventReader`) and a durable policy/audit store
+//! (`DurablePolicyStore`, persisting `grants.json` and hash-chained
+//! `audit.jsonl` under `.ft/recorder-policy/`):
 //!
-//! Do NOT assume recorder reads are access-controlled, redacted, or audited in
-//! production — they are not gated by this module. Wiring it requires using
-//! a real backend reader in an interface surface that constructs a long-lived
-//! executor, and a maintenance-tick call to
-//! `expire_grants`. Until that lands, the flow below is a design, not an
-//! enforced guarantee.
+//! - **CLI:** `ft record query`, `ft record export-events`,
+//!   `ft record export-casr`, `ft record grant`, `ft record revoke`, and
+//!   `ft record audit-verify`.
+//! - **Robot mode:** `ft robot recorder query|export|grant|revoke|audit`.
+//! - **MCP:** `wa.recorder_query` (read-only query surface; bulk recorder
+//!   export is intentionally not exposed over MCP).
+//!
+//! Unsupported backends (such as `frankensqlite`) and unsupported export
+//! formats/surfaces remain explicitly disabled and fail closed without leaking
+//! unredacted content or writing partial output files. The in-memory
+//! [`RecorderQueryExecutor`] remains available for unit/property tests and
+//! embedded callers that supply their own reader and audit log.
 //!
 //! # Access Control Flow
 //!
@@ -42,7 +46,11 @@
 //! - A4: Same as A3 (admin has full access)
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write as IoWrite;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -86,14 +94,22 @@ fn record_poison_and_recover<T>(poison: std::sync::PoisonError<T>) -> T {
     poison.into_inner()
 }
 
+use crate::cx::Cx;
+use crate::lock::write_file_atomic;
 use crate::recorder_audit::{
-    AccessTier, ActorIdentity, AuditEventBuilder, AuditEventType, AuditLog, AuditScope,
-    AuthzDecision,
+    AccessTier, ActorIdentity, AuditEventBuilder, AuditEventType, AuditLog, AuditLogConfig,
+    AuditScope, AuthzDecision, ChainVerification, GENESIS_HASH, RecorderAuditEntry,
 };
 use crate::recorder_retention::SensitivityTier;
+use crate::recorder_storage::{
+    AppendLogEventReader, AppendLogReadLimits, EventCursorError, RecorderBackendKind,
+    RecorderBackendSelection, RecorderEventReader as StorageRecorderEventReader,
+    RusqliteEventReader, select_recorder_backend,
+};
 use crate::recording::{
     RecorderEvent, RecorderEventPayload, RecorderEventSource, RecorderRedactionLevel,
 };
+use crate::redactor::Redactor;
 
 // =============================================================================
 // Query request
@@ -406,10 +422,75 @@ pub enum QueryError {
         required_tier: AccessTier,
         current_tier: AccessTier,
     },
+    /// Access denied: requested panes exceed the principal's allowed pane scope.
+    ScopeDenied {
+        requested_panes: Vec<u64>,
+        allowed_panes: Vec<u64>,
+    },
+    /// Recorder storage is disabled or configured to an unsupported backend.
+    StorageDisabled(String),
+    /// Authorization, elevation-grant, redaction, or audit policy dependency is unavailable.
+    PolicyUnavailable(String),
+    /// The selected live storage reader failed while reading events.
+    ReaderFailed(String),
+    /// Requested export surface or format is explicitly disabled.
+    ExportSurfaceDisabled { surface: String, reason: String },
     /// Invalid query parameters.
     InvalidRequest(String),
     /// Internal error during query execution.
     Internal(String),
+}
+
+impl QueryError {
+    /// Stable, machine-readable error code distinguishing every failure class.
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::AccessDenied { .. } => "recorder.access_denied",
+            Self::ElevationRequired { .. } => "recorder.elevation_required",
+            Self::ScopeDenied { .. } => "recorder.scope_denied",
+            Self::StorageDisabled(_) => "recorder.storage_disabled",
+            Self::PolicyUnavailable(_) => "recorder.policy_unavailable",
+            Self::ReaderFailed(_) => "recorder.reader_failed",
+            Self::ExportSurfaceDisabled { .. } => "recorder.export_surface_disabled",
+            Self::InvalidRequest(_) => "recorder.invalid_request",
+            Self::Internal(_) => "recorder.internal",
+        }
+    }
+
+    /// Content-free diagnostic safe for CLI, Robot, and MCP surfaces (never
+    /// includes recorded pane payload text).
+    #[must_use]
+    pub fn content_free_message(&self) -> String {
+        match self {
+            Self::AccessDenied {
+                actor_tier,
+                required_tier,
+            } => format!(
+                "access denied: actor tier {actor_tier} insufficient for required tier {required_tier}"
+            ),
+            Self::ElevationRequired {
+                required_tier,
+                current_tier,
+            } => format!(
+                "elevation required: current tier {current_tier} < required tier {required_tier}"
+            ),
+            Self::ScopeDenied {
+                requested_panes,
+                allowed_panes,
+            } => format!(
+                "pane scope denied: requested {requested_panes:?} outside allowed {allowed_panes:?}"
+            ),
+            Self::StorageDisabled(reason) => format!("recorder storage disabled: {reason}"),
+            Self::PolicyUnavailable(reason) => format!("recorder policy unavailable: {reason}"),
+            Self::ReaderFailed(reason) => format!("recorder reader failed: {reason}"),
+            Self::ExportSurfaceDisabled { surface, reason } => {
+                format!("recorder export surface '{surface}' is disabled: {reason}")
+            }
+            Self::InvalidRequest(reason) => format!("invalid recorder request: {reason}"),
+            Self::Internal(reason) => format!("internal recorder query error: {reason}"),
+        }
+    }
 }
 
 impl std::fmt::Display for QueryError {
@@ -431,6 +512,20 @@ impl std::fmt::Display for QueryError {
                 "elevation required: current tier {} < required tier {} (provide justification)",
                 current_tier, required_tier
             ),
+            Self::ScopeDenied {
+                requested_panes,
+                allowed_panes,
+            } => write!(
+                f,
+                "pane scope denied: requested {:?} outside allowed {:?}",
+                requested_panes, allowed_panes
+            ),
+            Self::StorageDisabled(msg) => write!(f, "recorder storage disabled: {}", msg),
+            Self::PolicyUnavailable(msg) => write!(f, "recorder policy unavailable: {}", msg),
+            Self::ReaderFailed(msg) => write!(f, "recorder reader failed: {}", msg),
+            Self::ExportSurfaceDisabled { surface, reason } => {
+                write!(f, "export surface '{}' disabled: {}", surface, reason)
+            }
             Self::InvalidRequest(msg) => write!(f, "invalid query: {}", msg),
             Self::Internal(msg) => write!(f, "internal query error: {}", msg),
         }
@@ -452,6 +547,17 @@ pub trait RecorderEventReader: Send + Sync {
 
     /// Count events matching the filter without loading them.
     fn count_events(&self, filter: &EventFilter) -> usize;
+
+    /// Fallible event read that distinguishes storage/reader failures from an
+    /// authorized empty result.
+    fn try_read_events(&self, filter: &EventFilter) -> Result<Vec<RecorderEvent>, QueryError> {
+        Ok(self.read_events(filter))
+    }
+
+    /// Fallible count query that distinguishes storage/reader failures from zero matches.
+    fn try_count_events(&self, filter: &EventFilter) -> Result<usize, QueryError> {
+        Ok(self.count_events(filter))
+    }
 }
 
 /// Filter criteria for reading events from storage.
@@ -575,9 +681,10 @@ impl<R: RecorderEventReader> RecorderQueryExecutor<R> {
     ///
     /// Performs: authorize → execute → redact → audit → return.
     ///
-    /// ft-ja9i1: NOT wired to any production interface surface — no CLI/robot/MCP
-    /// path calls this; it is exercised only by tests. Do not treat it as an
-    /// enforced access gate in production. See the module-level "Wiring status".
+    /// Production CLI, Robot, and MCP surfaces route through
+    /// [`AuthorizedRecorderService`], which pairs this tier/redaction model with
+    /// durable elevation grants, pane scoping, live selected storage readers,
+    /// and a durable hash-chained audit log.
     pub fn execute(
         &self,
         actor: &ActorIdentity,
@@ -634,7 +741,7 @@ impl<R: RecorderEventReader> RecorderQueryExecutor<R> {
             }
         }
 
-        // 3. Build filter and execute.
+        // 3. Build filter and execute (fallible so reader failures are distinct from empty).
         let filter = EventFilter {
             time_range: request.time_range,
             pane_ids: request.pane_ids.clone(),
@@ -642,7 +749,7 @@ impl<R: RecorderEventReader> RecorderQueryExecutor<R> {
             text_pattern: request.text_pattern.clone(),
         };
 
-        let raw_events = self.reader.read_events(&filter);
+        let raw_events = self.reader.try_read_events(&filter)?;
         let total_scanned = raw_events.len();
 
         // 4. Apply sensitivity filter.
@@ -853,9 +960,10 @@ impl<R: RecorderEventReader> RecorderQueryExecutor<R> {
 
     /// Clean up expired elevation grants.
     ///
-    /// ft-ja9i1: NOT scheduled on any production tick. Grants live in this
-    /// (currently test-only) executor instance, so in production there is no
-    /// long-lived grant store to sweep. See the module-level "Wiring status".
+    /// In production, [`AuthorizedRecorderService`] sweeps expired grants from
+    /// [`DurablePolicyStore`] on every request, page, export, and explicit
+    /// `expire_grants` invocation so expired grants can never survive across
+    /// requests or restarts.
     pub fn expire_grants(&self, now_ms: u64) -> usize {
         let mut grants = self
             .elevation_grants
@@ -1127,6 +1235,1293 @@ impl QueryStatsAggregator {
         *counter += 1;
         self.total_queries += 1;
         self.total_denied += 1;
+    }
+}
+
+// =============================================================================
+// Authoritative live storage reader bridge & durable policy boundary (#171)
+// =============================================================================
+
+/// Schema version for durable elevation grant persistence.
+pub const RECORDER_GRANTS_SCHEMA_VERSION: &str = "ft.recorder.grants.v1";
+
+/// Default upper bound on events scanned per live recorder query.
+pub const DEFAULT_LIVE_MAX_SCAN_EVENTS: usize = 100_000;
+
+/// Maximum number of `released_event_ids` embedded inline in one audit entry;
+/// `release_digest_sha256` always binds the complete set of released records.
+const MAX_INLINE_AUDIT_RELEASE_IDS: usize = 512;
+
+/// Maximum size for `grants.json` before failing closed as policy-unavailable.
+const MAX_POLICY_GRANTS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum size for `audit.jsonl` read during chain verification/resume.
+const MAX_POLICY_AUDIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Sanitize a storage cursor error into a content-free reason so recorded pane
+/// payloads never leak into CLI, Robot, or MCP error diagnostics.
+fn sanitize_cursor_error(err: &EventCursorError) -> String {
+    match err {
+        EventCursorError::Io(_) => "storage_io_error".to_string(),
+        EventCursorError::Corrupt { offset, .. } => format!(
+            "corrupt_record_at_segment_{}_byte_{}_ordinal_{}",
+            offset.segment_id, offset.byte_offset, offset.ordinal
+        ),
+        EventCursorError::Unavailable(code) => {
+            if code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !code.is_empty()
+                && code.len() <= 96
+            {
+                code.clone()
+            } else {
+                "storage_source_unavailable".to_string()
+            }
+        }
+    }
+}
+
+/// Bridges a real production [`crate::recorder_storage::RecorderEventReader`]
+/// (`AppendLogEventReader` or `RusqliteEventReader`) into the query executor's
+/// [`RecorderEventReader`] trait with fallible, content-free error propagation.
+pub struct StorageBackedEventReader {
+    inner: Box<dyn StorageRecorderEventReader>,
+    max_scan_events: usize,
+    batch_size: usize,
+}
+
+impl StorageBackedEventReader {
+    /// Wrap a concrete production storage reader with bounded scan limits.
+    #[must_use]
+    pub fn new(inner: Box<dyn StorageRecorderEventReader>) -> Self {
+        Self {
+            inner,
+            max_scan_events: DEFAULT_LIVE_MAX_SCAN_EVENTS,
+            batch_size: 256,
+        }
+    }
+
+    /// Override the maximum number of records scanned before failing closed.
+    #[must_use]
+    pub fn with_max_scan_events(mut self, max_scan_events: usize) -> Self {
+        self.max_scan_events = max_scan_events.max(1);
+        self
+    }
+
+    fn scan_filtered(&self, filter: &EventFilter) -> Result<Vec<RecorderEvent>, QueryError> {
+        let head = self
+            .inner
+            .head_offset()
+            .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+        if head.ordinal == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut cursor = self
+            .inner
+            .open_cursor_from_start()
+            .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+        let mut scanned: usize = 0;
+        let mut matched = Vec::new();
+
+        loop {
+            let batch = cursor
+                .next_batch(self.batch_size)
+                .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+            if batch.is_empty() {
+                break;
+            }
+            for rec in batch {
+                scanned = scanned.saturating_add(1);
+                if scanned > self.max_scan_events {
+                    return Err(QueryError::ReaderFailed("scan_limit_exceeded".to_string()));
+                }
+                let e = rec.event;
+                if let Some(ref tr) = filter.time_range {
+                    if !tr.contains(e.occurred_at_ms) {
+                        continue;
+                    }
+                }
+                if !filter.pane_ids.is_empty() && !filter.pane_ids.contains(&e.pane_id) {
+                    continue;
+                }
+                if !filter.sources.is_empty() && !filter.sources.contains(&e.source) {
+                    continue;
+                }
+                if let Some(ref pattern) = filter.text_pattern {
+                    if let Some(text) = extract_text(&e.payload) {
+                        if !text.contains(pattern.as_str()) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                matched.push(e);
+            }
+        }
+
+        matched.sort_by(|a, b| {
+            (a.occurred_at_ms, a.sequence, a.event_id.as_str()).cmp(&(
+                b.occurred_at_ms,
+                b.sequence,
+                b.event_id.as_str(),
+            ))
+        });
+        Ok(matched)
+    }
+}
+
+impl RecorderEventReader for StorageBackedEventReader {
+    fn read_events(&self, filter: &EventFilter) -> Vec<RecorderEvent> {
+        self.scan_filtered(filter).unwrap_or_default()
+    }
+
+    fn count_events(&self, filter: &EventFilter) -> usize {
+        self.scan_filtered(filter).map_or(0, |events| events.len())
+    }
+
+    fn try_read_events(&self, filter: &EventFilter) -> Result<Vec<RecorderEvent>, QueryError> {
+        self.scan_filtered(filter)
+    }
+
+    fn try_count_events(&self, filter: &EventFilter) -> Result<usize, QueryError> {
+        Ok(self.scan_filtered(filter)?.len())
+    }
+}
+
+/// Open the workspace's selected production recorder reader without mutating or
+/// repairing writer-owned files.
+///
+/// Distinctly reports `StorageDisabled` when recorder storage is disabled or an
+/// unsupported backend (such as `frankensqlite`) is configured, and
+/// `ReaderFailed` (with content-free diagnostics) when the selected store is
+/// missing, unreadable, or corrupt.
+pub fn open_selected_recorder_reader(
+    backend: RecorderBackendKind,
+    recorder_dir: &Path,
+    limits: AppendLogReadLimits,
+    storage_enabled: bool,
+    max_scan_events: usize,
+) -> Result<StorageBackedEventReader, QueryError> {
+    if !storage_enabled {
+        return Err(QueryError::StorageDisabled(
+            "recorder storage is disabled by configuration".to_string(),
+        ));
+    }
+    let selected = select_recorder_backend(backend)
+        .map_err(|_| QueryError::StorageDisabled(format!("unsupported_backend:{backend}")))?;
+    let cx = Cx::for_request();
+    let reader: Box<dyn StorageRecorderEventReader> = match selected {
+        RecorderBackendSelection::AppendLog => {
+            let log_path = recorder_dir.join("events.log");
+            let r = AppendLogEventReader::open_with_cx(&cx, &log_path, limits)
+                .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+            Box::new(r)
+        }
+        RecorderBackendSelection::Rusqlite => {
+            let db_path = recorder_dir.join("events.sqlite3");
+            let r = RusqliteEventReader::open_bounded_with_cx(
+                &cx,
+                db_path,
+                limits.max_record_payload_bytes,
+            )
+            .map_err(|err| QueryError::ReaderFailed(sanitize_cursor_error(&err)))?;
+            Box::new(r)
+        }
+    };
+    Ok(StorageBackedEventReader::new(reader).with_max_scan_events(max_scan_events))
+}
+
+fn default_surface_label() -> String {
+    "cli".to_string()
+}
+
+fn default_allow_elevation() -> bool {
+    true
+}
+
+/// Requesting principal and explicit pane/tier scope carried across every
+/// supported recorder read and export frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalScope {
+    /// Requesting actor identity (kind + stable identifier).
+    pub actor: ActorIdentity,
+    /// Optional explicit base access tier override (e.g., `Some(AccessTier::A0PublicMetadata)`
+    /// for a metadata-only principal). When `None`, defaults to
+    /// `AccessTier::default_for_actor(actor.kind)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tier: Option<AccessTier>,
+    /// Allowed pane IDs for this principal.
+    /// - `None`: unrestricted across workspace panes.
+    /// - `Some(panes)`: principal may only read/export events from panes in `panes`
+    ///   (`Some(vec![])` denies all panes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_pane_ids: Option<Vec<u64>>,
+    /// Whether this principal is allowed to use persisted elevation grants.
+    #[serde(default = "default_allow_elevation")]
+    pub allow_elevation: bool,
+    /// Originating frontend surface recorded in the audit log (`"cli"`, `"robot"`, `"mcp"`, `"export"`).
+    #[serde(default = "default_surface_label")]
+    pub surface: String,
+}
+
+impl PrincipalScope {
+    /// Create a principal scope with default tier for the actor kind and
+    /// unrestricted panes.
+    #[must_use]
+    pub fn new(actor: ActorIdentity, surface: impl Into<String>) -> Self {
+        Self {
+            actor,
+            base_tier: None,
+            allowed_pane_ids: None,
+            allow_elevation: true,
+            surface: surface.into(),
+        }
+    }
+
+    /// Restrict this principal to a specific base access tier.
+    #[must_use]
+    pub fn with_base_tier(mut self, tier: AccessTier) -> Self {
+        self.base_tier = Some(tier);
+        self
+    }
+
+    /// Create a strict metadata-only principal (`A0`, elevation disabled unless explicitly re-enabled).
+    #[must_use]
+    pub fn metadata_only(actor: ActorIdentity, surface: impl Into<String>) -> Self {
+        Self {
+            actor,
+            base_tier: Some(AccessTier::A0PublicMetadata),
+            allowed_pane_ids: None,
+            allow_elevation: false,
+            surface: surface.into(),
+        }
+    }
+
+    /// Restrict this principal to the given set of allowed pane IDs.
+    #[must_use]
+    pub fn with_allowed_panes(mut self, pane_ids: Vec<u64>) -> Self {
+        self.allowed_pane_ids = Some(pane_ids);
+        self
+    }
+
+    /// Control whether this principal may elevate via persisted grants.
+    #[must_use]
+    pub fn with_allow_elevation(mut self, allow: bool) -> Self {
+        self.allow_elevation = allow;
+        self
+    }
+
+    /// Base tier before any persisted elevation grant is applied.
+    #[must_use]
+    pub fn base_tier(&self) -> AccessTier {
+        self.base_tier
+            .unwrap_or_else(|| AccessTier::default_for_actor(self.actor.kind))
+    }
+}
+
+/// Persisted elevation grant stored durably in `<policy_dir>/grants.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedElevationGrant {
+    pub actor: ActorIdentity,
+    pub tier: AccessTier,
+    pub justification: String,
+    pub granted_at_ms: u64,
+    pub ttl_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_pane_ids: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+}
+
+impl PersistedElevationGrant {
+    /// True iff this grant has not been revoked and has not expired at `now_ms`.
+    #[must_use]
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        self.revoked_at_ms.is_none() && now_ms < self.granted_at_ms.saturating_add(self.ttl_ms)
+    }
+
+    /// True iff this grant was not explicitly revoked and has passed its TTL at `now_ms`.
+    #[must_use]
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.revoked_at_ms.is_none() && now_ms >= self.granted_at_ms.saturating_add(self.ttl_ms)
+    }
+
+    /// Whether this grant covers every requested pane (unscoped grants cover all panes).
+    #[must_use]
+    pub fn covers_panes(&self, requested_panes: &[u64]) -> bool {
+        match &self.allowed_pane_ids {
+            None => true,
+            Some(allowed) => {
+                !requested_panes.is_empty()
+                    && requested_panes.iter().all(|pane| allowed.contains(pane))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedGrantsFile {
+    schema_version: String,
+    #[serde(default)]
+    grants: Vec<PersistedElevationGrant>,
+}
+
+impl Default for PersistedGrantsFile {
+    fn default() -> Self {
+        Self {
+            schema_version: RECORDER_GRANTS_SCHEMA_VERSION.to_string(),
+            grants: Vec::new(),
+        }
+    }
+}
+
+/// Summary report returned by durable audit hash-chain verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainReport {
+    pub audit_path: String,
+    pub total_entries: u64,
+    pub chain_intact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_break_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_ordinals: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hash: Option<String>,
+}
+
+/// Durable policy and hash-chained audit store persisting `grants.json` and
+/// `audit.jsonl` under `<policy_dir>`.
+///
+/// Re-reads and validates disk state on every request so mid-pagination
+/// revocations, clock advances past grant expiry, and process restarts are
+/// enforced immediately. Fails closed with `QueryError::PolicyUnavailable` if
+/// either file or directory is inaccessible, corrupted, tampered, or unwritable.
+#[derive(Debug, Clone)]
+pub struct DurablePolicyStore {
+    policy_dir: PathBuf,
+    audit_config: AuditLogConfig,
+}
+
+impl DurablePolicyStore {
+    /// Create a durable policy store rooted at `policy_dir`.
+    #[must_use]
+    pub fn new(policy_dir: PathBuf) -> Self {
+        Self {
+            policy_dir,
+            audit_config: AuditLogConfig::default(),
+        }
+    }
+
+    /// Override audit log configuration (policy version, hash chain flag).
+    #[must_use]
+    pub fn with_audit_config(mut self, audit_config: AuditLogConfig) -> Self {
+        self.audit_config = audit_config;
+        self
+    }
+
+    /// Path to the durable grants file.
+    #[must_use]
+    pub fn grants_path(&self) -> PathBuf {
+        self.policy_dir.join("grants.json")
+    }
+
+    /// Path to the durable hash-chained audit log file.
+    #[must_use]
+    pub fn audit_path(&self) -> PathBuf {
+        self.policy_dir.join("audit.jsonl")
+    }
+
+    fn ensure_policy_dir(&self) -> Result<(), QueryError> {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.policy_dir) {
+            if !meta.is_dir() {
+                return Err(QueryError::PolicyUnavailable(
+                    "policy_dir_not_a_directory".to_string(),
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&self.policy_dir).map_err(|_| {
+                QueryError::PolicyUnavailable("policy_dir_create_failed".to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn load_grants_file(&self) -> Result<PersistedGrantsFile, QueryError> {
+        self.ensure_policy_dir()?;
+        let path = self.grants_path();
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PersistedGrantsFile::default());
+            }
+            Err(_) => {
+                return Err(QueryError::PolicyUnavailable(
+                    "grants_metadata_unreadable".to_string(),
+                ));
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(QueryError::PolicyUnavailable(
+                        "grants_path_not_regular_file".to_string(),
+                    ));
+                }
+                if meta.len() > MAX_POLICY_GRANTS_BYTES {
+                    return Err(QueryError::PolicyUnavailable(
+                        "grants_file_exceeds_size_limit".to_string(),
+                    ));
+                }
+            }
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|_| QueryError::PolicyUnavailable("grants_file_read_failed".to_string()))?;
+        let parsed: PersistedGrantsFile = serde_json::from_str(&raw)
+            .map_err(|_| QueryError::PolicyUnavailable("grants_file_corrupt_json".to_string()))?;
+        if parsed.schema_version != RECORDER_GRANTS_SCHEMA_VERSION {
+            return Err(QueryError::PolicyUnavailable(
+                "grants_file_unsupported_schema".to_string(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn save_grants_file(&self, file: &PersistedGrantsFile) -> Result<(), QueryError> {
+        self.ensure_policy_dir()?;
+        let bytes = serde_json::to_vec_pretty(file)
+            .map_err(|_| QueryError::PolicyUnavailable("grants_serialize_failed".to_string()))?;
+        write_file_atomic(&self.grants_path(), &bytes)
+            .map_err(|_| QueryError::PolicyUnavailable("grants_persist_failed".to_string()))?;
+        Ok(())
+    }
+
+    /// Load and verify all durable audit entries from `audit.jsonl`.
+    pub fn read_audit_entries(&self) -> Result<Vec<RecorderAuditEntry>, QueryError> {
+        self.ensure_policy_dir()?;
+        let path = self.audit_path();
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(_) => {
+                return Err(QueryError::PolicyUnavailable(
+                    "audit_metadata_unreadable".to_string(),
+                ));
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(QueryError::PolicyUnavailable(
+                        "audit_path_not_regular_file".to_string(),
+                    ));
+                }
+                if meta.len() > MAX_POLICY_AUDIT_BYTES {
+                    return Err(QueryError::PolicyUnavailable(
+                        "audit_file_exceeds_size_limit".to_string(),
+                    ));
+                }
+            }
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|_| QueryError::PolicyUnavailable("audit_file_read_failed".to_string()))?;
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: RecorderAuditEntry = serde_json::from_str(line).map_err(|_| {
+                QueryError::PolicyUnavailable("audit_file_corrupt_entry".to_string())
+            })?;
+            entries.push(entry);
+        }
+        if !entries.is_empty() {
+            let verification = AuditLog::verify_chain(&entries, GENESIS_HASH);
+            if !verification.chain_intact {
+                return Err(QueryError::PolicyUnavailable(
+                    "audit_hash_chain_broken".to_string(),
+                ));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Verify the durable audit chain on disk without mutating it.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainReport, QueryError> {
+        self.ensure_policy_dir()?;
+        let path = self.audit_path();
+        let entries = match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => {
+                return Err(QueryError::PolicyUnavailable(
+                    "audit_metadata_unreadable".to_string(),
+                ));
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(QueryError::PolicyUnavailable(
+                        "audit_path_not_regular_file".to_string(),
+                    ));
+                }
+                let raw = std::fs::read_to_string(&path).map_err(|_| {
+                    QueryError::PolicyUnavailable("audit_file_read_failed".to_string())
+                })?;
+                let mut parsed = Vec::new();
+                for line in raw.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let entry: RecorderAuditEntry = serde_json::from_str(line).map_err(|_| {
+                        QueryError::PolicyUnavailable("audit_file_corrupt_entry".to_string())
+                    })?;
+                    parsed.push(entry);
+                }
+                parsed
+            }
+        };
+        let verification: ChainVerification = AuditLog::verify_chain(&entries, GENESIS_HASH);
+        Ok(AuditChainReport {
+            audit_path: path.display().to_string(),
+            total_entries: verification.total_entries,
+            chain_intact: verification.chain_intact,
+            first_break_at: verification.first_break_at,
+            missing_ordinals: verification.missing_ordinals,
+            last_hash: entries.last().map(RecorderAuditEntry::hash),
+        })
+    }
+
+    /// Append one hash-chained audit entry durably (`sync_all`) to `audit.jsonl`.
+    pub fn append_audit_entry(
+        &self,
+        builder: AuditEventBuilder,
+    ) -> Result<RecorderAuditEntry, QueryError> {
+        let existing = self.read_audit_entries()?;
+        let (next_ordinal, last_hash) = match existing.last() {
+            Some(last) => (last.ordinal.saturating_add(1), last.hash()),
+            None => (0, GENESIS_HASH.to_string()),
+        };
+        let log = AuditLog::resume(self.audit_config.clone(), next_ordinal, last_hash);
+        let entry = log.append(builder);
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|_| QueryError::PolicyUnavailable("audit_serialize_failed".to_string()))?;
+        line.push('\n');
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.audit_path())
+            .map_err(|_| QueryError::PolicyUnavailable("audit_file_open_failed".to_string()))?;
+        file.write_all(line.as_bytes())
+            .map_err(|_| QueryError::PolicyUnavailable("audit_file_write_failed".to_string()))?;
+        file.sync_all()
+            .map_err(|_| QueryError::PolicyUnavailable("audit_file_sync_failed".to_string()))?;
+        Ok(entry)
+    }
+
+    /// Sweep any expired grants at `now_ms`, persisting the updated `grants.json`
+    /// and recording `AccessApprovalExpired` in `audit.jsonl`.
+    pub fn expire_grants(&self, now_ms: u64) -> Result<usize, QueryError> {
+        let mut file = self.load_grants_file()?;
+        let expired: Vec<PersistedElevationGrant> = file
+            .grants
+            .iter()
+            .filter(|g| g.is_expired_at(now_ms))
+            .cloned()
+            .collect();
+        if expired.is_empty() {
+            // Still verify audit log accessibility so policy failures never hide.
+            let _ = self.read_audit_entries()?;
+            return Ok(0);
+        }
+
+        for grant in &expired {
+            self.append_audit_entry(
+                AuditEventBuilder::new(
+                    AuditEventType::AccessApprovalExpired,
+                    grant.actor.clone(),
+                    now_ms,
+                )
+                .with_decision(AuthzDecision::Allow)
+                .with_details(serde_json::json!({
+                    "reason": "ttl_expired",
+                    "granted_at_ms": grant.granted_at_ms,
+                    "ttl_ms": grant.ttl_ms,
+                    "tier": grant.tier.to_string(),
+                })),
+            )?;
+        }
+
+        file.grants.retain(|g| !g.is_expired_at(now_ms));
+        self.save_grants_file(&file)?;
+        Ok(expired.len())
+    }
+
+    /// Persist a new elevation grant for `actor` (replacing any prior grant for
+    /// the same actor) and audit the grant durably.
+    pub fn grant_elevation(
+        &self,
+        actor: ActorIdentity,
+        tier: AccessTier,
+        justification: String,
+        allowed_pane_ids: Option<Vec<u64>>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<PersistedElevationGrant, QueryError> {
+        if justification.trim().is_empty() {
+            return Err(QueryError::InvalidRequest(
+                "elevation grant requires a non-empty justification".to_string(),
+            ));
+        }
+        if ttl_ms == 0 {
+            return Err(QueryError::InvalidRequest(
+                "elevation grant ttl_ms must be positive".to_string(),
+            ));
+        }
+        let mut file = self.load_grants_file()?;
+        let grant = PersistedElevationGrant {
+            actor: actor.clone(),
+            tier,
+            justification: justification.clone(),
+            granted_at_ms: now_ms,
+            ttl_ms,
+            allowed_pane_ids: allowed_pane_ids.clone(),
+            revoked_at_ms: None,
+        };
+        self.append_audit_entry(
+            AuditEventBuilder::new(AuditEventType::AccessApprovalGranted, actor.clone(), now_ms)
+                .with_decision(AuthzDecision::Allow)
+                .with_justification(justification)
+                .with_details(serde_json::json!({
+                    "tier": tier.to_string(),
+                    "ttl_ms": ttl_ms,
+                    "allowed_pane_ids": allowed_pane_ids,
+                })),
+        )?;
+        file.grants.retain(|g| g.actor != actor);
+        file.grants.push(grant.clone());
+        self.save_grants_file(&file)?;
+        Ok(grant)
+    }
+
+    /// Revoke any active elevation grant for `actor` durably and audit the revocation.
+    pub fn revoke_elevation(&self, actor: &ActorIdentity, now_ms: u64) -> Result<bool, QueryError> {
+        let mut file = self.load_grants_file()?;
+        let mut revoked = false;
+        for grant in &mut file.grants {
+            if &grant.actor == actor && grant.revoked_at_ms.is_none() {
+                grant.revoked_at_ms = Some(now_ms);
+                revoked = true;
+            }
+        }
+        if revoked {
+            self.append_audit_entry(
+                AuditEventBuilder::new(
+                    AuditEventType::AccessApprovalExpired,
+                    actor.clone(),
+                    now_ms,
+                )
+                .with_decision(AuthzDecision::Allow)
+                .with_details(serde_json::json!({
+                    "reason": "revoked",
+                })),
+            )?;
+            self.save_grants_file(&file)?;
+        } else {
+            let _ = self.read_audit_entries()?;
+        }
+        Ok(revoked)
+    }
+
+    /// Find the currently active (unexpired, unrevoked) elevation grant for `actor` at `now_ms`.
+    pub fn active_grant_for(
+        &self,
+        actor: &ActorIdentity,
+        now_ms: u64,
+    ) -> Result<Option<PersistedElevationGrant>, QueryError> {
+        let _ = self.expire_grants(now_ms)?;
+        let file = self.load_grants_file()?;
+        Ok(file
+            .grants
+            .into_iter()
+            .find(|g| g.actor == *actor && g.is_active_at(now_ms)))
+    }
+}
+
+/// Configuration for [`AuthorizedRecorderService`].
+#[derive(Debug, Clone)]
+pub struct AuthorizedRecorderConfig {
+    /// Selected recorder backend (`AppendLog`, `Rusqlite`, or disabled `FrankenSqlite`).
+    pub backend: RecorderBackendKind,
+    /// Directory containing recorder storage files (`events.log` / `events.sqlite3`).
+    pub recorder_dir: PathBuf,
+    /// Directory containing durable policy files (`grants.json`, `audit.jsonl`).
+    pub policy_dir: PathBuf,
+    /// Whether recorder storage reads are enabled (false -> `QueryError::StorageDisabled`).
+    pub storage_enabled: bool,
+    /// Whether the policy subsystem is available (false -> `QueryError::PolicyUnavailable`).
+    pub policy_available: bool,
+    /// Snapshot read limits for opening live readers.
+    pub read_limits: AppendLogReadLimits,
+    /// Maximum events scanned per query.
+    pub max_scan_events: usize,
+    /// Additional custom redaction regex patterns applied alongside built-in secret patterns.
+    pub extra_redaction_patterns: Vec<String>,
+}
+
+impl AuthorizedRecorderConfig {
+    /// Create a default configuration rooted at `<ft_dir>/recorder-log` and
+    /// `<ft_dir>/recorder-policy` for the given selected backend.
+    #[must_use]
+    pub fn from_ft_dir(ft_dir: &Path, backend: RecorderBackendKind) -> Self {
+        Self {
+            backend,
+            recorder_dir: ft_dir.join("recorder-log"),
+            policy_dir: ft_dir.join("recorder-policy"),
+            storage_enabled: true,
+            policy_available: true,
+            read_limits: AppendLogReadLimits::retained_recorder(),
+            max_scan_events: DEFAULT_LIVE_MAX_SCAN_EVENTS,
+            extra_redaction_patterns: Vec::new(),
+        }
+    }
+}
+
+/// Verified authorization context returned when authorizing an external release
+/// (such as structured export or CASR export) through [`AuthorizedRecorderService`].
+#[derive(Debug, Clone)]
+pub struct AuthorizedAccessContext {
+    pub effective_tier: AccessTier,
+    pub effective_pane_ids: Vec<u64>,
+    pub backend: RecorderBackendKind,
+}
+
+/// Compute a deterministic SHA-256 digest binding an audit entry to the exact
+/// records released in a query or export page.
+#[must_use]
+pub fn compute_release_digest(events: &[QueryResultEvent]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ft.recorder.release.v1\0");
+    hasher.update((events.len() as u64).to_le_bytes());
+    for ev in events {
+        hasher.update((ev.event_id.len() as u64).to_le_bytes());
+        hasher.update(ev.event_id.as_bytes());
+        hasher.update(ev.pane_id.to_le_bytes());
+        hasher.update(ev.sequence.to_le_bytes());
+        hasher.update(ev.occurred_at_ms.to_le_bytes());
+        hasher.update([u8::from(ev.redacted), u8::from(ev.text.is_some())]);
+        hasher.update(format!("{:?}", ev.sensitivity).as_bytes());
+        hasher.update([0]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn can_actor_elevate_to(actor_kind: crate::policy::ActorKind, required: AccessTier) -> bool {
+    use crate::policy::ActorKind;
+    match actor_kind {
+        ActorKind::Human => true,
+        ActorKind::Workflow => required <= AccessTier::A3PrivilegedRaw,
+        ActorKind::Robot | ActorKind::Mcp => required <= AccessTier::A2FullQuery,
+    }
+}
+
+/// Single authoritative policy boundary for all supported live recorder reads
+/// and exports across CLI, Robot mode, and MCP surfaces.
+///
+/// Enforces:
+/// 1. Policy dependency health (fail closed with `PolicyUnavailable`).
+/// 2. Durable elevation grant reload, expiry sweep, and revocation enforcement
+///    on every request/page (including across restarts).
+/// 3. Principal tier + allowed pane scope enforcement.
+/// 4. Storage enabled/backend selection check (`StorageDisabled`) distinct from
+///    reader failure (`ReaderFailed`) and legitimate empty ranges (`Ok(empty)`).
+/// 5. Tier + pattern redaction bound directly to released records.
+/// 6. Durable hash-chained audit persistence BEFORE releasing any records.
+pub struct AuthorizedRecorderService {
+    config: AuthorizedRecorderConfig,
+    policy_store: DurablePolicyStore,
+}
+
+impl AuthorizedRecorderService {
+    /// Construct the authoritative recorder service for the given configuration.
+    #[must_use]
+    pub fn new(config: AuthorizedRecorderConfig) -> Self {
+        let policy_store = DurablePolicyStore::new(config.policy_dir.clone());
+        Self {
+            config,
+            policy_store,
+        }
+    }
+
+    /// Access the underlying configuration.
+    #[must_use]
+    pub fn config(&self) -> &AuthorizedRecorderConfig {
+        &self.config
+    }
+
+    /// Access the durable policy/audit store.
+    #[must_use]
+    pub fn policy_store(&self) -> &DurablePolicyStore {
+        &self.policy_store
+    }
+
+    fn build_redactor(&self) -> Result<Redactor, QueryError> {
+        if self.config.extra_redaction_patterns.is_empty() {
+            return Ok(Redactor::new());
+        }
+        Redactor::with_custom_patterns_and_placeholder(&self.config.extra_redaction_patterns, None)
+            .map_err(|_| QueryError::PolicyUnavailable("redactor_pattern_compile_failed".into()))
+    }
+
+    fn check_policy_available(&self) -> Result<(), QueryError> {
+        if !self.config.policy_available {
+            return Err(QueryError::PolicyUnavailable(
+                "policy_dependency_disabled_or_unavailable".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve effective pane filter and enforce `principal.allowed_pane_ids`.
+    fn resolve_pane_scope(
+        principal: &PrincipalScope,
+        requested_panes: &[u64],
+    ) -> Result<Vec<u64>, QueryError> {
+        let Some(allowed) = &principal.allowed_pane_ids else {
+            return Ok(requested_panes.to_vec());
+        };
+        if allowed.is_empty() {
+            return Err(QueryError::ScopeDenied {
+                requested_panes: requested_panes.to_vec(),
+                allowed_panes: Vec::new(),
+            });
+        }
+        if requested_panes.is_empty() {
+            return Ok(allowed.clone());
+        }
+        let unauthorized: Vec<u64> = requested_panes
+            .iter()
+            .copied()
+            .filter(|pane| !allowed.contains(pane))
+            .collect();
+        if !unauthorized.is_empty() {
+            return Err(QueryError::ScopeDenied {
+                requested_panes: unauthorized,
+                allowed_panes: allowed.clone(),
+            });
+        }
+        Ok(requested_panes.to_vec())
+    }
+
+    /// Authorize a read or export request against current durable policy state,
+    /// auditing denials, scope violations, and elevation requirements durably.
+    pub fn authorize_request(
+        &self,
+        principal: &PrincipalScope,
+        requested_panes: &[u64],
+        required_tier: AccessTier,
+        time_range: Option<TimeRange>,
+        query_label: Option<&str>,
+        event_type: AuditEventType,
+        now_ms: u64,
+    ) -> Result<AuthorizedAccessContext, QueryError> {
+        self.check_policy_available()?;
+
+        // Reload durable grants, sweep expirations, and verify audit chain integrity
+        // on EVERY request so mid-pagination revocations/expiries and restarts apply immediately.
+        let active_grant = self
+            .policy_store
+            .active_grant_for(&principal.actor, now_ms)?;
+
+        // Enforce allowed pane scope first.
+        let effective_pane_ids = match Self::resolve_pane_scope(principal, requested_panes) {
+            Ok(panes) => panes,
+            Err(err @ QueryError::ScopeDenied { .. }) => {
+                self.policy_store.append_audit_entry(
+                    AuditEventBuilder::new(event_type, principal.actor.clone(), now_ms)
+                        .with_decision(AuthzDecision::Deny)
+                        .with_scope(AuditScope {
+                            pane_ids: requested_panes.to_vec(),
+                            time_range: time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                            query: query_label.map(str::to_string),
+                            segment_ids: Vec::new(),
+                            result_count: Some(0),
+                        })
+                        .with_details(serde_json::json!({
+                            "surface": principal.surface,
+                            "outcome": "scope_denied",
+                            "error_code": err.error_code(),
+                            "allowed_pane_ids": principal.allowed_pane_ids,
+                        })),
+                )?;
+                return Err(err);
+            }
+            Err(other) => return Err(other),
+        };
+
+        // If pane-scope resolution expanded a wildcard text read to multiple
+        // panes, enforce the cross-pane A2 tier requirement too.
+        let required_tier =
+            if required_tier >= AccessTier::A1RedactedQuery && effective_pane_ids.len() > 1 {
+                required_tier.max(AccessTier::A2FullQuery)
+            } else {
+                required_tier
+            };
+
+        // Compute effective tier at `now_ms`, honoring both principal base_tier
+        // and any active, unexpired, unrevoked grant whose pane scope covers the request.
+        let base_tier = principal.base_tier();
+        let grant_tier = if principal.allow_elevation {
+            active_grant
+                .as_ref()
+                .filter(|g| {
+                    if effective_pane_ids.is_empty() {
+                        g.allowed_pane_ids.is_none()
+                    } else {
+                        g.covers_panes(&effective_pane_ids)
+                    }
+                })
+                .map(|g| g.tier)
+        } else {
+            None
+        };
+        let effective_tier = grant_tier.map_or(base_tier, |gt| gt.max(base_tier));
+
+        if !effective_tier.satisfies(required_tier) {
+            let can_elevate = principal.allow_elevation
+                && can_actor_elevate_to(principal.actor.kind, required_tier);
+            if can_elevate {
+                self.policy_store.append_audit_entry(
+                    AuditEventBuilder::new(event_type, principal.actor.clone(), now_ms)
+                        .with_decision(AuthzDecision::Elevate)
+                        .with_scope(AuditScope {
+                            pane_ids: effective_pane_ids,
+                            time_range: time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                            query: query_label.map(str::to_string),
+                            segment_ids: Vec::new(),
+                            result_count: Some(0),
+                        })
+                        .with_details(serde_json::json!({
+                            "surface": principal.surface,
+                            "outcome": "elevation_required",
+                            "effective_tier": effective_tier.to_string(),
+                            "required_tier": required_tier.to_string(),
+                            "allowed_pane_ids": principal.allowed_pane_ids,
+                        })),
+                )?;
+                return Err(QueryError::ElevationRequired {
+                    required_tier,
+                    current_tier: effective_tier,
+                });
+            }
+            self.policy_store.append_audit_entry(
+                AuditEventBuilder::new(event_type, principal.actor.clone(), now_ms)
+                    .with_decision(AuthzDecision::Deny)
+                    .with_scope(AuditScope {
+                        pane_ids: effective_pane_ids,
+                        time_range: time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                        query: query_label.map(str::to_string),
+                        segment_ids: Vec::new(),
+                        result_count: Some(0),
+                    })
+                    .with_details(serde_json::json!({
+                        "surface": principal.surface,
+                        "outcome": "access_denied",
+                        "effective_tier": effective_tier.to_string(),
+                        "required_tier": required_tier.to_string(),
+                        "allowed_pane_ids": principal.allowed_pane_ids,
+                    })),
+            )?;
+            return Err(QueryError::AccessDenied {
+                actor_tier: effective_tier,
+                required_tier,
+            });
+        }
+
+        Ok(AuthorizedAccessContext {
+            effective_tier,
+            effective_pane_ids,
+            backend: self.config.backend,
+        })
+    }
+
+    /// Execute an authorized live query backed by the workspace's selected
+    /// storage reader (`AppendLogEventReader` or `RusqliteEventReader`).
+    pub fn query(
+        &self,
+        principal: &PrincipalScope,
+        request: &RecorderQueryRequest,
+        now_ms: u64,
+    ) -> Result<RecorderQueryResponse, QueryError> {
+        let start = std::time::Instant::now();
+        if let Some(tr) = request.time_range {
+            if tr.start_ms > tr.end_ms {
+                return Err(QueryError::InvalidRequest(
+                    "time_range start_ms must not exceed end_ms".to_string(),
+                ));
+            }
+        }
+        self.check_policy_available()?;
+        let redactor = self.build_redactor()?;
+
+        let required_tier = request.required_tier();
+        let audit_event_type = if required_tier >= AccessTier::A3PrivilegedRaw {
+            AuditEventType::RecorderQueryPrivileged
+        } else {
+            AuditEventType::RecorderQuery
+        };
+        let sanitized_query_label = request
+            .text_pattern
+            .as_deref()
+            .map(|q| redact_audit_query(q).unwrap_or_else(|| q.to_string()));
+
+        let auth = self.authorize_request(
+            principal,
+            &request.pane_ids,
+            required_tier,
+            request.time_range,
+            sanitized_query_label.as_deref(),
+            audit_event_type,
+            now_ms,
+        )?;
+
+        // Open the actual selected reader AFTER policy authorization so disabled
+        // storage and reader failures are reported distinctly and audited without
+        // ever returning raw content.
+        let reader = match open_selected_recorder_reader(
+            self.config.backend,
+            &self.config.recorder_dir,
+            self.config.read_limits,
+            self.config.storage_enabled,
+            self.config.max_scan_events,
+        ) {
+            Ok(reader) => reader,
+            Err(err) => {
+                let outcome = match &err {
+                    QueryError::StorageDisabled(_) => "storage_disabled",
+                    QueryError::ReaderFailed(_) => "reader_failed",
+                    _ => "failed",
+                };
+                self.policy_store.append_audit_entry(
+                    AuditEventBuilder::new(audit_event_type, principal.actor.clone(), now_ms)
+                        .with_decision(AuthzDecision::Allow)
+                        .with_scope(AuditScope {
+                            pane_ids: auth.effective_pane_ids,
+                            time_range: request.time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                            query: sanitized_query_label,
+                            segment_ids: Vec::new(),
+                            result_count: Some(0),
+                        })
+                        .with_details(serde_json::json!({
+                            "surface": principal.surface,
+                            "outcome": outcome,
+                            "error_code": err.error_code(),
+                            "effective_tier": auth.effective_tier.to_string(),
+                        })),
+                )?;
+                return Err(err);
+            }
+        };
+
+        let filter = EventFilter {
+            time_range: request.time_range,
+            pane_ids: auth.effective_pane_ids.clone(),
+            sources: request.sources.clone(),
+            text_pattern: request.text_pattern.clone(),
+        };
+
+        let raw_events = match reader.try_read_events(&filter) {
+            Ok(events) => events,
+            Err(err) => {
+                self.policy_store.append_audit_entry(
+                    AuditEventBuilder::new(audit_event_type, principal.actor.clone(), now_ms)
+                        .with_decision(AuthzDecision::Allow)
+                        .with_scope(AuditScope {
+                            pane_ids: auth.effective_pane_ids,
+                            time_range: request.time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                            query: sanitized_query_label,
+                            segment_ids: Vec::new(),
+                            result_count: Some(0),
+                        })
+                        .with_details(serde_json::json!({
+                            "surface": principal.surface,
+                            "outcome": "reader_failed",
+                            "error_code": err.error_code(),
+                            "effective_tier": auth.effective_tier.to_string(),
+                        })),
+                )?;
+                return Err(err);
+            }
+        };
+        let total_scanned = raw_events.len();
+
+        let filtered: Vec<_> = raw_events
+            .into_iter()
+            .filter(|event| {
+                sensitivity_tier_matches_range(
+                    classify_event_sensitivity(event),
+                    request.min_sensitivity,
+                    request.max_sensitivity,
+                )
+            })
+            .collect();
+        let total_matched = filtered.len();
+
+        let page: Vec<_> = filtered
+            .into_iter()
+            .skip(request.offset)
+            .take(request.limit)
+            .collect();
+        let has_more = request.offset.saturating_add(page.len()) < total_matched;
+
+        let mut events_redacted = 0usize;
+        let mut events_excluded = 0usize;
+        let mut result_events = Vec::with_capacity(page.len());
+
+        for event in &page {
+            let sensitivity = classify_event_sensitivity(event);
+            let (mut text, mut was_redacted) = redact_for_tier(
+                event,
+                auth.effective_tier,
+                request.include_text,
+                sensitivity,
+            );
+
+            // Apply pattern redactor on top of tier redaction for all non-raw tiers.
+            if auth.effective_tier < AccessTier::A3PrivilegedRaw {
+                if let Some(ref current_text) = text {
+                    let scrubbed = redactor.redact(current_text);
+                    if scrubbed != *current_text {
+                        text = Some(scrubbed);
+                        was_redacted = true;
+                    }
+                }
+            }
+
+            if was_redacted {
+                events_redacted += 1;
+            }
+            if auth.effective_tier == AccessTier::A0PublicMetadata && text.is_some() {
+                events_excluded += 1;
+                continue;
+            }
+
+            result_events.push(QueryResultEvent {
+                event_id: event.event_id.clone(),
+                pane_id: event.pane_id,
+                source: event.source,
+                occurred_at_ms: event.occurred_at_ms,
+                sequence: event.sequence,
+                session_id: event.session_id.clone(),
+                text,
+                redacted: was_redacted,
+                sensitivity,
+                event_kind: classify_event_kind(&event.payload),
+            });
+        }
+
+        let release_digest = compute_release_digest(&result_events);
+        let released_ids: Vec<String> = result_events
+            .iter()
+            .take(MAX_INLINE_AUDIT_RELEASE_IDS)
+            .map(|e| e.event_id.clone())
+            .collect();
+        let released_ids_truncated = result_events.len() > MAX_INLINE_AUDIT_RELEASE_IDS;
+        let redaction_applied = events_redacted > 0;
+        let final_event_type = if auth.effective_tier >= AccessTier::A3PrivilegedRaw {
+            AuditEventType::RecorderQueryPrivileged
+        } else {
+            AuditEventType::RecorderQuery
+        };
+
+        // Persist the release-bound audit entry BEFORE returning any data.
+        // If audit persistence fails, fail closed with PolicyUnavailable and release zero records.
+        self.policy_store.append_audit_entry(
+            AuditEventBuilder::new(final_event_type, principal.actor.clone(), now_ms)
+                .with_decision(AuthzDecision::Allow)
+                .with_scope(AuditScope {
+                    pane_ids: auth.effective_pane_ids,
+                    time_range: request.time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                    query: sanitized_query_label,
+                    segment_ids: Vec::new(),
+                    result_count: Some(result_events.len() as u64),
+                })
+                .with_details(serde_json::json!({
+                    "surface": principal.surface,
+                    "outcome": "allowed",
+                    "backend": self.config.backend.to_string(),
+                    "effective_tier": auth.effective_tier.to_string(),
+                    "required_tier": required_tier.to_string(),
+                    "include_text": request.include_text,
+                    "offset": request.offset,
+                    "limit": request.limit,
+                    "total_matched": total_matched,
+                    "released_count": result_events.len(),
+                    "redacted_count": events_redacted,
+                    "redaction_applied": redaction_applied,
+                    "released_event_ids": released_ids,
+                    "released_event_ids_truncated": released_ids_truncated,
+                    "release_digest_sha256": release_digest,
+                    "allowed_pane_ids": principal.allowed_pane_ids,
+                })),
+        )?;
+
+        Ok(RecorderQueryResponse {
+            events: result_events,
+            total_count: total_matched,
+            has_more,
+            effective_tier: auth.effective_tier,
+            redaction_applied,
+            stats: QueryStats {
+                events_scanned: total_scanned,
+                events_matched: total_matched,
+                events_redacted,
+                events_excluded,
+                duration: start.elapsed(),
+            },
+        })
+    }
+
+    /// Persist a durable elevation grant (survives restarts and takes effect immediately).
+    pub fn grant_elevation(
+        &self,
+        actor: ActorIdentity,
+        tier: AccessTier,
+        justification: String,
+        allowed_pane_ids: Option<Vec<u64>>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<PersistedElevationGrant, QueryError> {
+        self.check_policy_available()?;
+        self.policy_store.grant_elevation(
+            actor,
+            tier,
+            justification,
+            allowed_pane_ids,
+            now_ms,
+            ttl_ms,
+        )
+    }
+
+    /// Revoke any active elevation grant durably (takes effect on the next page/export and across restarts).
+    pub fn revoke_elevation(&self, actor: &ActorIdentity, now_ms: u64) -> Result<bool, QueryError> {
+        self.check_policy_available()?;
+        self.policy_store.revoke_elevation(actor, now_ms)
+    }
+
+    /// Sweep expired grants from the durable policy store.
+    pub fn expire_grants(&self, now_ms: u64) -> Result<usize, QueryError> {
+        self.check_policy_available()?;
+        self.policy_store.expire_grants(now_ms)
+    }
+
+    /// Verify the durable audit hash chain on disk.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainReport, QueryError> {
+        self.check_policy_available()?;
+        self.policy_store.verify_audit_chain()
+    }
+
+    /// Read all verified durable audit entries from disk.
+    pub fn read_audit_entries(&self) -> Result<Vec<RecorderAuditEntry>, QueryError> {
+        self.check_policy_available()?;
+        self.policy_store.read_audit_entries()
     }
 }
 

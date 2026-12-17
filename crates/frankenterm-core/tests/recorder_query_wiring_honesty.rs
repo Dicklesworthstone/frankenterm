@@ -1,48 +1,67 @@
-//! ft-ja9i1: lock in that the `RecorderQueryExecutor`
-//! authorize -> execute -> redact -> audit gate is documented as NOT wired to
-//! any production read path.
-//!
-//! Reality (reality-check sweep, verified): no CLI / robot-mode / MCP / runtime
-//! surface routes recorder reads through `RecorderQueryExecutor::execute`; the
-//! executor, its elevation grants (`grant_elevation` / `revoke_elevation`), and
-//! the elevation-TTL sweep (`expire_grants`) are reachable only from tests.
-//! Real append-log and rusqlite readers exist, but they do not by themselves
-//! wire the executor's access-control + redaction + audit-hash-chain read gate
-//! into production.
-//!
-//! A module doc that claims the gate IS enforced ("Any interface surface (CLI,
-//! robot mode, MCP) calls this module") is a security-relevant overpromise:
-//! readers would assume recorder reads are access-controlled when they are not.
-//! These guards pin the honest wording. **If you wire the gate to a real
-//! production read path, update `recorder_query.rs`'s module doc AND these
-//! guards together.**
+//! ft-ja9i1 / GH #171: lock in that `recorder_query.rs` accurately documents
+//! the live authoritative policy boundary (`AuthorizedRecorderService`) and
+//! that production CLI, Robot, and MCP surfaces genuinely wire into it while
+//! keeping unsupported backends/export surfaces explicitly disabled.
 
 use std::path::PathBuf;
 
-fn recorder_query_src() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("recorder_query.rs");
-    std::fs::read_to_string(&path).expect("read recorder_query.rs")
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root")
+}
+
+fn read_workspace(rel: &str) -> String {
+    let path = workspace_root().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
-fn recorder_query_module_doc_admits_it_is_not_production_wired() {
-    let src = recorder_query_src();
+fn recorder_query_module_doc_reflects_live_authoritative_wiring() {
+    let src = read_workspace("crates/frankenterm-core/src/recorder_query.rs");
     assert!(
-        src.contains("This gate is NOT enforced on any production read path"),
-        "recorder_query.rs module doc must carry the ft-ja9i1 wiring-status warning: \
-         the authz->redaction->audit gate has no production caller and must not be \
-         documented as an enforced guarantee"
+        src.contains("AuthorizedRecorderService"),
+        "recorder_query.rs must document and implement AuthorizedRecorderService"
+    );
+    assert!(
+        src.contains("ft record query")
+            && src.contains("ft robot recorder")
+            && src.contains("wa.recorder_query"),
+        "recorder_query.rs module doc must name the wired CLI, Robot, and MCP surfaces"
+    );
+    assert!(
+        src.contains("remain explicitly disabled"),
+        "recorder_query.rs module doc must document that unsupported backends/export surfaces stay explicitly disabled"
+    );
+    assert!(
+        !src.contains("Any interface surface (CLI, robot mode, MCP) calls this module"),
+        "blanket overpromise must stay removed in favor of exact per-surface wiring"
     );
 }
 
 #[test]
-fn recorder_query_module_doc_dropped_the_false_any_interface_claim() {
-    let src = recorder_query_src();
+fn production_cli_robot_and_mcp_surfaces_wire_authorized_recorder_service() {
+    let main_src = read_workspace("crates/frankenterm/src/main.rs");
     assert!(
-        !src.contains("Any interface surface (CLI, robot mode, MCP) calls this module"),
-        "the false 'any interface surface calls this module' claim must stay removed \
-         until the gate is actually wired to a production read path (ft-ja9i1)"
+        main_src.contains("AuthorizedRecorderService"),
+        "CLI/Robot entrypoints in main.rs must route through AuthorizedRecorderService"
+    );
+    assert!(
+        main_src.contains("export_authorized("),
+        "CLI/Robot structured export must route through recorder_export::export_authorized"
+    );
+
+    let mcp_recorder_src = read_workspace("crates/frankenterm-core/src/mcp_recorder.rs");
+    assert!(
+        mcp_recorder_src.contains("AuthorizedRecorderService::new")
+            && mcp_recorder_src.contains("wa.recorder_query"),
+        "MCP wa.recorder_query must route through AuthorizedRecorderService"
+    );
+
+    let mcp_bridge_src = read_workspace("crates/frankenterm-core/src/mcp_bridge.rs");
+    assert!(
+        mcp_bridge_src.contains("WaRecorderQueryTool::new"),
+        "mcp_bridge.rs must register WaRecorderQueryTool on the storage-backed MCP server"
     );
 }

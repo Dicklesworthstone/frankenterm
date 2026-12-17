@@ -26,7 +26,8 @@ use crate::recorder_audit::{
     AuthzDecision,
 };
 use crate::recorder_query::{
-    QueryEventKind, RecorderEventReader, RecorderQueryExecutor, RecorderQueryRequest, TimeRange,
+    AuthorizedRecorderService, PrincipalScope, QueryError, QueryEventKind, RecorderEventReader,
+    RecorderQueryExecutor, RecorderQueryRequest, TimeRange, compute_release_digest,
 };
 use crate::recorder_retention::SensitivityTier;
 
@@ -44,6 +45,22 @@ pub enum ExportFormat {
     Csv,
     /// Human-readable plaintext transcript.
     Transcript,
+}
+
+impl ExportFormat {
+    /// Parse a supported, policy-bound export format. Any unsupported or raw
+    /// format is explicitly rejected as a disabled export surface.
+    pub fn parse_supported(raw: &str) -> Result<Self, ExportError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jsonl" | "ndjson" | "json_lines" => Ok(Self::JsonLines),
+            "csv" => Ok(Self::Csv),
+            "transcript" | "text" => Ok(Self::Transcript),
+            other => Err(ExportError::SurfaceDisabled {
+                surface: other.to_string(),
+                reason: "unsupported export format; only policy-bound jsonl, csv, and transcript exports are enabled".to_string(),
+            }),
+        }
+    }
 }
 
 impl std::fmt::Display for ExportFormat {
@@ -205,6 +222,19 @@ pub enum ExportError {
         required_tier: AccessTier,
         current_tier: AccessTier,
     },
+    /// Requested panes exceed principal's allowed pane scope.
+    ScopeDenied {
+        requested_panes: Vec<u64>,
+        allowed_panes: Vec<u64>,
+    },
+    /// Recorder storage is disabled or configured to an unsupported backend.
+    StorageDisabled(String),
+    /// Policy dependency (grants, redactor, or durable audit) is unavailable.
+    PolicyUnavailable(String),
+    /// Live storage reader failed while reading events.
+    ReaderFailed(String),
+    /// Requested export surface or format is explicitly disabled.
+    SurfaceDisabled { surface: String, reason: String },
     /// No events match the export criteria.
     NoMatchingEvents,
     /// Export too large.
@@ -214,6 +244,66 @@ pub enum ExportError {
     },
     /// Format error during serialization.
     FormatError(String),
+}
+
+impl ExportError {
+    /// Stable, machine-readable error code distinguishing every failure class.
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::AccessDenied { .. } => "recorder.access_denied",
+            Self::ElevationRequired { .. } => "recorder.elevation_required",
+            Self::ScopeDenied { .. } => "recorder.scope_denied",
+            Self::StorageDisabled(_) => "recorder.storage_disabled",
+            Self::PolicyUnavailable(_) => "recorder.policy_unavailable",
+            Self::ReaderFailed(_) => "recorder.reader_failed",
+            Self::SurfaceDisabled { .. } => "recorder.export_surface_disabled",
+            Self::NoMatchingEvents => "recorder.no_matching_events",
+            Self::TooLarge { .. } => "recorder.export_too_large",
+            Self::FormatError(_) => "recorder.export_format_error",
+        }
+    }
+
+    /// Content-free diagnostic safe for CLI/Robot/MCP error output.
+    #[must_use]
+    pub fn content_free_message(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl From<QueryError> for ExportError {
+    fn from(err: QueryError) -> Self {
+        match err {
+            QueryError::AccessDenied {
+                actor_tier,
+                required_tier,
+            } => Self::AccessDenied {
+                actor_tier,
+                required_tier,
+            },
+            QueryError::ElevationRequired {
+                required_tier,
+                current_tier,
+            } => Self::ElevationRequired {
+                required_tier,
+                current_tier,
+            },
+            QueryError::ScopeDenied {
+                requested_panes,
+                allowed_panes,
+            } => Self::ScopeDenied {
+                requested_panes,
+                allowed_panes,
+            },
+            QueryError::StorageDisabled(msg) => Self::StorageDisabled(msg),
+            QueryError::PolicyUnavailable(msg) => Self::PolicyUnavailable(msg),
+            QueryError::ReaderFailed(msg) => Self::ReaderFailed(msg),
+            QueryError::ExportSurfaceDisabled { surface, reason } => {
+                Self::SurfaceDisabled { surface, reason }
+            }
+            QueryError::InvalidRequest(msg) | QueryError::Internal(msg) => Self::FormatError(msg),
+        }
+    }
 }
 
 impl std::fmt::Display for ExportError {
@@ -235,6 +325,20 @@ impl std::fmt::Display for ExportError {
                 "export elevation required: {} → {}",
                 current_tier, required_tier
             ),
+            Self::ScopeDenied {
+                requested_panes,
+                allowed_panes,
+            } => write!(
+                f,
+                "export pane scope denied: requested {:?} outside allowed {:?}",
+                requested_panes, allowed_panes
+            ),
+            Self::StorageDisabled(msg) => write!(f, "export storage disabled: {}", msg),
+            Self::PolicyUnavailable(msg) => write!(f, "export policy unavailable: {}", msg),
+            Self::ReaderFailed(msg) => write!(f, "export reader failed: {}", msg),
+            Self::SurfaceDisabled { surface, reason } => {
+                write!(f, "export surface '{}' disabled: {}", surface, reason)
+            }
             Self::NoMatchingEvents => write!(f, "no events match export criteria"),
             Self::TooLarge {
                 event_count,
@@ -307,26 +411,7 @@ impl<R: RecorderEventReader> RecorderExporter<R> {
         let query_result = self
             .executor
             .execute(actor, &query, now_ms)
-            .map_err(|e| match e {
-                crate::recorder_query::QueryError::AccessDenied {
-                    actor_tier,
-                    required_tier,
-                } => ExportError::AccessDenied {
-                    actor_tier,
-                    required_tier,
-                },
-                crate::recorder_query::QueryError::ElevationRequired {
-                    required_tier,
-                    current_tier,
-                } => ExportError::ElevationRequired {
-                    required_tier,
-                    current_tier,
-                },
-                crate::recorder_query::QueryError::InvalidRequest(msg) => {
-                    ExportError::FormatError(msg)
-                }
-                crate::recorder_query::QueryError::Internal(msg) => ExportError::FormatError(msg),
-            })?;
+            .map_err(ExportError::from)?;
 
         // 3. Apply kind filter (query executor doesn't have this).
         let events: Vec<_> = if request.kind_filter.is_empty() {
@@ -403,6 +488,174 @@ impl<R: RecorderEventReader> RecorderExporter<R> {
                     "include_text": request.include_text,
                 })),
         );
+    }
+}
+
+/// Execute an authorized, redaction-enforced, durably audited live recorder
+/// export through [`AuthorizedRecorderService`].
+///
+/// Enforces principal tier + pane scope, re-checks durable elevation expiry and
+/// revocation before reading, reads from the workspace's selected storage
+/// reader, applies tier + pattern redaction, and persists the hash-chained
+/// `RecorderExport` audit entry bound to the exact released event IDs and
+/// digest BEFORE returning any formatted export bytes.
+pub fn export_authorized(
+    service: &AuthorizedRecorderService,
+    principal: &PrincipalScope,
+    request: &ExportRequest,
+    now_ms: u64,
+    max_export_events: usize,
+) -> Result<ExportResult, ExportError> {
+    let ceiling = if max_export_events == 0 {
+        DEFAULT_MAX_EXPORT_EVENTS
+    } else {
+        max_export_events
+    };
+    let effective_limit = if request.max_events > 0 {
+        request.max_events.min(ceiling)
+    } else {
+        ceiling
+    };
+
+    // Enforce export-specific required tier (e.g. T3 raw requires A3) through
+    // the authoritative boundary before scanning the store.
+    let export_required_tier = request.required_tier();
+    let _auth = service
+        .authorize_request(
+            principal,
+            &request.pane_ids,
+            export_required_tier,
+            request.time_range,
+            request.label.as_deref(),
+            AuditEventType::RecorderExport,
+            now_ms,
+        )
+        .map_err(ExportError::from)?;
+
+    let query = RecorderQueryRequest {
+        time_range: request.time_range,
+        pane_ids: request.pane_ids.clone(),
+        include_text: request.include_text,
+        max_sensitivity: request.max_sensitivity,
+        limit: effective_limit.saturating_add(1),
+        ..Default::default()
+    };
+
+    let query_result = service
+        .query(principal, &query, now_ms)
+        .map_err(ExportError::from)?;
+
+    let events: Vec<_> = if request.kind_filter.is_empty() {
+        query_result.events
+    } else {
+        query_result
+            .events
+            .into_iter()
+            .filter(|e| request.kind_filter.contains(&e.event_kind))
+            .collect()
+    };
+
+    if events.is_empty() {
+        return Err(ExportError::NoMatchingEvents);
+    }
+    if events.len() > effective_limit {
+        return Err(ExportError::TooLarge {
+            event_count: events.len(),
+            max_events: effective_limit,
+        });
+    }
+
+    let data = match request.format {
+        ExportFormat::JsonLines => format_jsonl(&events)?,
+        ExportFormat::Csv => format_csv(&events)?,
+        ExportFormat::Transcript => format_transcript(&events)?,
+    };
+    let data_bytes = data.len();
+    let release_digest = compute_release_digest(&events);
+    let released_ids: Vec<String> = events
+        .iter()
+        .take(512)
+        .map(|e| e.event_id.clone())
+        .collect();
+    let released_ids_truncated = events.len() > 512;
+    let redacted_count = events.iter().filter(|e| e.redacted).count();
+
+    service
+        .policy_store()
+        .append_audit_entry(
+            AuditEventBuilder::new(
+                AuditEventType::RecorderExport,
+                principal.actor.clone(),
+                now_ms,
+            )
+            .with_decision(AuthzDecision::Allow)
+            .with_scope(AuditScope {
+                pane_ids: request.pane_ids.clone(),
+                time_range: request.time_range.map(|tr| (tr.start_ms, tr.end_ms)),
+                query: request.label.clone(),
+                segment_ids: Vec::new(),
+                result_count: Some(events.len() as u64),
+            })
+            .with_details(serde_json::json!({
+                "surface": principal.surface,
+                "outcome": "exported",
+                "format": request.format.to_string(),
+                "effective_tier": query_result.effective_tier.to_string(),
+                "include_text": request.include_text,
+                "data_bytes": data_bytes,
+                "released_count": events.len(),
+                "redacted_count": redacted_count,
+                "redaction_applied": query_result.redaction_applied,
+                "released_event_ids": released_ids,
+                "released_event_ids_truncated": released_ids_truncated,
+                "release_digest_sha256": release_digest,
+                "allowed_pane_ids": principal.allowed_pane_ids,
+            })),
+        )
+        .map_err(ExportError::from)?;
+
+    Ok(ExportResult {
+        data,
+        event_count: events.len(),
+        format: request.format,
+        redaction_applied: query_result.redaction_applied,
+        effective_tier: query_result.effective_tier,
+        data_bytes,
+    })
+}
+
+/// Record an explicitly disabled export surface refusal in the durable audit
+/// log (when the policy store is healthy) and return `ExportError::SurfaceDisabled`.
+pub fn refuse_disabled_export_surface(
+    service: &AuthorizedRecorderService,
+    principal: &PrincipalScope,
+    surface: &str,
+    reason: &str,
+    now_ms: u64,
+) -> ExportError {
+    if service.config().policy_available {
+        let _ = service.policy_store().append_audit_entry(
+            AuditEventBuilder::new(
+                AuditEventType::RecorderExport,
+                principal.actor.clone(),
+                now_ms,
+            )
+            .with_decision(AuthzDecision::Deny)
+            .with_scope(AuditScope {
+                result_count: Some(0),
+                ..AuditScope::default()
+            })
+            .with_details(serde_json::json!({
+                "surface": principal.surface,
+                "outcome": "export_surface_disabled",
+                "disabled_surface": surface,
+                "reason": reason,
+            })),
+        );
+    }
+    ExportError::SurfaceDisabled {
+        surface: surface.to_string(),
+        reason: reason.to_string(),
     }
 }
 
