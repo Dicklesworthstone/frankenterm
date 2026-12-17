@@ -3670,6 +3670,95 @@ enum ReplayCommands {
 "#
     )]
     Artifact(ArtifactCommands),
+
+    /// Harvest, sanitize, minimize, and register a verifiable post-incident
+    /// regression artifact (with opt-in tracker/notification adapters)
+    #[command(after_help = r#"EXAMPLES:
+    ft replay post-incident --incident-id INC-42 --recording inc42.ftreplay --dry-run --json
+    ft replay post-incident --incident-id INC-42 --recording inc42.ftreplay --corpus-dir tests/regression/replay --failing-rule policy.rate_limit.retry --json
+    ft replay post-incident --incident-id INC-42 --recording inc42.ftreplay --corpus-dir tests/regression/replay --override fix.ftoverride --tracker-ledger .ft/incident-tracker.json --notify-sink .ft/incident-notify.json --json
+"#)]
+    PostIncident {
+        /// Incident identifier
+        #[arg(long)]
+        incident_id: String,
+
+        /// Source `.ftreplay` recording path
+        #[arg(long)]
+        recording: PathBuf,
+
+        /// Corpus directory holding `manifest.toml` and sanitized incident traces
+        #[arg(long)]
+        corpus_dir: Option<PathBuf>,
+
+        /// Run the visibly simulated dry-run path with zero filesystem or external writes
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Optional incident severity label
+        #[arg(long)]
+        severity: Option<String>,
+
+        /// Optional incident description
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Optional resolution timestamp
+        #[arg(long)]
+        resolved_at: Option<String>,
+
+        /// Optional notification webhook destination (metadata/adapter input only)
+        #[arg(long)]
+        webhook_url: Option<String>,
+
+        /// Rule IDs to focus trace minimization around (repeatable)
+        #[arg(long = "failing-rule")]
+        failing_rules: Vec<String>,
+
+        /// Sensitive fixture markers that must be scrubbed before publication (repeatable)
+        #[arg(long = "redact-marker")]
+        redact_markers: Vec<String>,
+
+        /// Context window (events per pane around each kept decision during minimization)
+        #[arg(long, default_value = "1")]
+        context_window: usize,
+
+        /// Optional `.ftoverride` fix package verified against the published artifact
+        #[arg(long = "override")]
+        override_pkg: Option<PathBuf>,
+
+        /// Opt-in authorized local file-ledger tracker path
+        #[arg(long, conflicts_with_all = ["tracker_cmd", "tracker_denied"])]
+        tracker_ledger: Option<PathBuf>,
+
+        /// Opt-in authorized external tracker command executable
+        #[arg(long, conflicts_with_all = ["tracker_ledger", "tracker_denied"])]
+        tracker_cmd: Option<PathBuf>,
+
+        /// Explicit policy denial reason for tracker integration
+        #[arg(long, conflicts_with_all = ["tracker_ledger", "tracker_cmd"])]
+        tracker_denied: Option<String>,
+
+        /// Opt-in authorized local file-sink notifier path
+        #[arg(long, conflicts_with_all = ["notify_cmd", "notify_denied"])]
+        notify_sink: Option<PathBuf>,
+
+        /// Opt-in authorized external notifier command executable
+        #[arg(long, conflicts_with_all = ["notify_sink", "notify_denied"])]
+        notify_cmd: Option<PathBuf>,
+
+        /// Explicit policy denial reason for notification integration
+        #[arg(long, conflicts_with_all = ["notify_sink", "notify_cmd"])]
+        notify_denied: Option<String>,
+
+        /// Optional deterministic stop point after a completed step (for interrupt/resume testing)
+        #[arg(long)]
+        interrupt_after: Option<String>,
+
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -74177,6 +74266,201 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                         )
                         .map_err(|e| anyhow::anyhow!("Write manifest: {e}"))?;
                     }
+                }
+            }
+        }
+
+        Some(Commands::Replay {
+            command:
+                Some(ReplayCommands::PostIncident {
+                    incident_id,
+                    recording,
+                    corpus_dir,
+                    dry_run,
+                    severity,
+                    description,
+                    resolved_at,
+                    webhook_url,
+                    failing_rules,
+                    redact_markers,
+                    context_window,
+                    override_pkg,
+                    tracker_ledger,
+                    tracker_cmd,
+                    tracker_denied,
+                    notify_sink,
+                    notify_cmd,
+                    notify_denied,
+                    interrupt_after,
+                    json: as_json,
+                }),
+            ..
+        }) => {
+            use frankenterm_core_replay::replay_post_incident::{
+                CommandNotifierAdapter, CommandTrackerAdapter, DisabledNotifierAdapter,
+                DisabledTrackerAdapter, ExternalIntegrationPolicy, FileLedgerTrackerAdapter,
+                FileSinkNotifierAdapter, IncidentNotifierAdapter, IncidentTrackerAdapter,
+                IntegrationAuthorization, MinimizationPolicy, OperationalPipelineConfig,
+                PipelineStep, PostIncidentInput, SanitizationPolicy, execute_operational_pipeline,
+                execute_pipeline,
+            };
+
+            let input = PostIncidentInput {
+                incident_id,
+                recording_path: recording.display().to_string(),
+                severity,
+                description,
+                resolved_at,
+                webhook_url,
+            };
+
+            if dry_run {
+                let result = execute_pipeline(&input);
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    println!(
+                        "Post-incident pipeline (SIMULATED DRY-RUN; real_delivery={}): {}",
+                        result.real_delivery,
+                        if result.success { "ok" } else { "failed" }
+                    );
+                    for step in &result.steps {
+                        println!("  [{}] {}", step.step.as_str(), step.message);
+                    }
+                    if let Some(err) = &result.error {
+                        eprintln!("Error: {err}");
+                    }
+                }
+                if !result.success {
+                    std::process::exit(2);
+                }
+            } else {
+                let resolved_corpus = corpus_dir.unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .join("tests/regression/replay")
+                });
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+
+                let mut cfg = OperationalPipelineConfig::new(resolved_corpus, now_ms);
+                cfg.sanitization = SanitizationPolicy {
+                    redact_builtin_secrets: true,
+                    sensitive_markers: redact_markers,
+                    scrub_transient_fields: true,
+                };
+                cfg.minimization = MinimizationPolicy {
+                    failing_rule_ids: failing_rules,
+                    context_window,
+                    max_events: None,
+                };
+                cfg.expected_override_path = override_pkg;
+                if let Some(step_name) = interrupt_after {
+                    let parsed = PipelineStep::from_str_step(&step_name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid --interrupt-after step '{step_name}' (expected harvest_artifact|validate_artifact|register_artifact|create_bead|notify)"
+                        )
+                    })?;
+                    cfg.interrupt_after = Some(parsed);
+                }
+
+                let (tracker_auth, tracker): (
+                    IntegrationAuthorization,
+                    Box<dyn IncidentTrackerAdapter>,
+                ) = if let Some(ledger) = tracker_ledger {
+                    (
+                        IntegrationAuthorization::Authorized,
+                        Box::new(FileLedgerTrackerAdapter::new(ledger)),
+                    )
+                } else if let Some(cmd) = tracker_cmd {
+                    (
+                        IntegrationAuthorization::Authorized,
+                        Box::new(CommandTrackerAdapter::new(cmd, Vec::new())),
+                    )
+                } else if let Some(reason) = tracker_denied {
+                    (
+                        IntegrationAuthorization::Denied { reason },
+                        Box::new(DisabledTrackerAdapter),
+                    )
+                } else {
+                    (
+                        IntegrationAuthorization::Disabled,
+                        Box::new(DisabledTrackerAdapter),
+                    )
+                };
+
+                let (notify_auth, notifier): (
+                    IntegrationAuthorization,
+                    Box<dyn IncidentNotifierAdapter>,
+                ) = if let Some(sink) = notify_sink {
+                    (
+                        IntegrationAuthorization::Authorized,
+                        Box::new(FileSinkNotifierAdapter::new(sink)),
+                    )
+                } else if let Some(cmd) = notify_cmd {
+                    (
+                        IntegrationAuthorization::Authorized,
+                        Box::new(CommandNotifierAdapter::new(cmd, Vec::new())),
+                    )
+                } else if let Some(reason) = notify_denied {
+                    (
+                        IntegrationAuthorization::Denied { reason },
+                        Box::new(DisabledNotifierAdapter),
+                    )
+                } else {
+                    (
+                        IntegrationAuthorization::Disabled,
+                        Box::new(DisabledNotifierAdapter),
+                    )
+                };
+
+                cfg.integration_policy = ExternalIntegrationPolicy {
+                    tracker: tracker_auth,
+                    notifier: notify_auth,
+                };
+
+                let result =
+                    execute_operational_pipeline(&input, &cfg, tracker.as_ref(), notifier.as_ref());
+
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    println!(
+                        "Post-incident pipeline (operational; real_delivery={}, artifact_usable={}): {}",
+                        result.pipeline.real_delivery,
+                        result.artifact_usable,
+                        if result.pipeline.success {
+                            "ok"
+                        } else {
+                            "incomplete"
+                        }
+                    );
+                    if let Some(id) = &result.stable_identity {
+                        println!("  Identity: {id}");
+                    }
+                    if let Some(rel) = &result.artifact_rel_path {
+                        println!("  Artifact: {rel}");
+                    }
+                    for step in &result.pipeline.steps {
+                        println!(
+                            "  [{}] ({}) {}",
+                            step.step.as_str(),
+                            if step.success { "ok" } else { "fail" },
+                            step.message
+                        );
+                    }
+                }
+
+                if !result.pipeline.success {
+                    std::process::exit(1);
                 }
             }
         }
