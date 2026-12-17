@@ -1,6 +1,5 @@
 //! Negotiated mux sessions preserve the remote screen and scrollback with
-//! current width-bearing cells. Legacy peers retain metadata/input coverage
-//! and explicitly refuse rendering that cannot carry exact cell geometry.
+//! current width-bearing cells and historical text-only peers.
 
 mod support;
 
@@ -510,9 +509,7 @@ fn a_refused_history_fetch_recovers_after_a_bounded_render_retry() {
 
 #[test]
 fn a_server_on_another_protocol_is_refused() {
-    // Every former current version carried string-only cells. A newer peer
-    // also needs an accepted window overlapping this client's exact layout.
-    for version in (61..=74).chain([48, codec::CODEC_VERSION + 1]) {
+    for version in (48..=60).chain([45, codec::CODEC_VERSION + 1]) {
         let mut harness = Harness::new(4, 20);
         harness.server.codec_vers = version;
         harness.server.min_supported = version;
@@ -696,7 +693,7 @@ fn a_current_mux_names_its_incarnation_before_its_first_pane_list() {
     assert_eq!(lists(&harness), 0, "the coherent list is the first list");
     assert_mirrored(&mut harness);
 
-    // A legacy metadata-only connection has no incarnation and never asks.
+    // A legacy connection has no incarnation and never asks.
     let mut harness = Harness::legacy(4, 20);
     harness.pump();
     assert!(
@@ -1457,33 +1454,41 @@ fn legacy_servers_keep_metadata_and_input_without_requesting_a_view() {
 }
 
 #[test]
-fn legacy_viewing_is_refused_before_a_render_request() {
-    let mut harness = Harness::legacy(4, 20);
-    harness.pump();
-    assert!(harness.session.is_ready());
-    let requests = harness.server.requests.len();
-    harness.session.show(harness.server.pane_id);
-    harness.pump();
-    assert!(!harness.session.is_ready());
-    assert_eq!(harness.server.requests.len(), requests);
-    assert_eq!(harness.outputs, 0);
-    assert!(harness.events.iter().any(|event| matches!(
-        event,
-        Event::Failed { reason }
-            if reason.contains("legacy mux rendering cannot preserve cell widths")
-                && reason.contains("75")
-    )));
+fn existing_legacy_pane_shows_history_receives_input_and_keeps_streaming() {
+    for version in [46, 47] {
+        for compress in [false, true] {
+            let mut harness = Harness::legacy(4, 20);
+            harness.server.codec_vers = version;
+            harness.server.min_supported = version;
+            harness.server.compress = compress;
+            harness.chunk = 3;
+            harness.quiet_output(&numbered(0, 12));
+            harness.quiet_output("existing 界".as_bytes());
+            harness.attach();
+            assert!(harness.session.is_ready(), "{:?}", harness.events);
+            assert!(harness.outputs > 0);
+            assert_mirrored(&mut harness);
+            let pane = harness.server.pane_id;
+            harness.session.write(pane, b"echo hello\r");
+            harness.pump();
+            assert_eq!(harness.server.written, b"echo hello\r");
+            harness.output(b"\r\nhello");
+            assert_mirrored(&mut harness);
+        }
+    }
 }
 
 #[test]
-fn legacy_cell_bearing_frames_are_refused_before_their_body_is_decoded() {
+fn malformed_legacy_cell_frames_do_not_render_or_expose_private_content() {
     for ident in [23, 25, 103] {
         for compress in [false, true] {
             let mut harness = Harness::legacy(4, 20);
             harness.pump();
             assert!(harness.session.is_ready());
             harness.events.clear();
-            let private_body = b"not serialized cells: private terminal contents";
+            harness.session.show(harness.server.pane_id);
+            harness.hold_requests = true;
+            let private_body = b"\x07not serialized cells: private terminal contents";
             harness
                 .session
                 .receive(&server_frame(ident, 0, private_body, compress));
@@ -1497,12 +1502,7 @@ fn legacy_cell_bearing_frames_are_refused_before_their_body_is_decoded() {
                     Event::Failed { reason } => Some(reason),
                     _ => None,
                 })
-                .expect("an explicit legacy rendering refusal");
-            assert!(
-                reason.contains("legacy mux rendering cannot preserve cell widths")
-                    && reason.contains("75"),
-                "{reason}"
-            );
+                .expect("an explicit malformed reply refusal");
             assert!(!reason.contains("private terminal contents"));
         }
     }

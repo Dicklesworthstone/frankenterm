@@ -5,6 +5,7 @@ progress. The server independently verifies public-key authentication, one exec
 channel, no PTY/shell, no raw input, and complete connection retirement.
 """
 import base64
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -59,10 +60,18 @@ class MuxObservationInteropTests(unittest.TestCase):
                     self.assertTrue(server.done.wait(2), "closed observer retained native channel work")
                     self.assertEqual(server.errors, [])
                     self.assertEqual([event[1] for event in server.events if event[0] == "authentication"], [0, 1])
-                    expected = (b"ft mobile attach --stdio --no-auto-start" if selector == DISCOVERY_SELECTOR
-                                else b"fixture-mux-observe")
-                    self.assertEqual([event for event in server.events if event[0] in ["channel", "pty", "shell", "exec", "resize"]],
-                        [("channel",), ("exec", expected)])
+                    effects = [event for event in server.events if event[0] in ["channel", "pty", "shell", "exec", "resize"]]
+                    self.assertEqual([event[0] for event in effects], ["channel", "exec"])
+                    command = effects[1][1]
+                    if selector != DISCOVERY_SELECTOR:
+                        self.assertEqual(command, b"fixture-mux-observe")
+                    elif mode == "probe-explicit":
+                        self.assertEqual(command, b"ft mobile attach --stdio --no-auto-start")
+                    else:
+                        # Pin the complete discovery script independently, including
+                        # socket ownership checks and the single exec per relay.
+                        self.assertEqual(hashlib.sha256(command).hexdigest(),
+                            "219d7540826b60e7c213088a11cae8dd559f8092c21c5758dc8a37372d82e3c8")
                     self.assertEqual(server.received, b"", "Protocol effects bypassed the mux oracle into the SSH byte stream")
                 finally:
                     server.close()

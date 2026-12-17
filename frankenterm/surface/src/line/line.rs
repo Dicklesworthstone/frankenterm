@@ -249,6 +249,35 @@ where
 
 #[cfg(feature = "use_serde")]
 impl LegacyCellTextLine {
+    /// Live pre-v75 mux rows have no width sidecar. Reproduce the original
+    /// text-only Cell decoder for vector rows, retaining each backing slot
+    /// (including hidden spacers). Clustered rows already carry geometry.
+    /// Never use this projection for saved scrollback or width-bearing peers.
+    pub fn into_legacy_mux_line(self) -> Result<Line, &'static str> {
+        let cells = match self.cells {
+            LegacyCellTextStorage::V(legacy) => {
+                let mut cells = Vec::with_capacity(legacy.cells.len());
+                for cell in legacy.cells {
+                    let value = Cell::new_grapheme(&cell.text, cell.attrs, None);
+                    if value.str() != cell.text.as_str() {
+                        return Err("invalid legacy mux cell text");
+                    }
+                    cells.push(value);
+                }
+                CellStorage::V(VecStorage::new(cells))
+            }
+            LegacyCellTextStorage::C(clustered) => CellStorage::C(clustered),
+        };
+        Ok(Line {
+            cells,
+            zones: self.zones,
+            seqno: self.seqno,
+            bits: self.bits,
+            #[cfg(feature = "appdata")]
+            appdata: Mutex::new(None),
+        })
+    }
+
     /// Project a saved line using its authenticated width sidecar. The caller
     /// must still validate the enclosing schema, decoded budget and image
     /// sidecars. Clustered rows already encode their widths in their runs.

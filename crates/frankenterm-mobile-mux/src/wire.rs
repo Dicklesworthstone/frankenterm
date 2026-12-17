@@ -21,6 +21,9 @@ use termwiz::surface::{CursorShape, CursorVisibility, Line};
 /// The fleet's v0.13 servers: v46, and v0.13.0's v47, which only adds two
 /// PDUs the phone never sends.
 pub const LEGACY_VERSIONS: RangeInclusive<usize> = 46..=47;
+/// These peers have the registered-client handshake but text-only vector cells.
+/// Keep this separate from the desktop codec's strict width-bearing window.
+pub const TEXT_VERSIONS: RangeInclusive<usize> = 61..=74;
 /// A current FrankenTerm's own mux (a Mac's GUI, reached through its relay):
 /// the rolling-upgrade window `codec::CODEC_VERSION_MIN_SUPPORTED..=
 /// CODEC_VERSION`. Additive reliable writes (v64) and pane identity (v71)
@@ -32,8 +35,8 @@ pub const CURRENT_VERSIONS: RangeInclusive<usize> = 75..=76;
 
 /// Which of the two layouts a server speaks. They differ, for this client,
 /// in SendPaste (an input serial follows the text) and ErrorResponse (a
-/// structured rejection rather than the error's text). Legacy connections
-/// provide metadata and input only; their cell-bearing replies lack widths.
+/// structured rejection rather than the error's text). The negotiated
+/// version independently selects the line representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
     #[default]
@@ -50,7 +53,8 @@ impl Dialect {
         let newest = *CURRENT_VERSIONS.end();
         if LEGACY_VERSIONS.contains(&codec_version) {
             Some(Self::Legacy)
-        } else if CURRENT_VERSIONS.contains(&codec_version)
+        } else if TEXT_VERSIONS.contains(&codec_version)
+            || CURRENT_VERSIONS.contains(&codec_version)
             || (codec_version > newest && min_supported.is_some_and(|min| min <= newest))
         {
             Some(Self::Current)
@@ -980,9 +984,7 @@ pub struct RenderHead {
     pub working_dir: Option<String>,
 }
 
-/// Prefix of current PDU25, a reply or pushed update with explicit cell widths.
-/// Varbincode writes a struct as its fields alone, so the nested head matches
-/// the flat current layout. Legacy cell-bearing replies are refused before decoding.
+/// Prefix of PDU25. Varbincode writes a struct as its fields alone.
 #[derive(Deserialize, Debug)]
 pub struct RenderChanges {
     pub head: RenderHead,
@@ -1089,6 +1091,101 @@ pub fn decode_observation<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result
 pub struct LinesResponse {
     pub pane_id: usize,
     pub lines: LineEntries,
+}
+
+// Varbincode is positional. Decode only the negotiated schema, never retry
+// malformed current cells as old ones. The old decoder consumes the same
+// bounded sequences, link ranges and image references as the current one.
+#[derive(Deserialize)]
+struct TextEntries {
+    lines: Vec<(StableRowIndex, termwiz::surface::line::LegacyCellTextLine)>,
+    hyperlinks: Vec<LineHyperlink>,
+}
+
+impl TextEntries {
+    fn project(self) -> Result<LineEntries, crate::Error> {
+        let lines = self
+            .lines
+            .into_iter()
+            .map(|(row, line)| {
+                line.into_legacy_mux_line()
+                    .map(|line| (row, line))
+                    .map_err(|_| crate::Error::Schema)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(LineEntries {
+            lines,
+            hyperlinks: self.hyperlinks,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CompleteTextEntries {
+    entries: TextEntries,
+    #[serde(deserialize_with = "discard_image_references")]
+    image_count: usize,
+}
+
+impl CompleteTextEntries {
+    fn project(self) -> Result<CompleteLineEntries, crate::Error> {
+        Ok(CompleteLineEntries {
+            entries: self.entries.project()?,
+            _image_count: self.image_count,
+        })
+    }
+}
+
+pub(crate) fn decode_text_changes(body: &[u8]) -> Result<RenderChanges, crate::Error> {
+    let (head, bonus): (RenderHead, TextEntries) = decode(body)?;
+    Ok(RenderChanges {
+        head,
+        bonus_lines: bonus.project()?,
+    })
+}
+
+pub(crate) fn decode_lines(version: usize, body: &[u8]) -> Result<LinesResponse, crate::Error> {
+    if version >= *CURRENT_VERSIONS.start() {
+        return decode(body);
+    }
+    let (pane_id, lines): (usize, TextEntries) = decode(body)?;
+    Ok(LinesResponse {
+        pane_id,
+        lines: lines.project()?,
+    })
+}
+
+pub(crate) fn decode_render_observation(
+    version: usize,
+    body: &[u8],
+) -> Result<RenderObservation, crate::Error> {
+    if version >= *CURRENT_VERSIONS.start() {
+        return decode_observation(body);
+    }
+    let (head, bonus, input_serial, seqno): (RenderHead, CompleteTextEntries, Option<u64>, usize) =
+        decode_observation(body)?;
+    Ok(RenderObservation {
+        head,
+        bonus_lines: bonus.project()?,
+        input_serial,
+        seqno,
+    })
+}
+
+pub(crate) fn decode_layout_lines(
+    version: usize,
+    body: &[u8],
+) -> Result<LinesAtLayoutResponse, crate::Error> {
+    if version >= *CURRENT_VERSIONS.start() {
+        return decode_observation(body);
+    }
+    let (pane_id, layout, lines): (usize, LineReadLayout, CompleteTextEntries) =
+        decode_observation(body)?;
+    Ok(LinesAtLayoutResponse {
+        pane_id,
+        layout,
+        lines: lines.project()?,
+    })
 }
 
 #[derive(Deserialize, Debug)]
@@ -1332,4 +1429,48 @@ pub fn decode_input_receipt<T: serde::de::DeserializeOwned>(
         return Err(crate::Error::Frame("an input receipt is too large"));
     }
     crate::varbin::deserialize_exact(body).map_err(|_| crate::Error::Schema)
+}
+
+#[cfg(test)]
+mod text_cell_tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct TextRow(#[serde(serialize_with = "Line::serialize_legacy_cell_text")] Line);
+
+    #[test]
+    fn vector_rows_preserve_wide_spacers_and_observed_layout_fences() {
+        let row = TextRow(Line::from_text("a界b", &Default::default(), 1, None));
+        let entries = (vec![(0isize, row)], Vec::<u8>::new(), Vec::<u8>::new());
+        let layout = LineReadLayout {
+            seqno: 3,
+            dimensions: Dimensions {
+                cols: 4,
+                viewport_rows: 1,
+                scrollback_rows: 1,
+                physical_top: 0,
+                scrollback_top: 0,
+                dpi: 96,
+                pixel_width: 40,
+                pixel_height: 20,
+                reverse_video: false,
+            },
+        };
+        let plain = encode(&(7usize, &entries));
+        let observed = encode(&(7usize, layout, &entries));
+        for version in (46..=47).chain(61..=74) {
+            let rows = if version < OBSERVED_LINES_MIN_VERSION {
+                decode_lines(version, &plain).unwrap().lines
+            } else {
+                let reply = decode_layout_lines(version, &observed).unwrap();
+                assert_eq!(reply.layout, layout);
+                assert!(decode_layout_lines(version, &observed[..observed.len() - 1]).is_err());
+                reply.lines.entries
+            };
+            let line = &rows.lines[0].1;
+            assert_eq!(line.as_str(), "a界b");
+            assert_eq!(line.len(), 4);
+        }
+        assert!(decode_layout_lines(75, &observed).is_err());
+    }
 }

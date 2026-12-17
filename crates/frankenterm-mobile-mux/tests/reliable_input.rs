@@ -363,11 +363,37 @@ fn full_partial_writer_integration_keeps_content_and_effect_order() {
 }
 
 #[test]
-fn incompatible_current_servers_are_rejected_before_input_authority_or_rendering() {
+fn text_cell_peers_still_require_acknowledged_registration_before_ready() {
     for version in 61..=74 {
+        let mut session = Session::new();
+        let (rpc, pdu) = take_one(&mut session);
+        assert!(matches!(pdu, Pdu::GetCodecVersion(_)));
+        reply(
+            &mut session,
+            27,
+            rpc,
+            &codec::GetCodecVersionResponse {
+                codec_vers: version,
+                version_string: "text-cells".to_owned(),
+                executable_path: "/mux".into(),
+                config_file_path: None,
+                min_supported: 61,
+            },
+        );
+        assert!(!session.is_ready());
+        let (register_rpc, registration) = take_one(&mut session);
+        assert!(matches!(registration, Pdu::SetClientId(_)));
+        reply(&mut session, 10, register_rpc, &codec::UnitResponse {});
+        assert!(session.is_ready(), "v{version}");
+    }
+}
+
+#[test]
+fn unknown_servers_are_rejected_before_input_authority_or_rendering() {
+    for version in (48..=60).chain([45, codec::CODEC_VERSION + 1]) {
         let mut harness = Harness::new(4, 30);
         harness.server.codec_vers = version;
-        harness.server.min_supported = 61;
+        harness.server.min_supported = version;
         harness.pump();
         let pane = harness.server.pane_id;
         assert!(!harness.session.is_ready(), "v{version}");

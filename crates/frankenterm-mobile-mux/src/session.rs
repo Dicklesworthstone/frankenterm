@@ -8,10 +8,10 @@ use crate::mirror::PaneMirror;
 use crate::search::{ContextLine, SearchJob, SearchMatch, SearchQuery};
 use crate::wire::{
     self, CodecVersion, CoherentOutcome, Dialect, GetCodecVersion, GetLines, GetPaneRenderChanges,
-    LinesResponse, ListPanes, ListPanesCoherent, ListPanesCoherentResponse, LivenessResponse,
-    MouseButton, MouseEvent, MouseEventKind, PaneList, PaneRemoved, Resize, SearchResults,
-    SearchScrollback, SendKeyDown, SendMouseEvent, SendPaste, StableRowIndex, TerminalSize,
-    TopologyChange, TopologyEvent, WriteToPane, ident,
+    ListPanes, ListPanesCoherent, ListPanesCoherentResponse, LivenessResponse, MouseButton,
+    MouseEvent, MouseEventKind, PaneList, PaneRemoved, Resize, SearchResults, SearchScrollback,
+    SendKeyDown, SendMouseEvent, SendPaste, StableRowIndex, TerminalSize, TopologyChange,
+    TopologyEvent, WriteToPane, ident,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1086,13 +1086,6 @@ impl Session {
             !matches!(request, Request::RenderMetadata { pane_id: old, .. } if *old == pane_id)
         });
         if !self.is_ready() {
-            return;
-        }
-        if self.dialect == Dialect::Legacy {
-            self.fail(
-                "legacy mux rendering cannot preserve cell widths; update the mux server to protocol 75"
-                    .to_owned(),
-            );
             return;
         }
         if let Some(mirror) = self.mirrors.get_mut(&pane_id) {
@@ -2789,21 +2782,6 @@ impl Session {
                 "an unstamped topology notification crossed the established stream fence",
             ));
         }
-        if self.dialect == Dialect::Legacy
-            && matches!(
-                frame.ident,
-                ident::GET_LINES_RESPONSE
-                    | ident::GET_PANE_RENDER_CHANGES_RESPONSE
-                    | ident::GET_LINES_AT_LAYOUT_RESPONSE
-            )
-        {
-            // Legacy Cell bodies contain text alone. Their display widths
-            // cannot be recovered from this host's Unicode policy, even when
-            // a prefix or a coincidentally valid current body would decode.
-            return Err(crate::Error::Frame(
-                "legacy mux rendering cannot preserve cell widths; update the mux server to protocol 75",
-            ));
-        }
         let request = if frame.serial == 0 {
             None
         } else {
@@ -3373,7 +3351,7 @@ impl Session {
                         version.codec_vers,
                         wire::LEGACY_VERSIONS.start(),
                         wire::LEGACY_VERSIONS.end(),
-                        wire::CURRENT_VERSIONS.start(),
+                        wire::TEXT_VERSIONS.start(),
                         wire::CURRENT_VERSIONS.end()
                     ));
                 }
@@ -3445,9 +3423,12 @@ impl Session {
                     _ => return Err(crate::Error::Schema),
                 };
                 if self.mirrors.contains_key(&pane_id) {
-                    let (head, lines) = {
-                        let changes: wire::RenderObservation =
-                            wire::decode_observation(&frame.body)?;
+                    let (head, lines) = if self.codec_version < wire::OBSERVED_LINES_MIN_VERSION {
+                        let changes = wire::decode_text_changes(&frame.body)?;
+                        (changes.head, Some(changes.bonus_lines))
+                    } else {
+                        let changes =
+                            wire::decode_render_observation(self.codec_version, &frame.body)?;
                         if changes.seqno == usize::MAX {
                             return Err(crate::Error::Schema);
                         }
@@ -3505,7 +3486,10 @@ impl Session {
                 }
             }
             ident::GET_LINES_RESPONSE => {
-                let reply = wire::decode::<LinesResponse>(&frame.body);
+                let reply = wire::decode_lines(self.codec_version, &frame.body);
+                if self.codec_version < *wire::CURRENT_VERSIONS.start() && reply.is_err() {
+                    return Err(crate::Error::Schema);
+                }
                 let expected_pane = match &request {
                     Some(Request::Lines {
                         pane_id, layout, ..
@@ -3574,7 +3558,7 @@ impl Session {
                 else {
                     return Err(crate::Error::Schema);
                 };
-                let reply: wire::LinesAtLayoutResponse = wire::decode_observation(&frame.body)?;
+                let reply = wire::decode_layout_lines(self.codec_version, &frame.body)?;
                 if reply.pane_id != pane_id || reply.layout != expected {
                     return Err(crate::Error::Frame(
                         "a line reply does not match its observed layout",
@@ -4961,9 +4945,7 @@ mod paste_routing_tests {
 
     #[test]
     fn hiding_a_pane_does_not_terminate_its_paste() {
-        // Showing a pane ends a legacy session (it cannot carry cell
-        // widths), so this draws the pane on a current one and answers the
-        // identity query that showing it sends.
+        // Use a current peer to exercise the identity query on show.
         let mut session = ready(Dialect::Current);
         session.show(1);
         let mut reader = FrameReader::default();

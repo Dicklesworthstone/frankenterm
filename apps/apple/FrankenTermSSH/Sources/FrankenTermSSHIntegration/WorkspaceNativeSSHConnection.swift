@@ -28,6 +28,25 @@ public actor WorkspaceNativeSSHConnection {
     /// The command that reaches the machine's mux when no route names one:
     /// the default socket of a FrankenTerm mux server.
     public static let defaultMuxCommand = "ft mobile attach --stdio --no-auto-start"
+    /// Older exports contain only SSH routes. Select a single relay before
+    /// sending any channel bytes. Never replay an attempted attach against
+    /// another socket, or bypass a modern relay's peer/ownership rejection.
+    /// The original Linux relay is restricted to the account's private runtime
+    /// directories and a single, owned, non-writable-by-others socket.
+    static let discoverMuxCommand = [
+        "exec /bin/sh -c '",
+        #"if command -v ft >/dev/null 2>&1 && ft mobile attach --help </dev/null >/dev/null 2>&1; then"#,
+        "exec \(defaultMuxCommand); fi;",
+        #"if [ -x /Applications/FrankenTerm.app/Contents/MacOS/ft ]; then"#,
+        "exec /Applications/FrankenTerm.app/Contents/MacOS/\(defaultMuxCommand); fi;",
+        #"[ -z "$FRANKENTERM_UNIX_SOCKET" ] || exit 1;"#,
+        #"u=$(id -u) || exit 1; d=/run/user/$u; s=$d/frankenterm/sock;"#,
+        #"for p in "$d" "$d/frankenterm"; do"#,
+        #"[ -d "$p" ] && [ ! -L "$p" ] && [ "$(stat -c %u:%a "$p")" = "$u:700" ] || exit 1; done;"#,
+        #"[ -S "$s" ] && [ ! -L "$s" ] && [ "$(stat -c %u:%h "$s")" = "$u:1" ] || exit 1;"#,
+        #"m=$(stat -c %a "$s") || exit 1; [ "$((0$m & 022))" = 0 ] || exit 1;"#,
+        #"exec nc -N -U "$s"'"#
+    ].joined(separator: " ")
     private let transport: WorkspaceNativeSSHTransport
     private struct MuxRequest: Sendable {
         let command: String
@@ -48,7 +67,7 @@ public actor WorkspaceNativeSSHConnection {
                 if requiresExistingMux { throw TerminalMuxError.unavailable }
                 return nil
             }
-            return Self(command: defaultMuxCommand, factory: factory, optionalDiscovery: !requiresExistingMux)
+            return Self(command: discoverMuxCommand, factory: factory, optionalDiscovery: !requiresExistingMux)
         }
     }
     private let mux: MuxRequest?

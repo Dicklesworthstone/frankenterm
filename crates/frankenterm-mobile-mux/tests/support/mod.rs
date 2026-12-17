@@ -1,7 +1,6 @@
 //! A negotiated mux server over one real terminal and the phone it draws on.
 //! Rendering fixtures use the current width-bearing cell protocol. Explicit
-//! legacy fixtures cover metadata and input without requesting cell-bearing
-//! replies that cannot preserve the sender's terminal widths.
+//! legacy fixtures serialize text-only vector cells as the old peers did.
 //!
 //! Every request uses the desktop codec's negotiated decoder. Current peers
 //! answer coherent pane lists and topology changes; legacy PDU 4 is built
@@ -31,6 +30,17 @@ use mux::tab::SerdeUrl;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Serialize)]
+struct TextLine<'a>(#[serde(serialize_with = "Line::serialize_legacy_cell_text")] &'a Line);
+
+fn text_entries(rows: &[(StableRowIndex, Line)]) -> impl Serialize + '_ {
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|(index, line)| (*index, TextLine(line)))
+        .collect();
+    (lines, Vec::<u8>::new(), Vec::<u8>::new())
+}
 
 /// A desktop pane's terminal, or with `NativeText` the phone's, which has
 /// a work budget for each piece of output it takes.
@@ -301,7 +311,7 @@ impl Server {
         self.to_phone.extend_from_slice(&frame);
     }
 
-    /// The negotiated layout: legacy metadata/input or current cell geometry.
+    /// The negotiated request layout for legacy or current peers.
     /// A server newer than this codec reads the newest layout this codec
     /// has, as a newer server keeps its PDUs within its accepted window.
     /// (A version outside both reads the protocol check, which is the same
@@ -588,6 +598,10 @@ impl Server {
                         line.compress_for_scrollback();
                         entries.push((first + index as StableRowIndex, line));
                     }
+                }
+                if self.codec_vers <= 47 {
+                    self.reply(23, serial, &(pane_id, text_entries(&entries)));
+                    return;
                 }
                 let reply = GetLinesResponse {
                     pane_id,
@@ -955,6 +969,26 @@ impl Server {
             line.compress_for_scrollback();
             bonus.push((cursor_row, line));
         }
+        if self.codec_vers <= 47 {
+            let rows: Vec<_> = dirty.iter().cloned().collect();
+            let reply = (
+                self.pane_id,
+                self.mouse_grabbed,
+                alt,
+                cursor,
+                dims,
+                None::<()>,
+                rows,
+                self.title.clone(),
+                None::<()>,
+                text_entries(&bonus),
+                None::<u64>,
+                self.seqno,
+            );
+            self.pushed = Some(state);
+            self.reply(25, 0, &reply);
+            return;
+        }
         let reply = GetPaneRenderChangesResponse {
             pane_id: self.pane_id,
             mouse_grabbed: self.mouse_grabbed,
@@ -1054,7 +1088,7 @@ impl Harness {
         }
     }
 
-    /// A string-only legacy peer: metadata and input work without a view.
+    /// A string-only legacy peer.
     pub fn legacy(rows: usize, cols: usize) -> Self {
         let mut harness = Self::new(rows, cols);
         harness.server.codec_vers = 46;
