@@ -959,6 +959,17 @@ For the saved package journey, use the following setup.
 
 **Hosted live-test runner notes.** The live tests in `FrankenTermTests` skip unless `TEST_RUNNER_FT_LIVE_SSH_{PORT,USER,KEY_PEM_B64,HOST_KEY_B64,OUT}` describe the loopback sshd above: its port and user, the base64 PEM client key, the base64 host key blob, and a host file that the remote shells write. The host-key test also needs `TEST_RUNNER_FT_LIVE_SSH_IMPOSTOR_PORT`, a second loopback sshd with its own scratch host key; set `PerSourcePenalties no` there, since none of its connections authenticate. The mux tests also need `TEST_RUNNER_FT_LIVE_MUX_COMMAND`, a command the loopback shell runs to reach a disposable mux server (`nc -U <socket>`). The restart test also needs `TEST_RUNNER_FT_LIVE_MUX_RESTART`, a script that restarts that server from one of its own panes. It takes the server's pid, a file and a marker; it writes `STOPPING-<marker>` to the file at once, ends the server 2 s later, starts it again with the same config, and writes `RESTARTED-<marker>` once the new server holds the socket. When `TEST_RUNNER_FT_LIVE_SSH_DEFAULT_MUX_PORT` is set, the reconnect test also drops and returns a plain SSH route through it: a third loopback sshd with the first one's host key, whose `ForceCommand` recognizes the app's default mux command (`ft mobile attach --stdio --no-auto-start`) and executes the updated `ft` with `--socket <disposable-socket>`; other commands run as usual. Earlier recorded qualification used the previous `nc` default and does not qualify this new attachment command. Never point it at your own mux: these tests type into its panes, stop and resume its server, and kill the processes running that command. Start the server with its own `HOME`, `FRANKENTERM_LUA_CONFIG=1`, and a config whose `mux-startup` opens one window split into two panes. Restart it before each run. One test ends a pane, and on a one-pane mux the tests that need a second pane skip.
 
+**Isolate the test server before running the hosted tests.** A loopback
+connection can still discover a live desktop. For the plain SSH fixture, set
+`SetEnv FRANKENTERM_UNIX_SOCKET=/absolute/private/fixture/empty.sock` in its
+temporary sshd configuration. Use a fresh directory owned by the test user
+with mode 0700. Leave that socket absent. Check through the pinned SSH
+connection that the variable survives shell startup and that default
+discovery cannot attach. The disconnect tests send shell commands.
+Use an explicit `--socket` pointing at a disposable mux for shared-pane
+tests. Only supply `TEST_RUNNER_FT_LIVE_SSH_DEFAULT_MUX_PORT` for a separate
+server whose default socket has been verified to belong to that disposable mux.
+
 **Hosted Remote Files checks.** Export the five loopback SSH variables above
 and enable `Subsystem sftp internal-sftp -d <absolute scratch directory>` on
 that disposable server. The three live cases use a Simulator on the same Mac
