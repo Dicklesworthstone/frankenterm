@@ -34,6 +34,7 @@ fn sample_pane(pane_id: u64, title: &str) -> PaneStateData {
         cwd: Some(format!("/tmp/workspace-{pane_id}")),
         observed: true,
         ignore_reason: None,
+        evidence: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn sample_ignored_pane() -> PaneStateData {
         cwd: None,
         observed: false,
         ignore_reason: Some("tmux_passthrough".to_string()),
+        evidence: None,
     }
 }
 

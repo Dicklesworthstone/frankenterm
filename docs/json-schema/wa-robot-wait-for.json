@@ -33,6 +33,10 @@
       "type": "boolean",
       "default": false,
       "description": "True if the pattern is a regex, false for substring match"
+    },
+    "evidence": {
+      "type": "object",
+      "description": "Structured verified wait outcome carrying expected incarnation, disposition, authority, evidence sources, freshness, capture integrity, and leak-free diagnostics"
     }
   },
   "additionalProperties": false

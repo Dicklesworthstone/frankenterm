@@ -10433,6 +10433,7 @@ mod tests {
                     cwd: Some("/repo/frankenterm".to_string()),
                     observed: true,
                     ignore_reason: None,
+                    evidence: None,
                 },
                 crate::robot_types::PaneStateData {
                     pane_id: 8,
@@ -10444,6 +10445,7 @@ mod tests {
                     cwd: Some("/tmp".to_string()),
                     observed: false,
                     ignore_reason: Some("title excluded by pane filter".to_string()),
+                    evidence: None,
                 },
             ],
         );

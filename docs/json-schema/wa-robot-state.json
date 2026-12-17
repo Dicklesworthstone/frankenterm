@@ -82,6 +82,10 @@
         "is_active": {
           "type": "boolean",
           "description": "Whether this is the currently focused pane"
+        },
+        "evidence": {
+          "type": "object",
+          "description": "Authoritative vs inferred state classification carrying evidence sources, pane incarnation, observation interval, capture gaps, freshness, progress/wait state, command outcome, and conflicts"
         }
       },
       "additionalProperties": false

@@ -509,6 +509,7 @@ pub mod output_compression;
 pub mod p_squared_quantile;
 pub mod pairing_heap;
 pub mod pane_capability_resolution;
+pub mod verified_pane_state;
 pub mod pane_groups;
 pub mod pane_lifecycle;
 pub mod pane_tiers;

@@ -4728,6 +4728,22 @@ enum RobotCommands {
         /// Include ANSI escape sequences when --include-text is set
         #[arg(long)]
         escapes: bool,
+
+        /// Evaluate bounded caller observations JSON (single PaneStateClassificationInput or array)
+        #[arg(long)]
+        observations: Option<PathBuf>,
+
+        /// Controlled clock timestamp in ms since epoch for freshness/stall evaluation
+        #[arg(long)]
+        now_ms: Option<u64>,
+
+        /// Override maximum observation freshness window in ms
+        #[arg(long)]
+        max_freshness_ms: Option<u64>,
+
+        /// Override verified stall silence threshold in ms
+        #[arg(long)]
+        stall_threshold_ms: Option<u64>,
     },
 
     /// GUI control-plane commands
@@ -4843,6 +4859,34 @@ enum RobotCommands {
         /// Treat pattern as a regex instead of substring
         #[arg(long)]
         regex: bool,
+
+        /// Evaluate a bounded wait observation timeline JSON file (VerifiedWaitInput)
+        #[arg(long)]
+        observations: Option<PathBuf>,
+
+        /// Require authoritative non-text verification (inferred text-only matches cannot satisfy)
+        #[arg(long)]
+        require_verified: bool,
+
+        /// Expected pane incarnation generation (rejects replaced panes)
+        #[arg(long)]
+        expected_generation: Option<u64>,
+
+        /// Expected pane UUID (rejects replaced panes)
+        #[arg(long)]
+        expected_pane_uuid: Option<String>,
+
+        /// Controlled clock timestamp in ms since epoch for freshness/stall evaluation
+        #[arg(long)]
+        now_ms: Option<u64>,
+
+        /// Override maximum observation freshness window in ms
+        #[arg(long)]
+        max_freshness_ms: Option<u64>,
+
+        /// Override verified stall silence threshold in ms
+        #[arg(long)]
+        stall_threshold_ms: Option<u64>,
     },
 
     /// Search captured output
@@ -15638,6 +15682,10 @@ struct PaneState {
     observed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_reason: Option<String>,
+    /// Authoritative vs inferred state classification, provenance, incarnation,
+    /// observation interval, capture gaps, and freshness (GH #167).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<frankenterm_core::verified_pane_state::VerifiedPaneStateClassification>,
 }
 
 /// Live pane inventory for incident bundles (ft-67e8h), built from the same
@@ -15697,6 +15745,7 @@ impl PaneState {
             cwd: info.cwd.clone(),
             observed: ignore_reason.is_none(),
             ignore_reason,
+            evidence: None,
         }
     }
 
@@ -15712,6 +15761,7 @@ impl PaneState {
             cwd: record.cwd.clone(),
             observed: record.observed,
             ignore_reason: record.ignore_reason.clone(),
+            evidence: None,
         }
     }
 
@@ -15801,6 +15851,10 @@ struct RobotWaitForData {
     polls: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     is_regex: bool,
+    /// Structured verified wait evaluation outcome, provenance, incarnation,
+    /// freshness, and leak-free diagnostics (GH #167).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<frankenterm_core::verified_pane_state::VerifiedWaitOutcome>,
 }
 
 /// Robot send response data
@@ -55464,15 +55518,168 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             include_text,
                             tail,
                             escapes,
+                            observations,
+                            now_ms: state_now_ms,
+                            max_freshness_ms,
+                            stall_threshold_ms,
                         } => {
+                            if let Some(obs_path) = observations {
+                                use frankenterm_core::verified_pane_state::{
+                                    MAX_OBSERVATIONS_PER_CATEGORY, PaneStateClassificationInput,
+                                    classify_verified_pane_state, load_bounded_observation_json,
+                                };
+
+                                let raw_val =
+                                    match load_bounded_observation_json::<serde_json::Value>(
+                                        &obs_path,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(err) => {
+                                            let response =
+                                                RobotResponse::<Vec<PaneState>>::error_with_code(
+                                                    ROBOT_ERR_INVALID_ARGS,
+                                                    err.to_string(),
+                                                    Some(
+                                                        "Supply a bounded PaneStateClassificationInput JSON object or array"
+                                                            .to_string(),
+                                                    ),
+                                                    elapsed_ms(start),
+                                                );
+                                            print_robot_response(&response, format, stats)?;
+                                            return Ok(());
+                                        }
+                                    };
+                                let inputs: Vec<PaneStateClassificationInput> =
+                                    if raw_val.is_array() {
+                                        match serde_json::from_value::<
+                                            Vec<PaneStateClassificationInput>,
+                                        >(raw_val)
+                                        {
+                                            Ok(v) => v,
+                                            Err(err) => {
+                                                let response = RobotResponse::<Vec<PaneState>>::error_with_code(
+                                                    ROBOT_ERR_INVALID_ARGS,
+                                                    format!("Invalid observations array: {err}"),
+                                                    None,
+                                                    elapsed_ms(start),
+                                                );
+                                                print_robot_response(&response, format, stats)?;
+                                                return Ok(());
+                                            }
+                                        }
+                                    } else {
+                                        match serde_json::from_value::<PaneStateClassificationInput>(
+                                            raw_val,
+                                        ) {
+                                            Ok(one) => vec![one],
+                                            Err(err) => {
+                                                let response = RobotResponse::<Vec<PaneState>>::error_with_code(
+                                                    ROBOT_ERR_INVALID_ARGS,
+                                                    format!("Invalid observation input: {err}"),
+                                                    None,
+                                                    elapsed_ms(start),
+                                                );
+                                                print_robot_response(&response, format, stats)?;
+                                                return Ok(());
+                                            }
+                                        }
+                                    };
+                                if inputs.len() > MAX_OBSERVATIONS_PER_CATEGORY {
+                                    let response =
+                                        RobotResponse::<Vec<PaneState>>::error_with_code(
+                                            ROBOT_ERR_INVALID_ARGS,
+                                            format!(
+                                                "Too many pane observation inputs ({} > max {})",
+                                                inputs.len(),
+                                                MAX_OBSERVATIONS_PER_CATEGORY
+                                            ),
+                                            None,
+                                            elapsed_ms(start),
+                                        );
+                                    print_robot_response(&response, format, stats)?;
+                                    return Ok(());
+                                }
+                                let mut states = Vec::with_capacity(inputs.len());
+                                for mut input in inputs {
+                                    if let Some(ts) = state_now_ms {
+                                        input.evaluated_at_ms = ts;
+                                    }
+                                    if let Some(mf) = max_freshness_ms {
+                                        input.max_freshness_ms = mf;
+                                    }
+                                    if let Some(st) = stall_threshold_ms {
+                                        input.stall_threshold_ms = st;
+                                    }
+                                    match classify_verified_pane_state(&input) {
+                                        Ok(cls) => {
+                                            let ignore_reason = if !cls.capture_gaps.permission_granted
+                                            {
+                                                Some("permission_revoked".to_string())
+                                            } else if !cls.incarnation_matched {
+                                                Some("pane_incarnation_replaced".to_string())
+                                            } else {
+                                                None
+                                            };
+                                            states.push(PaneState {
+                                                pane_id: cls.pane_incarnation.pane_id,
+                                                pane_uuid: cls.pane_incarnation.pane_uuid.clone(),
+                                                tab_id: cls.pane_incarnation.tab_id.unwrap_or(0),
+                                                window_id: cls
+                                                    .pane_incarnation
+                                                    .window_id
+                                                    .unwrap_or(0),
+                                                domain: "observation".to_string(),
+                                                title: None,
+                                                cwd: None,
+                                                observed: cls
+                                                    .capture_gaps
+                                                    .is_complete_and_permitted()
+                                                    && cls.incarnation_matched,
+                                                ignore_reason,
+                                                evidence: Some(cls),
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let response =
+                                                RobotResponse::<Vec<PaneState>>::error_with_code(
+                                                    ROBOT_ERR_INVALID_ARGS,
+                                                    err.to_string(),
+                                                    None,
+                                                    elapsed_ms(start),
+                                                );
+                                            print_robot_response(&response, format, stats)?;
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                                let response = RobotResponse::success(states, elapsed_ms(start));
+                                print_robot_response(&response, format, stats)?;
+                                return Ok(());
+                            }
+
                             let wezterm =
                                 frankenterm_core::wezterm::wezterm_handle_from_config(&config);
                             match robot_list_panes_on_runtime_task(wezterm.clone()).await {
                                 Ok(panes) => {
                                     let filter = &config.ingest.panes;
+                                    let eval_now = state_now_ms.unwrap_or_else(now_ms);
                                     let mut states: Vec<PaneState> = panes
                                         .iter()
-                                        .map(|p| PaneState::from_pane_info(p, filter))
+                                        .map(|p| {
+                                            let mut st = PaneState::from_pane_info(p, filter);
+                                            st.evidence = Some(
+                                                frankenterm_core::verified_pane_state::build_live_mux_baseline_classification(
+                                                    st.pane_id,
+                                                    st.pane_uuid.clone(),
+                                                    st.tab_id,
+                                                    st.window_id,
+                                                    st.observed,
+                                                    eval_now,
+                                                    None,
+                                                ),
+                                            );
+                                            st
+                                        })
                                         .collect();
 
                                     if config.distributed.enabled {
@@ -56729,6 +56936,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                                     elapsed_ms,
                                                     polls,
                                                     is_regex: wait_for_regex,
+                                                    evidence: None,
                                                 });
                                             }
                                             Ok(
@@ -56749,6 +56957,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                                     elapsed_ms,
                                                     polls,
                                                     is_regex: wait_for_regex,
+                                                    evidence: None,
                                                 });
                                                 verification_error = Some(format!(
                                                     "Timeout waiting for pattern '{pattern_out}'"
@@ -56771,6 +56980,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                                     elapsed_ms: 0,
                                                     polls,
                                                     is_regex: wait_for_regex,
+                                                    evidence: None,
                                                 });
                                                 verification_error =
                                                     Some(format!("wait-for cancelled ({reason})"));
@@ -56875,7 +57085,19 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                             timeout_secs,
                             tail,
                             regex,
+                            observations,
+                            require_verified,
+                            expected_generation,
+                            expected_pane_uuid,
+                            now_ms: wait_now_ms,
+                            max_freshness_ms,
+                            stall_threshold_ms,
                         } => {
+                            use frankenterm_core::verified_pane_state::{
+                                EvidenceAuthority, EvidenceSource, PaneIncarnation,
+                                VerifiedWaitInput, VerifiedWaitOutcome, WaitDisposition,
+                                evaluate_verified_wait, load_bounded_observation_json,
+                            };
                             use frankenterm_core::wezterm::{
                                 PaneWaiter, WaitOptions, WaitResult, WeztermHandleSource,
                             };
@@ -56899,6 +57121,123 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                 }
                             };
                             let redacted_pattern = redact_wait_pattern_for_output(&pattern);
+
+                            if let Some(obs_path) = observations {
+                                let mut wait_input =
+                                    match load_bounded_observation_json::<VerifiedWaitInput>(
+                                        &obs_path,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(err) => {
+                                            let response =
+                                                RobotResponse::<RobotWaitForData>::error_with_code(
+                                                    ROBOT_ERR_INVALID_ARGS,
+                                                    err.to_string(),
+                                                    Some(
+                                                        "Supply a bounded VerifiedWaitInput JSON file"
+                                                            .to_string(),
+                                                    ),
+                                                    elapsed_ms(start),
+                                                );
+                                            print_robot_response(&response, format, stats)?;
+                                            return Ok(());
+                                        }
+                                    };
+                                if wait_input.expected_incarnation.pane_id != pane_id {
+                                    let response =
+                                        RobotResponse::<RobotWaitForData>::error_with_code(
+                                            ROBOT_ERR_INVALID_ARGS,
+                                            format!(
+                                                "Pane ID mismatch: CLI requested pane {pane_id} but observations target pane {}",
+                                                wait_input.expected_incarnation.pane_id
+                                            ),
+                                            None,
+                                            elapsed_ms(start),
+                                        );
+                                    print_robot_response(&response, format, stats)?;
+                                    return Ok(());
+                                }
+                                if !pattern.is_empty() {
+                                    wait_input.pattern.clone_from(&pattern);
+                                    wait_input.is_regex = regex;
+                                }
+                                if require_verified {
+                                    wait_input.require_verified = true;
+                                }
+                                if let Some(generation) = expected_generation {
+                                    wait_input.expected_incarnation.generation = generation;
+                                }
+                                if let Some(uuid) = expected_pane_uuid {
+                                    wait_input.expected_incarnation.pane_uuid = Some(uuid);
+                                }
+                                if let Some(ts) = wait_now_ms {
+                                    wait_input.evaluated_at_ms = ts;
+                                }
+                                if let Some(mf) = max_freshness_ms {
+                                    wait_input.max_freshness_ms = mf;
+                                }
+                                if let Some(st) = stall_threshold_ms {
+                                    wait_input.stall_threshold_ms = st;
+                                }
+
+                                match evaluate_verified_wait(&wait_input) {
+                                    Ok(outcome) => {
+                                        let data = RobotWaitForData {
+                                            pane_id: outcome.expected_incarnation.pane_id,
+                                            pattern: redacted_pattern.clone(),
+                                            matched: outcome.completed,
+                                            elapsed_ms: elapsed_ms(start),
+                                            polls: outcome.samples_evaluated,
+                                            is_regex: wait_input.is_regex,
+                                            evidence: Some(outcome.clone()),
+                                        };
+                                        if outcome.completed {
+                                            let response =
+                                                RobotResponse::success(data, elapsed_ms(start));
+                                            print_robot_response(&response, format, stats)?;
+                                        } else {
+                                            let err_code = match outcome.disposition {
+                                                WaitDisposition::AbortedPermissionRevoked => {
+                                                    ROBOT_ERR_POLICY_DENIED
+                                                }
+                                                WaitDisposition::AbortedPaneReplaced => {
+                                                    "robot.pane_replaced"
+                                                }
+                                                WaitDisposition::ConflictingOutcome => {
+                                                    "robot.wait_conflict"
+                                                }
+                                                WaitDisposition::InferredOnlyNotVerified => {
+                                                    "robot.wait_unverified"
+                                                }
+                                                WaitDisposition::TimedOut
+                                                | WaitDisposition::CompletedVerified
+                                                | WaitDisposition::CompletedInferred => {
+                                                    ROBOT_ERR_TIMEOUT
+                                                }
+                                            };
+                                            let response = RobotResponse::<RobotWaitForData>::error_with_code_and_data(
+                                                err_code,
+                                                &outcome.diagnostic,
+                                                None,
+                                                serde_json::to_value(&data)?,
+                                                elapsed_ms(start),
+                                            );
+                                            print_robot_response(&response, format, stats)?;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let response =
+                                            RobotResponse::<RobotWaitForData>::error_with_code(
+                                                ROBOT_ERR_INVALID_ARGS,
+                                                err.to_string(),
+                                                None,
+                                                elapsed_ms(start),
+                                            );
+                                        print_robot_response(&response, format, stats)?;
+                                    }
+                                }
+                                return Ok(());
+                            }
 
                             // Create WezTerm client (GH#72: honor any
                             // configured vendored mux socket).
@@ -57033,16 +57372,75 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     elapsed_ms: elapsed,
                                     polls,
                                 }) => {
-                                    let data = RobotWaitForData {
+                                    let mut inc = PaneIncarnation::new(
                                         pane_id,
-                                        pattern: redacted_pattern.clone(),
-                                        matched: true,
-                                        elapsed_ms: elapsed,
-                                        polls,
-                                        is_regex: regex,
-                                    };
-                                    let response = RobotResponse::success(data, elapsed_ms(start));
-                                    print_robot_response(&response, format, stats)?;
+                                        expected_generation.unwrap_or(0),
+                                    );
+                                    if let Some(uuid) = expected_pane_uuid.clone() {
+                                        inc = inc.with_uuid(uuid);
+                                    }
+                                    if require_verified {
+                                        let outcome = VerifiedWaitOutcome {
+                                            expected_incarnation: inc,
+                                            disposition: WaitDisposition::InferredOnlyNotVerified,
+                                            completed: false,
+                                            satisfies_predicate: false,
+                                            authority: EvidenceAuthority::Inferred,
+                                            samples_evaluated: polls,
+                                            disqualified_samples: 0,
+                                            evidence_sources: vec![
+                                                EvidenceSource::TerminalTextPattern,
+                                            ],
+                                            diagnostic_code: "inferred_text_only".to_string(),
+                                            diagnostic: "terminal text matched without authoritative job or OSC 133 verification".to_string(),
+                                            final_classification: None,
+                                        };
+                                        let data = RobotWaitForData {
+                                            pane_id,
+                                            pattern: redacted_pattern.clone(),
+                                            matched: false,
+                                            elapsed_ms: elapsed,
+                                            polls,
+                                            is_regex: regex,
+                                            evidence: Some(outcome.clone()),
+                                        };
+                                        let response = RobotResponse::<RobotWaitForData>::error_with_code_and_data(
+                                            "robot.wait_unverified",
+                                            &outcome.diagnostic,
+                                            Some("Provide authoritative job/OSC 133 observations or omit --require-verified for inferred text matching".to_string()),
+                                            serde_json::to_value(&data)?,
+                                            elapsed_ms(start),
+                                        );
+                                        print_robot_response(&response, format, stats)?;
+                                    } else {
+                                        let outcome = VerifiedWaitOutcome {
+                                            expected_incarnation: inc,
+                                            disposition: WaitDisposition::CompletedInferred,
+                                            completed: true,
+                                            satisfies_predicate: false,
+                                            authority: EvidenceAuthority::Inferred,
+                                            samples_evaluated: polls,
+                                            disqualified_samples: 0,
+                                            evidence_sources: vec![
+                                                EvidenceSource::TerminalTextPattern,
+                                            ],
+                                            diagnostic_code: "completed_inferred_only".to_string(),
+                                            diagnostic: "matched terminal text pattern only (inferred, not verified)".to_string(),
+                                            final_classification: None,
+                                        };
+                                        let data = RobotWaitForData {
+                                            pane_id,
+                                            pattern: redacted_pattern.clone(),
+                                            matched: true,
+                                            elapsed_ms: elapsed,
+                                            polls,
+                                            is_regex: regex,
+                                            evidence: Some(outcome),
+                                        };
+                                        let response =
+                                            RobotResponse::success(data, elapsed_ms(start));
+                                        print_robot_response(&response, format, stats)?;
+                                    }
                                 }
                                 Ok(WaitResult::TimedOut {
                                     elapsed_ms: elapsed,
@@ -67363,6 +67761,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     elapsed_ms,
                                     polls,
                                     is_regex: wait_for_regex,
+                                    evidence: None,
                                 });
                             }
                             Ok(frankenterm_core::wezterm::WaitResult::TimedOut {
@@ -67379,6 +67778,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     elapsed_ms,
                                     polls,
                                     is_regex: wait_for_regex,
+                                    evidence: None,
                                 });
                                 verification_error =
                                     Some(format!("Timeout waiting for pattern '{pattern_out}'"));
@@ -67396,6 +67796,7 @@ async fn run(cx: &frankenterm_core::cx::Cx, robot_mode: bool) -> anyhow::Result<
                                     elapsed_ms: 0,
                                     polls,
                                     is_regex: wait_for_regex,
+                                    evidence: None,
                                 });
                                 verification_error = Some(format!("wait-for cancelled ({reason})"));
                             }
@@ -114882,6 +115283,7 @@ mod tests {
                 cwd: Some("/tmp".to_string()),
                 observed: true,
                 ignore_reason: None,
+                evidence: None,
             },
             PaneState {
                 pane_id: 4,
@@ -114893,6 +115295,7 @@ mod tests {
                 cwd: None,
                 observed: false,
                 ignore_reason: Some("title filter".to_string()),
+                evidence: None,
             },
         ];
         let snapshot = incident_robot_state_from_panes(&panes);
@@ -123649,6 +124052,7 @@ recorder_backend = "rusqlite"
             cwd: Some("/tmp".to_string()),
             observed: true,
             ignore_reason: None,
+            evidence: None,
         }];
         let mut remote = make_pane_record(2, "distributed:agent-a:prod", Some("remote-pane"));
         remote.pane_uuid = Some("uuid-2".to_string());
@@ -123685,6 +124089,7 @@ recorder_backend = "rusqlite"
             cwd: Some(format!("file:///tmp/{secret}")),
             observed: true,
             ignore_reason: Some(format!("exclude-{secret}")),
+            evidence: None,
         }];
 
         redact_pane_state_fields_for_output(&mut states);
@@ -126520,6 +126925,7 @@ recorder_backend = "rusqlite"
             cwd: Some(format!("/tmp/{secret}")),
             observed: true,
             ignore_reason: None,
+            evidence: None,
         }];
 
         redact_pane_state_fields_for_output(&mut states);
@@ -126615,6 +127021,7 @@ recorder_backend = "rusqlite"
                 cwd: None,
                 observed: true,
                 ignore_reason: None,
+                evidence: None,
             },
             PaneState {
                 pane_id: 2,
@@ -126626,6 +127033,7 @@ recorder_backend = "rusqlite"
                 cwd: None,
                 observed: true,
                 ignore_reason: None,
+                evidence: None,
             },
         ];
         let mut pane_text = BTreeMap::from([(
@@ -141787,6 +142195,7 @@ printf x > "$MINISIGN_MARKER"
             elapsed_ms: 10,
             polls: 2,
             is_regex: false,
+            evidence: None,
         };
         let data = HumanSendData {
             pane_id: 1,
@@ -141828,6 +142237,7 @@ printf x > "$MINISIGN_MARKER"
                 elapsed_ms: 1,
                 polls: 1,
                 is_regex: true,
+                evidence: None,
             }),
             verification_error: Some(hostile.to_string()),
             submit: None,
@@ -141948,6 +142358,7 @@ printf x > "$MINISIGN_MARKER"
             elapsed_ms: 10,
             polls: 2,
             is_regex: false,
+            evidence: None,
         };
         let verification_report =
             make_send_submit_report(frankenterm_core::robot_types::SubmitReceiptState::Submitted);
@@ -142038,6 +142449,7 @@ printf x > "$MINISIGN_MARKER"
                 elapsed_ms: 10,
                 polls: 2,
                 is_regex: false,
+                evidence: None,
             };
             let verification_report = make_send_submit_report(
                 frankenterm_core::robot_types::SubmitReceiptState::Submitted,
@@ -152697,6 +153109,7 @@ printf x > "$MINISIGN_MARKER"
                     include_text,
                     tail,
                     escapes,
+                    ..
                 }) => {
                     assert!(include_text);
                     assert_eq!(tail, 25);
@@ -152719,6 +153132,7 @@ printf x > "$MINISIGN_MARKER"
                     include_text,
                     tail,
                     escapes,
+                    ..
                 }) => {
                     assert!(!include_text);
                     assert_eq!(tail, 50);
@@ -152741,6 +153155,7 @@ printf x > "$MINISIGN_MARKER"
                     include_text,
                     tail,
                     escapes,
+                    ..
                 }) => {
                     assert!(include_text);
                     assert_eq!(tail, 7);
@@ -157666,6 +158081,7 @@ A  docs/new-proof.md\n";
                     timeout_secs,
                     tail,
                     regex,
+                    ..
                 }) => {
                     assert_eq!(pane_id, 4);
                     assert_eq!(pattern, "ready>");

@@ -753,6 +753,10 @@ pub struct PaneStateData {
     pub observed: bool,
     #[serde(default)]
     pub ignore_reason: Option<String>,
+    /// Authoritative vs inferred state classification, provenance, incarnation,
+    /// interval, capture gaps, and freshness (GH #167).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::verified_pane_state::VerifiedPaneStateClassification>,
 }
 
 /// Per-pane result entry for batch pane text reads.
@@ -970,6 +974,10 @@ pub struct WaitForData {
     pub polls: usize,
     #[serde(default)]
     pub is_regex: bool,
+    /// Structured verified wait evaluation outcome, provenance, incarnation,
+    /// freshness, and leak-free diagnostics (GH #167).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::verified_pane_state::VerifiedWaitOutcome>,
 }
 
 // ============================================================================

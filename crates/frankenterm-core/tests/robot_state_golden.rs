@@ -107,6 +107,7 @@ fn pane_state_from_info(info: &PaneInfo) -> PaneStateData {
         cwd: info.cwd.clone(),
         observed: true,
         ignore_reason: None,
+        evidence: None,
     }
 }
 

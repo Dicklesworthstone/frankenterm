@@ -162,6 +162,7 @@ fn robot_state_fixture() -> RobotResponse<Vec<PaneStateData>> {
                 cwd: Some("/Users/jemanuel/projects/frankenterm".to_string()),
                 observed: true,
                 ignore_reason: None,
+                evidence: None,
             },
             PaneStateData {
                 pane_id: 8,
@@ -173,6 +174,7 @@ fn robot_state_fixture() -> RobotResponse<Vec<PaneStateData>> {
                 cwd: None,
                 observed: false,
                 ignore_reason: Some("domain filtered".to_string()),
+                evidence: None,
             },
         ],
         4,

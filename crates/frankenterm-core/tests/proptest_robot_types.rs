@@ -226,6 +226,7 @@ fn arb_wait_for_data() -> impl Strategy<Value = WaitForData> {
                 elapsed_ms,
                 polls,
                 is_regex,
+                evidence: None,
             },
         )
 }
@@ -901,6 +902,7 @@ fn arb_pane_state_data() -> impl Strategy<Value = PaneStateData> {
                     cwd,
                     observed,
                     ignore_reason,
+                    evidence: None,
                 }
             },
         )
@@ -2054,7 +2056,7 @@ proptest! {
             panes: vec![PaneStateData {
                 pane_id, pane_uuid: None, tab_id: 0, window_id: 0,
                 domain: "local".to_string(), title: None, cwd: None,
-                observed: true, ignore_reason: None,
+                observed: true, ignore_reason: None, evidence: None,
             }],
             tail_lines: 100,
             escapes_included: false,
