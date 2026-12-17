@@ -3,9 +3,11 @@
 //! Chooses throttle decisions that keep UI responsiveness (60 fps target) under
 //! extreme load within PAC-Bayesian bounds without unnecessarily starving agents.
 //!
-//! **Not wired (ft-3agml):** no capture, ingest or render path consults these
-//! verdicts yet; only diagnostics and telemetry read them. Nothing is throttled
-//! and no responsiveness is guaranteed until the GUI frame loop acts on them.
+//! Wired via [`crate::interactive_pressure::InteractivePressureCoordinator`]
+//! (owned by [`crate::runtime::ObservationRuntime`], GH #173 / ft-3agml) to
+//! drive live adaptive throttling decisions alongside a conservative fixed
+//! fallback and explicit off switch; native macOS AppKit/Metal frame-loop
+//! vsync integration remains separate from headless runtime scheduling.
 //!
 //! # Mathematical Formalization
 //!

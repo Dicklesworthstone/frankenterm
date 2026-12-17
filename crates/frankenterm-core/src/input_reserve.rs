@@ -3,8 +3,11 @@
 //! Card C of the latency-immunity architecture: keep local interaction
 //! (keystrokes, viewport reflow) from being starved by remote mux state work.
 //!
-//! **Not wired:** no GUI, mux or runtime path schedules work through
-//! [`InputReserveController`] yet, so it protects nothing today.
+//! Wired via [`crate::interactive_pressure::InteractivePressureCoordinator`]
+//! (owned by [`crate::runtime::ObservationRuntime`], GH #173 / ft-3agml) to
+//! apply bounded interactive reserve floors ahead of deferrable viewport,
+//! scrollback, and background capture work, with conservative fixed fallback
+//! and an explicit off switch.
 //!
 //! # Components
 //!

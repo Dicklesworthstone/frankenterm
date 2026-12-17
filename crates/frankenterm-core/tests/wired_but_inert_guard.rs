@@ -92,6 +92,22 @@ const WIRED: &[(&str, &str, &str)] = &[
         "RetentionManager::new(",
         "RetentionManager must stay wired into the operational RecorderRetentionEngine sweep planner (ft-y7x56)",
     ),
+    // InputReserveController & PacBayesBackpressure — wired into InteractivePressureCoordinator + ObservationRuntime (ft-3agml / GH #173).
+    (
+        "interactive_pressure.rs",
+        "InputReserveController::new(",
+        "InputReserveController must stay wired into InteractivePressureCoordinator scheduling (ft-3agml / GH #173)",
+    ),
+    (
+        "interactive_pressure.rs",
+        "PacBayesBackpressure::new(",
+        "PacBayesBackpressure must stay wired into InteractivePressureCoordinator adaptive control (ft-3agml / GH #173)",
+    ),
+    (
+        "runtime.rs",
+        "InteractivePressureCoordinator::with_defaults()",
+        "ObservationRuntime must instantiate InteractivePressureCoordinator in production (GH #173)",
+    ),
     // FilteredEventStream — live IPC streaming, not just a library type.
     (
         "ipc.rs",

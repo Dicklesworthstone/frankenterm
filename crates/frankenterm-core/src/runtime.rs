@@ -5229,6 +5229,9 @@ pub struct ObservationRuntime {
     /// One queue-pressure authority shared by maintenance and health readers.
     /// Retaining the manager also retains recovery hysteresis across probes.
     backpressure_manager: Arc<BackpressureManager>,
+    /// Live interactive input reserve + adaptive PAC-Bayes / fixed-fallback
+    /// pressure coordinator wired into the runtime scheduling surface (GH #173).
+    interactive_pressure: Arc<StdMutex<crate::interactive_pressure::InteractivePressureCoordinator>>,
     /// Hot-reloadable config sender (for broadcasting updates to tasks)
     config_tx: Arc<watch::Sender<HotReloadableConfig>>,
     /// Hot-reloadable config receiver (for tasks to receive updates)
@@ -5286,6 +5289,9 @@ impl ObservationRuntime {
         let hot_config = initial_hot_reloadable_config(&config);
         let (config_tx, config_rx) = watch::channel(hot_config);
         let backpressure_manager = Arc::new(BackpressureManager::new(config.backpressure.clone()));
+        let interactive_pressure = Arc::new(StdMutex::new(
+            crate::interactive_pressure::InteractivePressureCoordinator::with_defaults(),
+        ));
 
         Self {
             config,
@@ -5303,6 +5309,7 @@ impl ObservationRuntime {
             fleet_poll_pressure_level: Arc::new(AtomicU8::new(FLEET_POLL_PRESSURE_NONE)),
             metrics,
             backpressure_manager,
+            interactive_pressure,
             config_tx: Arc::new(config_tx),
             config_rx,
             event_bus: None,
@@ -5342,6 +5349,26 @@ impl ObservationRuntime {
     /// Get a clone-friendly handle to the tuning config (for spawned tasks).
     pub fn tuning_arc(&self) -> Arc<crate::tuning_config::TuningConfig> {
         Arc::clone(&self.tuning)
+    }
+
+    /// Override the interactive input-reserve and backpressure coordinator configuration.
+    #[must_use]
+    pub fn with_interactive_pressure_config(
+        mut self,
+        config: crate::interactive_pressure::InteractivePressureConfig,
+    ) -> Self {
+        self.interactive_pressure = Arc::new(StdMutex::new(
+            crate::interactive_pressure::InteractivePressureCoordinator::new(config),
+        ));
+        self
+    }
+
+    /// Access the live interactive input-reserve and backpressure coordinator (GH #173).
+    #[must_use]
+    pub fn interactive_pressure(
+        &self,
+    ) -> Arc<StdMutex<crate::interactive_pressure::InteractivePressureCoordinator>> {
+        Arc::clone(&self.interactive_pressure)
     }
 
     /// Install the validated, opt-in durable connector transport.

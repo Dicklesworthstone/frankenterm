@@ -1,15 +1,16 @@
-//! Legacy proxy-only input-latency measurement framework (ft-1memj.25).
+//! Input-latency measurement primitives and legacy proxy-only evaluator (ft-1memj.25 / GH #173).
 //!
-//! This module records synthetic or explicitly instrumented timestamps shaped
-//! like the GUI input pipeline:
-//!
-//! ```text
-//! KeyEvent → PtyWrite → PtyRead → TermUpdate → RenderSubmit → GpuPresent
-//! ```
-//!
-//! It is not wired into the production AppKit/mux/PTY/presentation path and
-//! therefore cannot establish production input-to-present latency. Reports
-//! emitted here are permanently classified as [`InputLatencyEvidenceClass::ProxyOnly`].
+//! This module provides the stage, clock-domain, producer-label, and percentile
+//! primitives shared by both:
+//! - The legacy offline/synthetic collector (`InputLatencyCollector`,
+//!   `evaluate_budget`, `generate_report`), whose reports remain permanently
+//!   classified as [`InputLatencyEvidenceClass::ProxyOnly`].
+//! - The live monotonic presentation-path tracer in
+//!   [`crate::interactive_pressure::LivePresentationTracer`], which instruments
+//!   accepted input → PTY write → PTY read → terminal update → render submit →
+//!   presentation on a single monotonic clock domain and emits
+//!   [`InputLatencyEvidenceClass::LiveObserved`] only when all live stages are
+//!   present without clock-domain changes.
 //!
 //! Each timestamp carries caller-supplied producer and monotonic-clock labels.
 //! Durations are admitted only when every required stage is present, adjacent
@@ -159,12 +160,15 @@ pub const MAX_INPUT_LATENCY_EVIDENCE_WINDOW: usize = 65_536;
 /// Maximum adjacent stage intervals that can have distinct budgets.
 pub const MAX_INPUT_LATENCY_STAGE_BUDGETS: usize = InputLatencyStage::ALL.len() - 1;
 
-/// Authority class carried by every report and budget verdict from this module.
+/// Authority class carried by every report and budget verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputLatencyEvidenceClass {
     /// Offline/synthetic regression proxy; never production input-to-present proof.
     ProxyOnly,
+    /// Live monotonic end-to-end observation traced from accepted input through
+    /// PTY, terminal state update, and presentation on one compatible clock domain.
+    LiveObserved,
 }
 
 /// Caller-supplied producer label within one synthetic evidence bundle.
