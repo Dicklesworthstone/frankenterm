@@ -1917,12 +1917,18 @@ extension TerminalSessionControllerTests {
         try await type("echo READY-$((40+2))", into: terminal)
         _ = try await screen(terminal, containing: "READY-42")
 
+        let row = terminal.input.inputAccessoryView
+        let pad = try XCTUnwrap(button("terminal.key.Arrow pad", in: row))
+        pad.sendActions(for: .touchUpInside)
+        let left = try XCTUnwrap(button("terminal.key.Left arrow", in: row))
+        terminal.input.keyRepeat = (delay: 60, interval: 60)
+        left.sendActions(for: .touchDown)
         terminal.frame.size.height -= 120
         terminal.layoutIfNeeded()
         XCTAssertFalse(terminal.input.canReviewPaste)
         XCTAssertTrue(terminal.input.canRequestPaste)
         let tag = "REDRAW-\(UUID().uuidString.prefix(8))"
-        session.paste(text: "echo \(tag)-$((40+2)) > \(live.outPath)")
+        session.paste(text: "echo \(tag)-$((40+2)) > \(live.outPath) A")
         XCTAssertTrue(terminal.input.isWaitingForPasteProjection)
         // Neither a second tap nor a keystroke can overtake the pending text.
         session.paste(text: "SECOND")
@@ -1931,9 +1937,13 @@ extension TerminalSessionControllerTests {
         let echoed = try await screen(terminal, containing: tag)
         XCTAssertTrue(echoed.contains(tag))
         XCTAssertFalse(echoed.contains("EXTRA"))
+        XCTAssertFalse(terminal.input.isWaitingForPasteProjection)
+        // A late Left would put B before A in the shell's actual edit buffer.
+        left.sendActions(for: .touchUpInside)
+        terminal.input.insertText("B")
         terminal.input.insertText("\n")
         let output = try await hostFile(live.outPath, containing: "\(tag)-42")
-        XCTAssertEqual(output.split(separator: "\n").map(String.init), ["\(tag)-42"])
+        XCTAssertEqual(output, "\(tag)-42 AB\n")
         await scene.close()
         await assertReleased(session, connections: live.connections)
     }

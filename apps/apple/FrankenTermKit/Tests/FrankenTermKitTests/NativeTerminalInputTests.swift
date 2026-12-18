@@ -395,6 +395,9 @@ final class NativeTerminalInputTests: XCTestCase {
     }
     func testPendingReviewBlocksInputUntilCancellationAndCannotSurviveRetirement() async throws {
         let (coordinator, transport, source, view) = try await setup()
+        try XCTUnwrap(accessoryButton(view, "Arrow pad")).sendActions(for: .touchUpInside)
+        let left = try XCTUnwrap(accessoryButton(view, "Left arrow"))
+        left.sendActions(for: .touchDown)
         view.onPasteReview = { _ in }
         view.requestPasteReview(text: "unconfirmed")
         let review = try XCTUnwrap(view.pendingPaste)
@@ -405,6 +408,7 @@ final class NativeTerminalInputTests: XCTestCase {
         view.insertText("\n"); view.deleteBackward()
         view.cancelPaste(id: review.id)
         XCTAssertTrue(view.isEditable)
+        left.sendActions(for: .touchUpInside) // Lifting after cancellation must not move the cursor.
         XCTAssertThrowsError(try view.confirmPaste(id: review.id))
         view.setReviewingPaste(true)
         view.requestPasteReview(text: "also unconfirmed")
@@ -705,6 +709,36 @@ final class NativeTerminalInputTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         let after = try await sent(view, coordinator, source, transport)
         XCTAssertEqual(after, held, "a key let go repeats no more")
+        view.retire(); await view.session.waitUntilSuspended()
+    }
+
+    func testPasteReviewStopsHardwareRepeatUntilReleaseAndANewPress() async throws {
+        let (coordinator, transport, source, view) = try await setup()
+        let delete = HardwarePress(.keyboardDeleteOrBackspace), enter = HardwarePress(.keyboardReturnOrEnter)
+        view.keyRepeat = (delay: 0.05, interval: 0.03)
+        view.pressesBegan([delete], with: nil)
+        view.setReviewingPaste(true)
+        view.pressesBegan([enter], with: nil)
+        view.setReviewingPaste(false)
+        try await Task.sleep(for: .milliseconds(200))
+        view.pressesBegan([delete, enter], with: nil) // UIKit repeats after the timer stopped.
+        view.pressesEnded([delete], with: nil); view.pressesCancelled([enter], with: nil)
+        view.pressesBegan([enter], with: nil); view.pressesEnded([enter], with: nil)
+        let output = try await sent(view, coordinator, source, transport)
+        XCTAssertEqual(output, "<down:42><up:42><down:40><up:40>")
+        view.retire(); await view.session.waitUntilSuspended()
+    }
+    func testCompositionDisarmsHeldKeyUntilItsRelease() async throws {
+        let (coordinator, transport, source, view) = try await setup()
+        view.onFailure = { XCTFail("Unexpected key during composition: \($0)") }
+        let left = HardwarePress(.keyboardLeftArrow)
+        view.keyRepeat = (delay: 0.05, interval: 0.03)
+        view.pressesBegan([left], with: nil)
+        view.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+        await view.session.waitUntilSettled(); try await Task.sleep(for: .milliseconds(200))
+        view.insertText("蚊"); view.pressesEnded([left], with: nil)
+        let output = try await sent(view, coordinator, source, transport)
+        XCTAssertEqual(output, "<down:80>蚊") // Composition has already released the key.
         view.retire(); await view.session.waitUntilSuspended()
     }
 

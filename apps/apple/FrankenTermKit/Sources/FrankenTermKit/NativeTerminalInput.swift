@@ -154,6 +154,9 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     private var deferredPaste: DeferredPaste?
     private var pasteExpiry: Task<Void, Never>?
     private var physicalKeys: [UInt16: TerminalHardwareKey] = [:]
+    /// A review or composition takes over input until a new physical press.
+    /// Keep captured downs in physicalKeys for their matching release.
+    private var interruptedKeys: Set<UInt16> = []
     /// Native-layout presses keep native ownership through repeats and release,
     /// even if settings change while an Option/dead key is still held. Only
     /// ordinary HID usages 1..<0xE0 enter this finite set.
@@ -165,9 +168,9 @@ public final class NativeTerminalInputView: UIView, UITextInput {
         case hardware(UInt16), row(UInt16), pad
     }
     private var repeatingKey: (owner: RepeatOwner, timer: Timer)?
-    /// The key-row arrows held now, and whether each has repeated: one that
-    /// did sends no extra key as its finger lifts.
-    private var heldRowKeys: [UInt16: Bool] = [:]
+    /// A repeated or interrupted touch must not turn into a tap on lift.
+    private enum RowHold { case pending, repeated, interrupted }
+    private var heldRowKeys: [UInt16: RowHold] = [:]
     /// The pause before a held key repeats, then the time between repeats.
     public var keyRepeat: (delay: TimeInterval, interval: TimeInterval) = (0.4, 0.1)
     private var retiring = false
@@ -302,6 +305,7 @@ public final class NativeTerminalInputView: UIView, UITextInput {
         cancelDeferredPaste()
         inputDelegate?.textWillChange(self); inputDelegate?.selectionWillChange(self)
         accessoryModifiers.clear(); pendingPaste = nil; physicalKeys.removeAll(); textSystemKeys.removeAll(); stopRepeating()
+        interruptedKeys.removeAll()
         session.suspend()
         if let token = stateObservation { session.removeStateObserver(token); stateObservation = nil }
         refreshComposition()
@@ -599,7 +603,13 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled = Set<UIPress>()
         for press in presses {
-            guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue) else { unhandled.insert(press); continue }
+            guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue) else {
+                unhandled.insert(press)
+                continue
+            }
+            // UIKit may report another down for a held key even after its timer
+            // stopped. It must neither type nor cancel a new key's repeat.
+            if interruptedKeys.contains(usage) { continue }
             // Pressing another key ends a repeat, as on a desktop; a modifier does not.
             if !(0xE0...0xE7).contains(usage) { stopRepeating() }
             let mods = modifiers(key.modifierFlags)
@@ -616,22 +626,31 @@ public final class NativeTerminalInputView: UIView, UITextInput {
                 if usage > 0, usage < 0xE0, physicalKeys[usage] == nil { textSystemKeys.insert(usage) }
                 unhandled.insert(press); continue
             }
-            typed {
-                guard physicalKeys[usage] != nil || physicalKeys.count < 32 else { throw TerminalKeyboardError.capacity }
-                let value = try physicalKeys[usage] ?? TerminalHardwareRouting.key(
-                    usage: usage, modifiers: mods, characters: key.charactersIgnoringModifiers,
-                    preferences: preferences, accessoryModifiers: accessoryModifiers.modifiers)
-                let held = physicalKeys[usage] != nil
-                try session.key(value, phase: held ? .repeated : .down)
-                physicalKeys[usage] = value
-                // A key UIKit reports again while held is one UIKit repeats.
-                if !held {
-                    accessoryModifiers.consume()
-                    startRepeating(.hardware(usage)) { $0.repeatHeldKey(usage) }
-                }
-            }
+            beginTerminalPress(key, usage: usage, modifiers: mods, preferences: preferences)
         }
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+    }
+    private func beginTerminalPress(_ key: UIKey, usage: UInt16, modifiers: TerminalKeyModifiers,
+                                    preferences: TerminalHardwarePreferences) {
+        if ordinaryInputBlocked {
+            interruptedKeys.insert(usage)
+            return
+        }
+        typed {
+            if let held = physicalKeys[usage] {
+                // UIKit supplies its own repeat for this key.
+                try session.key(held, phase: .repeated)
+                return
+            }
+            guard physicalKeys.count < 32 else { throw TerminalKeyboardError.capacity }
+            let value = try TerminalHardwareRouting.key(
+                usage: usage, modifiers: modifiers, characters: key.charactersIgnoringModifiers,
+                preferences: preferences, accessoryModifiers: accessoryModifiers.modifiers)
+            try session.key(value, phase: .down)
+            physicalKeys[usage] = value
+            accessoryModifiers.consume()
+            startRepeating(.hardware(usage)) { $0.repeatHeldKey(usage) }
+        }
     }
     private func startRepeating(_ owner: RepeatOwner, _ tick: @escaping @MainActor (NativeTerminalInputView) -> Void) {
         stopRepeating()
@@ -672,24 +691,30 @@ public final class NativeTerminalInputView: UIView, UITextInput {
     private func holdRowKey(_ usage: UInt16) {
         guard rowEnabled, arrows?.isHidden == false else { return }
         let modifiers = accessoryModifiers.modifiers
-        heldRowKeys[usage] = false
+        heldRowKeys[usage] = .pending
         startRepeating(.row(usage)) { view in
-            guard let repeated = view.heldRowKeys[usage], view.session.accounting.pendingEvents == 0 else { return }
-            if view.sendRowKey(usage, modifiers: modifiers, consume: !repeated), view.heldRowKeys[usage] != nil {
-                view.heldRowKeys[usage] = true
+            guard let hold = view.heldRowKeys[usage], hold != .interrupted,
+                  view.session.accounting.pendingEvents == 0 else { return }
+            if view.sendRowKey(usage, modifiers: modifiers, consume: hold == .pending),
+               view.heldRowKeys[usage] == .pending {
+                view.heldRowKeys[usage] = .repeated
             }
         }
     }
-    /// Whether the hold that ends here repeated its key. Another arrow held
-    /// meanwhile has its own answer.
+    /// A direct accessibility activation may have no preceding touch-down.
     private func endRowHold(_ usage: UInt16) -> Bool {
         stopRepeating(.row(usage))
-        return heldRowKeys.removeValue(forKey: usage) == true
+        switch heldRowKeys.removeValue(forKey: usage) {
+        case .repeated, .interrupted: return true
+        case .pending, nil: return false
+        }
     }
 
     private func cancelArrows() {
-        for usage in heldRowKeys.keys { stopRepeating(.row(usage)) }
-        heldRowKeys.removeAll()
+        for usage in heldRowKeys.keys {
+            stopRepeating(.row(usage))
+            heldRowKeys[usage] = .interrupted
+        }
         endPadDrag()
     }
 
@@ -737,6 +762,9 @@ public final class NativeTerminalInputView: UIView, UITextInput {
         var unhandled = Set<UIPress>()
         for press in presses {
             guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue) else { unhandled.insert(press); continue }
+            // A down swallowed during review has no matching release for
+            // either the terminal or UIKit, even if the input mode changed.
+            if interruptedKeys.remove(usage) != nil, physicalKeys[usage] == nil { continue }
             stopRepeating(.hardware(usage))
             if let captured = physicalKeys[usage] {
                 do {
@@ -1084,7 +1112,11 @@ public final class NativeTerminalInputView: UIView, UITextInput {
 
     private func updateAccessory() {
         let enabled = rowEnabled
-        if !enabled { cancelArrows() }
+        if !enabled {
+            stopRepeating()
+            interruptedKeys.formUnion(physicalKeys.keys)
+            cancelArrows()
+        }
         guard accessoryBar != nil else { return }
         // A new caret arrives on nearly every rendered frame. Don't rebuild
         // button configurations or interrupt a held key on a redraw.
