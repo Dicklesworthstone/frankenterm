@@ -325,7 +325,7 @@ tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
 # Pattern matching
 aho-corasick = "1.1.4"
 memchr = "2.8.2"
-fancy-regex = { version = "0.21.0", default-features = false }
+fancy-regex = { version = "0.22.0", default-features = false }
 regex = "1.12.4"
 bloomfilter = "3.0.1"
 
